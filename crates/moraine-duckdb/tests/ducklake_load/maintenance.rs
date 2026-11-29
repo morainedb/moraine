@@ -2250,22 +2250,40 @@ fn shared_schedule_rechecks_durable_success_across_attaches() {
     let data = TempDir::new("shared-schedule-data");
     let request = "SELECT step, status FROM moraine_maintenance('lake', kind => 'routine', only_if_due => true, interval_ms => 86400000);";
     let first = csv_rows(&run_ducklake_sql(store.path(), data.path(), request));
-    assert!(first.len() > 1);
-    let second = csv_rows(&run_ducklake_sql(store.path(), data.path(), request));
-    assert_eq!(second, vec![vec!["schedule", "skipped"]]);
+    assert!(first.contains(&vec!["sweep_indexes".into(), "ran".into()]));
+    let second = csv_rows(&run_ducklake_sql(
+        store.path(),
+        data.path(),
+        &format!(
+            "{request} SELECT 'reports', count(DISTINCT started_at)::VARCHAR FROM moraine_maintenance_status('lake');"
+        ),
+    ));
+    assert!(second.contains(&vec!["reports".into(), "1".into()]));
+    assert!(second.contains(&vec!["schedule".into(), "skipped".into()]));
+    assert!(
+        !second
+            .iter()
+            .any(|row| row.get(1).is_some_and(|status| status == "ran"))
+    );
     let changed = csv_rows(&run_ducklake_sql_with_options(
         store.path(),
         data.path(),
         ", META_MAINTENANCE_SWEEP_INDEXES false",
         request,
     ));
-    assert!(changed.len() > 1, "changed pass configuration must run");
-    let manual = csv_rows(&run_ducklake_sql(
+    assert!(changed.contains(&vec!["sweep_indexes".into(), "skipped".into()]));
+    assert!(!changed.contains(&vec!["schedule".into(), "skipped".into()]));
+    let manual = csv_rows(&run_ducklake_sql_with_options(
         store.path(),
         data.path(),
+        ", META_MAINTENANCE_SWEEP_INDEXES false",
         "SELECT step, status FROM moraine_maintenance('lake', kind => 'routine');",
     ));
-    assert!(manual.len() > 1, "manual requests always execute");
+    assert!(manual.contains(&vec!["sweep_indexes".into(), "skipped".into()]));
+    assert!(
+        !manual.contains(&vec!["schedule".into(), "skipped".into()]),
+        "manual requests always execute"
+    );
 }
 
 /// A quiet lake's expiry is revisited once retained snapshots become old
