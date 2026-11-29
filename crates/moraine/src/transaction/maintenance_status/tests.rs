@@ -136,3 +136,39 @@ fn legacy_status_has_no_certified_coverage() {
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn definition_survives_reopen_and_failed_changes_do_not_certify_it() {
+    let backing = Arc::new(InMemory::new());
+    let catalog = Catalog::open(backing.clone(), CatalogOptions::default())
+        .await
+        .unwrap();
+    let boundary = catalog.maintenance_state().await.unwrap().head;
+    catalog
+        .record_maintenance_pass(
+            pass(MaintenanceKind::Routine, boundary).with_definition("retention-v1"),
+        )
+        .await
+        .unwrap();
+    let boundary = catalog.maintenance_state().await.unwrap().head;
+    let mut failed = pass(MaintenanceKind::Routine, boundary).with_definition("retention-v2");
+    failed.steps.push(MaintenanceStatusStep::new(
+        "cleanup",
+        "failed",
+        "unavailable",
+    ));
+    catalog.record_maintenance_pass(failed).await.unwrap();
+    catalog.close().await.unwrap();
+    let reopened = Catalog::open(backing, CatalogOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        reopened.maintenance_state().await.unwrap().progress[0].definition,
+        "retention-v1"
+    );
+    assert_eq!(
+        reopened.maintenance_status().await.unwrap()[0].definition,
+        "retention-v2"
+    );
+    reopened.close().await.unwrap();
+}

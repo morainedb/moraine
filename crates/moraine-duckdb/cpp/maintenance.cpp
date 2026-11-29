@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <fstream>
 #include <iostream>
+#include <map>
 
 namespace moraine_duckdb {
 
@@ -111,6 +112,7 @@ std::string KnownStepList() {
 
 MaintenanceConfig ParseMaintenanceOptions(const std::vector<std::pair<std::string, duckdb::Value>> &options) {
 	MaintenanceConfig config;
+	std::map<std::string, std::string> definition_options;
 	std::vector<PendingStep> pending(StepSpecs().size());
 	bool compact_store_parameter_given = false;
 	bool compact_store_explicitly_disabled = false;
@@ -121,6 +123,21 @@ MaintenanceConfig ParseMaintenanceOptions(const std::vector<std::pair<std::strin
 			continue;
 		}
 		auto rest = name.substr(std::string("maintenance_").size());
+		if (rest == "kind") {
+			auto kind = option.second.GetValue<std::string>();
+			if (kind != "routine" && kind != "heavy") {
+				throw duckdb::BinderException("MAINTENANCE_KIND must be routine or heavy");
+			}
+			config.schedule.kind = kind == "routine" ? 1 : 2;
+			continue;
+		}
+		if (rest == "after_snapshots") {
+			config.schedule.after_snapshots = option.second.GetValue<uint64_t>();
+			continue;
+		}
+		if (rest != "interval" && rest != "progress") {
+			definition_options[name] = option.second.ToSQLString();
+		}
 
 		if (rest == "interval") {
 			// Accept a plain count of seconds or an INTERVAL value; both
@@ -275,6 +292,16 @@ MaintenanceConfig ParseMaintenanceOptions(const std::vector<std::pair<std::strin
 			config.ducklake_steps.push_back(DuckLakeStep {StepSpecs()[i].name, step.arguments});
 		}
 	}
+	config.schedule.definition = "maintenance-v1;";
+	for (auto &option : definition_options) {
+		config.schedule.definition += std::to_string(option.first.size()) + ":" + option.first +
+		                              std::to_string(option.second.size()) + ":" + option.second;
+	}
+	if (config.schedule.after_snapshots > 0 && (config.schedule.kind == 0 || config.interval_ms == 0)) {
+		throw duckdb::BinderException("MAINTENANCE_AFTER_SNAPSHOTS requires MAINTENANCE_KIND and MAINTENANCE_INTERVAL");
+	}
+	config.schedule.interval_ms = config.interval_ms;
+	config.schedule.only_if_due = config.schedule.kind != 0;
 	return config;
 }
 
@@ -473,7 +500,9 @@ void BindMaintenanceScheduler(duckdb::ClientContext &context,
 }
 
 void MaintenanceScheduler::Loop() {
-	auto interval = std::chrono::milliseconds(config_.interval_ms);
+	// Classified timers poll often enough for snapshot thresholds to precede the time trigger.
+	auto poll_ms = config_.schedule.kind == 0 ? config_.interval_ms : std::min<uint64_t>(config_.interval_ms, 30000);
+	auto interval = std::chrono::milliseconds(poll_ms);
 	for (;;) {
 		{
 			std::unique_lock<std::mutex> guard(wake_lock_);
@@ -487,15 +516,21 @@ void MaintenanceScheduler::Loop() {
 		// queueing: two concurrent passes are safe but collide on
 		// DuckLake's own conflict rules, and a scheduler that
 		// manufactures its own conflicts is indefensible.
-		RunPass(true, "scheduled");
+		try {
+			RunPass(true, "scheduled", config_.schedule);
+		} catch (const std::exception &error) {
+			WriteMoraineLog(db_, duckdb::LogLevel::LOG_WARNING,
+			                std::string("maintenance decision failed; retrying next tick: ") + error.what());
+		}
 	}
 }
 
-std::vector<MaintenanceStep> MaintenanceScheduler::RunNow(uint32_t kind) {
-	return RunPass(false, "manual", kind);
+std::vector<MaintenanceStep> MaintenanceScheduler::RunNow(MaintenanceSchedule schedule) {
+	return RunPass(false, "manual", std::move(schedule));
 }
 
-std::vector<MaintenanceStep> MaintenanceScheduler::RunPass(bool skip_if_busy, const char *trigger, uint32_t kind) {
+std::vector<MaintenanceStep> MaintenanceScheduler::RunPass(bool skip_if_busy, const char *trigger,
+                                                           MaintenanceSchedule schedule) {
 	std::unique_lock<std::mutex> pass(pass_lock_, std::defer_lock);
 	if (skip_if_busy) {
 		if (!pass.try_lock()) {
@@ -505,10 +540,25 @@ std::vector<MaintenanceStep> MaintenanceScheduler::RunPass(bool skip_if_busy, co
 		pass.lock();
 	}
 
+	const auto kind = schedule.kind;
+	if (schedule.definition.empty()) {
+		schedule.definition = config_.schedule.definition;
+	}
 	auto started_at = duckdb::Timestamp::GetCurrentTimestamp();
 	uint64_t covered_snapshot_id = 0;
 	uint64_t covered_batch_seq = 0;
-	if (kind != 0) {
+	if (schedule.only_if_due) {
+		MoraineError err {};
+		uint32_t reason = 0;
+		if (moraine_maintenance_due(handle_, kind, schedule.definition.c_str(), schedule.after_snapshots,
+		                            schedule.interval_ms, &reason, &covered_snapshot_id, &covered_batch_seq,
+		                            &err) != MORAINE_OK) {
+			ThrowMoraineError(err);
+		}
+		if (reason == 0) {
+			return {MaintenanceStep {"schedule", "skipped", "not due"}};
+		}
+	} else if (kind != 0) {
 		MoraineError err {};
 		if (moraine_maintenance_boundary(handle_, &covered_snapshot_id, &covered_batch_seq, &err) != MORAINE_OK) {
 			ThrowMoraineError(err);
@@ -596,7 +646,7 @@ std::vector<MaintenanceStep> MaintenanceScheduler::RunPass(bool skip_if_busy, co
 	                                       : MaintenanceStep {"compact_store", "skipped", "not configured at attach"});
 
 	Progress(config_.progress, "compact_store", report.back().status);
-	RecordPass(started_at, trigger, report, kind, covered_snapshot_id, covered_batch_seq);
+	RecordPass(started_at, trigger, report, kind, covered_snapshot_id, covered_batch_seq, schedule.definition);
 
 	// The pass ran with no ClientContext (its own connection, its own
 	// thread), so the core's events from the sweep and DuckLake steps sit
@@ -622,7 +672,8 @@ std::vector<MaintenanceStep> MaintenanceScheduler::RunPass(bool skip_if_busy, co
 
 void MaintenanceScheduler::RecordPass(duckdb::timestamp_t started_at, const char *trigger,
                                       const std::vector<MaintenanceStep> &report, uint32_t kind,
-                                      uint64_t covered_snapshot_id, uint64_t covered_batch_seq) noexcept {
+                                      uint64_t covered_snapshot_id, uint64_t covered_batch_seq,
+                                      const std::string &definition) noexcept {
 	try {
 		std::vector<MoraineMaintenanceStatusStepInput> steps;
 		steps.reserve(report.size());
@@ -638,7 +689,8 @@ void MaintenanceScheduler::RecordPass(duckdb::timestamp_t started_at, const char
 
 		MoraineError err {};
 		auto code = moraine_maintenance_status_record(handle_, started_at.value, trigger, steps.data(), steps.size(),
-		                                              work_pending, kind, covered_snapshot_id, covered_batch_seq, &err);
+		                                              work_pending, kind, covered_snapshot_id, covered_batch_seq,
+		                                              definition.c_str(), &err);
 		if (code == MORAINE_OK) {
 			return;
 		}
@@ -962,7 +1014,7 @@ struct MaintenanceBindData : public duckdb::FunctionData {
 	std::string catalog_name;
 	// True for the status function, which reports without running.
 	bool status_only = false;
-	uint32_t kind = 0;
+	MaintenanceSchedule schedule;
 
 	duckdb::unique_ptr<duckdb::FunctionData> Copy() const override {
 		auto result = duckdb::make_uniq<MaintenanceBindData>();
@@ -971,7 +1023,11 @@ struct MaintenanceBindData : public duckdb::FunctionData {
 	}
 	bool Equals(const duckdb::FunctionData &other_p) const override {
 		auto &other = other_p.Cast<MaintenanceBindData>();
-		return catalog_name == other.catalog_name && status_only == other.status_only && kind == other.kind;
+		return catalog_name == other.catalog_name && status_only == other.status_only &&
+		       schedule.kind == other.schedule.kind && schedule.definition == other.schedule.definition &&
+		       schedule.only_if_due == other.schedule.only_if_due &&
+		       schedule.after_snapshots == other.schedule.after_snapshots &&
+		       schedule.interval_ms == other.schedule.interval_ms;
 	}
 };
 
@@ -1012,7 +1068,26 @@ duckdb::unique_ptr<duckdb::FunctionData> MaintenanceBind(duckdb::ClientContext &
 		if (name != "routine" && name != "heavy") {
 			throw duckdb::BinderException("maintenance kind must be routine or heavy");
 		}
-		bind_data->kind = name == "routine" ? 1 : 2;
+		bind_data->schedule.kind = name == "routine" ? 1 : 2;
+	}
+	for (auto &parameter : input.named_parameters) {
+		if (parameter.second.IsNull()) {
+			throw duckdb::BinderException("maintenance scheduling parameters must not be NULL");
+		}
+		if (parameter.first == "definition") {
+			bind_data->schedule.definition = parameter.second.GetValue<std::string>();
+		} else if (parameter.first == "only_if_due") {
+			bind_data->schedule.only_if_due = parameter.second.GetValue<bool>();
+		} else if (parameter.first == "after_snapshots") {
+			bind_data->schedule.after_snapshots = parameter.second.GetValue<uint64_t>();
+		} else if (parameter.first == "interval_ms") {
+			bind_data->schedule.interval_ms = parameter.second.GetValue<uint64_t>();
+		}
+	}
+	if (bind_data->schedule.only_if_due &&
+	    (bind_data->schedule.kind == 0 ||
+	     (bind_data->schedule.after_snapshots == 0 && bind_data->schedule.interval_ms == 0))) {
+		throw duckdb::BinderException("scheduled maintenance requires kind and a positive trigger");
 	}
 	return_types = {duckdb::LogicalType::VARCHAR, duckdb::LogicalType::VARCHAR, duckdb::LogicalType::VARCHAR};
 	names = {"step", "status", "detail"};
@@ -1068,7 +1143,7 @@ duckdb::unique_ptr<duckdb::GlobalTableFunctionState> MaintenanceInitGlobal(duckd
 		throw duckdb::TransactionException(
 		    "moraine_maintenance cannot run inside an explicit transaction; COMMIT first");
 	}
-	for (auto &step : catalog.Scheduler().RunNow(bind_data.kind)) {
+	for (auto &step : catalog.Scheduler().RunNow(bind_data.schedule)) {
 		state->rows.push_back(ReportRow {duckdb::timestamp_t(0), "manual", step});
 	}
 	return state;
@@ -1389,8 +1464,13 @@ void RegisterMoraineMaintenanceFunctions(duckdb::ExtensionLoader &loader) {
 	                                    duckdb::make_shared_ptr<MaintenanceLifecycle>());
 	duckdb::TableFunction maintenance("moraine_maintenance", {duckdb::LogicalType::VARCHAR}, MaintenanceImpl,
 	                                  MaintenanceBind, MaintenanceInitGlobal);
-	maintenance.GetSignature().WithTypedKwargs(
-	    "options", [](duckdb::TypedKwargs &options) { options.Add("kind", duckdb::LogicalType::VARCHAR); });
+	maintenance.GetSignature().WithTypedKwargs("options", [](duckdb::TypedKwargs &options) {
+		options.Add("kind", duckdb::LogicalType::VARCHAR);
+		options.Add("definition", duckdb::LogicalType::VARCHAR);
+		options.Add("only_if_due", duckdb::LogicalType::BOOLEAN);
+		options.Add("after_snapshots", duckdb::LogicalType::UBIGINT);
+		options.Add("interval_ms", duckdb::LogicalType::UBIGINT);
+	});
 	loader.RegisterFunction(maintenance);
 
 	duckdb::TableFunction status("moraine_maintenance_status", {duckdb::LogicalType::VARCHAR}, MaintenanceImpl,

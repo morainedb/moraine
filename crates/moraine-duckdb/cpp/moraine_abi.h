@@ -2051,16 +2051,33 @@ int32_t moraine_maintenance_boundary(struct MoraineCatalogHandle *handle,
                                      uint64_t *batch_seq,
                                      struct MoraineError *err);
 
+// Checks the shared policy and captures the starting boundary in one read
+// view. Zero thresholds disable their respective triggers; `reason` is zero
+// when not due.
+//
+// # Safety
+// `handle` must be live, `definition` a valid C string, all output pointers
+// writable, and `err`, if non-null, writable.
+int32_t moraine_maintenance_due(struct MoraineCatalogHandle *handle,
+                                uint32_t kind,
+                                const char *definition,
+                                uint64_t after_snapshots,
+                                uint64_t interval_ms,
+                                uint32_t *reason,
+                                uint64_t *snapshot_id,
+                                uint64_t *batch_seq,
+                                struct MoraineError *err);
+
 // Durably records one completed maintenance pass. `work_pending` says
 // whether the pass left work for a later one. `kind` is 0 for unclassified,
 // 1 for routine, or 2 for heavy; classified passes supply their starting head.
 //
 // # Safety
 //
-// `handle` must be a live writer handle, `trigger` a valid C string,
-// `steps` either null with zero length or point to `steps_len` valid inputs,
-// every string in those inputs must be valid, and `err`, if non-null, must
-// be writable.
+// `handle` must be a live writer handle, `trigger` and `definition` valid C
+// strings, `steps` either null with zero length or point to `steps_len` valid
+// inputs, every string in those inputs must be valid, and `err`, if non-null,
+// must be writable.
 int32_t moraine_maintenance_status_record(struct MoraineCatalogHandle *handle,
                                           int64_t started_at_micros,
                                           const char *trigger,
@@ -2070,6 +2087,7 @@ int32_t moraine_maintenance_status_record(struct MoraineCatalogHandle *handle,
                                           uint32_t kind,
                                           uint64_t covered_snapshot_id,
                                           uint64_t covered_batch_seq,
+                                          const char *definition,
                                           struct MoraineError *err);
 
 // Lists durable maintenance status, newest pass first and step order within

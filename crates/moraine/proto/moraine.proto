@@ -472,6 +472,7 @@ message MaintenanceStatusPassValue {
   // Whether the pass left work for a later one.
   bool work_pending = 6;
   MaintenanceCoverageValue coverage = 7;
+  string definition = 8;
 }
 
 // sys/maintenance_status: the bounded durable history of completed passes.
@@ -491,6 +492,7 @@ message MaintenanceProgressValue {
   MaintenanceCoverageValue coverage = 1;
   int64 completed_at_micros = 2;
   bool work_pending = 3;
+  string definition = 4;
 }
 
 // inline/schema: the Arrow IPC schema message, verbatim — or, once a

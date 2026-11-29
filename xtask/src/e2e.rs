@@ -20,7 +20,7 @@ const DUCKDB_LOAD_TEST_NAME: &str = "attach_lists_and_scans_through_real_duckdb"
 /// `--exact`, since there are many). Adding a test there means bumping this
 /// count, or `e2e` fails — deliberate, so a silently-filtered test can never
 /// pass.
-const DUCKLAKE_LOAD_TEST_COUNT: &str = "262 passed";
+const DUCKLAKE_LOAD_TEST_COUNT: &str = "264 passed";
 
 /// Every file under `test/sql`, run together through DuckDB's own
 /// sqllogictest runner. Adding one means bumping this count, exactly as for
@@ -45,6 +45,7 @@ pub fn e2e() -> anyhow::Result<()> {
 
     run_credential_bridge_tests()?;
     run_maintenance_retry_tests(&extension)?;
+    run_maintenance_schedule_tests(&extension)?;
 
     let cli = duckdb::ensure_duckdb_cli()?;
     println!("ok: duckdb CLI at {}", cli.display());
@@ -124,6 +125,27 @@ fn run_maintenance_retry_tests(extension: &Path) -> anyhow::Result<()> {
             .args(["-std=c++17", "-I"])
             .arg(root.join("duckdb/src/include"))
             .arg(root.join("crates/moraine-duckdb/tests/cpp/maintenance_retry.cpp"))
+            .arg("-L")
+            .arg(&library)
+            .args(["-lduckdb", "-pthread"])
+            .arg(format!("-Wl,-rpath,{}", library.display()))
+            .arg("-o")
+            .arg(&binary),
+    )?;
+    duckdb::run(Command::new(binary).arg(extension))
+}
+
+/// Exercises the classified timer against durable progress in a live attach.
+fn run_maintenance_schedule_tests(extension: &Path) -> anyhow::Result<()> {
+    let root = duckdb::workspace_root();
+    let library = root.join("build/release/src");
+    let binary = root.join("target/maintenance-schedule-test");
+    let compiler = duckdb::cpp_compilers()?.map_or("c++", |compilers| compilers.cxx);
+    duckdb::run(
+        Command::new(compiler)
+            .args(["-std=c++17", "-I"])
+            .arg(root.join("duckdb/src/include"))
+            .arg(root.join("crates/moraine-duckdb/tests/cpp/maintenance_schedule.cpp"))
             .arg("-L")
             .arg(&library)
             .args(["-lduckdb", "-pthread"])

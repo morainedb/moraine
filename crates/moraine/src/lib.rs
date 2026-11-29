@@ -358,3 +358,6 @@ pub use store::{
     wal_store::WalStore,
 };
 pub use transaction::{MigrationReport, Transaction, WalStoreMove};
+
+mod maintenance_schedule;
+pub use maintenance_schedule::{MaintenanceDue, MaintenancePolicy, maintenance_definition};

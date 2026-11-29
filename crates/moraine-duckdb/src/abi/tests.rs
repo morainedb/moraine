@@ -1321,6 +1321,7 @@ fn maintenance_status_roundtrips_through_the_abi() {
             1,
             snapshot_id,
             batch_seq,
+            c"test-definition".as_ptr(),
             &raw mut err,
         )
     };
@@ -1336,6 +1337,30 @@ fn maintenance_status_roundtrips_through_the_abi() {
     assert_eq!(progress.progress[0].boundary.snapshot_id, snapshot_id);
     assert_eq!(progress.progress[0].boundary.batch_seq, batch_seq);
     assert!(progress.progress[0].work_pending);
+    assert_eq!(progress.progress[0].definition, "test-definition");
+    for (definition, expected) in [(c"test-definition", 0), (c"changed-definition", 2)] {
+        let mut reason = 99;
+        let mut current_snapshot = 0;
+        let mut current_batch = 0;
+        // SAFETY: the handle, strings and output/error slots remain valid.
+        let code = unsafe {
+            moraine_maintenance_due(
+                handle,
+                1,
+                definition.as_ptr(),
+                256,
+                60_000,
+                &raw mut reason,
+                &raw mut current_snapshot,
+                &raw mut current_batch,
+                &raw mut err,
+            )
+        };
+        assert_eq!(code, codes::OK);
+        assert_eq!(reason, expected);
+        assert_eq!(current_snapshot, snapshot_id);
+        assert!(current_batch > batch_seq);
+    }
 
     let mut rows: *mut MoraineMaintenanceStatusRow = ptr::null_mut();
     let mut rows_len = 0;
