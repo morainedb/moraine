@@ -102,7 +102,7 @@ compactor nor its collector, the same as `CatalogOptions::external_compaction`.
 | `inspect: Inspect` | A check run on every slot before it is folded. A refused slot is not folded and the fold stops with the refusal. |
 | `path` | The store's path, as it was opened. |
 | `object_store` | The store's object store, as it was opened. |
-| `settings: CommitLogSettings` | Maintenance cadence, compaction ownership, and retention. |
+| `settings: CommitLogSettings` | Flush threshold, polling interval, and retention. |
 
 `TakeStore::take` opens the store as its writer through the catalog's own writer
 open, over a fresh writer session from the provider, and the open's replay is
@@ -118,11 +118,9 @@ library reads. The catalog interprets none of them.
 
 | Field | Source option | Default |
 |---|---|---|
-| `fold_every` | `commit_log_fold_slots` | 1024 |
 | `flush_every` | `commit_log_flush_slots`, at least 1 | 256 |
 | `retention` | `commit_log_retention` | 5 minutes |
 | `poll` | `commit_log_fold_poll` | 2 seconds |
-| `compact` | inverse of `external_compaction` | `true` |
 
 `ReaderSession::open_fixed_reader` receives the catalog-configured reader
 builder, reader options, and administrator. The provider captures and protects
@@ -131,11 +129,11 @@ lifetime. The catalog retains that reader across every read in one transaction
 and closes it when the last scope releases it. Both read scopes and commit
 preparation use this surface; no provider publication hook is involved.
 
-`CommitLogSettings::compact` is false when `external_compaction` is explicitly
-configured. Otherwise the provider may compact in bounded cadence passes using
-its own coordinator lifecycle. Ordinary writer opens still have no embedded
-compactor. Deployments with a continuous maintenance coordinator must set the
-external option on every catalog.
+The provider owns maintenance scheduling. The core carries no fold cadence or
+cadence-compaction setting. `CatalogOptions::external_compaction` suppresses
+SlateDB's built-in compactor and collector; a provider can also declare that
+ownership through `CommitLogProvider::external_compaction`, including when a
+registered provider serves attaches whose options it cannot configure.
 
 Staged transaction creation is asynchronous because acquiring a protected fixed
 view performs object-store operations. The DuckDB ABI remains synchronous and
@@ -143,13 +141,11 @@ runs acquisition through its cancellable runtime boundary.
 
 ## Catalog entry points
 
-Three public items on `Catalog` expose the seam to a maintenance process with no
-live catalog.
+Two public items on `Catalog` expose the seam.
 
 - `Catalog::commit_log_hooks(&object_store, &options) -> CatalogHooks` returns
-  the hooks as a live catalog would hand them.
-- `Catalog::store_taker(object_store, &options) -> Arc<dyn TakeStore>` returns
-  the `take` of those hooks alone.
+  the hooks as a live catalog would hand them, including `take` for opening
+  a writer without a live catalog.
 - `Catalog::commit_store(&self) -> Option<Arc<dyn CommitStore>>` returns the
   store behind a live catalog, for the library to reach through `as_any`. It is
   `None` on a catalog that is not on a log.
@@ -225,7 +221,7 @@ WAL range forever; transactions never use that advancing view.
   revalidates before another offer.
 - A known durable slot completes acknowledgement. No live-reader catch-up is
   required, and the next fixed view includes it.
-- Cadence winners schedule independent finite writer passes. The provider owns
+- Providers schedule independent finite writer passes. The provider owns
   replay, flush, compaction, collection, and shutdown; failure leaves durable
   slots for a later pass.
 - Demote takes a lake back off its log. A demoted lake is refused re-adoption.
@@ -254,8 +250,8 @@ unchanged by the seam. The in-tree provider is a test fixture.
 - A committer adopts an empty log and commits through it, and a tailing
   read-only open is served the slots.
 - A lost race is served the winner before the retry lands.
-- The committer that lands the nth slot takes the store, folds, and truncates,
-  and the manifest's replay point moves.
+- The provider takes the store through the hooks and folds, and the
+  manifest's replay point moves.
 - A demoted lake opens without its provider, and demoting needs the provider.
 
 ## Alternatives

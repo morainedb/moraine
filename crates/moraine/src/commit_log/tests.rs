@@ -1,6 +1,6 @@
 //! The seam over the in-tree log: readers tail it, a committer adopts it and
-//! commits through it, a lost race is served the winner, the cadence takes
-//! the store through the catalog's taker, and a store stamped for the log
+//! commits through it, a lost race is served the winner, the hooks open
+//! a writer for folding, and a store stamped for the log
 //! is refused without a provider. The process-wide registry is covered by
 //! its own test binary, since it is global.
 
@@ -38,7 +38,6 @@ async fn acknowledged_slots_are_available_in_fixed_read_scopes() {
     let provider = Arc::new(TestProvider::default());
     let options = CatalogOptions {
         commit_log: Some(provider),
-        commit_log_fold_slots: 10_000,
         reader_poll_interval: std::time::Duration::ZERO,
         ..options_at("published")
     };
@@ -455,7 +454,6 @@ async fn a_committer_told_of_an_unapplied_slot_applies_it_before_offering() {
         object_store,
         CatalogOptions {
             commit_log: Some(committer_provider.clone()),
-            commit_log_fold_slots: u64::MAX,
             ..options_at("lake")
         },
     )
@@ -483,32 +481,31 @@ async fn a_committer_told_of_an_unapplied_slot_applies_it_before_offering() {
     committer.close().await.unwrap();
 }
 
-/// A follower that lands a slot the cadence names takes the store through
-/// the catalog's taker, folds, writes the memtable out and truncates the
-/// log, and lets go: a reader following the folded store alone sees the
-/// commits, and the slots below the replay point are gone.
+/// Explicit maintenance through the hooks folds and truncates the log.
 #[tokio::test]
-async fn the_cadence_takes_the_store_folds_and_truncates() {
+async fn the_hooks_open_a_writer_that_folds_and_truncates() {
     let object_store = Arc::new(InMemory::new());
     bootstrapped(object_store.clone(), "lake").await;
+    let object_store: Arc<dyn object_store::ObjectStore> = object_store;
     let provider = Arc::new(TestProvider::default());
 
-    let committer = Catalog::open(
-        object_store.clone(),
-        CatalogOptions {
-            commit_log: Some(provider.clone()),
-            // Every slot folds, and every fold writes out.
-            commit_log_fold_slots: 1,
-            ..options_at("lake")
-        },
-    )
-    .await
-    .unwrap();
+    let options = CatalogOptions {
+        commit_log: Some(provider.clone()),
+        ..options_at("lake")
+    };
+    let committer = Catalog::open(object_store.clone(), options.clone())
+        .await
+        .unwrap();
     for name in ["a", "b"] {
         committer
             .commit_materialized(|tx| tx.create_schema(name).map(|_| ()))
             .await
             .unwrap();
+        let hooks = Catalog::commit_log_hooks(&object_store, &options);
+        let (db, session) = hooks.take.take().await.unwrap().unwrap();
+        let holder = provider.holding(db, session, hooks);
+        holder.fold_tail().await.unwrap();
+        holder.close().await.unwrap();
     }
     assert_eq!(
         provider.folded_sequence(),
@@ -537,6 +534,11 @@ async fn the_cadence_takes_the_store_folds_and_truncates() {
             .commit_materialized(|tx| tx.create_schema(name).map(|_| ()))
             .await
             .unwrap();
+        let hooks = Catalog::commit_log_hooks(&object_store, &options);
+        let (db, session) = hooks.take.take().await.unwrap().unwrap();
+        let holder = provider.holding(db, session, hooks);
+        holder.fold_tail().await.unwrap();
+        holder.close().await.unwrap();
     }
 
     let folded_only = Catalog::open_read_only(
@@ -650,7 +652,8 @@ async fn a_holder_folds_a_loss_and_applies_its_win() {
     committer.close().await.unwrap();
 
     let object_store: Arc<dyn object_store::ObjectStore> = object_store;
-    let (db, session) = Catalog::store_taker(Arc::clone(&object_store), &options)
+    let (db, session) = Catalog::commit_log_hooks(&object_store, &options)
+        .take
         .take()
         .await
         .unwrap()
@@ -910,7 +913,6 @@ async fn the_taker_folds_the_tail_without_a_live_catalog() {
     let provider = Arc::new(TestProvider::default());
     let options = CatalogOptions {
         commit_log: Some(provider.clone()),
-        commit_log_fold_slots: u64::MAX,
         ..options_at("lake")
     };
     let committer = Catalog::open(object_store.clone(), options.clone())
@@ -932,7 +934,8 @@ async fn the_taker_folds_the_tail_without_a_live_catalog() {
     committer.close().await.unwrap();
 
     let object_store: Arc<dyn object_store::ObjectStore> = object_store;
-    let (db, session) = Catalog::store_taker(Arc::clone(&object_store), &options)
+    let (db, session) = Catalog::commit_log_hooks(&object_store, &options)
+        .take
         .take()
         .await
         .unwrap()
@@ -1045,77 +1048,6 @@ async fn a_committer_reading_steadily_sees_a_peers_commit_at_once() {
     );
     first.close().await.unwrap();
     second.close().await.unwrap();
-}
-
-/// The slot a commit lands names whether it folds: every `fold_slots`th
-/// one does, whichever committer wrote it, and no process measures
-/// anything to find out. The fold moves the replay point to the slot and
-/// lets the store go.
-#[tokio::test]
-async fn the_committer_that_lands_the_nth_slot_folds() {
-    let object_store = Arc::new(InMemory::new());
-    bootstrapped(object_store.clone(), "lake").await;
-    let provider = Arc::new(TestProvider::default());
-    let options = |provider: Arc<TestProvider>| CatalogOptions {
-        commit_log: Some(provider),
-        // Every fourth slot is folded by whoever lands it.
-        commit_log_fold_slots: 4,
-        ..options_at("lake")
-    };
-
-    let committer = Catalog::open(object_store.clone(), options(provider.clone()))
-        .await
-        .unwrap();
-
-    // Slot 1 is the adoption; these commits are slots 2..8, so slot 4 and
-    // slot 8 are folded by whichever committer lands them.
-    for index in 0..3 {
-        committer
-            .commit_materialized(|tx| tx.create_schema(&format!("s{index}")).map(|_| ()))
-            .await
-            .unwrap();
-    }
-    assert_eq!(provider.folded_sequence(), 4, "slot 4 folded");
-    let after_four = replay_point(object_store.clone()).await;
-    for index in 3..6 {
-        committer
-            .commit_materialized(|tx| tx.create_schema(&format!("s{index}")).map(|_| ()))
-            .await
-            .unwrap();
-    }
-    assert_eq!(provider.folded_sequence(), 7, "slots 5..7 are published");
-    assert_eq!(replay_point(object_store.clone()).await, after_four);
-    committer
-        .commit_materialized(|tx| tx.create_schema("s6").map(|_| ()))
-        .await
-        .unwrap();
-    assert_eq!(
-        provider.folded_sequence(),
-        8,
-        "the slot that landed last was a multiple, so nothing is behind"
-    );
-    assert!(replay_point(object_store.clone()).await > after_four);
-    committer.close().await.unwrap();
-
-    // The fold wrote out and let go: a reader of the folded store alone
-    // sees every commit, and a writer opens with nothing to replay.
-    let folded_only = Catalog::open_read_only(
-        object_store,
-        CatalogOptions {
-            ..options(Arc::new(provider.sharing()))
-        },
-    )
-    .await
-    .unwrap();
-    assert!(
-        folded_only
-            .materialized()
-            .await
-            .unwrap()
-            .schema_by_name("s6")
-            .is_some()
-    );
-    folded_only.close().await.unwrap();
 }
 
 /// A fixed read sees committed state without requesting a live-reader poll.
@@ -1245,7 +1177,6 @@ async fn acknowledged_log_commits_are_visible_to_fixed_readers() {
         objects,
         CatalogOptions {
             commit_log: Some(provider),
-            commit_log_fold_slots: 0,
             ..options_at("lake")
         },
     )
