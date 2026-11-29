@@ -5,6 +5,27 @@ use std::{collections::BTreeMap, time::Duration};
 use crate::{MaintenanceKind, MaintenanceState, Timestamp};
 
 /// Triggers for one explicitly configured maintenance kind.
+///
+/// ```
+/// use std::time::Duration;
+///
+/// use moraine::{
+///     MaintenanceDue, MaintenanceKind, MaintenancePolicy, MaintenanceState, Timestamp,
+/// };
+/// let policy = MaintenancePolicy {
+///     after_snapshots: Some(256),
+///     interval: Some(Duration::from_hours(6)),
+/// };
+/// assert_eq!(
+///     policy.due(
+///         &MaintenanceState::default(),
+///         MaintenanceKind::Routine,
+///         "cleanup-v1",
+///         Timestamp::now()
+///     ),
+///     Some(MaintenanceDue::NoSuccess)
+/// );
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MaintenancePolicy {
     /// Run after this many new snapshots. Zero and `None` disable this trigger.
