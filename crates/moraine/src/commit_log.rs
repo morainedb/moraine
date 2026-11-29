@@ -104,10 +104,9 @@ pub enum SlotAdoption {
     AdoptedByPeer(SlotEnvelope),
 }
 
-/// The write every process shares, over the store or reader the catalog
-/// opened. The library behind it offers, folds what beat an offer, flushes
-/// and truncates on its cadence, takes the store when a follower's turn
-/// comes, and gives it back; the catalog sees none of that.
+/// The shared commit interface over the store or reader the catalog opened.
+/// The provider owns log offers, reader refresh, and holder folds; maintenance
+/// scheduling is independent of committing callers.
 #[async_trait]
 pub trait CommitStore: Any + fmt::Debug + Send + Sync + 'static {
     /// Whether the log has been adopted: a store's stamp holds its first
@@ -236,10 +235,8 @@ pub trait ReaderSession: Any + Send + Sync + 'static {
     fn as_any(&self) -> &dyn Any;
 }
 
-/// How the library opens the store as its writer: for the fold a follower
-/// makes on its turn and lets go of, or to hold. The catalog implements it
-/// with its own writer open, over a fresh session from the provider, whose
-/// replay is the fold.
+/// Opens the store as a writer for maintenance over a fresh provider session.
+/// The catalog uses its normal writer open, whose WAL replay folds the log.
 #[async_trait]
 pub trait TakeStore: Send + Sync + 'static {
     /// Opens the store as its writer, or declines for now — as when the
@@ -321,8 +318,8 @@ pub trait CommitLogProvider: fmt::Debug + Send + Sync + 'static {
     ) -> Arc<dyn CommitStore>;
 
     /// The commit store over a reader the catalog opened with `session`'s
-    /// plug: a follower, whose writes land as slots and which takes the
-    /// store on its turn through the hooks.
+    /// plug: a follower whose writes land as slots. Maintenance opens a
+    /// separate writer through the hooks.
     fn following(
         &self,
         reader: Arc<DbReader>,
@@ -334,17 +331,10 @@ pub trait CommitLogProvider: fmt::Debug + Send + Sync + 'static {
     /// a maintenance process collecting on a store's behalf.
     fn garbage_collector(&self, log_store: Arc<dyn ObjectStore>, path: &str) -> Arc<dyn WalGc>;
 
-    /// Whether another process compacts and collects the stores opened
-    /// over this provider. A writer then starts neither SlateDB's
-    /// compactor nor its collector, as
-    /// [`CatalogOptions::external_compaction`] would make it; the two fence
-    /// each other otherwise. Defaults to `false`.
-    ///
-    /// Returning `true` makes that process load-bearing. Each fold writes a
-    /// file only a compactor merges away, so with none running the store
-    /// reaches its limit of unmerged files and folding stops until one
-    /// does. Commits are unaffected; the log grows in place of the fold,
-    /// and the folded state falls behind.
+    /// Whether maintenance outside this writer owns compaction and collection;
+    /// defaults to `false`. Disables SlateDB's compactor and collector, like
+    /// [`CatalogOptions::external_compaction`]. A maintenance worker must
+    /// compact the folded files to keep the store below its L0 limit.
     ///
     /// [`CatalogOptions::external_compaction`]: crate::CatalogOptions::external_compaction
     fn external_compaction(&self) -> bool {

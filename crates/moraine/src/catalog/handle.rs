@@ -500,13 +500,8 @@ struct Folder {
 #[async_trait::async_trait]
 impl crate::TakeStore for Folder {
     async fn take(&self) -> Result<Option<(Db, Arc<dyn crate::WriterSession>)>> {
-        // A fold writes an L0 file, and where the provider leaves
-        // compaction to another process nothing merges those away. A
-        // store already at its limit would stall on that write and never
-        // come back, taking the commit that triggered the fold with it.
-        // Fold nothing instead: the slots are durable, the log grows
-        // rather than the writer stopping, and the first fold after a
-        // compactor runs picks up everything this one left.
+        // Reserve room for the fold's L0 file. At the ceiling, leave the
+        // durable slots for maintenance to fold after compaction frees space.
         let ceiling = slatedb::config::Settings::default().l0_max_ssts;
         let l0_files = census::l0_files(&self.options.path, Arc::clone(&self.object_store)).await?;
         if usize::try_from(l0_files).unwrap_or(usize::MAX) + 1 >= ceiling {
@@ -647,7 +642,7 @@ fn reader_session(
     })
 }
 
-/// Whether a writer leaves compaction and collection to another process:
+/// Whether a writer leaves compaction and collection to a maintenance worker:
 /// asked for on the options, or declared by the provider its log rides.
 fn external_compaction(options: &CatalogOptions) -> bool {
     options.external_compaction
