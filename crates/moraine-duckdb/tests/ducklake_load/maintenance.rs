@@ -2241,3 +2241,73 @@ fn expiring_a_dropped_table_drops_its_inlined_delete_table() {
         "the dropped inlined-delete table must stop resolving: {gone}"
     );
 }
+
+/// Shared scheduling skips a covered definition but reruns changed retention.
+#[test]
+#[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
+fn shared_schedule_rechecks_durable_success_across_attaches() {
+    let store = TempDir::new("shared-schedule-store");
+    let data = TempDir::new("shared-schedule-data");
+    let request = "SELECT step, status FROM moraine_maintenance('lake', kind => 'routine', only_if_due => true, interval_ms => 86400000);";
+    let first = csv_rows(&run_ducklake_sql(store.path(), data.path(), request));
+    assert!(first.contains(&vec!["sweep_indexes".into(), "ran".into()]));
+    let second = csv_rows(&run_ducklake_sql(
+        store.path(),
+        data.path(),
+        &format!(
+            "{request} SELECT 'reports', count(DISTINCT started_at)::VARCHAR FROM moraine_maintenance_status('lake');"
+        ),
+    ));
+    assert!(second.contains(&vec!["reports".into(), "1".into()]));
+    assert!(second.contains(&vec!["schedule".into(), "skipped".into()]));
+    assert!(
+        !second
+            .iter()
+            .any(|row| row.get(1).is_some_and(|status| status == "ran"))
+    );
+    let changed = csv_rows(&run_ducklake_sql_with_options(
+        store.path(),
+        data.path(),
+        ", META_MAINTENANCE_SWEEP_INDEXES false",
+        request,
+    ));
+    assert!(changed.contains(&vec!["sweep_indexes".into(), "skipped".into()]));
+    assert!(!changed.contains(&vec!["schedule".into(), "skipped".into()]));
+    let manual = csv_rows(&run_ducklake_sql_with_options(
+        store.path(),
+        data.path(),
+        ", META_MAINTENANCE_SWEEP_INDEXES false",
+        "SELECT step, status FROM moraine_maintenance('lake', kind => 'routine');",
+    ));
+    assert!(manual.contains(&vec!["sweep_indexes".into(), "skipped".into()]));
+    assert!(
+        !manual.contains(&vec!["schedule".into(), "skipped".into()]),
+        "manual requests always execute"
+    );
+}
+
+/// A quiet lake's expiry is revisited once retained snapshots become old
+/// enough.
+#[test]
+#[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
+fn shared_schedule_revisits_age_dependent_work_without_new_writes() {
+    let store = TempDir::new("shared-retention-store");
+    let data = TempDir::new("shared-retention-data");
+    let options = ", META_MAINTENANCE_EXPIRE_SNAPSHOTS_OLDER_THAN INTERVAL '1 second'";
+    run_ducklake_sql_with_options(
+        store.path(),
+        data.path(),
+        options,
+        "CREATE TABLE lake.main.t(i INTEGER); INSERT INTO lake.main.t VALUES (1); SELECT count(*) FROM moraine_maintenance('lake', kind => 'routine', only_if_due => true, interval_ms => 1000);",
+    );
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let rows = csv_rows(&run_ducklake_sql_with_options(
+        store.path(),
+        data.path(),
+        options,
+        "SELECT step, status FROM moraine_maintenance('lake', kind => 'routine', only_if_due => true, interval_ms => 1000) WHERE step='expire_snapshots'; SELECT 'snapshots', count(*)::VARCHAR FROM ducklake_snapshots('lake'); SELECT 'rows', count(*)::VARCHAR FROM lake.main.t;",
+    ));
+    assert!(rows.contains(&vec!["expire_snapshots".into(), "ran".into()]));
+    assert!(rows.contains(&vec!["snapshots".into(), "1".into()]));
+    assert!(rows.contains(&vec!["rows".into(), "1".into()]));
+}

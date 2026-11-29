@@ -52,6 +52,7 @@ pub(crate) async fn state(catalog: &ReadOnlyCatalog) -> Result<MaintenanceState>
             .filter_map(|progress| {
                 let coverage = decode_coverage(progress.coverage?)?;
                 Some(MaintenanceProgress {
+                    definition: progress.definition,
                     kind: coverage.kind,
                     boundary: coverage.boundary,
                     completed_at: Timestamp::from_micros(progress.completed_at_micros),
@@ -109,6 +110,7 @@ pub(crate) async fn record(catalog: &Catalog, mut pass: MaintenanceStatusPass) -
                 });
                 if newer {
                     let progress = MaintenanceProgressValue {
+                        definition: pass.definition.clone(),
                         coverage: Some(encoded),
                         completed_at_micros: completed_at.as_micros(),
                         work_pending: pass.work_pending,
@@ -162,6 +164,7 @@ pub(crate) async fn record(catalog: &Catalog, mut pass: MaintenanceStatusPass) -
 
 fn encode_pass(pass: MaintenanceStatusPass) -> MaintenanceStatusPassValue {
     MaintenanceStatusPassValue {
+        definition: pass.definition,
         started_at_micros: pass.started_at.as_micros(),
         trigger: pass.trigger,
         head_snapshot_id: pass.head_snapshot_id,
@@ -189,6 +192,7 @@ fn decode_pass(pass: MaintenanceStatusPassValue) -> MaintenanceStatusPass {
             .map(|step| MaintenanceStatusStep::new(step.step, step.status, step.detail))
             .collect(),
     );
+    decoded.definition = pass.definition;
     decoded.head_snapshot_id = pass.head_snapshot_id;
     decoded.head_batch_seq = pass.head_batch_seq;
     decoded.work_pending = pass.work_pending;

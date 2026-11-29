@@ -220,6 +220,9 @@ pub struct MaintenanceCoverage {
 /// The last successful pass of one kind, retained independently of history.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MaintenanceProgress {
+    /// Exact pass definition certified by this success; empty for legacy
+    /// records.
+    pub definition: String,
     /// The class of work performed.
     pub kind: MaintenanceKind,
     /// The starting boundary examined; later commits remain outstanding.
@@ -243,6 +246,9 @@ pub struct MaintenanceState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct MaintenanceStatusPass {
+    /// Exact configured pass definition; empty for legacy or unclassified
+    /// reports.
+    pub definition: String,
     /// When the pass began.
     pub started_at: Timestamp,
     /// What triggered the pass, such as `scheduled` or `manual`.
@@ -271,6 +277,7 @@ impl MaintenanceStatusPass {
         steps: Vec<MaintenanceStatusStep>,
     ) -> Self {
         Self {
+            definition: String::new(),
             started_at,
             trigger: trigger.into(),
             steps,
@@ -285,6 +292,13 @@ impl MaintenanceStatusPass {
     #[must_use]
     pub fn with_coverage(mut self, kind: MaintenanceKind, boundary: MaintenanceBoundary) -> Self {
         self.coverage = Some(MaintenanceCoverage { kind, boundary });
+        self
+    }
+
+    /// Records the pass definition whose coverage this report certifies.
+    #[must_use]
+    pub fn with_definition(mut self, definition: impl Into<String>) -> Self {
+        self.definition = definition.into();
         self
     }
 
