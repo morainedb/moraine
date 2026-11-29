@@ -161,10 +161,6 @@ impl CommitStore for NoCommits {
     async fn close(&self) -> moraine::Result<()> {
         Ok(())
     }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
 }
 
 struct RefusingWriter;

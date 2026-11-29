@@ -50,7 +50,6 @@ catalog opened.
 | `write_at(sequence, commit)` | Offers `commit` as the slot at `sequence`. Returns `SlotOffer`. |
 | `fold_tail` | Folds what landed past this process's cursor into a held store, or refreshes a followed reader. Returns the slot count. |
 | `close` | Writes a held store out, lets it go, and closes the store or reader beneath. |
-| `as_any` | The store as the library knows it. |
 
 `write_at` is the commit path through the log. The caller derives `sequence`
 from the state the commit was prepared against. The sequence may be at most one
@@ -141,14 +140,10 @@ runs acquisition through its cancellable runtime boundary.
 
 ## Catalog entry points
 
-Two public items on `Catalog` expose the seam.
-
-- `Catalog::commit_log_hooks(&object_store, &options) -> CatalogHooks` returns
-  the hooks as a live catalog would hand them, including `take` for opening
-  a writer without a live catalog.
-- `Catalog::commit_store(&self) -> Option<Arc<dyn CommitStore>>` returns the
-  store behind a live catalog, for the library to reach through `as_any`. It is
-  `None` on a catalog that is not on a log.
+`Catalog::commit_log_hooks(&object_store, &options) -> CatalogHooks` returns
+the hooks as a live catalog would hand them, including `take` for opening
+a writer without a live catalog. A live catalog keeps its commit store private;
+only writer and reader sessions support provider downcasting.
 
 `Catalog::demote(object_store, options)` takes a lake back off its log: it takes
 the store, folds every slot, stamps the format below the log's, writes that out,

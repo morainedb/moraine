@@ -784,10 +784,6 @@ impl CommitStore for TestStore {
             Side::Follower(reader) => reader.close().await.map_err(Error::from),
         }
     }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
 }
 
 /// Truncation over the test log: deletes every slot below the lowest

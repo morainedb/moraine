@@ -1656,13 +1656,6 @@ impl Catalog {
         catalog_hooks(object_store, options)
     }
 
-    /// The commit store behind this catalog, when its commits are slots:
-    /// the library's, for everything the seam does not carry.
-    #[must_use]
-    pub fn commit_store(&self) -> Option<Arc<dyn crate::CommitStore>> {
-        self.store.commit_log().map(|log| Arc::clone(&log.store))
-    }
-
     /// Commits `writes` as one head-preserving batch: the head keeps its
     /// snapshot and its batch counter moves by one, so a reader learns state
     /// moved and, on a commit log, the batch lands as a slot of its own.

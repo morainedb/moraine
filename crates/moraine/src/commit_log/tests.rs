@@ -11,8 +11,7 @@ use object_store::memory::InMemory;
 use crate::{
     Catalog, CatalogOptions,
     commit_log::{
-        CommitLogProvider, SlotCommit, SlotEnvelope, SlotOffer, SlotWrite,
-        test_log::{TestProvider, TestStore},
+        CommitLogProvider, SlotCommit, SlotEnvelope, SlotOffer, SlotWrite, test_log::TestProvider,
     },
     store::{
         key::{Key, SysKey},
@@ -964,36 +963,47 @@ async fn the_taker_folds_the_tail_without_a_live_catalog() {
     folded_only.close().await.unwrap();
 }
 
-/// A catalog's commit store is the library's, reachable through `Any`,
-/// and only a catalog on a log has one.
+/// Plain and logged catalogs preserve acknowledged commits after reopening.
 #[tokio::test]
-async fn the_commit_store_is_the_librarys_and_only_on_a_log() {
-    let object_store = Arc::new(InMemory::new());
-    let plain = Catalog::open(object_store.clone(), options_at("plain"))
-        .await
-        .unwrap();
-    assert!(plain.commit_store().is_none());
-    plain.close().await.unwrap();
-
-    bootstrapped(object_store.clone(), "lake").await;
-    let committer = Catalog::open(
-        object_store,
-        CatalogOptions {
-            commit_log: Some(Arc::new(TestProvider::default())),
+async fn plain_and_logged_catalogs_reopen_acknowledged_commits() {
+    for logged in [false, true] {
+        let object_store = Arc::new(InMemory::new());
+        let provider = Arc::new(TestProvider::default());
+        let options = CatalogOptions {
+            commit_log: if logged { Some(provider.clone()) } else { None },
             ..options_at("lake")
-        },
-    )
-    .await
-    .unwrap();
-    let store = committer
-        .commit_store()
-        .expect("a committer commits through a store");
-    assert!(
-        store.as_any().downcast_ref::<TestStore>().is_some(),
-        "the store is the provider's own: {store:?}"
-    );
-    assert!(store.adopted().await.unwrap());
-    committer.close().await.unwrap();
+        };
+        let catalog = Catalog::open(object_store.clone(), options.clone())
+            .await
+            .unwrap();
+        catalog
+            .commit(async |tx| tx.create_schema("durable").await.map(|_| ()))
+            .await
+            .unwrap();
+        if logged {
+            assert!(
+                provider.log.slots().len() >= 2,
+                "adoption and commit reached the log"
+            );
+        } else {
+            assert!(provider.log.slots().is_empty());
+        }
+        catalog.close().await.unwrap();
+        let reader = Catalog::open_read_only(object_store, options)
+            .await
+            .unwrap();
+        assert!(
+            reader
+                .read_scope()
+                .await
+                .unwrap()
+                .schema_by_name("durable")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        reader.close().await.unwrap();
+    }
 }
 
 /// Two committers over one lake each read what the other just committed,
