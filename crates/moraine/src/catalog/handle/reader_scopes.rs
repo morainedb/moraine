@@ -136,7 +136,8 @@ impl ReaderScopes {
         .cache_auxiliary_percent(self.options.cache_auxiliary_percent)
         .cache_puts(self.options.cache_puts)
         .cache_compaction_puts(self.options.cache_compaction_puts);
-        let session = reader_session(self.objects.clone(), &self.options);
+        let session = commit_log_provider(&self.options)
+            .map(|provider| provider.reader_session(builder.log_store(), &self.options.path));
         builder.reader_session(session)
     }
 
@@ -244,9 +245,8 @@ impl ReaderScopes {
                     Box::pin(self.builder().open_incremental_reader(reader)).await?
                 {
                     let successor = CheckpointReader::fixed(successor);
-                    if session.can_reuse(successor.reader()).await? {
-                        readers.latest = Some(successor.clone());
-                    }
+                    session.can_reuse(successor.reader()).await?;
+                    readers.latest = Some(successor.clone());
                     return Ok(successor);
                 }
             }
@@ -266,9 +266,8 @@ impl ReaderScopes {
         // Distinct fixed views are bounded by the replay-memory budget.
         let (reader, _) = self.builder().open_fixed_reader().await?;
         let reader = CheckpointReader::fixed(reader);
-        if session.can_reuse(reader.reader()).await? {
-            readers.latest = Some(reader.clone());
-        }
+        session.can_reuse(reader.reader()).await?;
+        readers.latest = Some(reader.clone());
         Ok(reader)
     }
 

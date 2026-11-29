@@ -87,11 +87,14 @@ provider may opt into reuse by confirming that the protected view includes every
 durable commit without advancing it. A false result opens a new reader; an error
 fails acquisition. Providers that do not opt in keep opening a reader per scope.
 Old scopes retain their original reader. A provider can open a successor through
-`open_incremental_reader`, sharing admitted replay buffers while owning a new
-checkpoint and independent renewal. Only the delta needs new admission. If the
-provider declines incremental opening, an unused cached reader closes before
-fresh replay reserves memory. Closing the attach drops the cached reference.
-The interval-based reader-sharing rules below apply to single-writer catalogs.
+`open_incremental_reader`, sharing admitted replay buffers while independently
+retaining protection. Providers may share checkpoint ownership without coupling
+view closure. A completed cut becomes the next replay seed even if a newer
+commit arrives before the post-build probe; the next acquisition still checks
+freshness. Only the delta needs new admission. If the provider declines
+incremental opening, an unused cached reader closes before fresh replay reserves
+memory. Closing the attach drops the cached reference. The interval-based
+reader-sharing rules below apply to single-writer catalogs.
 <!-- /site:omit -->
 
 | Owner | Holds |

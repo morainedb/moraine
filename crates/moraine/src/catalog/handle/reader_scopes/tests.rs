@@ -481,7 +481,15 @@ async fn log_view_reuse_is_opt_in() {
     .unwrap();
     let scopes = catalog.reader_scopes.as_ref().unwrap();
     let first = scopes.acquire().await.unwrap();
+    assert!(Arc::ptr_eq(
+        scopes.readers.lock().await.latest.as_ref().unwrap(),
+        &first
+    ));
     let second = scopes.acquire().await.unwrap();
+    assert!(Arc::ptr_eq(
+        scopes.readers.lock().await.latest.as_ref().unwrap(),
+        &second
+    ));
     assert!(!Arc::ptr_eq(&first, &second));
     drop((first, second));
     catalog.close().await.unwrap();

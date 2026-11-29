@@ -28,12 +28,17 @@ fixed reader construction so it can capture and protect its log boundary.
 `ReaderSession::can_reuse` optionally confirms that an existing protected reader
 still includes every durable commit, without advancing it. The default is false.
 The catalog serializes scope acquisition and retains the latest reader only;
-old scopes keep their own references. Probe errors fail acquisition rather than
-serving potentially stale state.
+old scopes keep their own references. A successfully opened cut becomes the
+next replay seed even if the post-build probe finds a newer commit. The next
+acquisition still probes before reusing that cut. Probe errors fail acquisition
+rather than serving potentially stale state. Sessions are minted over the same
+retry-wrapped store handles as their readers, preserving storage identity.
 
 `ReaderSession::open_incremental_reader` may create a successor from an existing
-fixed reader. Its checkpoint and renewal must be independent, its captured view
+fixed reader. Its protection must be independently retained, its captured view
 must remain fixed, and shared replay buffers must retain their memory admission.
+A provider may share checkpoint ownership if closing one view cannot invalidate
+another, and if its storage collector retains everything every view needs.
 Returning `None` declines this optimization and opens a fresh reader after
 retiring an unused cached reader. Errors fail acquisition and leave old scopes
 unchanged. Providers need no new implementation unless they opt in.
