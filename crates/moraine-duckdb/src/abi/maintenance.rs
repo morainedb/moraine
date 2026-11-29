@@ -175,16 +175,85 @@ pub unsafe extern "C" fn moraine_maintenance_boundary(
     }
 }
 
+/// Checks the shared policy and captures the starting boundary in one read
+/// view. Zero thresholds disable their respective triggers; `reason` is zero
+/// when not due.
+///
+/// # Safety
+/// `handle` must be live, `definition` a valid C string, all output pointers
+/// writable, and `err`, if non-null, writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn moraine_maintenance_due(
+    handle: *mut MoraineCatalogHandle,
+    kind: u32,
+    definition: *const c_char,
+    after_snapshots: u64,
+    interval_ms: u64,
+    reason: *mut u32,
+    snapshot_id: *mut u64,
+    batch_seq: *mut u64,
+    err: *mut MoraineError,
+) -> i32 {
+    let attempt = || -> Result<(), AbiError> {
+        if handle.is_null() || reason.is_null() || snapshot_id.is_null() || batch_seq.is_null() {
+            return Err(AbiError::invalid_argument(
+                "maintenance decision requires non-null pointers",
+            ));
+        }
+        let kind = match kind {
+            1 => moraine::MaintenanceKind::Routine,
+            2 => moraine::MaintenanceKind::Heavy,
+            _ => {
+                return Err(AbiError::invalid_argument(
+                    "scheduled maintenance requires a kind",
+                ));
+            }
+        };
+        // SAFETY: caller guarantees the live handle and valid string.
+        let (handle, definition) = unsafe { (&*handle, borrow_str(definition, "definition")?) };
+        if definition.is_empty() {
+            return Err(AbiError::invalid_argument(
+                "scheduled maintenance requires a definition",
+            ));
+        }
+        let state = handle.block_on(handle.catalog.reads().maintenance_state())?;
+        let policy = moraine::MaintenancePolicy {
+            after_snapshots: (after_snapshots > 0).then_some(after_snapshots),
+            interval: (interval_ms > 0).then(|| Duration::from_millis(interval_ms)),
+        };
+        let due = policy.due(&state, kind, definition, moraine::Timestamp::now());
+        // SAFETY: caller guarantees writable outputs, checked non-null above.
+        unsafe {
+            *reason = match due {
+                None => 0,
+                Some(moraine::MaintenanceDue::NoSuccess) => 1,
+                Some(moraine::MaintenanceDue::DefinitionChanged) => 2,
+                Some(moraine::MaintenanceDue::Snapshots) => 3,
+                Some(moraine::MaintenanceDue::PendingWork) => 4,
+                Some(moraine::MaintenanceDue::Periodic) => 5,
+            };
+            *snapshot_id = state.head.snapshot_id;
+            *batch_seq = state.head.batch_seq;
+        }
+        Ok(())
+    };
+    // SAFETY: caller contract for the error slot.
+    match unsafe { guard(err, attempt) } {
+        Ok(()) => codes::OK,
+        Err(code) => code,
+    }
+}
+
 /// Durably records one completed maintenance pass. `work_pending` says
 /// whether the pass left work for a later one. `kind` is 0 for unclassified,
 /// 1 for routine, or 2 for heavy; classified passes supply their starting head.
 ///
 /// # Safety
 ///
-/// `handle` must be a live writer handle, `trigger` a valid C string,
-/// `steps` either null with zero length or point to `steps_len` valid inputs,
-/// every string in those inputs must be valid, and `err`, if non-null, must
-/// be writable.
+/// `handle` must be a live writer handle, `trigger` and `definition` valid C
+/// strings, `steps` either null with zero length or point to `steps_len` valid
+/// inputs, every string in those inputs must be valid, and `err`, if non-null,
+/// must be writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn moraine_maintenance_status_record(
     handle: *mut MoraineCatalogHandle,
@@ -196,6 +265,7 @@ pub unsafe extern "C" fn moraine_maintenance_status_record(
     kind: u32,
     covered_snapshot_id: u64,
     covered_batch_seq: u64,
+    definition: *const c_char,
     err: *mut MoraineError,
 ) -> i32 {
     let attempt = || -> Result<(), AbiError> {
@@ -227,8 +297,11 @@ pub unsafe extern "C" fn moraine_maintenance_status_record(
             })
             .collect::<Result<Vec<_>, AbiError>>()?;
         let started_at = moraine::Timestamp::from_micros(started_at_micros);
+        // SAFETY: caller supplies a valid definition string.
+        let definition = unsafe { borrow_str(definition, "definition") }?;
         let mut pass = moraine::MaintenanceStatusPass::new(started_at, trigger, status_steps)
-            .with_work_pending(work_pending);
+            .with_work_pending(work_pending)
+            .with_definition(definition);
         let kind = match kind {
             0 => None,
             1 => Some(moraine::MaintenanceKind::Routine),
