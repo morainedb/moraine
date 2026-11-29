@@ -108,7 +108,7 @@ pub enum SlotAdoption {
 /// The provider owns log offers, reader refresh, and holder folds; maintenance
 /// scheduling is independent of committing callers.
 #[async_trait]
-pub trait CommitStore: Any + fmt::Debug + Send + Sync + 'static {
+pub trait CommitStore: fmt::Debug + Send + Sync + 'static {
     /// Whether the log has been adopted: a store's stamp holds its first
     /// slot.
     ///
@@ -160,10 +160,6 @@ pub trait CommitStore: Any + fmt::Debug + Send + Sync + 'static {
     ///
     /// The store's error on the close.
     async fn close(&self) -> Result<()>;
-
-    /// The store as the crate that built it knows it, for everything the
-    /// seam does not carry.
-    fn as_any(&self) -> &dyn Any;
 }
 
 /// One writer open's cursor, shared by its plug and the store built over
