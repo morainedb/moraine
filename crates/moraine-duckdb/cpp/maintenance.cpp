@@ -491,11 +491,11 @@ void MaintenanceScheduler::Loop() {
 	}
 }
 
-std::vector<MaintenanceStep> MaintenanceScheduler::RunNow() {
-	return RunPass(false, "manual");
+std::vector<MaintenanceStep> MaintenanceScheduler::RunNow(uint32_t kind) {
+	return RunPass(false, "manual", kind);
 }
 
-std::vector<MaintenanceStep> MaintenanceScheduler::RunPass(bool skip_if_busy, const char *trigger) {
+std::vector<MaintenanceStep> MaintenanceScheduler::RunPass(bool skip_if_busy, const char *trigger, uint32_t kind) {
 	std::unique_lock<std::mutex> pass(pass_lock_, std::defer_lock);
 	if (skip_if_busy) {
 		if (!pass.try_lock()) {
@@ -506,6 +506,14 @@ std::vector<MaintenanceStep> MaintenanceScheduler::RunPass(bool skip_if_busy, co
 	}
 
 	auto started_at = duckdb::Timestamp::GetCurrentTimestamp();
+	uint64_t covered_snapshot_id = 0;
+	uint64_t covered_batch_seq = 0;
+	if (kind != 0) {
+		MoraineError err {};
+		if (moraine_maintenance_boundary(handle_, &covered_snapshot_id, &covered_batch_seq, &err) != MORAINE_OK) {
+			ThrowMoraineError(err);
+		}
+	}
 	std::vector<MaintenanceStep> report;
 	// The pass runs on a connection of its own. `ClientContext::Query`
 	// takes a non-recursive lock, so a query issued from inside a running
@@ -588,7 +596,7 @@ std::vector<MaintenanceStep> MaintenanceScheduler::RunPass(bool skip_if_busy, co
 	                                       : MaintenanceStep {"compact_store", "skipped", "not configured at attach"});
 
 	Progress(config_.progress, "compact_store", report.back().status);
-	RecordPass(started_at, trigger, report);
+	RecordPass(started_at, trigger, report, kind, covered_snapshot_id, covered_batch_seq);
 
 	// The pass ran with no ClientContext (its own connection, its own
 	// thread), so the core's events from the sweep and DuckLake steps sit
@@ -613,7 +621,8 @@ std::vector<MaintenanceStep> MaintenanceScheduler::RunPass(bool skip_if_busy, co
 }
 
 void MaintenanceScheduler::RecordPass(duckdb::timestamp_t started_at, const char *trigger,
-                                      const std::vector<MaintenanceStep> &report) noexcept {
+                                      const std::vector<MaintenanceStep> &report, uint32_t kind,
+                                      uint64_t covered_snapshot_id, uint64_t covered_batch_seq) noexcept {
 	try {
 		std::vector<MoraineMaintenanceStatusStepInput> steps;
 		steps.reserve(report.size());
@@ -629,7 +638,7 @@ void MaintenanceScheduler::RecordPass(duckdb::timestamp_t started_at, const char
 
 		MoraineError err {};
 		auto code = moraine_maintenance_status_record(handle_, started_at.value, trigger, steps.data(), steps.size(),
-		                                              work_pending, &err);
+		                                              work_pending, kind, covered_snapshot_id, covered_batch_seq, &err);
 		if (code == MORAINE_OK) {
 			return;
 		}
@@ -953,6 +962,7 @@ struct MaintenanceBindData : public duckdb::FunctionData {
 	std::string catalog_name;
 	// True for the status function, which reports without running.
 	bool status_only = false;
+	uint32_t kind = 0;
 
 	duckdb::unique_ptr<duckdb::FunctionData> Copy() const override {
 		auto result = duckdb::make_uniq<MaintenanceBindData>();
@@ -961,7 +971,7 @@ struct MaintenanceBindData : public duckdb::FunctionData {
 	}
 	bool Equals(const duckdb::FunctionData &other_p) const override {
 		auto &other = other_p.Cast<MaintenanceBindData>();
-		return catalog_name == other.catalog_name && status_only == other.status_only;
+		return catalog_name == other.catalog_name && status_only == other.status_only && kind == other.kind;
 	}
 };
 
@@ -993,6 +1003,17 @@ duckdb::unique_ptr<duckdb::FunctionData> MaintenanceBind(duckdb::ClientContext &
 		throw duckdb::BinderException("moraine_maintenance: the lake name must not be NULL");
 	}
 	bind_data->catalog_name = input.inputs[0].GetValue<std::string>();
+	auto kind = input.named_parameters.find("kind");
+	if (kind != input.named_parameters.end()) {
+		if (kind->second.IsNull()) {
+			throw duckdb::BinderException("maintenance kind must be routine or heavy");
+		}
+		auto name = kind->second.GetValue<std::string>();
+		if (name != "routine" && name != "heavy") {
+			throw duckdb::BinderException("maintenance kind must be routine or heavy");
+		}
+		bind_data->kind = name == "routine" ? 1 : 2;
+	}
 	return_types = {duckdb::LogicalType::VARCHAR, duckdb::LogicalType::VARCHAR, duckdb::LogicalType::VARCHAR};
 	names = {"step", "status", "detail"};
 	return bind_data;
@@ -1047,7 +1068,7 @@ duckdb::unique_ptr<duckdb::GlobalTableFunctionState> MaintenanceInitGlobal(duckd
 		throw duckdb::TransactionException(
 		    "moraine_maintenance cannot run inside an explicit transaction; COMMIT first");
 	}
-	for (auto &step : catalog.Scheduler().RunNow()) {
+	for (auto &step : catalog.Scheduler().RunNow(bind_data.kind)) {
 		state->rows.push_back(ReportRow {duckdb::timestamp_t(0), "manual", step});
 	}
 	return state;
@@ -1071,6 +1092,56 @@ void MaintenanceImpl(duckdb::ClientContext &, duckdb::TableFunctionInput &data, 
 		}
 		state.emitted++;
 		count++;
+	}
+	output.SetChildCardinality(count);
+}
+
+struct ProgressGlobalState : public duckdb::GlobalTableFunctionState {
+	std::vector<MoraineMaintenanceProgressRow> rows;
+	duckdb::idx_t emitted = 0;
+	duckdb::idx_t MaxThreads() const override {
+		return 1;
+	}
+};
+
+duckdb::unique_ptr<duckdb::FunctionData> ProgressBind(duckdb::ClientContext &context,
+                                                      duckdb::TableFunctionBindInput &input,
+                                                      duckdb::vector<duckdb::LogicalType> &return_types,
+                                                      duckdb::vector<duckdb::Identifier> &names) {
+	auto result = MaintenanceBind(context, input, return_types, names);
+	return_types = {duckdb::LogicalType::VARCHAR, duckdb::LogicalType::TIMESTAMP, duckdb::LogicalType::UBIGINT,
+	                duckdb::LogicalType::UBIGINT, duckdb::LogicalType::BOOLEAN};
+	names = {"kind", "completed_at", "covered_snapshot_id", "covered_batch_seq", "work_pending"};
+	return result;
+}
+
+duckdb::unique_ptr<duckdb::GlobalTableFunctionState> ProgressInitGlobal(duckdb::ClientContext &context,
+                                                                        duckdb::TableFunctionInitInput &input) {
+	auto &bind = input.bind_data->Cast<MaintenanceBindData>();
+	auto &catalog = ResolveMoraineCatalog(context, bind.catalog_name);
+	auto state = duckdb::make_uniq<ProgressGlobalState>();
+	OwnedArray<MoraineMaintenanceProgressRow> rows(moraine_maintenance_progress_free);
+	MoraineError err {};
+	if (moraine_maintenance_progress_rows(catalog.Handle(), rows.OutItems(), rows.OutLen(), &err) != MORAINE_OK) {
+		ThrowMoraineError(err);
+	}
+	for (auto &row : rows) {
+		state->rows.push_back(row);
+	}
+	return state;
+}
+
+void ProgressImpl(duckdb::ClientContext &, duckdb::TableFunctionInput &input, duckdb::DataChunk &output) {
+	auto &state = input.global_state->Cast<ProgressGlobalState>();
+	duckdb::idx_t count = 0;
+	while (state.emitted < state.rows.size() && count < STANDARD_VECTOR_SIZE) {
+		auto &row = state.rows[state.emitted++];
+		output.SetValue(0, count, duckdb::Value(row.kind == 1 ? "routine" : "heavy"));
+		output.SetValue(1, count, duckdb::Value::TIMESTAMP(duckdb::timestamp_t(row.completed_at_micros)));
+		output.SetValue(2, count, duckdb::Value::UBIGINT(row.covered_snapshot_id));
+		output.SetValue(3, count, duckdb::Value::UBIGINT(row.covered_batch_seq));
+		output.SetValue(4, count, duckdb::Value::BOOLEAN(row.work_pending));
+		++count;
 	}
 	output.SetChildCardinality(count);
 }
@@ -1318,11 +1389,15 @@ void RegisterMoraineMaintenanceFunctions(duckdb::ExtensionLoader &loader) {
 	                                    duckdb::make_shared_ptr<MaintenanceLifecycle>());
 	duckdb::TableFunction maintenance("moraine_maintenance", {duckdb::LogicalType::VARCHAR}, MaintenanceImpl,
 	                                  MaintenanceBind, MaintenanceInitGlobal);
+	maintenance.GetSignature().WithTypedKwargs(
+	    "options", [](duckdb::TypedKwargs &options) { options.Add("kind", duckdb::LogicalType::VARCHAR); });
 	loader.RegisterFunction(maintenance);
 
 	duckdb::TableFunction status("moraine_maintenance_status", {duckdb::LogicalType::VARCHAR}, MaintenanceImpl,
 	                             StatusBind, MaintenanceInitGlobal);
 	loader.RegisterFunction(status);
+	loader.RegisterFunction(duckdb::TableFunction("moraine_maintenance_progress", {duckdb::LogicalType::VARCHAR},
+	                                              ProgressImpl, ProgressBind, ProgressInitGlobal));
 
 	duckdb::TableFunction compact("moraine_compact_store", {duckdb::LogicalType::VARCHAR}, CompactImpl, CompactBind,
 	                              CompactInitGlobal);

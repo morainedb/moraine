@@ -548,6 +548,20 @@ typedef struct MoraineObjectStoreTally {
   uint64_t wal_lists;
 } MoraineObjectStoreTally;
 
+// One successful maintenance kind, retained beyond the report window.
+typedef struct MoraineMaintenanceProgressRow {
+  // 1 for routine, 2 for heavy.
+  uint32_t kind;
+  // Successful completion time, in microseconds since the Unix epoch.
+  int64_t completed_at_micros;
+  // Snapshot captured before the successful pass began.
+  uint64_t covered_snapshot_id;
+  // Batch sequence captured before the successful pass began.
+  uint64_t covered_batch_seq;
+  // Whether the successful pass left work for another pass.
+  bool work_pending;
+} MoraineMaintenanceProgressRow;
+
 // One data file carrying located positions, as
 // [`moraine_locate_row_positions`] groups its answer. Free with
 // [`moraine_locate_row_positions_free_files`].
@@ -2027,9 +2041,19 @@ int32_t moraine_maintain(struct MoraineCatalogHandle *handle,
                          void *probe_ctx,
                          struct MoraineError *err);
 
+// Captures the catalog head before a maintenance pass starts.
+//
+// # Safety
+// `handle` must be live, both output pointers must be writable, and
+// `err`, if non-null, must be writable.
+int32_t moraine_maintenance_boundary(struct MoraineCatalogHandle *handle,
+                                     uint64_t *snapshot_id,
+                                     uint64_t *batch_seq,
+                                     struct MoraineError *err);
+
 // Durably records one completed maintenance pass. `work_pending` says
-// whether the pass left work for a later one: a step that failed, or a
-// merge still pending.
+// whether the pass left work for a later one. `kind` is 0 for unclassified,
+// 1 for routine, or 2 for heavy; classified passes supply their starting head.
 //
 // # Safety
 //
@@ -2043,6 +2067,9 @@ int32_t moraine_maintenance_status_record(struct MoraineCatalogHandle *handle,
                                           const struct MoraineMaintenanceStatusStepInput *steps,
                                           size_t steps_len,
                                           bool work_pending,
+                                          uint32_t kind,
+                                          uint64_t covered_snapshot_id,
+                                          uint64_t covered_batch_seq,
                                           struct MoraineError *err);
 
 // Lists durable maintenance status, newest pass first and step order within
@@ -2271,6 +2298,22 @@ int32_t moraine_sweep_row_summaries(struct MoraineCatalogHandle *handle,
                                     MoraineInterruptProbe probe,
                                     void *probe_ctx,
                                     struct MoraineError *err);
+
+// Lists durable successful maintenance progress, at most one row per kind.
+//
+// # Safety
+// `handle` must be live; output pointers and `err`, if non-null, must be
+// writable.
+int32_t moraine_maintenance_progress_rows(struct MoraineCatalogHandle *handle,
+                                          struct MoraineMaintenanceProgressRow **out_items,
+                                          size_t *out_len,
+                                          struct MoraineError *err);
+
+// Frees the array returned by [`moraine_maintenance_progress_rows`].
+//
+// # Safety
+// `items` and `len` must be the unfreed outputs of a successful progress call.
+void moraine_maintenance_progress_free(struct MoraineMaintenanceProgressRow *items, size_t len);
 
 // Reserves unreferenced paths durably and writes one approval byte per input.
 // Physical deletion is permitted only for nonzero approvals after success.
