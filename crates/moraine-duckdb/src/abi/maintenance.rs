@@ -140,9 +140,44 @@ pub struct MoraineMaintenanceStatusRow {
     pub work_pending: bool,
 }
 
+/// Captures the catalog head before a maintenance pass starts.
+///
+/// # Safety
+/// `handle` must be live, both output pointers must be writable, and
+/// `err`, if non-null, must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn moraine_maintenance_boundary(
+    handle: *mut MoraineCatalogHandle,
+    snapshot_id: *mut u64,
+    batch_seq: *mut u64,
+    err: *mut MoraineError,
+) -> i32 {
+    let attempt = || -> Result<(), AbiError> {
+        if handle.is_null() || snapshot_id.is_null() || batch_seq.is_null() {
+            return Err(AbiError::invalid_argument(
+                "maintenance boundary requires non-null pointers",
+            ));
+        }
+        // SAFETY: caller contract for the live handle and writable outputs.
+        let handle = unsafe { &*handle };
+        let state = handle.block_on(handle.catalog.reads().maintenance_state())?;
+        // SAFETY: validated non-null outputs are writable by caller contract.
+        unsafe {
+            *snapshot_id = state.head.snapshot_id;
+            *batch_seq = state.head.batch_seq;
+        }
+        Ok(())
+    };
+    // SAFETY: caller contract for the error slot.
+    match unsafe { guard(err, attempt) } {
+        Ok(()) => codes::OK,
+        Err(code) => code,
+    }
+}
+
 /// Durably records one completed maintenance pass. `work_pending` says
-/// whether the pass left work for a later one: a step that failed, or a
-/// merge still pending.
+/// whether the pass left work for a later one. `kind` is 0 for unclassified,
+/// 1 for routine, or 2 for heavy; classified passes supply their starting head.
 ///
 /// # Safety
 ///
@@ -158,6 +193,9 @@ pub unsafe extern "C" fn moraine_maintenance_status_record(
     steps: *const MoraineMaintenanceStatusStepInput,
     steps_len: usize,
     work_pending: bool,
+    kind: u32,
+    covered_snapshot_id: u64,
+    covered_batch_seq: u64,
     err: *mut MoraineError,
 ) -> i32 {
     let attempt = || -> Result<(), AbiError> {
@@ -189,8 +227,23 @@ pub unsafe extern "C" fn moraine_maintenance_status_record(
             })
             .collect::<Result<Vec<_>, AbiError>>()?;
         let started_at = moraine::Timestamp::from_micros(started_at_micros);
-        let pass = moraine::MaintenanceStatusPass::new(started_at, trigger, status_steps)
+        let mut pass = moraine::MaintenanceStatusPass::new(started_at, trigger, status_steps)
             .with_work_pending(work_pending);
+        let kind = match kind {
+            0 => None,
+            1 => Some(moraine::MaintenanceKind::Routine),
+            2 => Some(moraine::MaintenanceKind::Heavy),
+            _ => return Err(AbiError::invalid_argument("unknown maintenance kind")),
+        };
+        if let Some(kind) = kind {
+            pass = pass.with_coverage(
+                kind,
+                moraine::MaintenanceBoundary {
+                    snapshot_id: covered_snapshot_id,
+                    batch_seq: covered_batch_seq,
+                },
+            );
+        }
 
         // SAFETY: caller contract for `handle`.
         let handle_ref = unsafe { &*handle };
@@ -1235,4 +1288,70 @@ pub unsafe extern "C" fn moraine_sweep_row_summaries(
         Ok(()) => codes::OK,
         Err(code) => code,
     }
+}
+
+/// One successful maintenance kind, retained beyond the report window.
+#[repr(C)]
+pub struct MoraineMaintenanceProgressRow {
+    /// 1 for routine, 2 for heavy.
+    pub kind: u32,
+    /// Successful completion time, in microseconds since the Unix epoch.
+    pub completed_at_micros: i64,
+    /// Snapshot captured before the successful pass began.
+    pub covered_snapshot_id: u64,
+    /// Batch sequence captured before the successful pass began.
+    pub covered_batch_seq: u64,
+    /// Whether the successful pass left work for another pass.
+    pub work_pending: bool,
+}
+
+/// Lists durable successful maintenance progress, at most one row per kind.
+///
+/// # Safety
+/// `handle` must be live; output pointers and `err`, if non-null, must be
+/// writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn moraine_maintenance_progress_rows(
+    handle: *mut MoraineCatalogHandle,
+    out_items: *mut *mut MoraineMaintenanceProgressRow,
+    out_len: *mut usize,
+    err: *mut MoraineError,
+) -> i32 {
+    let produce = |handle: &MoraineCatalogHandle| {
+        let state = handle.block_on(handle.catalog.reads().maintenance_state())?;
+        let memory =
+            crate::abi::reserve_array::<MoraineMaintenanceProgressRow>(state.progress.len(), 0)?;
+        let rows = state
+            .progress
+            .into_iter()
+            .map(|progress| MoraineMaintenanceProgressRow {
+                kind: match progress.kind {
+                    moraine::MaintenanceKind::Routine => 1,
+                    moraine::MaintenanceKind::Heavy => 2,
+                },
+                completed_at_micros: progress.completed_at.as_micros(),
+                covered_snapshot_id: progress.boundary.snapshot_id,
+                covered_batch_seq: progress.boundary.batch_seq,
+                work_pending: progress.work_pending,
+            })
+            .collect();
+        Ok((rows, memory))
+    };
+    // SAFETY: caller contract for the handle and writable outputs.
+    unsafe { handle_list(handle, out_items, out_len, err, produce) }
+}
+
+/// Frees the array returned by [`moraine_maintenance_progress_rows`].
+///
+/// # Safety
+/// `items` and `len` must be the unfreed outputs of a successful progress call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn moraine_maintenance_progress_free(
+    items: *mut MoraineMaintenanceProgressRow,
+    len: usize,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: caller supplies the original allocation and length.
+        unsafe { free_array(items, len, |_| {}) };
+    }));
 }

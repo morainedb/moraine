@@ -1308,8 +1308,8 @@ fn maintenance_status_survives_restart_and_retains_earlier_passes() {
          INSERT INTO lake.main.t SELECT i FROM range(7) t(i);\
          CREATE INDEX by_a ON lake.main.t(a);\
          DROP INDEX lake.main.by_a;\
-         SELECT count(*) FROM moraine_maintenance('lake');\
-         SELECT count(*) FROM moraine_maintenance('lake');",
+         SELECT count(*) FROM moraine_maintenance('lake', kind => 'routine');\
+         SELECT count(*) FROM moraine_maintenance('lake', kind => 'heavy');",
     );
     let output = run_ducklake_read_only_sql(
         store.path(),
@@ -1333,6 +1333,22 @@ fn maintenance_status_survives_restart_and_retains_earlier_passes() {
     assert!(
         passes[1][2].contains("7 entries"),
         "the earlier reclaiming pass must still be visible: {passes:?}"
+    );
+    let progress = run_ducklake_read_only_sql(
+        store.path(),
+        data.path(),
+        "SELECT 'PROGRESS', kind, completed_at IS NOT NULL, covered_snapshot_id > 0 FROM moraine_maintenance_progress('lake') ORDER BY kind;",
+    );
+    let progress: Vec<_> = csv_rows(&progress)
+        .into_iter()
+        .filter(|row| row.first().is_some_and(|value| value == "PROGRESS"))
+        .collect();
+    assert_eq!(
+        progress,
+        vec![
+            vec!["PROGRESS", "heavy", "true", "true"],
+            vec!["PROGRESS", "routine", "true", "true"]
+        ]
     );
 }
 

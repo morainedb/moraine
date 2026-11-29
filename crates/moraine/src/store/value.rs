@@ -212,6 +212,16 @@ mod tests {
         16
     );
     codec_tests!(
+        roundtrip_maintenance_coverage,
+        garbage_maintenance_coverage,
+        MaintenanceCoverageValue
+    );
+    codec_tests!(
+        roundtrip_maintenance_progress,
+        garbage_maintenance_progress,
+        MaintenanceProgressValue
+    );
+    codec_tests!(
         roundtrip_inline_schema,
         garbage_inline_schema,
         InlineSchemaValue

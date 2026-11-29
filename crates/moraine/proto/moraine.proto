@@ -471,11 +471,26 @@ message MaintenanceStatusPassValue {
   uint64 head_batch_seq = 5;
   // Whether the pass left work for a later one.
   bool work_pending = 6;
+  MaintenanceCoverageValue coverage = 7;
 }
 
 // sys/maintenance_status: the bounded durable history of completed passes.
 message MaintenanceStatusValue {
   repeated MaintenanceStatusPassValue passes = 1;
+  repeated MaintenanceProgressValue progress = 2;
+}
+
+message MaintenanceCoverageValue {
+  // 1 is routine; 2 is heavy. Zero and unknown values certify no coverage.
+  uint32 kind = 1;
+  uint64 snapshot_id = 2;
+  uint64 batch_seq = 3;
+}
+
+message MaintenanceProgressValue {
+  MaintenanceCoverageValue coverage = 1;
+  int64 completed_at_micros = 2;
+  bool work_pending = 3;
 }
 
 // inline/schema: the Arrow IPC schema message, verbatim — or, once a

@@ -236,7 +236,9 @@ checked against the core's vocabulary through `moraine_subspace_is_known`.
   (`RETAINED_PASSES`), newest first, from one unversioned
   `sys/maintenance_status` value. The write after a pass is head-preserving
   and appears in no time travel. A failed status write is logged and leaves
-  the pass's effects standing.
+  the pass's effects standing. Classified passes also atomically update
+  per-kind successful coverage outside the bounded window, as specified in
+  [shared maintenance progress](0014-maintenance-progress.md).
 - **Bounded retry.** Flush, merge, rewrite, and expiry rerun the whole call
   on a fresh connection after a recognized transaction conflict, at most 3
   attempts, waiting 100 ms then 200 ms. Cleanup and orphan deletion have
@@ -265,6 +267,7 @@ checked against the core's vocabulary through `moraine_subspace_is_known`.
 | Function | Attach | Rows |
 |---|---|---|
 | `moraine_maintenance('lake')` | read-write, autocommit | Runs one pass immediately: `step`, `status`, `detail` |
+| `moraine_maintenance_progress('lake')` | any | Per-kind durable success: `kind`, `completed_at`, `covered_snapshot_id`, `covered_batch_seq`, `work_pending` |
 | `moraine_maintenance_status('lake')` | any | Retained passes: `started_at`, `trigger`, `step`, `status`, `detail`, `work_pending` |
 | `moraine_compact_store('lake', subspace :=, timeout :=, require_completed :=)` | read-write | One row per subspace: `subspace`, `outcome`, `detail`, `bytes_before`, `bytes_after` |
 | `moraine_store_census('lake', live :=)` | any | One row per subspace: `manifest_id`, `subspace`, `bytes`, `filter_bytes`, `index_bytes`, `stats_bytes`, `l0_ssts`, `sorted_runs`, `sorted_run_ssts`, `live_keys`, `live_key_bytes`, `live_value_bytes`, `scheduled_files`, `store_total_bytes`, `store_wal_bytes`, `store_manifest_bytes`, `store_sst_bytes` |
@@ -303,6 +306,7 @@ pub struct MaintenanceStatusPass {
     pub head_snapshot_id: u64,
     pub head_batch_seq: u64,
     pub work_pending: bool,
+    pub coverage: Option<MaintenanceCoverage>,
 }
 
 pub enum CompactionTarget { WholeStore, Subspace(SubspaceName) }
@@ -351,6 +355,7 @@ impl Catalog {
 
 impl ReadOnlyCatalog {
     pub async fn maintenance_status(&self) -> Result<Vec<MaintenanceStatusPass>>;
+    pub async fn maintenance_state(&self) -> Result<MaintenanceState>;
     pub async fn store_census(&self, request: CensusRequest) -> Result<StoreCensus>;
 }
 ```

@@ -96,17 +96,17 @@ public:
 
 	// Runs one pass now, blocking until it finishes, and returns its
 	// report. If a pass is already running, waits for it and runs after.
-	std::vector<MaintenanceStep> RunNow();
+	std::vector<MaintenanceStep> RunNow(uint32_t kind = 0);
 
 private:
 	void Loop();
 	// Runs the configured steps in order. `skip_if_busy` makes a tick
 	// yield to a pass already in flight rather than queueing behind it.
-	std::vector<MaintenanceStep> RunPass(bool skip_if_busy, const char *trigger);
+	std::vector<MaintenanceStep> RunPass(bool skip_if_busy, const char *trigger, uint32_t kind = 0);
 	// Persists one completed pass. A status-write failure is logged but
 	// cannot change maintenance work that has already completed.
-	void RecordPass(duckdb::timestamp_t started_at, const char *trigger,
-	                const std::vector<MaintenanceStep> &report) noexcept;
+	void RecordPass(duckdb::timestamp_t started_at, const char *trigger, const std::vector<MaintenanceStep> &report,
+	                uint32_t kind, uint64_t covered_snapshot_id, uint64_t covered_batch_seq) noexcept;
 	// Enumerates tables on `connection` and runs each batch with fresh transactions.
 	MaintenanceStep RunDuckLakeStep(duckdb::Connection &connection, const std::string &lake, const DuckLakeStep &step,
 	                                std::set<std::pair<std::string, std::string>> &deferred_tables);
