@@ -630,28 +630,6 @@ impl TestStore {
         folded?;
         closed.map_err(Into::into)
     }
-
-    /// A follower's turn: take the store through the catalog, fold what it
-    /// lacks past the taken session's cursor, write out, and let go.
-    async fn fold_on_cadence(&self, sequence: u64) {
-        let taken = match self.hooks.take.take().await {
-            Ok(Some(taken)) => taken,
-            Ok(None) => return,
-            Err(error) => {
-                tracing::warn!(sequence, %error, "the fold could not take the store");
-                return;
-            }
-        };
-        let (db, session) = taken;
-        let session = own_session(session.as_any());
-        let folded = self.fold_from_cursor(&db, &session.cursor).await;
-        let written = self.write_out(&db).await;
-        let _ = db.close().await;
-        match folded.and(written) {
-            Ok(()) => tracing::debug!(sequence, "folded the log into the store"),
-            Err(error) => tracing::warn!(sequence, %error, "the fold failed"),
-        }
-    }
 }
 
 #[async_trait]
@@ -760,10 +738,6 @@ impl CommitStore for TestStore {
             }
             (None, Side::Follower(_)) => {
                 self.cursor.serve(sequence);
-                let every = self.hooks.settings.fold_every;
-                if every != 0 && sequence.is_multiple_of(every) {
-                    self.fold_on_cadence(sequence).await;
-                }
                 self.flush_through(sequence).await.map_err(|error| {
                     Error::CommitOutcomeUnknown(format!(
                         "slot {sequence} is durable but its checkpoint was not acknowledged: {error}",

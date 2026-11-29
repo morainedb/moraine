@@ -297,18 +297,6 @@ pub struct CatalogOptions {
     /// How old a slot must be before truncation may delete it, so a reader
     /// mid-replay is not pulled out from under. Defaults to five minutes.
     pub commit_log_retention: Duration,
-    /// Every this many slots, the committer that lands one folds the log
-    /// into the store: it opens the store, applies every slot the store
-    /// lacks, writes it out, truncates the log below it, and closes. The
-    /// sequence is the whole trigger, so no process is appointed and
-    /// none measures anything to find out — whichever committer lands
-    /// slot `n * commit_log_fold_slots` does that fold.
-    ///
-    /// Smaller folds more often, for less each time and a folded store
-    /// that trails less; larger is rarer and lumpier, and the process
-    /// that lands the slot pays. Zero folds after every commit.
-    /// Defaults to 1024.
-    pub commit_log_fold_slots: u64,
     /// Local directory under which each store's block cache and the parsed
     /// Parquet metadata cache keep their disk tiers, recovered by the next
     /// process to open them. When set, warm queries skip repeat object-store
@@ -349,14 +337,10 @@ pub struct CatalogOptions {
     /// as soon as the merge lands; `false` keeps a large merge from
     /// displacing read-hot blocks.
     pub cache_compaction_puts: bool,
-    /// Whether another process compacts and collects this store. When set,
-    /// a writer opens with SlateDB's in-process compactor and garbage
-    /// collector off, and a standalone compactor and collector run against
-    /// the store instead. Every writer of such a store must set it: a
-    /// writer's own compactor and a standalone one fence each other through
-    /// the compactor epoch, and the fenced side closes its store. Defaults
-    /// to `false`. With a commit-log provider, this also disables compaction
-    /// in cadence maintenance passes.
+    /// Whether maintenance outside this writer owns compaction and collection.
+    /// Disables SlateDB's built-in compactor and garbage collector to avoid
+    /// competing coordinators. Defaults to `false`; a commit-log provider can
+    /// also declare external ownership.
     pub external_compaction: bool,
     /// The lake's data root (DuckLake's `DATA_PATH`). Creation-time only:
     /// recorded as the stored global `data_path` option when a fresh store
@@ -394,7 +378,6 @@ impl Default for CatalogOptions {
             commit_log_flush_slots: 256,
             commit_log_fold_poll: Duration::from_secs(2),
             commit_log_retention: Duration::from_mins(5),
-            commit_log_fold_slots: 1024,
             cache_dir: None,
             cache_identity: None,
             cache_size: None,
@@ -560,8 +543,6 @@ fn catalog_hooks(
         path: options.path.clone(),
         object_store: Arc::clone(object_store),
         settings: crate::CommitLogSettings {
-            fold_every: options.commit_log_fold_slots,
-            compact: !options.external_compaction,
             flush_every: options.commit_log_flush_slots.max(1),
             retention: options.commit_log_retention,
             poll: options.commit_log_fold_poll,
@@ -1667,29 +1648,15 @@ impl Catalog {
 
     /// What the catalog hands the library for the store at `options.path`:
     /// how to open it as its writer, what every folded slot must carry,
-    /// where it lives, and the cadence. For a maintenance process that
-    /// folds a lake once, measures its unfolded tail, or holds its store
-    /// with the library and no live catalog.
+    /// where it lives, and its flush, polling, and retention settings. For a
+    /// maintenance process that folds a lake once, measures its unfolded
+    /// tail, or holds its store with the library and no live catalog.
     #[must_use]
     pub fn commit_log_hooks(
         object_store: &Arc<dyn ObjectStore>,
         options: &CatalogOptions,
     ) -> crate::CatalogHooks {
         catalog_hooks(object_store, options)
-    }
-
-    /// How the library opens the store at `options.path` as its writer:
-    /// the catalog's own writer open, declined when a fold would stall.
-    /// The `take` of [`commit_log_hooks`](Self::commit_log_hooks).
-    #[must_use]
-    pub fn store_taker(
-        object_store: Arc<dyn ObjectStore>,
-        options: &CatalogOptions,
-    ) -> Arc<dyn crate::TakeStore> {
-        Arc::new(Folder {
-            object_store,
-            options: options.clone(),
-        })
     }
 
     /// The commit store behind this catalog, when its commits are slots:

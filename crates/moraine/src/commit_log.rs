@@ -257,7 +257,7 @@ pub type Inspect = Arc<dyn Fn(u64, &SlotEnvelope) -> Result<()> + Send + Sync>;
 
 /// What the catalog hands the library with a store or reader: how to open
 /// the store as its writer, what every folded slot must carry, where the
-/// store lives, and the cadence it runs on.
+/// store lives, and its flush, polling, and retention settings.
 #[derive(Clone)]
 pub struct CatalogHooks {
     /// How to open the store as its writer.
@@ -268,7 +268,7 @@ pub struct CatalogHooks {
     pub path: String,
     /// The store's object store, as it was opened.
     pub object_store: Arc<dyn ObjectStore>,
-    /// The cadence and the waits.
+    /// Flush, polling, and retention settings.
     pub settings: CommitLogSettings,
 }
 
@@ -285,12 +285,6 @@ impl fmt::Debug for CatalogHooks {
 /// values the library reads. The catalog interprets none of them.
 #[derive(Debug, Clone)]
 pub struct CommitLogSettings {
-    /// Every this many slots, the follower that lands one takes the store,
-    /// folds, writes it out, and lets go. Zero folds on no cadence.
-    pub fold_every: u64,
-    /// Whether cadence maintenance owns compaction; false with an external
-    /// service.
-    pub compact: bool,
     /// After this many folded slots a holder writes its memtable out and
     /// truncates the log below the replay point.
     pub flush_every: u64,
