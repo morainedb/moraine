@@ -64,6 +64,9 @@
 //!
 //! `CALL moraine_maintenance('lake')` runs one pass of the configured
 //! maintenance sequence and returns `(step, status, detail)`;
+//! `moraine_maintenance_progress('lake')` reads the last successful routine
+//! and heavy pass independently of the bounded report history. Explicit
+//! `kind => 'routine'` or `kind => 'heavy'` classifies a manual pass.
 //! `moraine_maintenance_status('lake')` reports the last 16 durable passes
 //! without running anything, adding `started_at` and whether each was
 //! `scheduled` or `manual` (including after a process restart and from a

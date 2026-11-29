@@ -25,9 +25,10 @@ pub(crate) use handle::BACKFILL_FILE_READ_CONCURRENCY;
 pub use handle::{
     Catalog, CatalogOptions, CommitMember, Demoted, ExcludedPositions, IndexComparison,
     IndexPredicate, IndexPredicateRows, IndexReadIdentity, IndexReadScope, IndexVerification,
-    LocatedDeletion, LocatedRowScan, MaintenanceReport, MaintenanceRequest, MaintenanceStatusPass,
-    MaintenanceStatusStep, MigrationRequest, ReadOnlyCatalog, RowSummaryProgress,
-    RowSummaryPublish,
+    LocatedDeletion, LocatedRowScan, MaintenanceBoundary, MaintenanceCoverage, MaintenanceKind,
+    MaintenanceProgress, MaintenanceReport, MaintenanceRequest, MaintenanceState,
+    MaintenanceStatusPass, MaintenanceStatusStep, MigrationRequest, ReadOnlyCatalog,
+    RowSummaryProgress, RowSummaryPublish,
 };
 pub(crate) use handle::{InlineScan, Store};
 pub use snapshot::CatalogSnapshot;

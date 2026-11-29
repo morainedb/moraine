@@ -190,6 +190,55 @@ impl MaintenanceStatusStep {
     }
 }
 
+/// The scheduling class certified by a maintenance pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaintenanceKind {
+    /// Regular expiry, flush, merge, cleanup, and catalog reclamation.
+    Routine,
+    /// Whole-prefix orphan scans and file rewrites.
+    Heavy,
+}
+
+/// A fixed catalog boundary captured before maintenance starts.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct MaintenanceBoundary {
+    /// Latest catalog snapshot at capture time.
+    pub snapshot_id: u64,
+    /// Catalog batch sequence at capture time.
+    pub batch_seq: u64,
+}
+
+/// The scheduling class and starting boundary examined by a pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MaintenanceCoverage {
+    /// The class of work performed.
+    pub kind: MaintenanceKind,
+    /// Captured before any maintenance work begins.
+    pub boundary: MaintenanceBoundary,
+}
+
+/// The last successful pass of one kind, retained independently of history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaintenanceProgress {
+    /// The class of work performed.
+    pub kind: MaintenanceKind,
+    /// The starting boundary examined; later commits remain outstanding.
+    pub boundary: MaintenanceBoundary,
+    /// When the successful report was first submitted for recording.
+    pub completed_at: Timestamp,
+    /// Whether another pass is needed even without newer commits.
+    pub work_pending: bool,
+}
+
+/// The current head and shared scheduling progress from one fixed read view.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct MaintenanceState {
+    /// Current catalog boundary.
+    pub head: MaintenanceBoundary,
+    /// At most one successful record per kind.
+    pub progress: Vec<MaintenanceProgress>,
+}
+
 /// One completed maintenance pass in the catalog's durable status history.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -209,6 +258,8 @@ pub struct MaintenanceStatusPass {
     /// Whether the pass left work for a later one: files scheduled for
     /// deletion still inside their grace period, or a merge still pending.
     pub work_pending: bool,
+    /// Starting coverage, absent for unclassified or legacy reports.
+    pub coverage: Option<MaintenanceCoverage>,
 }
 
 impl MaintenanceStatusPass {
@@ -226,7 +277,15 @@ impl MaintenanceStatusPass {
             head_snapshot_id: 0,
             head_batch_seq: 0,
             work_pending: false,
+            coverage: None,
         }
+    }
+
+    /// Associates a pass with the boundary captured before its work began.
+    #[must_use]
+    pub fn with_coverage(mut self, kind: MaintenanceKind, boundary: MaintenanceBoundary) -> Self {
+        self.coverage = Some(MaintenanceCoverage { kind, boundary });
+        self
     }
 
     /// Marks whether the pass left work for a later one.
@@ -294,6 +353,15 @@ async fn stranded_inline_schemas(
 }
 
 impl ReadOnlyCatalog {
+    /// Reads the current head and per-kind successful maintenance progress.
+    /// Missing progress certifies no coverage, including for legacy reports.
+    ///
+    /// # Errors
+    /// Returns a store or decoding error if the fixed view cannot be read.
+    pub async fn maintenance_state(&self) -> Result<MaintenanceState> {
+        maintenance_status::state(self).await
+    }
+
     /// Returns the last 16 completed maintenance passes, newest first.
     ///
     /// Status is stored in the catalog, so a read-only attach and a process

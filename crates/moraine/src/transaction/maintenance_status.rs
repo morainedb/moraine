@@ -3,11 +3,15 @@
 use std::sync::Arc;
 
 use crate::{
-    Catalog, MaintenanceStatusPass, MaintenanceStatusStep, ReadOnlyCatalog, Timestamp,
+    Catalog, MaintenanceBoundary, MaintenanceCoverage, MaintenanceKind, MaintenanceProgress,
+    MaintenanceState, MaintenanceStatusPass, MaintenanceStatusStep, ReadOnlyCatalog, Timestamp,
     error::{Error, Result},
     store::{
         key::{Key, SysKey},
-        proto::{MaintenanceStatusPassValue, MaintenanceStatusStepValue},
+        proto::{
+            MaintenanceCoverageValue, MaintenanceProgressValue, MaintenanceStatusPassValue,
+            MaintenanceStatusStepValue,
+        },
         read, value,
     },
     transaction::commit::{self, MAX_COMMIT_ATTEMPTS, StagedWrite},
@@ -30,9 +34,38 @@ pub(crate) async fn read(catalog: &ReadOnlyCatalog) -> Result<Vec<MaintenanceSta
         .collect())
 }
 
+/// Reads progress and its comparison head from the same view.
+pub(crate) async fn state(catalog: &ReadOnlyCatalog) -> Result<MaintenanceState> {
+    let session = catalog.begin_read().await?;
+    let head = commit::read_head_value(session.handle()).await?;
+    let stored = read::read_maintenance_status(session.handle()).await?;
+    session.finish();
+    Ok(MaintenanceState {
+        head: MaintenanceBoundary {
+            snapshot_id: head.snapshot_id,
+            batch_seq: head.batch_seq,
+        },
+        progress: stored
+            .unwrap_or_default()
+            .progress
+            .into_iter()
+            .filter_map(|progress| {
+                let coverage = decode_coverage(progress.coverage?)?;
+                Some(MaintenanceProgress {
+                    kind: coverage.kind,
+                    boundary: coverage.boundary,
+                    completed_at: Timestamp::from_micros(progress.completed_at_micros),
+                    work_pending: progress.work_pending,
+                })
+            })
+            .collect(),
+    })
+}
+
 /// Appends one pass and durably retains the newest bounded window, as a
 /// head-preserving commit stamped with the head it was recorded against.
 pub(crate) async fn record(catalog: &Catalog, mut pass: MaintenanceStatusPass) -> Result<()> {
+    let completed_at = Timestamp::now();
     let store = catalog.store();
     let durability = store.commit_durability();
 
@@ -48,6 +81,46 @@ pub(crate) async fn record(catalog: &Catalog, mut pass: MaintenanceStatusPass) -
         pass.head_snapshot_id = base.snapshot_id;
         pass.head_batch_seq = base.batch_seq;
         let mut status = status.unwrap_or_default();
+        if let Some(coverage) = pass.coverage {
+            if coverage.boundary.snapshot_id > base.snapshot_id
+                || coverage.boundary.batch_seq > base.batch_seq
+            {
+                return Err(Error::Constraint(
+                    "maintenance coverage is ahead of the catalog head".into(),
+                ));
+            }
+            if pass
+                .steps
+                .iter()
+                .all(|step| matches!(step.status.as_str(), "ran" | "skipped"))
+            {
+                let encoded = encode_coverage(coverage);
+                let previous = status.progress.iter().position(|progress| {
+                    progress
+                        .coverage
+                        .as_ref()
+                        .is_some_and(|value| value.kind == encoded.kind)
+                });
+                let newer = previous.is_none_or(|index| {
+                    status.progress[index]
+                        .coverage
+                        .as_ref()
+                        .is_none_or(|value| encoded.batch_seq > value.batch_seq)
+                });
+                if newer {
+                    let progress = MaintenanceProgressValue {
+                        coverage: Some(encoded),
+                        completed_at_micros: completed_at.as_micros(),
+                        work_pending: pass.work_pending,
+                    };
+                    if let Some(index) = previous {
+                        status.progress[index] = progress;
+                    } else {
+                        status.progress.push(progress);
+                    }
+                }
+            }
+        }
         status.passes.push(encode_pass(pass.clone()));
         if status.passes.len() > RETAINED_PASSES {
             let remove = status.passes.len() - RETAINED_PASSES;
@@ -94,6 +167,7 @@ fn encode_pass(pass: MaintenanceStatusPass) -> MaintenanceStatusPassValue {
         head_snapshot_id: pass.head_snapshot_id,
         head_batch_seq: pass.head_batch_seq,
         work_pending: pass.work_pending,
+        coverage: pass.coverage.map(encode_coverage),
         steps: pass
             .steps
             .into_iter()
@@ -118,7 +192,34 @@ fn decode_pass(pass: MaintenanceStatusPassValue) -> MaintenanceStatusPass {
     decoded.head_snapshot_id = pass.head_snapshot_id;
     decoded.head_batch_seq = pass.head_batch_seq;
     decoded.work_pending = pass.work_pending;
+    decoded.coverage = pass.coverage.and_then(decode_coverage);
     decoded
+}
+
+fn encode_coverage(coverage: MaintenanceCoverage) -> MaintenanceCoverageValue {
+    MaintenanceCoverageValue {
+        kind: match coverage.kind {
+            MaintenanceKind::Routine => 1,
+            MaintenanceKind::Heavy => 2,
+        },
+        snapshot_id: coverage.boundary.snapshot_id,
+        batch_seq: coverage.boundary.batch_seq,
+    }
+}
+
+fn decode_coverage(value: MaintenanceCoverageValue) -> Option<MaintenanceCoverage> {
+    let kind = match value.kind {
+        1 => MaintenanceKind::Routine,
+        2 => MaintenanceKind::Heavy,
+        _ => return None,
+    };
+    Some(MaintenanceCoverage {
+        kind,
+        boundary: MaintenanceBoundary {
+            snapshot_id: value.snapshot_id,
+            batch_seq: value.batch_seq,
+        },
+    })
 }
 
 #[cfg(test)]
@@ -156,3 +257,7 @@ mod tests {
         catalog.close().await.unwrap();
     }
 }
+
+#[cfg(test)]
+#[path = "maintenance_status/tests.rs"]
+mod progress_tests;

@@ -1293,6 +1293,21 @@ fn maintenance_status_roundtrips_through_the_abi() {
     }];
     let mut err = MoraineError::default();
 
+    let mut snapshot_id = 0;
+    let mut batch_seq = 0;
+    assert_eq!(
+        // SAFETY: the handle is live and all outputs are writable.
+        unsafe {
+            moraine_maintenance_boundary(
+                handle,
+                &raw mut snapshot_id,
+                &raw mut batch_seq,
+                &raw mut err,
+            )
+        },
+        codes::OK
+    );
+
     // SAFETY: the live handle, strings, input slice, and error slot remain
     // valid for the call.
     let code = unsafe {
@@ -1303,10 +1318,24 @@ fn maintenance_status_roundtrips_through_the_abi() {
             inputs.as_ptr(),
             inputs.len(),
             true,
+            1,
+            snapshot_id,
+            batch_seq,
             &raw mut err,
         )
     };
     assert_eq!(code, codes::OK, "record failed");
+
+    // SAFETY: the handle remains live until the detach below.
+    let handle_ref = unsafe { &*handle };
+    let progress = handle_ref
+        .block_on(handle_ref.catalog.reads().maintenance_state())
+        .unwrap();
+    assert_eq!(progress.progress.len(), 1);
+    assert_eq!(progress.progress[0].kind, moraine::MaintenanceKind::Routine);
+    assert_eq!(progress.progress[0].boundary.snapshot_id, snapshot_id);
+    assert_eq!(progress.progress[0].boundary.batch_seq, batch_seq);
+    assert!(progress.progress[0].work_pending);
 
     let mut rows: *mut MoraineMaintenanceStatusRow = ptr::null_mut();
     let mut rows_len = 0;
