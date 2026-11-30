@@ -60,6 +60,7 @@ set(EXTENSION_SOURCES
     ${CPP_DIR}/metadata_manager_inline.cpp
     ${CPP_DIR}/metadata_manager_stats.cpp
     ${CPP_DIR}/metadata_manager_snapshots.cpp
+    ${CPP_DIR}/metadata_manager_schema.cpp
     ${CPP_DIR}/metadata_tables.cpp
     ${CPP_DIR}/metadata_table_specs.cpp
     ${CPP_DIR}/migrate.cpp

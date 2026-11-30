@@ -21,6 +21,7 @@ enum Action {
 pub(super) async fn rows(
     operations: &[RowOperation],
     handle: OwnedReadHandle,
+    scope: Option<u64>,
 ) -> Result<VersionedRows<proto::TableValue>> {
     let mut rows = VersionedRows::<proto::TableValue>::new(operations, |_| true)?;
     let mut actions: BTreeMap<EntityKey, Vec<Action>> = BTreeMap::new();
@@ -35,7 +36,9 @@ pub(super) async fn rows(
                 let key = EntityKey::Table {
                     table_id: table.table_id,
                 };
-                inserted.insert(key);
+                if scope.is_none_or(|id| id == table.table_id) {
+                    inserted.insert(key);
+                }
                 (key, Action::Insert(index))
             }
             RowOperation::UpdateSetEnd {
@@ -87,6 +90,8 @@ pub(super) async fn rows(
             }
         },
     )?;
+    rows.inserted
+        .retain(|row| scope.is_none_or(|id| id == row.table_id));
     Ok(rows)
 }
 

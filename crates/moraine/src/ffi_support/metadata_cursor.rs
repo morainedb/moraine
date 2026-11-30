@@ -65,24 +65,20 @@ impl MetadataSource {
         table_id: Option<u64>,
         live_bound: Option<u64>,
     ) -> Result<Self> {
-        if matches!(
-            table,
-            TableKind::Snapshot | TableKind::SnapshotChanges | TableKind::SchemaVersions
-        ) {
+        if table == TableKind::SchemaVersions {
+            return Ok(Self::SchemaVersions(Box::new(
+                schema_versions::Cursor::open(handle, table_id).await?,
+            )));
+        }
+        if matches!(table, TableKind::Snapshot | TableKind::SnapshotChanges) {
             if table_id.is_some() {
                 return Err(Error::Constraint(
-                    "snapshot and schema-version cursors do not support a table scope".into(),
+                    "snapshot cursors do not support a table scope".into(),
                 ));
             }
-            return if table == TableKind::SchemaVersions {
-                Ok(Self::SchemaVersions(Box::new(
-                    schema_versions::Cursor::open(handle).await?,
-                )))
-            } else {
-                Ok(Self::Snapshots(
-                    OwnedSnapshotCursor::open(handle, live_bound).await?,
-                ))
-            };
+            return Ok(Self::Snapshots(
+                OwnedSnapshotCursor::open(handle, live_bound).await?,
+            ));
         }
         let kind = match table {
             TableKind::Schema => EntityRecordKind::Schema,
@@ -123,6 +119,16 @@ impl MetadataSource {
         }
         let head = crate::transaction::commit::read_head_value(handle.borrow()).await?;
         let versions = read::versions_for(live_bound, Some(head.snapshot_id));
+        if let (TableKind::Table, Some(table_id)) = (table, table_id) {
+            return Ok(Self::Entities(
+                OwnedEntityCursor::open_entity(
+                    handle,
+                    crate::store::key::EntityKey::Table { table_id },
+                    versions,
+                )
+                .await?,
+            ));
+        }
         // A table-scoped cursor is a plan reading one table's records, the set
         // later plans read again; an unscoped one walks the catalog whole.
         let admission = if table_id.is_some() {
@@ -665,6 +671,46 @@ mod tests {
                 return true;
             }
         }
+    }
+
+    #[tokio::test]
+    async fn table_scope_reads_current_and_ended_versions_only() {
+        let catalog = Catalog::open(
+            Arc::new(object_store::memory::InMemory::new()),
+            CatalogOptions::default(),
+        )
+        .await
+        .unwrap();
+        let write = catalog.begin_write_tx().unwrap();
+        for (table_id, end_snapshot) in [(1, None), (1, Some(3)), (2, None), (2, Some(3))] {
+            let entity = EntityKey::Table { table_id };
+            let key =
+                end_snapshot.map_or_else(|| Key::current(entity), |end| Key::history(entity, end));
+            let bytes = if table_id == 1 {
+                crate::store::value::encode_value(&TableRecord {
+                    table_id,
+                    begin_snapshot: if end_snapshot.is_some() { 1 } else { 3 },
+                    end_snapshot,
+                    ..Default::default()
+                })
+            } else {
+                vec![0xff]
+            };
+            write.put(key.encode(), bytes).unwrap();
+        }
+        catalog.commit_write_tx(write).await.unwrap();
+        let mut cursor = MetadataCursor::open(&catalog, TableKind::Table, Some(1), None)
+            .await
+            .unwrap();
+        let rows = cursor.tables().await.unwrap().records;
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.begin_snapshot)
+                .collect::<Vec<_>>(),
+            [3, 1]
+        );
+        assert!(cursor.tables().await.unwrap().records.is_empty());
+        catalog.close().await.unwrap();
     }
 
     #[tokio::test]

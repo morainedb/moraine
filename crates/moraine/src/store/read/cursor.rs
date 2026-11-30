@@ -97,22 +97,28 @@ impl OwnedEntityCursor {
         })
     }
 
-    /// Scans only the ended versions of a temporal entity kind.
+    /// Scans ended versions, optionally restricted to one table.
     pub(crate) async fn open_ended(
         handle: OwnedReadHandle,
         kind: EntityRecordKind,
+        table: Option<u64>,
     ) -> Result<Self> {
         let entity = kind
             .entity_kind()
             .filter(|_| kind.is_versioned())
             .ok_or_else(|| Error::Constraint("ended cursor requires a versioned entity".into()))?;
+        let prefix = match table {
+            Some(table) => history_table_prefix(
+                kind.table_scoped().ok_or_else(|| {
+                    Error::Constraint("ended cursor kind does not support a table scope".into())
+                })?,
+                table,
+            ),
+            None => history_entity_kind_prefix(entity),
+        };
         let iterator = handle
             .borrow()
-            .scan_prefix(
-                history_entity_kind_prefix(entity),
-                ..,
-                ScanShape::bounded().reuse_only(),
-            )
+            .scan_prefix(prefix, .., ScanShape::bounded().reuse_only())
             .await?;
         Ok(Self {
             handle,

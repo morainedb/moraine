@@ -477,7 +477,8 @@ pub fn run_ducklake_sql_around(
 pub fn assert_session_ok(output: std::process::Output, context: &str, sql: &str) -> String {
     assert!(
         output.status.success(),
-        "{context} failed for `{sql}`:\nstdout: {}\nstderr: {}",
+        "{context} failed ({}) for `{sql}`:\nstdout: {}\nstderr: {}",
+        output.status,
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );

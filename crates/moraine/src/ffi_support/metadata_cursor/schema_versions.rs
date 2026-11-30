@@ -33,6 +33,7 @@ pub(super) struct Cursor {
     pub(super) overlay: Option<Arc<crate::transaction::staged::paging::Overlay>>,
     authored_after: Option<(u64, u64)>,
     handle: OwnedReadHandle,
+    table: Option<u64>,
     stored: SchemaVersionCursor,
     snapshots: Option<OwnedSnapshotCursor>,
     legacy: Option<LegacyRows>,
@@ -43,12 +44,16 @@ pub(super) struct Cursor {
 }
 
 impl Cursor {
-    pub(super) async fn open(handle: OwnedReadHandle) -> Result<Self> {
-        let stored = SchemaVersionCursor::open(handle.clone()).await?;
+    pub(super) async fn open(handle: OwnedReadHandle, table: Option<u64>) -> Result<Self> {
+        let stored = match table {
+            Some(table) => SchemaVersionCursor::open_table(handle.clone(), table).await?,
+            None => SchemaVersionCursor::open(handle.clone()).await?,
+        };
         Ok(Self {
             overlay: None,
             authored_after: None,
             handle,
+            table,
             stored,
             snapshots: None,
             legacy: None,
@@ -100,6 +105,9 @@ impl Cursor {
                             changes.records.range((lower, Bound::Unbounded))
                         {
                             self.authored_after = Some((table_id, begin_snapshot));
+                            if self.table.is_some_and(|table| table != table_id) {
+                                continue;
+                            }
                             if let Some(schema_version) = version {
                                 return Self::admit(SchemaVersionRow {
                                     begin_snapshot,
@@ -118,8 +126,10 @@ impl Cursor {
                         return Self::admit(row);
                     }
                     self.snapshots = None;
-                    self.files =
-                        Some(FileFloors::open(self.handle.clone(), self.overlay.clone()).await?);
+                    self.files = Some(
+                        FileFloors::open(self.handle.clone(), self.overlay.clone(), self.table)
+                            .await?,
+                    );
                     self.phase = Phase::Floors;
                 }
                 Phase::Floors => {
@@ -151,6 +161,9 @@ impl Cursor {
         loop {
             if let Some(legacy) = &mut self.legacy {
                 for table_id in legacy.tables.by_ref() {
+                    if self.table.is_some_and(|table| table != table_id) {
+                        continue;
+                    }
                     let authored = self
                         .overlay
                         .as_ref()
@@ -270,11 +283,12 @@ impl FileFloors {
     async fn open(
         handle: OwnedReadHandle,
         overlay: Option<Arc<crate::transaction::staged::paging::Overlay>>,
+        table: Option<u64>,
     ) -> Result<Self> {
         let authored = overlay
             .as_ref()
             .and_then(|overlay| overlay.schema_changes())
-            .map(crate::transaction::staged::paging::schema_versions::Changes::file_floors)
+            .map(|changes| changes.file_floors(table))
             .unwrap_or_default()
             .into_iter()
             .peekable();
@@ -286,11 +300,11 @@ impl FileFloors {
                     handle.clone(),
                     EntityRecordKind::File,
                     Versions::Live,
-                    None,
+                    table,
                     crate::read_policy::CacheAdmission::ReuseOnly,
                 )
                 .await?,
-                OwnedEntityCursor::open_ended(handle, EntityRecordKind::File).await?,
+                OwnedEntityCursor::open_ended(handle, EntityRecordKind::File, table).await?,
             ],
             pending: [None, None],
             ended: [false, false],
@@ -372,6 +386,28 @@ mod tests {
         },
     };
 
+    async fn assert_table_scope(
+        catalog: &Catalog,
+        table_id: u64,
+        expected: &[ffi_support::SchemaVersionRow],
+    ) {
+        let mut scoped =
+            MetadataCursor::open(catalog, TableKind::SchemaVersions, Some(table_id), None)
+                .await
+                .unwrap();
+        let mut rows = scoped.schema_versions().await.unwrap().records;
+        assert!(scoped.schema_versions().await.unwrap().records.is_empty());
+        rows.sort_by_key(|row| row.begin_snapshot);
+        assert_eq!(
+            rows,
+            expected
+                .iter()
+                .filter(|row| row.table_id == table_id)
+                .copied()
+                .collect::<Vec<_>>()
+        );
+    }
+
     #[tokio::test]
     async fn stored_pages_do_not_materialize_files_or_later_rows() {
         let catalog = Catalog::open(
@@ -413,6 +449,13 @@ mod tests {
             cursor.schema_versions().await,
             Err(crate::Error::Corruption(_))
         ));
+        let mut scoped = MetadataCursor::open(&catalog, TableKind::SchemaVersions, Some(0), None)
+            .await
+            .unwrap();
+        let rows = scoped.schema_versions().await.unwrap().records;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].table_id, 0);
+        assert!(scoped.schema_versions().await.unwrap().records.is_empty());
         catalog.close().await.unwrap();
     }
 
@@ -493,6 +536,9 @@ mod tests {
         }
         actual.sort_by_key(|row| (row.table_id, row.begin_snapshot));
         assert_eq!(actual, expected);
+        for table_id in [1, 2, 3, 4, 100] {
+            assert_table_scope(&catalog, table_id, &expected).await;
+        }
         assert_eq!(
             actual
                 .iter()

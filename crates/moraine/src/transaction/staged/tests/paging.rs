@@ -158,12 +158,27 @@ async fn paged_table_inserts_inherit_only_surviving_counters() {
             TableKind::Table,
             table_row(1, 0, "after", 2, None),
         ));
+        tx.stage(insert_row(
+            TableKind::Table,
+            table_row(2, 0, "unrelated", 2, None),
+        ));
         let expected = tx.visible_tables().await.unwrap();
         let mut cursor = tx
             .metadata_cursor(TableKind::Table, None, None)
             .await
             .unwrap();
         assert_eq!(cursor.tables().await.unwrap().records, expected);
+        let mut scoped = tx
+            .metadata_cursor(TableKind::Table, Some(1), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            scoped.tables().await.unwrap().records,
+            expected
+                .into_iter()
+                .filter(|row| row.table_id == 1)
+                .collect::<Vec<_>>()
+        );
         tx.rollback();
     }
     catalog.close().await.unwrap();
@@ -471,6 +486,23 @@ async fn schema_version_pages_apply_deletes_inserts_and_file_floors() {
     }
     actual.sort_by_key(|row| (row.table_id, row.begin_snapshot));
     assert_eq!(actual, expected);
+    for table_id in [0, 1, 200] {
+        let mut scoped = tx
+            .metadata_cursor(TableKind::SchemaVersions, Some(table_id), None)
+            .await
+            .unwrap();
+        let mut rows = scoped.schema_versions().await.unwrap().records;
+        assert!(scoped.schema_versions().await.unwrap().records.is_empty());
+        rows.sort_by_key(|row| row.begin_snapshot);
+        assert_eq!(
+            rows,
+            expected
+                .iter()
+                .filter(|row| row.table_id == table_id)
+                .copied()
+                .collect::<Vec<_>>()
+        );
+    }
     tx.rollback();
     catalog.close().await.unwrap();
 }

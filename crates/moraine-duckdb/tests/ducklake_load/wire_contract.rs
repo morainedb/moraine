@@ -845,7 +845,7 @@ fn inline_reads_avoid_metadata_sql() {
         !queries.iter().any(|query| ducklake_tables_named_in(query)
             .iter()
             .any(|name| name.starts_with("ducklake_inlined_data_")
-                && name != "ducklake_inlined_data_tables")),
+                || name == "ducklake_schema_versions")),
         "inline reads still use metadata SQL: {queries:#?}"
     );
     assert_eq!(

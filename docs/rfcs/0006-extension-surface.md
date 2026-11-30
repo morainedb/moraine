@@ -301,6 +301,9 @@ Results cross the existing bounded cursor and Arrow interfaces. A typed method
 must not replace a scoped cursor with a whole-catalog dump. Cache entries retain
 the snapshot, schema, and projection distinctions required by their results.
 Cancellation uses the driving client context even when no metadata SQL runs.
+Table-scoped schema history merges stored versions, legacy snapshot changes,
+and the oldest retained file boundary, including staged changes. Table
+definition fallbacks read only the requested table's current and ended versions.
 
 Parquet change-feed pages carry the selected data file, current and previous
 delete masks, inline deletion snapshots, and embedded-snapshot bounds. The core
