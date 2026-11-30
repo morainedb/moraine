@@ -215,8 +215,9 @@ transaction's pinned head, avoiding SQL planning and a scan of retained history.
 It checks the served catalog version using the same metadata rows as the SQL
 path, including scoped version options and the attach-pinned table shape. A
 transaction with staged writes, or without a pinned head, retains DuckLake's
-SQL path. Time-travel snapshot lookup continues through DuckLake. Inline writes
-resolve the highest registered schema version through the same pinned registry
+SQL path. Explicit version and timestamp lookups use the pinned snapshot
+cursor and preserve DuckLake's bound semantics. Inline writes resolve the
+highest registered schema version through the same pinned registry
 provider as the metadata table, without executing the aggregate lookup SQL.
 
 The manager loads catalog options directly from the pinned metadata rows,

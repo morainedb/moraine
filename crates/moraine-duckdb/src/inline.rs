@@ -789,6 +789,73 @@ pub unsafe extern "C" fn moraine_inline_file_deletes(
     probe_ctx: *mut c_void,
     err: *mut MoraineError,
 ) -> i32 {
+    // SAFETY: this function forwards its caller's pointer contract.
+    unsafe {
+        file_deletions(
+            handle,
+            FileDeletionRequest {
+                table_id,
+                range: None,
+            },
+            out_items,
+            out_len,
+            probe,
+            probe_ctx,
+            err,
+        )
+    }
+}
+
+/// Reads inline file deletion masks in an inclusive snapshot interval.
+///
+/// # Safety
+/// Same pointer contract as [`moraine_inline_file_deletes`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn moraine_inline_file_deletes_in_range(
+    handle: *mut MoraineCatalogHandle,
+    table_id: u64,
+    start: u64,
+    end: u64,
+    out_items: *mut *mut MoraineInlineFileDeleteRow,
+    out_len: *mut usize,
+    probe: MoraineInterruptProbe,
+    probe_ctx: *mut c_void,
+    err: *mut MoraineError,
+) -> i32 {
+    // SAFETY: this function forwards its caller's pointer contract.
+    unsafe {
+        file_deletions(
+            handle,
+            FileDeletionRequest {
+                table_id,
+                range: Some((start, end)),
+            },
+            out_items,
+            out_len,
+            probe,
+            probe_ctx,
+            err,
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FileDeletionRequest {
+    table_id: u64,
+    range: Option<(u64, u64)>,
+}
+
+/// # Safety
+/// Same pointer contract as [`moraine_inline_file_deletes`].
+unsafe fn file_deletions(
+    handle: *mut MoraineCatalogHandle,
+    request: FileDeletionRequest,
+    out_items: *mut *mut MoraineInlineFileDeleteRow,
+    out_len: *mut usize,
+    probe: MoraineInterruptProbe,
+    probe_ctx: *mut c_void,
+    err: *mut MoraineError,
+) -> i32 {
     let attempt =
         || -> Result<(Vec<MoraineInlineFileDeleteRow>, moraine::MemoryReservation), AbiError> {
             if handle.is_null() {
@@ -802,14 +869,26 @@ pub unsafe extern "C" fn moraine_inline_file_deletes(
             // SAFETY: `probe`/`probe_ctx` validity is this function's own
             // safety contract.
             let file_deletes = unsafe {
-                handle_ref.block_on_cancellable(
-                    probe,
-                    probe_ctx,
-                    moraine::ffi_support::inline::inline_file_deletes(
-                        handle_ref.catalog.reads(),
-                        table_id,
-                    ),
-                )
+                handle_ref.block_on_cancellable(probe, probe_ctx, async {
+                    match request.range {
+                        Some((start, end)) => {
+                            moraine::ffi_support::inline::inline_file_deletes_in_range(
+                                handle_ref.catalog.reads(),
+                                request.table_id,
+                                start,
+                                end,
+                            )
+                            .await
+                        }
+                        None => {
+                            moraine::ffi_support::inline::inline_file_deletes(
+                                handle_ref.catalog.reads(),
+                                request.table_id,
+                            )
+                            .await
+                        }
+                    }
+                })
             }?;
             let memory =
                 crate::abi::reserve_array::<MoraineInlineFileDeleteRow>(file_deletes.len(), 0)?;

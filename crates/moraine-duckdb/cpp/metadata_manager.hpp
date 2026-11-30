@@ -85,6 +85,15 @@ public:
 	                         const duckdb::Identifier &table_name,
 	                         const duckdb::vector<duckdb::string> &columns) override;
 
+	duckdb::vector<duckdb::DuckLakeFileListEntry>
+	GetFilesForTable(duckdb::DuckLakeTableEntry &table, duckdb::DuckLakeSnapshot snapshot,
+	                 const duckdb::FilterPushdownInfo *filter_info, bool include_local_changes,
+	                 duckdb::optional_ptr<const duckdb::vector<duckdb::DuckLakeProjectedColumn>> projection) override;
+	duckdb::vector<duckdb::DuckLakeFileListExtendedEntry> GetExtendedFilesForTable(
+	    duckdb::DuckLakeTableEntry &table, duckdb::DuckLakeSnapshot snapshot,
+	    const duckdb::FilterPushdownInfo *filter_info,
+	    duckdb::optional_ptr<const duckdb::vector<duckdb::DuckLakeProjectedColumn>> projection) override;
+
 	bool ScopesTableStats() const override {
 		return true;
 	}
@@ -124,8 +133,22 @@ private:
 	                                                       const duckdb::Identifier &table_name,
 	                                                       const duckdb::vector<duckdb::string> &columns);
 	const MetadataTableSpec &MetadataSpec(const char *name);
-	void VisitMetadata(const char *name, duckdb::optional_idx schema_snapshot, uint64_t scope,
-	                   const std::function<void(const std::vector<duckdb::Value> &)> &visit);
+	void VisitMetadata(const char *name, duckdb::optional_idx snapshot, uint64_t scope,
+	                   const std::function<void(const std::vector<duckdb::Value> &)> &visit,
+	                   bool schema_history = false);
+	void VisitCatalogMetadata(const char *name, duckdb::idx_t snapshot, uint64_t scope,
+	                          const std::function<void(const std::vector<duckdb::Value> &)> &visit);
+	void
+	VisitFiles(duckdb::DuckLakeTableEntry &table, duckdb::DuckLakeSnapshot snapshot,
+	           const duckdb::FilterPushdownInfo *filters,
+	           const std::function<void(const std::vector<duckdb::Value> &, const std::vector<duckdb::Value> &,
+	                                    const duckdb::unordered_map<duckdb::idx_t, duckdb::DuckLakeFileColumnStats> &)>
+	               &visit);
+	duckdb::map<duckdb::idx_t, duckdb::map<duckdb::idx_t, duckdb::idx_t>>
+	FileDeletionRows(duckdb::TableIndex table_id, duckdb::idx_t start, duckdb::idx_t end, bool include_local_changes);
+	duckdb::DuckLakeFileData FileData(duckdb::DuckLakeTableEntry &table, const std::vector<duckdb::Value> &row,
+	                                  bool deletion);
+
 	std::vector<std::vector<duckdb::Value>> TableStatisticsRows(const char *name, duckdb::TableIndex table_id);
 	duckdb::vector<duckdb::DuckLakeGlobalStatsInfo> pending_statistics;
 

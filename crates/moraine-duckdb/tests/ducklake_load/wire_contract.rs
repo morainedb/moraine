@@ -857,3 +857,144 @@ fn inline_reads_avoid_metadata_sql() {
         vec![vec!["1", "changed", "7"], vec!["3", "new", "9"]]
     );
 }
+
+/// File scans retain partition pruning, delete files, and time travel without
+/// metadata SQL for their file inventory.
+#[test]
+#[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
+fn file_lists_avoid_metadata_sql() {
+    let store = TempDir::new("typed-file-lists");
+    let data = TempDir::new("typed-file-lists-data");
+    run_ducklake_sql(
+        store.path(),
+        data.path(),
+        "CALL lake.set_option('data_inlining_row_limit', 0);
+         CREATE TABLE lake.main.items(id BIGINT, part INTEGER);
+         ALTER TABLE lake.main.items SET PARTITIONED BY (part);
+         INSERT INTO lake.main.items VALUES (1, 1), (2, 1), (3, 2);
+         DELETE FROM lake.main.items WHERE id = 1;",
+    );
+    let queries = query_log(
+        store.path(),
+        data.path(),
+        "lake",
+        &[
+            "SELECT id FROM lake.main.items WHERE part = 1 ORDER BY id;",
+            "SELECT id FROM lake.main.items AT (VERSION => 3) ORDER BY id;",
+            "SELECT count(*) FROM ducklake_list_files('lake', 'items');",
+        ],
+    );
+    assert!(
+        !queries.iter().any(|query| ducklake_tables_named_in(query)
+            .iter()
+            .any(|name| name == "ducklake_data_file" || name == "ducklake_delete_file")),
+        "file inventories still use metadata SQL: {queries:#?}"
+    );
+    assert_eq!(
+        csv_rows(&run_ducklake_sql(
+            store.path(),
+            data.path(),
+            "SELECT id FROM lake.main.items WHERE part = 1 ORDER BY id;"
+        )),
+        vec![vec!["2"]]
+    );
+    assert_eq!(
+        csv_rows(&run_ducklake_sql(
+            store.path(),
+            data.path(),
+            "SELECT id FROM lake.main.items AT (VERSION => 3) ORDER BY id;"
+        )),
+        vec![vec!["1"], vec!["2"], vec!["3"]]
+    );
+}
+
+/// File filters preserve cross-column disjunctions, NaNs, nulls, and top-N
+/// results.
+#[test]
+#[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
+fn typed_file_filters_preserve_rows() {
+    let store = TempDir::new("typed-file-filters");
+    let data = TempDir::new("typed-file-filters-data");
+    run_ducklake_sql(
+        store.path(),
+        data.path(),
+        "CALL lake.set_option('data_inlining_row_limit', 0);
+         CREATE TABLE lake.main.items(id BIGINT, label VARCHAR, amount DOUBLE);
+         INSERT INTO lake.main.items VALUES (1, 'alpha', 1), (2, NULL, NULL);
+         INSERT INTO lake.main.items VALUES (3, 'beta', 'NaN'), (4, 'gamma', 4);
+         INSERT INTO lake.main.items VALUES (5, 'delta', 5), (6, 'epsilon', 6);",
+    );
+    for (query, expected) in [
+        (
+            "SELECT id FROM lake.main.items WHERE (id = 1 AND label = 'alpha') OR (id = 4 AND amount > 3) ORDER BY id;",
+            vec![vec!["1"], vec!["4"]],
+        ),
+        (
+            "SELECT id FROM lake.main.items WHERE amount > 4 ORDER BY id;",
+            vec![vec!["3"], vec!["5"], vec!["6"]],
+        ),
+        (
+            "SELECT id FROM lake.main.items WHERE label IS NULL OR amount IS NULL ORDER BY id;",
+            vec![vec!["2"]],
+        ),
+        (
+            "SELECT id FROM lake.main.items ORDER BY amount DESC NULLS LAST LIMIT 2;",
+            vec![vec!["3"], vec!["6"]],
+        ),
+        (
+            "SELECT id FROM lake.main.items WHERE label >= 'delta' ORDER BY id;",
+            vec![vec!["4"], vec!["5"], vec!["6"]],
+        ),
+    ] {
+        assert_eq!(
+            csv_rows(&run_ducklake_sql(store.path(), data.path(), query)),
+            expected,
+            "{query}"
+        );
+    }
+}
+
+/// Inline delete masks use the same pinned snapshot as their Parquet files.
+#[test]
+#[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
+fn inline_file_deletions_avoid_metadata_sql() {
+    let store = TempDir::new("typed-file-deletions");
+    let data = TempDir::new("typed-file-deletions-data");
+    run_ducklake_sql(
+        store.path(),
+        data.path(),
+        "CREATE TABLE lake.main.items(id BIGINT);
+         INSERT INTO lake.main.items SELECT range FROM range(100);
+         DELETE FROM lake.main.items WHERE id = 1;",
+    );
+    let queries = query_log(
+        store.path(),
+        data.path(),
+        "lake",
+        &[
+            "SELECT id FROM lake.main.items WHERE id < 3 ORDER BY id;",
+            "SELECT id FROM lake.main.items AT (VERSION => 2) WHERE id < 3 ORDER BY id;",
+        ],
+    );
+    assert!(
+        !queries
+            .iter()
+            .any(|query| query.contains("ducklake_inlined_delete_")),
+        "inline deletion masks still use metadata SQL: {queries:#?}"
+    );
+    for (query, expected) in [
+        (
+            "SELECT id FROM lake.main.items WHERE id < 3 ORDER BY id;",
+            vec![vec!["0"], vec!["2"]],
+        ),
+        (
+            "SELECT id FROM lake.main.items AT (VERSION => 2) WHERE id < 3 ORDER BY id;",
+            vec![vec!["0"], vec!["1"], vec!["2"]],
+        ),
+    ] {
+        assert_eq!(
+            csv_rows(&run_ducklake_sql(store.path(), data.path(), query)),
+            expected
+        );
+    }
+}

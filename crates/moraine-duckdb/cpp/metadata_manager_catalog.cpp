@@ -43,15 +43,15 @@ duckdb::DuckLakeColumnInfo &ColumnAt(duckdb::vector<duckdb::DuckLakeColumnInfo> 
 
 } // namespace
 
-void MoraineMetadataManager::VisitMetadata(const char *name, duckdb::optional_idx schema_snapshot, uint64_t scope,
-                                           const std::function<void(const Row &)> &visit) {
+void MoraineMetadataManager::VisitMetadata(const char *name, duckdb::optional_idx snapshot, uint64_t scope,
+                                           const std::function<void(const Row &)> &visit, bool schema_history) {
 	RecordDrivingContext();
 	auto &context = *transaction.GetConnection().context;
 	auto &catalog = ResolveMoraineCatalog(context, transaction.GetCatalog().MetadataDatabaseName());
 	auto &metadata_transaction = catalog.GetCatalogTransaction(context).transaction->Cast<MoraineTransaction>();
 	const auto &spec = MetadataSpec(name);
 	auto *staged = metadata_transaction.StagedTxIfOpen();
-	auto bound = schema_snapshot.IsValid() ? schema_snapshot.GetIndex() : kEveryVersion;
+	auto bound = snapshot.IsValid() ? snapshot.GetIndex() : kEveryVersion;
 	MoraineMetadataCursor *cursor = nullptr;
 	MoraineError error {};
 	auto code = staged ? moraine_tx_metadata_cursor_open(staged, spec.write_table_kind, scope, bound, &cursor,
@@ -63,9 +63,9 @@ void MoraineMetadataManager::VisitMetadata(const char *name, duckdb::optional_id
 	}
 	std::unique_ptr<MoraineMetadataCursor, decltype(&moraine_metadata_cursor_free)> owned(cursor,
 	                                                                                      moraine_metadata_cursor_free);
-	if (schema_snapshot.IsValid() &&
-	    moraine_metadata_cursor_at_snapshot(cursor, bound, true, moraine_shim_is_interrupted, &context, &error) !=
-	        MORAINE_OK) {
+	if (snapshot.IsValid() &&
+	    moraine_metadata_cursor_at_snapshot(cursor, bound, schema_history, moraine_shim_is_interrupted, &context,
+	                                        &error) != MORAINE_OK) {
 		ThrowMoraineError(error);
 	}
 	while (true) {
@@ -79,11 +79,16 @@ void MoraineMetadataManager::VisitMetadata(const char *name, duckdb::optional_id
 	}
 }
 
+void MoraineMetadataManager::VisitCatalogMetadata(const char *name, duckdb::idx_t snapshot, uint64_t scope,
+                                                  const std::function<void(const Row &)> &visit) {
+	VisitMetadata(name, snapshot, scope, visit, true);
+}
+
 duckdb::DuckLakeCatalogInfo MoraineMetadataManager::GetCatalogForSnapshot(duckdb::DuckLakeSnapshot snapshot) {
 	duckdb::DuckLakeCatalogInfo result;
 	auto &lake = transaction.GetCatalog();
 	duckdb::map<uint64_t, size_t> schemas;
-	VisitMetadata("ducklake_schema", snapshot.snapshot_id, kEveryVersion, [&](const Row &row) {
+	VisitCatalogMetadata("ducklake_schema", snapshot.snapshot_id, kEveryVersion, [&](const Row &row) {
 		duckdb::DuckLakeSchemaInfo schema;
 		schema.id = duckdb::SchemaIndex(Number(row, 0));
 		schema.uuid = Text(row, 1);
@@ -97,10 +102,10 @@ duckdb::DuckLakeCatalogInfo MoraineMetadataManager::GetCatalogForSnapshot(duckdb
 	});
 
 	duckdb::map<uint64_t, duckdb::vector<duckdb::DuckLakeTag>> tags;
-	VisitMetadata("ducklake_tag", snapshot.snapshot_id, kEveryVersion,
-	              [&](const Row &row) { tags[Number(row, 0)].push_back({Text(row, 3), Text(row, 4)}); });
+	VisitCatalogMetadata("ducklake_tag", snapshot.snapshot_id, kEveryVersion,
+	                     [&](const Row &row) { tags[Number(row, 0)].push_back({Text(row, 3), Text(row, 4)}); });
 	duckdb::map<std::pair<uint64_t, uint64_t>, duckdb::vector<duckdb::DuckLakeTag>> column_tags;
-	VisitMetadata("ducklake_column_tag", snapshot.snapshot_id, kEveryVersion, [&](const Row &row) {
+	VisitCatalogMetadata("ducklake_column_tag", snapshot.snapshot_id, kEveryVersion, [&](const Row &row) {
 		column_tags[{Number(row, 0), Number(row, 1)}].push_back({Text(row, 4), Text(row, 5)});
 	});
 
@@ -112,7 +117,7 @@ duckdb::DuckLakeCatalogInfo MoraineMetadataManager::GetCatalogForSnapshot(duckdb
 		inline_tables[Number(row, 0)].push_back({duckdb::Identifier(Text(row, 1)), Number(row, 2)});
 	}
 
-	VisitMetadata("ducklake_table", snapshot.snapshot_id, kEveryVersion, [&](const Row &row) {
+	VisitCatalogMetadata("ducklake_table", snapshot.snapshot_id, kEveryVersion, [&](const Row &row) {
 		duckdb::DuckLakeTableInfo table;
 		table.id = duckdb::TableIndex(Number(row, 0));
 		table.uuid = Text(row, 1);
@@ -128,8 +133,8 @@ duckdb::DuckLakeCatalogInfo MoraineMetadataManager::GetCatalogForSnapshot(duckdb
 		table.tags = std::move(tags[table.id.index]);
 		table.inlined_data_tables = std::move(inline_tables[table.id.index]);
 		MetadataRows columns;
-		VisitMetadata("ducklake_column", snapshot.snapshot_id, table.id.index,
-		              [&](const Row &column) { columns.push_back(column); });
+		VisitCatalogMetadata("ducklake_column", snapshot.snapshot_id, table.id.index,
+		                     [&](const Row &column) { columns.push_back(column); });
 		std::sort(columns.begin(), columns.end(), [](const Row &left, const Row &right) {
 			if (left[10].IsNull() != right[10].IsNull()) {
 				return left[10].IsNull();
@@ -177,11 +182,11 @@ duckdb::DuckLakeCatalogInfo MoraineMetadataManager::GetCatalogForSnapshot(duckdb
 
 	duckdb::map<uint64_t, duckdb::vector<duckdb::DuckLakeViewColumnTag>> view_tags;
 	if (lake.SupportsV1_1Metadata()) {
-		VisitMetadata("ducklake_view_column_tag", snapshot.snapshot_id, kEveryVersion, [&](const Row &row) {
+		VisitCatalogMetadata("ducklake_view_column_tag", snapshot.snapshot_id, kEveryVersion, [&](const Row &row) {
 			view_tags[Number(row, 0)].push_back({duckdb::Identifier(Text(row, 1)), Text(row, 4), Text(row, 5)});
 		});
 	}
-	VisitMetadata("ducklake_view", snapshot.snapshot_id, kEveryVersion, [&](const Row &row) {
+	VisitCatalogMetadata("ducklake_view", snapshot.snapshot_id, kEveryVersion, [&](const Row &row) {
 		duckdb::DuckLakeViewInfo view;
 		view.id = duckdb::TableIndex(Number(row, 0));
 		view.uuid = Text(row, 1);
@@ -199,7 +204,7 @@ duckdb::DuckLakeCatalogInfo MoraineMetadataManager::GetCatalogForSnapshot(duckdb
 
 	duckdb::map<uint64_t, size_t> macros;
 	duckdb::map<std::pair<uint64_t, uint64_t>, size_t> implementations;
-	VisitMetadata("ducklake_macro", snapshot.snapshot_id, kEveryVersion, [&](const Row &row) {
+	VisitCatalogMetadata("ducklake_macro", snapshot.snapshot_id, kEveryVersion, [&](const Row &row) {
 		duckdb::DuckLakeMacroInfo macro;
 		macro.schema_id = duckdb::SchemaIndex(Number(row, 0));
 		macro.macro_id = duckdb::MacroIndex(Number(row, 1));
@@ -207,13 +212,13 @@ duckdb::DuckLakeCatalogInfo MoraineMetadataManager::GetCatalogForSnapshot(duckdb
 		macros.emplace(macro.macro_id.index, result.macros.size());
 		result.macros.push_back(std::move(macro));
 	});
-	VisitMetadata("ducklake_macro_impl", snapshot.snapshot_id, kEveryVersion, [&](const Row &row) {
+	VisitCatalogMetadata("ducklake_macro_impl", snapshot.snapshot_id, kEveryVersion, [&](const Row &row) {
 		auto &macro = result.macros.at(macros.at(Number(row, 0)));
 		implementations.emplace(std::make_pair(Number(row, 0), Number(row, 1)), macro.implementations.size());
 		macro.implementations.push_back({Text(row, 2), Text(row, 3), Text(row, 4), {}});
 	});
 	duckdb::map<std::pair<uint64_t, uint64_t>, duckdb::map<uint64_t, duckdb::DuckLakeMacroParameters>> parameters;
-	VisitMetadata("ducklake_macro_parameters", snapshot.snapshot_id, kEveryVersion, [&](const Row &row) {
+	VisitCatalogMetadata("ducklake_macro_parameters", snapshot.snapshot_id, kEveryVersion, [&](const Row &row) {
 		parameters[{Number(row, 0), Number(row, 1)}].emplace(
 		    Number(row, 2),
 		    duckdb::DuckLakeMacroParameters {duckdb::Identifier(Text(row, 3)), Text(row, 4), row[5], Text(row, 6)});
@@ -227,26 +232,26 @@ duckdb::DuckLakeCatalogInfo MoraineMetadataManager::GetCatalogForSnapshot(duckdb
 	}
 
 	duckdb::map<uint64_t, size_t> partitions;
-	VisitMetadata("ducklake_partition_info", snapshot.snapshot_id, kEveryVersion, [&](const Row &row) {
+	VisitCatalogMetadata("ducklake_partition_info", snapshot.snapshot_id, kEveryVersion, [&](const Row &row) {
 		duckdb::DuckLakePartitionInfo partition;
 		partition.id = Number(row, 0);
 		partition.table_id = duckdb::TableIndex(Number(row, 1));
 		partitions.emplace(Number(row, 0), result.partitions.size());
 		result.partitions.push_back(std::move(partition));
 	});
-	VisitMetadata("ducklake_partition_column", snapshot.snapshot_id, kEveryVersion, [&](const Row &row) {
+	VisitCatalogMetadata("ducklake_partition_column", snapshot.snapshot_id, kEveryVersion, [&](const Row &row) {
 		auto &partition = result.partitions.at(partitions.at(Number(row, 0)));
 		partition.fields.push_back({Number(row, 2), duckdb::FieldIndex(Number(row, 3)), Text(row, 4)});
 	});
 	duckdb::map<uint64_t, size_t> sorts;
-	VisitMetadata("ducklake_sort_info", snapshot.snapshot_id, kEveryVersion, [&](const Row &row) {
+	VisitCatalogMetadata("ducklake_sort_info", snapshot.snapshot_id, kEveryVersion, [&](const Row &row) {
 		duckdb::DuckLakeSortInfo sort;
 		sort.id = Number(row, 0);
 		sort.table_id = duckdb::TableIndex(Number(row, 1));
 		sorts.emplace(Number(row, 0), result.sorts.size());
 		result.sorts.push_back(std::move(sort));
 	});
-	VisitMetadata("ducklake_sort_expression", snapshot.snapshot_id, kEveryVersion, [&](const Row &row) {
+	VisitCatalogMetadata("ducklake_sort_expression", snapshot.snapshot_id, kEveryVersion, [&](const Row &row) {
 		auto &sort = result.sorts.at(sorts.at(Number(row, 0)));
 		duckdb::DuckLakeSortFieldInfo field;
 		field.sort_key_index = Number(row, 2);

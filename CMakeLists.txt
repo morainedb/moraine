@@ -52,6 +52,9 @@ set(EXTENSION_SOURCES
     ${CPP_DIR}/maintenance.cpp
     ${CPP_DIR}/metadata_manager.cpp
     ${CPP_DIR}/metadata_manager_catalog.cpp
+    ${CPP_DIR}/metadata_manager_files.cpp
+    ${CPP_DIR}/metadata_file_filters.cpp
+    ${CPP_DIR}/metadata_bucket_filters.cpp
     ${CPP_DIR}/metadata_manager_mappings.cpp
     ${CPP_DIR}/metadata_manager_inline.cpp
     ${CPP_DIR}/metadata_manager_stats.cpp

@@ -2,6 +2,7 @@
 
 #include "catalog.hpp"
 #include "inline_tables.hpp"
+#include "owned_array.hpp"
 #include "transaction_manager.hpp"
 
 #include "storage/ducklake_catalog.hpp"
@@ -79,6 +80,30 @@ MoraineMetadataManager::ReadInlinedDataDeletions(duckdb::DuckLakeSnapshot start,
                                                  const duckdb::Identifier &table_name,
                                                  const duckdb::vector<duckdb::string> &columns) {
 	return ReadInlineRows(2, start.snapshot_id, snapshot.snapshot_id, table_name, columns);
+}
+
+duckdb::map<duckdb::idx_t, duckdb::map<duckdb::idx_t, duckdb::idx_t>>
+MoraineMetadataManager::FileDeletionRows(duckdb::TableIndex table_id, duckdb::idx_t start, duckdb::idx_t end,
+                                         bool include_local_changes) {
+	duckdb::map<duckdb::idx_t, duckdb::map<duckdb::idx_t, duckdb::idx_t>> result;
+	if (include_local_changes && transaction.InlinedFileDeletionsFlushed(table_id)) {
+		return result;
+	}
+	RecordDrivingContext();
+	auto &context = *transaction.GetConnection().context;
+	auto &catalog = ResolveMoraineCatalog(context, transaction.GetCatalog().MetadataDatabaseName());
+	auto &metadata_transaction = catalog.GetCatalogTransaction(context).transaction->Cast<MoraineTransaction>();
+	OwnedArray<MoraineInlineFileDeleteRow> rows(moraine_inline_file_deletes_free);
+	MoraineError error {};
+	if (moraine_inline_file_deletes_in_range(metadata_transaction.ReadHandle(), table_id.index, start, end,
+	                                         rows.OutItems(), rows.OutLen(), moraine_shim_is_interrupted, &context,
+	                                         &error) != MORAINE_OK) {
+		ThrowMoraineError(error);
+	}
+	for (const auto &row : rows) {
+		result[row.file_id].emplace(row.row_id, row.begin_snapshot);
+	}
+	return result;
 }
 
 } // namespace moraine_duckdb

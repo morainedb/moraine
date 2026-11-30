@@ -3211,6 +3211,20 @@ int32_t moraine_inline_file_deletes(struct MoraineCatalogHandle *handle,
                                     void *probe_ctx,
                                     struct MoraineError *err);
 
+// Reads inline file deletion masks in an inclusive snapshot interval.
+//
+// # Safety
+// Same pointer contract as [`moraine_inline_file_deletes`].
+int32_t moraine_inline_file_deletes_in_range(struct MoraineCatalogHandle *handle,
+                                             uint64_t table_id,
+                                             uint64_t start,
+                                             uint64_t end,
+                                             struct MoraineInlineFileDeleteRow **out_items,
+                                             size_t *out_len,
+                                             MoraineInterruptProbe probe,
+                                             void *probe_ctx,
+                                             struct MoraineError *err);
+
 // Frees an array returned by [`moraine_inline_file_deletes`]. No owned
 // buffers inside — releases only the backing allocation.
 //

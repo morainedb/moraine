@@ -274,6 +274,34 @@ pub async fn inline_file_deletes(
         .collect())
 }
 
+/// Inline file deletions whose begin snapshots lie in the inclusive interval.
+/// The interval ends at a retained snapshot within the pinned read point.
+///
+/// # Errors
+/// Returns an error for an expired/future end snapshot or a failed store read.
+#[doc(hidden)]
+pub async fn inline_file_deletes_in_range(
+    catalog: &ReadOnlyCatalog,
+    table_id: u64,
+    start: u64,
+    end: u64,
+) -> Result<Vec<(u64, u64, u64)>> {
+    let session = catalog.begin_read().await?;
+    crate::transaction::commit::resolve_read_snapshot(session.handle(), Some(end)).await?;
+    let records = store_inline::scan_inline_file_deletes(session.handle(), table_id).await?;
+    session.finish();
+    Ok(records
+        .into_iter()
+        .filter_map(|(file, row, value)| {
+            (start <= value.begin_snapshot && value.begin_snapshot <= end).then_some((
+                file,
+                row,
+                value.begin_snapshot,
+            ))
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -888,6 +916,28 @@ mod tests {
 
         let rows = inline_file_deletes(&catalog, 1).await.unwrap();
         assert_eq!(rows, vec![(7, 0, 6), (7, 2, 6)]);
+        assert!(
+            inline_file_deletes_in_range(&catalog, 1, 0, 0)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            inline_file_deletes_in_range(&catalog, 1, 6, 6)
+                .await
+                .unwrap(),
+            rows
+        );
+        assert!(
+            inline_file_deletes_in_range(&catalog, 1, 7, 6)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(matches!(
+            inline_file_deletes_in_range(&catalog, 1, 0, 7).await,
+            Err(Error::NotFound(_))
+        ));
 
         assert!(inline_file_delete_table_exists(&catalog, 1).await.unwrap());
         assert_eq!(inline_file_deletes(&catalog, 9).await.unwrap(), vec![]);
