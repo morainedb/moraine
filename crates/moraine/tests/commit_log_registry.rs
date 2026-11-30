@@ -228,13 +228,15 @@ async fn one_registration_serves_opens_without_a_provider_and_yields_to_one_with
         .unwrap();
     assert_eq!(registered.readers(), 1);
     let first = reader.read_scope().await.unwrap();
+    assert_eq!(registered.readers(), 2, "base reader and scope collection");
     let second = reader.read_scope().await.unwrap();
-    assert_eq!(registered.readers(), 1, "scopes retain their session");
+    assert_eq!(registered.readers(), 2, "scopes retain their session");
     let independent = Catalog::open_read_only(object_store.clone(), CatalogOptions::default())
         .await
         .unwrap();
-    assert_eq!(registered.readers(), 2, "opens have independent sessions");
-    drop((first, second));
+    let independent_scope = independent.read_scope().await.unwrap();
+    assert_eq!(registered.readers(), 4, "opens have independent sessions");
+    drop((first, second, independent_scope));
     reader.close().await.unwrap();
     independent.close().await.unwrap();
 
@@ -247,8 +249,8 @@ async fn one_registration_serves_opens_without_a_provider_and_yields_to_one_with
         .unwrap();
     let first = reader.read_scope().await.unwrap();
     let second = reader.read_scope().await.unwrap();
-    assert_eq!(explicit.readers(), 1);
-    assert_eq!(registered.readers(), 2);
+    assert_eq!(explicit.readers(), 2);
+    assert_eq!(registered.readers(), 4);
     drop((first, second));
     reader.close().await.unwrap();
 }
