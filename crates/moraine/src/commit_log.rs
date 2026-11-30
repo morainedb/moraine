@@ -204,7 +204,9 @@ pub trait ReaderSession: Any + Send + Sync + 'static {
 
     /// Opens a successor fixed view, sharing the previous reader's replay data.
     /// Returns `None` when incremental opening is unsupported. The successor
-    /// must own independent protection and leave the previous view unchanged.
+    /// must retain protection independently and leave the previous view
+    /// unchanged. Shared checkpoint ownership is allowed if closing either
+    /// view cannot invalidate the other.
     ///
     /// # Errors
     /// Returns an error when the successor cannot be captured or replayed.

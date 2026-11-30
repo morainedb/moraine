@@ -349,7 +349,7 @@ mod tests {
         catalog.close().await.unwrap();
     }
     #[tokio::test]
-    async fn releasing_a_committer_scope_releases_its_reader_generation() {
+    async fn a_committer_retains_only_its_latest_unused_reader_generation() {
         let objects = Arc::new(InMemory::new());
         let initial = Catalog::open(objects.clone(), CatalogOptions::default())
             .await
@@ -384,7 +384,16 @@ mod tests {
         };
         let reader = Arc::downgrade(reader);
         drop(scope);
+        assert!(reader.upgrade().is_some());
+        let next = committer.index_read_scope().await.unwrap();
         assert!(reader.upgrade().is_none());
+        let OwnedReadHandle::Checkpoint(reader) = &next.reads().pinned.as_ref().unwrap().handle
+        else {
+            panic!("committer scope must own a checkpoint");
+        };
+        let reader = Arc::downgrade(reader);
+        drop(next);
+        assert!(reader.upgrade().is_some());
         committer.close().await.unwrap();
         assert!(reader.upgrade().is_none());
         folder.close().await.unwrap();

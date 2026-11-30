@@ -378,7 +378,7 @@ impl<'a> StoreBuilder<'a> {
         Ok((reader, counters))
     }
 
-    /// Opens a successor with independent protection when the provider supports
+    /// Opens an independently retained successor when the provider supports
     /// it.
     pub(crate) async fn open_incremental_reader(
         &self,
