@@ -33,6 +33,10 @@ next replay seed even if the post-build probe finds a newer commit. The next
 acquisition still probes before reusing that cut. Probe errors fail acquisition
 rather than serving potentially stale state. Sessions are minted over the same
 retry-wrapped store handles as their readers, preserving storage identity.
+Each scope collection retains one session for its anchor, freshness checks,
+cold opens, and incremental successors. Different opens retain independent
+sessions; each view still receives its own fixed WAL boundary and replay-memory
+reservation.
 
 `ReaderSession::open_incremental_reader` may create a successor from an existing
 fixed reader. Its protection must be independently retained, its captured view
