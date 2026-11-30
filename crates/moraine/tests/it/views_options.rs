@@ -9,6 +9,50 @@ use object_store::memory::InMemory;
 
 use crate::fixtures::{col, open_memory};
 
+/// Global options load their record once, including when the key is absent.
+#[tokio::test]
+async fn global_option_reads_one_record() {
+    let objects = Arc::new(InMemory::new());
+    let mut options = CatalogOptions::default();
+    options.data_path = Some("s3://bucket/data".into());
+    let writer = Catalog::open(objects.clone(), options.clone())
+        .await
+        .unwrap();
+    writer.close().await.unwrap();
+    let catalog = Catalog::open_read_only(objects, options).await.unwrap();
+    let scope = catalog.read_scope().await.unwrap();
+    scope.data_path().await.unwrap();
+
+    let before = catalog.cache_tally();
+    assert_eq!(
+        scope.data_path().await.unwrap().as_deref(),
+        Some("s3://bucket/data")
+    );
+    let single = catalog.cache_tally();
+    let single_reads =
+        single.block_hits + single.block_misses - before.block_hits - before.block_misses;
+    assert!(single_reads > 0);
+
+    for (key, expected) in [("data_path", Some("s3://bucket/data")), ("absent", None)] {
+        let before = catalog.cache_tally();
+        assert_eq!(
+            scope
+                .option(OptionScope::Global, key)
+                .await
+                .unwrap()
+                .as_deref(),
+            expected
+        );
+        let actual = catalog.cache_tally();
+        assert_eq!(
+            actual.block_hits + actual.block_misses - before.block_hits - before.block_misses,
+            single_reads
+        );
+    }
+    drop(scope);
+    catalog.close().await.unwrap();
+}
+
 /// A fresh store records the `data_path` passed at open into the global
 /// metadata, so a later attach can read the lake's data root back without
 /// being told it again. Absent when no data path is given.
