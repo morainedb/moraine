@@ -12,6 +12,8 @@ use crate::{
     store::read::{self, EntityRecord, EntityRecordKind, OwnedEntityCursor, OwnedSnapshotCursor},
 };
 
+mod file_changes;
+pub use file_changes::{FileChange, FileChangeCursor, FileChangeKind};
 mod schema_versions;
 mod snapshot;
 pub use snapshot::SnapshotSelection;

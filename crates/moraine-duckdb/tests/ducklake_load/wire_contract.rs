@@ -998,3 +998,53 @@ fn inline_file_deletions_avoid_metadata_sql() {
         );
     }
 }
+
+/// Parquet change feeds resolve their files and rewrite exclusions without SQL.
+#[test]
+#[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
+fn parquet_change_feeds_avoid_metadata_sql() {
+    let store = TempDir::new("typed-parquet-changes");
+    let data = TempDir::new("typed-parquet-changes-data");
+    run_ducklake_sql(
+        store.path(),
+        data.path(),
+        "CALL lake.set_option('data_inlining_row_limit', 0);
+         CREATE TABLE lake.main.items(id BIGINT);
+         INSERT INTO lake.main.items VALUES (1), (2);
+         DELETE FROM lake.main.items WHERE id = 1;
+         UPDATE lake.main.items SET id = 3 WHERE id = 2;",
+    );
+    let queries = query_log(
+        store.path(),
+        data.path(),
+        "lake",
+        &[
+            "SELECT * FROM ducklake_table_insertions('lake', 'main', 'items', 0, 4);",
+            "SELECT * FROM ducklake_table_deletions('lake', 'main', 'items', 0, 4);",
+            "SELECT * FROM ducklake_table_changes('lake', 'main', 'items', 0, 4);",
+        ],
+    );
+    assert!(
+        !queries.iter().any(
+            |query| ducklake_tables_named_in(query).iter().any(|name| matches!(
+                name.as_str(),
+                "ducklake_data_file" | "ducklake_delete_file" | "ducklake_snapshot_changes"
+            ))
+        ),
+        "Parquet change feeds still use metadata SQL: {queries:#?}"
+    );
+    assert_eq!(
+        csv_rows(&run_ducklake_sql(
+            store.path(),
+            data.path(),
+            "SELECT snapshot_id, change_type, id FROM ducklake_table_changes('lake', 'main', 'items', 0, 4) ORDER BY snapshot_id, change_type, id;"
+        )),
+        vec![
+            vec!["2", "insert", "1"],
+            vec!["2", "insert", "2"],
+            vec!["3", "delete", "1"],
+            vec!["4", "update_postimage", "3"],
+            vec!["4", "update_preimage", "2"]
+        ]
+    );
+}

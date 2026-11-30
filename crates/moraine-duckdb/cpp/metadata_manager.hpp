@@ -5,6 +5,8 @@
 
 #include "duckdb/main/client_context_state.hpp"
 
+struct MoraineFileChangeRow;
+
 namespace moraine_duckdb {
 
 struct MetadataTableSpec;
@@ -32,9 +34,8 @@ public:
 
 	using duckdb::DuckLakeMetadataManager::Query;
 
-	//! Records the driving context before the base runs anything on the
-	//! metadata connection. Every metadata read reaches `Query`, including
-	//! the commit batch; the nested attach is the one that does not.
+	//! Records the driving context for compatibility metadata SQL, including
+	//! the commit batch. Direct reads record it before opening their cursors.
 	duckdb::unique_ptr<duckdb::QueryResult> Query(duckdb::string &query) override;
 	duckdb::unique_ptr<duckdb::QueryResult> AttachMetadata(const duckdb::string &attach_query) override;
 
@@ -94,6 +95,14 @@ public:
 	    const duckdb::FilterPushdownInfo *filter_info,
 	    duckdb::optional_ptr<const duckdb::vector<duckdb::DuckLakeProjectedColumn>> projection) override;
 
+	duckdb::vector<duckdb::DuckLakeFileListEntry>
+	GetTableInsertions(duckdb::DuckLakeTableEntry &table, duckdb::DuckLakeSnapshot start, duckdb::DuckLakeSnapshot end,
+	                   duckdb::optional_ptr<const duckdb::vector<duckdb::DuckLakeProjectedColumn>> projection) override;
+	duckdb::vector<duckdb::DuckLakeDeleteScanEntry>
+	GetTableDeletions(duckdb::DuckLakeTableEntry &table, duckdb::DuckLakeSnapshot start, duckdb::DuckLakeSnapshot end,
+	                  bool include_local_changes,
+	                  duckdb::optional_ptr<const duckdb::vector<duckdb::DuckLakeProjectedColumn>> projection) override;
+
 	bool ScopesTableStats() const override {
 		return true;
 	}
@@ -129,6 +138,10 @@ public:
 	duckdb::string DataFilePath(const duckdb::DuckLakeTableEntry &table, const duckdb::DuckLakePath &path);
 
 private:
+	void VisitFileChanges(duckdb::DuckLakeTableEntry &table, duckdb::DuckLakeSnapshot start,
+	                      duckdb::DuckLakeSnapshot end, int32_t kind, bool include_local_changes,
+	                      const std::function<void(const MoraineFileChangeRow &)> &visit);
+
 	duckdb::unique_ptr<duckdb::QueryResult> ReadInlineRows(int32_t scan_kind, uint64_t start, uint64_t snapshot,
 	                                                       const duckdb::Identifier &table_name,
 	                                                       const duckdb::vector<duckdb::string> &columns);

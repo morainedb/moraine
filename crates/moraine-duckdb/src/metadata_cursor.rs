@@ -1,7 +1,9 @@
 //! Streaming metadata pages over a retained catalog read scope.
 
+mod file_changes;
 use std::{ffi::c_void, sync::Mutex};
 
+pub use file_changes::*;
 use moraine::ffi_support::{
     metadata_cursor::{MetadataCursor, MetadataPage, SnapshotSelection},
     staged::TableKind,

@@ -302,6 +302,11 @@ must not replace a scoped cursor with a whole-catalog dump. Cache entries retain
 the snapshot, schema, and projection distinctions required by their results.
 Cancellation uses the driving client context even when no metadata SQL runs.
 
+Parquet change-feed pages carry the selected data file, current and previous
+delete masks, inline deletion snapshots, and embedded-snapshot bounds. The core
+excludes rewrite-only events and assigns inline masks once when the interval
+also ends an entire data file.
+
 ### Commits
 
 The manager captures catalog changes in statement order and submits an owned,

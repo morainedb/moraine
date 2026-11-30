@@ -13,7 +13,8 @@ fn repeated_inline_updates_preserve_time_travel_and_change_feeds() {
         run_ducklake_sql(store.path(), data.path(), sql);
         run_reference_ducklake_sql(reference.path(), reference_data.path(), sql);
     };
-    let probe = |sql: &str| {
+    let probe = |query: &str| {
+        let sql = &format!("SET threads = 4; {query}");
         let actual = csv_rows(&run_ducklake_sql(store.path(), data.path(), sql));
         let expected = csv_rows(&run_reference_ducklake_sql(
             reference.path(),
