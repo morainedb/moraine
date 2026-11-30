@@ -219,12 +219,16 @@ SQL path. Time-travel snapshot lookup continues through DuckLake. Inline writes
 resolve the highest registered schema version through the same pinned registry
 provider as the metadata table, without executing the aggregate lookup SQL.
 
-On a table-statistics cache miss, the manager reads the table and column rows
-through table-scoped metadata cursors at the same pinned read point, including
-staged writes. DuckLake still converts the rows into optimizer statistics and
-keys its cache by the file counter and schema version. A scoped response
-caches only the requested table, including an absent result; other tables remain
-uncached. Conflict-resolution statistics retain DuckLake's existing query.
+The manager loads catalog options directly from the pinned metadata rows,
+preserving global, schema, and table scopes. On a table-statistics cache miss,
+it reads table and column rows through metadata cursors at the same pinned read
+point, including staged writes. An unscoped request enumerates the table
+statistics once and reads each table's column statistics through a scoped
+cursor. Record-count requests use those same table-statistics rows. DuckLake
+still converts the rows into optimizer statistics and keys its cache by the file
+counter and schema version. A scoped response caches only the requested table,
+including an absent result; other tables remain uncached. Conflict-resolution
+statistics retain DuckLake's existing query.
 
 Append-only commits without schema, deletion, or maintenance changes queue
 DuckLake's calculated statistics for direct staging after the SQL batch. The

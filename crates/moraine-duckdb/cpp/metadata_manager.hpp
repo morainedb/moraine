@@ -70,11 +70,11 @@ public:
 		return true;
 	}
 	//! Reads the named tables' statistics alone, through the catalog's row
-	//! contract; an unscoped request or a table without a recorded size
-	//! takes DuckLake's query.
+	//! contract; a table without a recorded size uses DuckLake's recovery query.
 	duckdb::vector<duckdb::DuckLakeGlobalStatsInfo>
 	GetGlobalTableStats(duckdb::DuckLakeSnapshot snapshot,
 	                    const duckdb::vector<duckdb::TableIndex> &table_ids = {}) override;
+	duckdb::map<duckdb::TableIndex, duckdb::idx_t> GetTableRecordCounts(duckdb::DuckLakeSnapshot snapshot) override;
 	bool TryWriteAppendStats(const duckdb::DuckLakeGlobalStatsInfo &stats) override;
 	void FlushAppendStats() override;
 	void ClearAppendStats() override;

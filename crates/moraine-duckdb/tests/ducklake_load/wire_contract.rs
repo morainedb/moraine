@@ -694,3 +694,42 @@ fn append_statistics_are_table_scoped() {
         vec![vec!["0", "1"], vec!["1", "2"]]
     );
 }
+
+/// Catalog options and global statistics load without intermediate metadata
+/// SQL.
+#[test]
+#[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
+fn catalog_options_and_statistics_avoid_metadata_sql() {
+    let store = TempDir::new("typed-catalog-reads");
+    let data = TempDir::new("typed-catalog-reads-data");
+    run_ducklake_sql(
+        store.path(),
+        data.path(),
+        "CREATE TABLE lake.main.items(id BIGINT); INSERT INTO lake.main.items VALUES (1), (2);",
+    );
+    let queries = query_log(
+        store.path(),
+        data.path(),
+        "lake",
+        &["SELECT count(*), min(id), max(id) FROM lake.main.items;"],
+    );
+    for query in &queries {
+        let normalized = query.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            !normalized.starts_with("SELECT key, value, scope, scope_id FROM"),
+            "options still use metadata SQL: {queries:#?}"
+        );
+        assert!(
+            !normalized.contains("FROM \"__ducklake_metadata_lake\".\"main\".ducklake_table_stats"),
+            "statistics still use metadata SQL: {queries:#?}"
+        );
+    }
+    assert_eq!(
+        csv_rows(&run_ducklake_sql(
+            store.path(),
+            data.path(),
+            "SELECT count(*), min(id), max(id) FROM lake.main.items;"
+        )),
+        vec![vec!["2", "1", "2"]]
+    );
+}
