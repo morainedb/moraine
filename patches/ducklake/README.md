@@ -1,12 +1,14 @@
 # Patched DuckLake inlined writes and commit cleanup
 
-This directory carries the downstream DuckLake patch series moraine bundles,
-for the DuckDB `.github/duckdb-versions` names as primary. DuckDB patches
-DuckLake itself before building it, and those patches are what make the
-pinned commit compile against that DuckDB at all — so every build applies
-DuckDB's own
-(`duckdb/.github/patches/extensions/ducklake/`, three-way, as DuckDB
-applies them) and then the series below, in file-name order:
+This directory carries the downstream DuckLake patches bundled with Moraine.
+`source-pins` pairs each supported DuckDB release with an exact DuckLake commit.
+The source is selected independently of stock DuckLake so the bundle can use
+the typed metadata-manager interfaces introduced with REST. DuckDB remains
+pinned to a published release; loading stock DuckLake before Moraine is refused.
+
+The patches below apply directly to that source in file-name order. DuckDB's
+patches for its stock DuckLake revision are not applied to this different
+revision. The build and wire-contract tests validate the resulting pair.
 
 1. `0003-feat-share-the-DuckLake-inlined-table-cache.patch` moves the
    `insert_inlined_table_name_cache` member to `protected`, so a registered
@@ -47,8 +49,8 @@ regressions and inline roundtrips in `cargo xtask e2e` cover the Moraine path.
 A later patch edits files an earlier one creates, so the series is applied in
 one `git apply` invocation rather than one per file.
 
-The series is pinned to the DuckLake revision selected by the DuckDB release
-moraine supports, as patched by that DuckDB. The patched DuckLake is built
+The series is pinned to the explicit DuckLake revision paired with each
+supported DuckDB release in `source-pins`. The patched DuckLake is built
 alongside moraine and linked into its loadable, so `LOAD moraine` registers both
 and no separate DuckLake extension is installed or loaded.
 
@@ -59,9 +61,11 @@ context lines are written without their trailing space, which `git apply`
 reads as the blank line it is.
 
 The source mapping lives in `source-pins`. Each entry binds one DuckDB release
-to the upstream DuckLake commit that release selects, and a release's build
+to the upstream DuckLake commit the bundle uses, and a release's build
 cannot fetch its DuckLake without one. `cargo xtask bump-duckdb` writes the
-new release's entry and `check-pins` requires one per supported release.
+new release's entry from DuckDB's stock selection; a typed-adapter bump
+then selects and validates its source explicitly. `check-pins` requires one
+immutable source per supported release.
 Neither reads that source: `cargo xtask check-patch-pins` applies the series
 to every one of them and names the release whose source rejects it, which
 `cargo xtask e2e` also runs before building. Only the primary pin is built

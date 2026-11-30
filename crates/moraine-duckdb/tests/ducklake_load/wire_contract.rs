@@ -19,7 +19,7 @@ use crate::helpers::*;
 
 /// The exact DuckLake commit whose behaviour these pins describe and that
 /// the repository patch is applied to.
-const DUCKLAKE_SOURCE_COMMIT: &str = "08089b16dc8a18ce04abb6efd87e25cb4d64803a";
+const DUCKLAKE_SOURCE_COMMIT: &str = "32721f5b28cb0353db6645d345094a6d81809fe7";
 
 /// Git's default lower bound for an abbreviated object name.
 const MINIMUM_GIT_ABBREVIATION_LENGTH: usize = 7;

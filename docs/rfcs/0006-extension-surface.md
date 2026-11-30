@@ -561,7 +561,7 @@ row or per file.
 | What | Pinned at |
 |---|---|
 | DuckDB | `v2.0.1`, the version string the loadable is bound to |
-| DuckLake extension | commit `08089b16`, hard-coded by DuckDB in `.github/config/extensions/ducklake.cmake` |
+| DuckLake extension | commit `32721f5b`, selected explicitly in `patches/ducklake/source-pins` |
 | DuckLake branch | `main` |
 | DuckLake catalog format | 1.0 by default, 1.1 on a raised store |
 

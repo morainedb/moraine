@@ -1,8 +1,8 @@
 diff --git a/src/include/storage/ducklake_metadata_manager.hpp b/src/include/storage/ducklake_metadata_manager.hpp
-index bfe376a7..f3364b12 100644
+index b945fbdb..2bc6d027 100644
 --- a/src/include/storage/ducklake_metadata_manager.hpp
 +++ b/src/include/storage/ducklake_metadata_manager.hpp
-@@ -773,10 +773,13 @@ private:
+@@ -894,10 +894,13 @@ private:
  	                                               const vector<string> &columns_to_read,
  	                                               const Identifier &snapshot_column);
 

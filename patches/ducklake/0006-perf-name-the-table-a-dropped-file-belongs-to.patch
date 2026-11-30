@@ -1,22 +1,21 @@
 diff --git a/src/include/storage/ducklake_metadata_manager.hpp b/src/include/storage/ducklake_metadata_manager.hpp
-index f3364b12..3689deb2 100644
+index 2bc6d027..650ebef4 100644
 --- a/src/include/storage/ducklake_metadata_manager.hpp
 +++ b/src/include/storage/ducklake_metadata_manager.hpp
-@@ -508,7 +508,8 @@ public:
+@@ -579,7 +579,7 @@ public:
  	DuckLakeInlinedColNames InlinedColNames() const;
  	static string InlinedTableRegistrationTuple(idx_t table_id, const Identifier &table_name, idx_t schema_version);
  	static string LatestInlinedTableQuery(idx_t table_id);
 -	static string DropDataFiles(const set<DataFileIndex> &dropped_files);
-+	static string DropDataFiles(const set<DataFileIndex> &dropped_files,
-+	                            optional_idx table_id = optional_idx());
- 	//! Selects the given data files that are still in the metadata
- 	static string GetExistingDataFilesSql(const set<DataFileIndex> &files);
- 	//! Selects the given columns that a live data file of the table records values of, or holds the default of
++	static string DropDataFiles(const set<DataFileIndex> &dropped_files, optional_idx table_id = optional_idx());
+ 	//! The deletes recorded against the given data files of the table at the snapshot
+ 	static string GetDeleteCountForDataFilesSql(TableIndex table_id, const set<DataFileIndex> &file_ids,
+ 	                                            const Identifier &inlined_deletion_table);
 diff --git a/src/storage/ducklake_metadata_manager.cpp b/src/storage/ducklake_metadata_manager.cpp
-index 874ae903..311548e0 100644
+index f5c025e4..4ced58d3 100644
 --- a/src/storage/ducklake_metadata_manager.cpp
 +++ b/src/storage/ducklake_metadata_manager.cpp
-@@ -4766,8 +4766,21 @@ string DuckLakeMetadataManager::GetInlinedValuesSql(const vector<DuckLakeInlined
+@@ -5087,8 +5087,21 @@ string DuckLakeMetadataManager::GetInlinedValuesSql(const vector<DuckLakeInlined
  	return "SELECT * FROM " + StringUtil::Join(tables, ", ");
  }
 
@@ -39,12 +38,12 @@ index 874ae903..311548e0 100644
 +	    table_id.GetIndex(), dropped_id_list);
  }
 
- static string ScheduledDeletionTuple(idx_t file_id, const DuckLakePath &path) {
+ string DuckLakeMetadataManager::GetDeleteCountForDataFilesSql(TableIndex table_id, const set<DataFileIndex> &file_ids,
 diff --git a/src/storage/ducklake_transaction_state.cpp b/src/storage/ducklake_transaction_state.cpp
-index 13d419cc..01a741b6 100644
+index 8bfcb1d7..75dc3bf5 100644
 --- a/src/storage/ducklake_transaction_state.cpp
 +++ b/src/storage/ducklake_transaction_state.cpp
-@@ -2360,7 +2360,14 @@ string DuckLakeTransactionState::CommitChanges(DuckLakeCommitState &commit_state
+@@ -2523,7 +2523,14 @@ string DuckLakeTransactionState::CommitChanges(DuckLakeCommitState &commit_state
  		for (auto &entry : dropped_files) {
  			dropped_indexes.insert(entry.second);
  		}
@@ -57,6 +56,6 @@ index 13d419cc..01a741b6 100644
 +			dropped_table = tables_deleted_from.begin()->index;
 +		}
 +		batch_queries += DuckLakeMetadataManager::DropDataFiles(dropped_indexes, dropped_table);
- 		batch_queries += UpdateStatsForDroppedFiles(stats, context, attempt_dropped_file_stats);
- 	}
-
+ 		bool recomputed_stats = false;
+ 		batch_queries += UpdateStatsForDroppedFiles(stats, context, attempt_dropped_file_stats, recomputed_stats);
+ 		if (recomputed_stats && commit_snapshot.next_file_id == initial_next_file_id) {

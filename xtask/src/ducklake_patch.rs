@@ -12,16 +12,9 @@ use anyhow::{Context, bail, ensure};
 use crate::duckdb::{self, command_output, optional_command_output};
 
 const DUCKLAKE_URL: &str = "https://github.com/duckdb/ducklake.git";
-const DUCKLAKE_REVISION: &str = "08089b16dc8a18ce04abb6efd87e25cb4d64803a";
+const DUCKLAKE_REVISION: &str = "32721f5b28cb0353db6645d345094a6d81809fe7";
 const SUPPORTED_DUCKDB_PIN: &str = "v2.0.1";
-/// DuckDB's own DuckLake patches, which it applies to the commit it pins
-/// before building the extension. The series here targets that patched
-/// source, so every application composes theirs first.
-const UPSTREAM_PATCH_DIRECTORY: &str = "duckdb/.github/patches/extensions/ducklake";
-/// How much DuckLake history to fetch. Deep enough that DuckDB's patches
-/// find the blobs their three-way merge needs: they are maintained against
-/// a moving branch, and at depth one git has nothing to merge against and
-/// refuses the hunks whose region has moved.
+/// History retained with the pinned source for patch inspection.
 const DUCKLAKE_FETCH_DEPTH: &str = "50";
 /// vcpkg is fetched for one revision's ports, with nothing to merge.
 const SHALLOW: &str = "1";
@@ -195,7 +188,7 @@ fn ensure_directory_is_empty(path: &Path, name: &str) -> anyhow::Result<()> {
 }
 
 fn apply_patches(workspace: &Path, source: &Path) -> anyhow::Result<()> {
-    let upstream = upstream_patches(workspace)?;
+    let upstream = Vec::new();
     let patches: Vec<PathBuf> = PATCH_PATHS
         .iter()
         .map(|patch| workspace.join(patch))
@@ -206,15 +199,6 @@ fn apply_patches(workspace: &Path, source: &Path) -> anyhow::Result<()> {
 
     ensure_clean_checkout(source, "cached DuckLake checkout")?;
 
-    // DuckDB's own patches first, three-way: they are maintained against a
-    // moving branch and DuckDB applies them with `patch`, which tolerates the
-    // same drift.
-    duckdb::run(
-        Command::new("git")
-            .args(["apply", "--3way"])
-            .args(&upstream)
-            .current_dir(source),
-    )?;
     // One invocation for the whole series: git threads each patch's result
     // into the next, and a later patch edits files an earlier one creates.
     // The apply is all-or-nothing; `--check` cannot stand in for it because it
@@ -230,33 +214,6 @@ fn apply_patches(workspace: &Path, source: &Path) -> anyhow::Result<()> {
         "applying the DuckLake patch series did not produce its exact tracked diff"
     );
     Ok(())
-}
-
-/// DuckDB's DuckLake patches, in the order DuckDB itself applies them.
-fn upstream_patches(workspace: &Path) -> anyhow::Result<Vec<PathBuf>> {
-    let directory = workspace.join(UPSTREAM_PATCH_DIRECTORY);
-    let entries = fs::read_dir(&directory).with_context(|| {
-        format!(
-            "reading {} (run `git submodule update --init duckdb`)",
-            directory.display()
-        )
-    })?;
-    let mut patches: Vec<PathBuf> = entries
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.extension()
-                .is_some_and(|extension| extension == "patch")
-        })
-        .collect();
-    patches.sort();
-    ensure!(
-        !patches.is_empty(),
-        "{} holds no patches; DuckDB stopped patching DuckLake, so the series should \
-         target the pinned commit directly",
-        directory.display()
-    );
-    Ok(patches)
 }
 
 fn checkout_matches_patches(
@@ -297,14 +254,16 @@ fn apply_series_to_index(
     upstream: &[PathBuf],
     patches: &[PathBuf],
 ) -> anyhow::Result<String> {
-    command_output(
-        Command::new("git")
-            .args(["apply", "--cached", "--3way"])
-            .args(upstream)
-            .env("GIT_INDEX_FILE", index)
-            .current_dir(source),
-    )
-    .context("applying DuckDB's own DuckLake patches")?;
+    if !upstream.is_empty() {
+        command_output(
+            Command::new("git")
+                .args(["apply", "--cached", "--3way"])
+                .args(upstream)
+                .env("GIT_INDEX_FILE", index)
+                .current_dir(source),
+        )
+        .context("applying DuckDB's own DuckLake patches")?;
+    }
     let base = write_temporary_tree(source, index)?;
     command_output(
         Command::new("git")
@@ -343,7 +302,7 @@ fn write_temporary_tree(source: &Path, index: &Path) -> anyhow::Result<String> {
 /// locally, and a release build is the first thing that would otherwise
 /// touch the rest.
 pub fn check_pin_sources(workspace: &Path, source: &Path) -> anyhow::Result<()> {
-    let upstream = upstream_patches(workspace)?;
+    let upstream = Vec::new();
     let patches: Vec<PathBuf> = PATCH_PATHS
         .iter()
         .map(|patch| workspace.join(patch))
@@ -362,7 +321,7 @@ pub fn check_pin_sources(workspace: &Path, source: &Path) -> anyhow::Result<()> 
 
     let primary_paths = series_paths(source, indexes.path(), primary, &upstream, &patches)?;
     println!(
-        "ok: the series applies to the DuckLake DuckDB {} selects, touching {} files",
+        "ok: the series applies to the DuckLake paired with DuckDB {}, touching {} files",
         primary.0,
         primary_paths.len()
     );
@@ -373,7 +332,7 @@ pub fn check_pin_sources(workspace: &Path, source: &Path) -> anyhow::Result<()> 
             bail!("{problem}");
         }
         println!(
-            "ok: the series applies to the DuckLake DuckDB {} selects, touching the same files",
+            "ok: the series applies to the DuckLake paired with DuckDB {}, touching the same files",
             pin.0
         );
     }
@@ -391,7 +350,7 @@ fn series_paths(
 ) -> anyhow::Result<Vec<String>> {
     let (version, commit) = pin;
     fetch_revision(source, commit)
-        .with_context(|| format!("fetching the DuckLake DuckDB {version} selects"))?;
+        .with_context(|| format!("fetching the DuckLake paired with DuckDB {version}"))?;
 
     let index = indexes.join(format!("{version}.index"));
     command_output(
@@ -401,7 +360,7 @@ fn series_paths(
             .current_dir(source),
     )?;
     let base = apply_series_to_index(source, &index, upstream, patches)
-        .with_context(|| format!("the DuckLake {commit} that DuckDB {version} selects"))?;
+        .with_context(|| format!("the DuckLake {commit} paired with DuckDB {version}"))?;
 
     let tree = write_temporary_tree(source, &index)?;
     let names = command_output(
@@ -447,7 +406,7 @@ fn pin_coverage_problem(primary: (&str, &[String]), pin: (&str, &[String])) -> O
         return None;
     }
     Some(format!(
-        "the series covers different files in the DuckLake DuckDB {version} selects than in \
+        "the series covers different files in the DuckLake paired with DuckDB {version} than in \
          {primary_version}'s; missing {missing:?}, unexpected {extra:?}"
     ))
 }
