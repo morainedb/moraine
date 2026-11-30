@@ -47,7 +47,9 @@ pub async fn project_snapshot(
 ) -> Result<CatalogSnapshot> {
     let session = catalog.begin_read().await?;
     let result = read::consistent(session.handle(), || async {
-        crate::transaction::commit::refuse_mid_migration(session.handle()).await?;
+        if catalog.pinned_read_handle().is_none() {
+            crate::transaction::commit::refuse_mid_migration(session.handle()).await?;
+        }
         let head = read::read_head(session.handle())
             .await?
             .ok_or_else(|| Error::Corruption("catalog has no head".to_owned()))?;
@@ -89,7 +91,9 @@ pub async fn project_snapshot(
 pub async fn global_option(catalog: &ReadOnlyCatalog, name: &str) -> Result<Option<String>> {
     let session = catalog.begin_read().await?;
     let result = read::consistent(session.handle(), || async {
-        crate::transaction::commit::refuse_mid_migration(session.handle()).await?;
+        if catalog.pinned_read_handle().is_none() {
+            crate::transaction::commit::refuse_mid_migration(session.handle()).await?;
+        }
         read::read_global_options(session.handle())
             .await
             .map(|options| options.and_then(|options| options.options.get(name).cloned()))
@@ -133,7 +137,9 @@ async fn named_table(
     };
     let session = catalog.begin_read().await?;
     let result = read::consistent(session.handle(), || async {
-        crate::transaction::commit::refuse_mid_migration(session.handle()).await?;
+        if catalog.pinned_read_handle().is_none() {
+            crate::transaction::commit::refuse_mid_migration(session.handle()).await?;
+        }
         let schema_id = names::lookup(session.handle(), NameKind::Schema, 0, schema)
             .await?
             .ok_or_else(|| Error::NotFound(format!("schema {schema}")))?;
