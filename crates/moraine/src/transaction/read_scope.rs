@@ -382,11 +382,13 @@ impl ReadScope {
             scope_kind: 0,
             scope_id: 0,
         })];
-        let (scope_kind, scope_id) = scope.key_components();
-        selections.push(Selection::Point(EntityKey::Option {
-            scope_kind,
-            scope_id,
-        }));
+        if scope != OptionScope::Global {
+            let (scope_kind, scope_id) = scope.key_components();
+            selections.push(Selection::Point(EntityKey::Option {
+                scope_kind,
+                scope_id,
+            }));
+        }
         if let OptionScope::Table(table) = scope {
             selections.push(Selection::Point(EntityKey::Table {
                 table_id: table.get(),
