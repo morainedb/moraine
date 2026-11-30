@@ -44,7 +44,11 @@ public:
 	//! A read-only attach records nothing.
 	duckdb::DuckLakeMetadata LoadDuckLake() override;
 
-	using duckdb::DuckLakeMetadataManager::GetSnapshot;
+	duckdb::DuckLakeCatalogInfo GetCatalogForSnapshot(duckdb::DuckLakeSnapshot snapshot) override;
+
+	duckdb::unique_ptr<duckdb::DuckLakeSnapshot> GetSnapshot(duckdb::BoundAtClause &at_clause,
+	                                                         duckdb::SnapshotBound bound,
+	                                                         duckdb::idx_t newest_snapshot_id) override;
 
 	//! Reads the pinned head and catalog version without planning metadata SQL.
 	duckdb::unique_ptr<duckdb::DuckLakeSnapshot> GetSnapshot() override;
@@ -65,6 +69,21 @@ public:
 	                            duckdb::DuckLakeSnapshot transaction_snapshot,
 	                            const duckdb::TransactionChangeInformation &transaction_changes,
 	                            const duckdb::DuckLakeRetryConfig &retry_config) override;
+
+	using duckdb::DuckLakeMetadataManager::GetColumnMappings;
+	duckdb::vector<duckdb::DuckLakeColumnMappingInfo> GetColumnMappings(duckdb::optional_idx start_from) override;
+
+	duckdb::unique_ptr<duckdb::QueryResult> ReadInlinedData(duckdb::DuckLakeSnapshot snapshot,
+	                                                        const duckdb::Identifier &table_name,
+	                                                        const duckdb::vector<duckdb::string> &columns) override;
+	duckdb::unique_ptr<duckdb::QueryResult>
+	ReadInlinedDataInsertions(duckdb::DuckLakeSnapshot start, duckdb::DuckLakeSnapshot snapshot,
+	                          const duckdb::Identifier &table_name,
+	                          const duckdb::vector<duckdb::string> &columns) override;
+	duckdb::unique_ptr<duckdb::QueryResult>
+	ReadInlinedDataDeletions(duckdb::DuckLakeSnapshot start, duckdb::DuckLakeSnapshot snapshot,
+	                         const duckdb::Identifier &table_name,
+	                         const duckdb::vector<duckdb::string> &columns) override;
 
 	bool ScopesTableStats() const override {
 		return true;
@@ -101,7 +120,12 @@ public:
 	duckdb::string DataFilePath(const duckdb::DuckLakeTableEntry &table, const duckdb::DuckLakePath &path);
 
 private:
+	duckdb::unique_ptr<duckdb::QueryResult> ReadInlineRows(int32_t scan_kind, uint64_t start, uint64_t snapshot,
+	                                                       const duckdb::Identifier &table_name,
+	                                                       const duckdb::vector<duckdb::string> &columns);
 	const MetadataTableSpec &MetadataSpec(const char *name);
+	void VisitMetadata(const char *name, duckdb::optional_idx schema_snapshot, uint64_t scope,
+	                   const std::function<void(const std::vector<duckdb::Value> &)> &visit);
 	std::vector<std::vector<duckdb::Value>> TableStatisticsRows(const char *name, duckdb::TableIndex table_id);
 	duckdb::vector<duckdb::DuckLakeGlobalStatsInfo> pending_statistics;
 

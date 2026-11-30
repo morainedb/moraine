@@ -3265,6 +3265,18 @@ int32_t moraine_metadata_cursor_fork(struct MoraineMetadataCursor *cursor,
                                      void *probe_ctx,
                                      struct MoraineError *err);
 
+// Restarts an entity cursor at a snapshot within its pinned revision.
+// `schema_history` allows expired snapshots for catalog definitions only.
+//
+// # Safety
+// The cursor must be live; error and probe follow the cursor-open contract.
+int32_t moraine_metadata_cursor_at_snapshot(struct MoraineMetadataCursor *cursor,
+                                            uint64_t snapshot,
+                                            bool schema_history,
+                                            MoraineInterruptProbe probe,
+                                            void *probe_ctx,
+                                            struct MoraineError *err);
+
 // Opens a fixed metadata scan; `u64::MAX` means no table or live bound. For
 // the snapshot kinds the bound is the first snapshot id read.
 //
@@ -3555,6 +3567,23 @@ int32_t moraine_metadata_cursor_options(struct MoraineMetadataCursor *cursor,
                                         MoraineInterruptProbe probe,
                                         void *probe_ctx,
                                         struct MoraineError *err);
+
+// Resolves one snapshot; kind 0 selects `version`, 1 selects at/before
+// `timestamp_micros`, and 2 selects at/after it. Results never exceed
+// `newest`.
+//
+// # Safety
+// The cursor, outputs, probe, and error follow the cursor-open contract.
+int32_t moraine_metadata_cursor_select_snapshot(struct MoraineMetadataCursor *cursor,
+                                                int32_t kind,
+                                                uint64_t version,
+                                                int64_t timestamp_micros,
+                                                uint64_t newest,
+                                                struct MoraineSnapshotRow **out_items,
+                                                size_t *out_len,
+                                                MoraineInterruptProbe probe,
+                                                void *probe_ctx,
+                                                struct MoraineError *err);
 
 // Reads a page of snapshots; the snapshot dump free function releases it.
 //

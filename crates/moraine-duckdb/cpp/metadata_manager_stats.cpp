@@ -36,33 +36,10 @@ duckdb::Value StatisticsBound(bool present, const duckdb::string &value) {
 } // namespace
 
 MetadataRows MoraineMetadataManager::TableStatisticsRows(const char *name, duckdb::TableIndex table_id) {
-	auto &context = *transaction.GetConnection().context;
-	auto &catalog = ResolveMoraineCatalog(context, transaction.GetCatalog().MetadataDatabaseName());
-	auto &moraine_transaction = catalog.GetCatalogTransaction(context).transaction->Cast<MoraineTransaction>();
-	const auto &spec = MetadataSpec(name);
-	auto *staged = moraine_transaction.StagedTxIfOpen();
-	MoraineMetadataCursor *cursor = nullptr;
-	MoraineError error {};
-	auto code =
-	    staged ? moraine_tx_metadata_cursor_open(staged, spec.write_table_kind, table_id.index, kEveryVersion, &cursor,
-	                                             moraine_shim_is_interrupted, &context, &error)
-	           : moraine_metadata_cursor_open(moraine_transaction.ReadHandle(), spec.write_table_kind, table_id.index,
-	                                          kEveryVersion, &cursor, moraine_shim_is_interrupted, &context, &error);
-	if (code != MORAINE_OK) {
-		ThrowMoraineError(error);
-	}
-	std::unique_ptr<MoraineMetadataCursor, decltype(&moraine_metadata_cursor_free)> owned_cursor(
-	    cursor, moraine_metadata_cursor_free);
 	MetadataRows rows;
-	while (true) {
-		auto page = spec.page_provider(cursor, moraine_shim_is_interrupted, &context);
-		if (page.empty()) {
-			return rows;
-		}
-		for (auto &row : page) {
-			rows.push_back(std::move(row));
-		}
-	}
+	VisitMetadata(name, duckdb::optional_idx(), table_id.index,
+	              [&](const std::vector<duckdb::Value> &row) { rows.push_back(row); });
+	return rows;
 }
 
 duckdb::vector<duckdb::DuckLakeGlobalStatsInfo>

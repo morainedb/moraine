@@ -289,8 +289,10 @@ not become dependencies of the core's public API.
 A transaction retains one read scope for its metadata. Catalog definitions,
 file lists, delete information, column mappings, statistics, and inline rows
 must describe that same snapshot and include its staged changes where the
-caller requests them. Historical reads validate retention before returning
-rows. File-list filters are conservative pruning hints; DuckDB retains the
+caller requests them. User time travel validates retention before returning
+rows. Internal schema reconstruction may read definitions from an expired
+snapshot to decode surviving files; that exception never admits expired data
+snapshots. File-list filters are conservative pruning hints; DuckDB retains the
 predicate needed to evaluate the query. Projection preserves field identities,
 including nested fields and renamed columns.
 

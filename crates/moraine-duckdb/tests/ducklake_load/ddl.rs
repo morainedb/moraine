@@ -133,6 +133,19 @@ fn ducklake_add_data_files_maps_foreign_parquet() {
         ),
     );
 
+    let queries = query_log(
+        store,
+        data_path,
+        "lake",
+        &["SELECT id, region FROM lake.main.t ORDER BY id;"],
+    );
+    assert!(
+        !queries
+            .iter()
+            .any(|query| query.contains("JOIN") && query.contains("ducklake_name_mapping")),
+        "column mappings still use metadata SQL: {queries:#?}"
+    );
+
     // A fresh attach re-reads the mapping from the store: the body
     // column resolves by name, the partition column from the path.
     let out = run_ducklake_sql(

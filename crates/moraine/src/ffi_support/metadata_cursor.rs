@@ -13,6 +13,8 @@ use crate::{
 };
 
 mod schema_versions;
+mod snapshot;
+pub use snapshot::SnapshotSelection;
 
 const PAGE_RECORDS: usize = 64;
 // Stop after the parent crossing this allowance; one parent is indivisible.
@@ -40,6 +42,7 @@ pub struct MetadataCursor {
     scope: ReadOnlyCatalog,
     table_id: Option<u64>,
     live_bound: Option<u64>,
+    selected_snapshot: Option<u64>,
     overlay: Option<Arc<crate::transaction::staged::paging::Overlay>>,
     inserted: usize,
     base_finished: bool,
@@ -131,6 +134,10 @@ impl MetadataSource {
     }
 }
 
+fn visible_at(snapshot: Option<u64>, begin: u64, end: Option<u64>) -> bool {
+    snapshot.is_none_or(|snapshot| begin <= snapshot && end.is_none_or(|end| snapshot < end))
+}
+
 struct PendingRows<T> {
     records: std::vec::IntoIter<T>,
     memory: Arc<MemoryReservation>,
@@ -157,6 +164,7 @@ impl MetadataCursor {
             scope,
             table_id,
             live_bound,
+            selected_snapshot: None,
             overlay: None,
             inserted: 0,
             base_finished: false,
@@ -186,10 +194,93 @@ impl MetadataCursor {
         if let Some(overlay) = &self.overlay {
             cursor = cursor.with_overlay(overlay.clone());
         }
+        cursor.selected_snapshot = self.selected_snapshot;
+        Ok(cursor)
+    }
+
+    /// Restarts an entity cursor with only records visible at a retained
+    /// snapshot. The pinned store revision and staged overlay remain
+    /// unchanged.
+    ///
+    /// # Errors
+    /// Returns an error for an expired/future snapshot or a non-entity cursor.
+    pub async fn at_snapshot(self, snapshot: u64) -> Result<Self> {
+        crate::transaction::commit::resolve_read_snapshot(
+            self.scope.owned_read_handle().borrow(),
+            Some(snapshot),
+        )
+        .await?;
+        self.select_entity_snapshot(snapshot).await
+    }
+
+    /// Selects schema metadata needed to decode surviving files, even after
+    /// the original snapshot expires. File and row cursors cannot use this.
+    ///
+    /// # Errors
+    /// Returns an error for a future snapshot, non-schema kind, or failed read.
+    pub async fn at_schema_snapshot(self, snapshot: u64) -> Result<Self> {
+        if !matches!(
+            self.table,
+            TableKind::Schema
+                | TableKind::Table
+                | TableKind::Column
+                | TableKind::View
+                | TableKind::Tag
+                | TableKind::ColumnTag
+                | TableKind::ViewColumnTag
+                | TableKind::Macro
+                | TableKind::MacroImpl
+                | TableKind::MacroParameters
+                | TableKind::PartitionInfo
+                | TableKind::PartitionColumn
+                | TableKind::SortInfo
+                | TableKind::SortExpression
+        ) {
+            return Err(Error::Constraint(
+                "schema history requires a catalog definition cursor".into(),
+            ));
+        }
+        let head =
+            crate::transaction::commit::read_head_value(self.scope.owned_read_handle().borrow())
+                .await?;
+        if snapshot > head.snapshot_id {
+            return Err(Error::NotFound(format!(
+                "snapshot {snapshot} (head is {})",
+                head.snapshot_id
+            )));
+        }
+        self.select_entity_snapshot(snapshot).await
+    }
+
+    async fn select_entity_snapshot(self, snapshot: u64) -> Result<Self> {
+        if !matches!(self.source, MetadataSource::Entities(_)) {
+            return Err(Error::Constraint(
+                "snapshot selection requires an entity cursor".into(),
+            ));
+        }
+        let mut cursor = Self::open(&self.scope, self.table, self.table_id, Some(snapshot)).await?;
+        cursor.overlay = self.overlay;
+        cursor.selected_snapshot = Some(snapshot);
         Ok(cursor)
     }
 
     async fn next_entity(&mut self) -> Result<Option<(EntityRecord, MemoryReservation)>> {
+        while let Some((record, memory)) = self.next_unfiltered_entity().await? {
+            // Tags carry independent lifecycles in the authoritative parent.
+            if matches!(self.table, TableKind::ColumnTag | TableKind::ViewColumnTag)
+                || record
+                    .lifecycle()
+                    .is_none_or(|(begin, end)| visible_at(self.selected_snapshot, begin, end))
+            {
+                return Ok(Some((record, memory)));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn next_unfiltered_entity(
+        &mut self,
+    ) -> Result<Option<(EntityRecord, MemoryReservation)>> {
         let MetadataSource::Entities(cursor) = &mut self.source else {
             return Err(Error::Constraint(
                 "entity page requested from a different cursor".into(),
@@ -368,11 +459,15 @@ impl MetadataCursor {
     /// # Errors
     /// Returns an error for an invalid record or unavailable read point.
     pub async fn column_tags(&mut self) -> Result<MetadataPage<super::ColumnTagRow>> {
+        let snapshot = self.selected_snapshot;
         self.page(TableKind::ColumnTag, |record| match record {
             EntityRecord::Column(value) => {
-                Ok(super::column_tag_rows_from([super::ColumnTags::from(
-                    value.as_ref(),
-                )]))
+                Ok(
+                    super::column_tag_rows_from([super::ColumnTags::from(value.as_ref())])
+                        .into_iter()
+                        .filter(|tag| visible_at(snapshot, tag.begin_snapshot, tag.end_snapshot))
+                        .collect(),
+                )
             }
             _ => Err(Error::Corruption(
                 "column tag cursor returned an unexpected parent".into(),
@@ -386,10 +481,16 @@ impl MetadataCursor {
     /// # Errors
     /// Returns an error for an invalid record or unavailable read point.
     pub async fn view_column_tags(&mut self) -> Result<MetadataPage<super::ViewColumnTagRow>> {
+        let snapshot = self.selected_snapshot;
         self.page(TableKind::ViewColumnTag, |record| match record {
-            EntityRecord::View(value) => Ok(super::view_column_tag_rows_from([
-                super::ViewColumnTags::from(value.as_ref()),
-            ])),
+            EntityRecord::View(value) => {
+                Ok(
+                    super::view_column_tag_rows_from([super::ViewColumnTags::from(value.as_ref())])
+                        .into_iter()
+                        .filter(|tag| visible_at(snapshot, tag.begin_snapshot, tag.end_snapshot))
+                        .collect(),
+                )
+            }
             _ => Err(Error::Corruption(
                 "view column tag cursor returned an unexpected parent".into(),
             )),
@@ -402,8 +503,12 @@ impl MetadataCursor {
     /// # Errors
     /// Returns an error if the cursor kind or a stored record is invalid.
     pub async fn tags(&mut self) -> Result<MetadataPage<super::TagRow>> {
+        let snapshot = self.selected_snapshot;
         self.page(TableKind::Tag, |record| match record {
-            EntityRecord::Tag(value) => Ok(super::tag_rows_from(vec![(*value).clone()])),
+            EntityRecord::Tag(value) => Ok(super::tag_rows_from(vec![(*value).clone()])
+                .into_iter()
+                .filter(|tag| visible_at(snapshot, tag.begin_snapshot, tag.end_snapshot))
+                .collect()),
             _ => Err(Error::Corruption(
                 "metadata cursor returned an unexpected parent".into(),
             )),
@@ -547,6 +652,96 @@ mod tests {
         Catalog, CatalogOptions,
         store::key::{EntityKey, Key},
     };
+
+    async fn has_schema(cursor: &mut MetadataCursor, name: &str) -> bool {
+        loop {
+            let page = cursor.schemas().await.unwrap();
+            if page.records.is_empty() {
+                return false;
+            }
+            if page.records.iter().any(|row| row.schema_name == name) {
+                return true;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn selected_snapshot_keeps_ended_schemas_and_the_pinned_revision() {
+        let catalog = Catalog::open(
+            Arc::new(object_store::memory::InMemory::new()),
+            CatalogOptions::default(),
+        )
+        .await
+        .unwrap();
+        catalog
+            .commit(async |tx| tx.create_schema("old").await.map(|_| ()))
+            .await
+            .unwrap();
+        let old = catalog
+            .read_scope()
+            .await
+            .unwrap()
+            .schema_by_name("old")
+            .await
+            .unwrap()
+            .unwrap()
+            .id;
+        let cursor = MetadataCursor::open(&catalog, TableKind::Schema, None, None)
+            .await
+            .unwrap();
+        catalog
+            .commit(async |tx| tx.drop_schema(old).await)
+            .await
+            .unwrap();
+        let mut pinned = cursor.at_snapshot(1).await.unwrap();
+        let mut historical = MetadataCursor::open(&catalog, TableKind::Schema, None, None)
+            .await
+            .unwrap()
+            .at_snapshot(1)
+            .await
+            .unwrap();
+        let mut current = MetadataCursor::open(&catalog, TableKind::Schema, None, None)
+            .await
+            .unwrap()
+            .at_snapshot(2)
+            .await
+            .unwrap();
+        assert!(has_schema(&mut pinned, "old").await);
+        assert!(has_schema(&mut historical, "old").await);
+        assert!(!has_schema(&mut current, "old").await);
+        assert!(has_schema(&mut pinned.fork().await.unwrap(), "old").await);
+        assert!(
+            MetadataCursor::open(&catalog, TableKind::Schema, None, None)
+                .await
+                .unwrap()
+                .at_snapshot(99)
+                .await
+                .is_err()
+        );
+        let write = catalog.begin_write_tx().unwrap();
+        write
+            .delete(Key::Snapshot { snapshot_id: 1 }.encode())
+            .unwrap();
+        catalog.commit_write_tx(write).await.unwrap();
+        let expired = MetadataCursor::open(&catalog, TableKind::Schema, None, None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            expired.fork().await.unwrap().at_snapshot(1).await,
+            Err(Error::SnapshotExpired(_))
+        ));
+        let mut schema_history = expired.at_schema_snapshot(1).await.unwrap();
+        assert!(has_schema(&mut schema_history, "old").await);
+        assert!(
+            MetadataCursor::open(&catalog, TableKind::DataFile, None, None)
+                .await
+                .unwrap()
+                .at_schema_snapshot(1)
+                .await
+                .is_err()
+        );
+        catalog.close().await.unwrap();
+    }
 
     #[tokio::test]
     async fn large_records_bound_page_bytes_without_losing_rows() {

@@ -3,7 +3,7 @@
 use std::{ffi::c_void, sync::Mutex};
 
 use moraine::ffi_support::{
-    metadata_cursor::{MetadataCursor, MetadataPage},
+    metadata_cursor::{MetadataCursor, MetadataPage, SnapshotSelection},
     staged::TableKind,
 };
 
@@ -80,6 +80,52 @@ pub unsafe extern "C" fn moraine_metadata_cursor_fork(
             }
             codes::OK
         }
+        Err(code) => code,
+    }
+}
+
+/// Restarts an entity cursor at a snapshot within its pinned revision.
+/// `schema_history` allows expired snapshots for catalog definitions only.
+///
+/// # Safety
+/// The cursor must be live; error and probe follow the cursor-open contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn moraine_metadata_cursor_at_snapshot(
+    cursor: *mut MoraineMetadataCursor,
+    snapshot: u64,
+    schema_history: bool,
+    probe: MoraineInterruptProbe,
+    probe_ctx: *mut c_void,
+    err: *mut MoraineError,
+) -> i32 {
+    let attempt = || {
+        if cursor.is_null() {
+            return Err(AbiError::invalid_argument("null metadata cursor"));
+        }
+        // SAFETY: caller supplies a live cursor.
+        let owned = unsafe { &*cursor };
+        let mut held = owned
+            .cursor
+            .lock()
+            .map_err(|_| AbiError::new(codes::INTERNAL, "metadata cursor poisoned"))?;
+        let cursor = held
+            .take()
+            .ok_or_else(|| AbiError::invalid_argument("metadata cursor failed previously"))?;
+        // SAFETY: caller supplies the callback and context lifetime.
+        *held = Some(unsafe {
+            owned.handle.block_on_cancellable(probe, probe_ctx, async {
+                if schema_history {
+                    cursor.at_schema_snapshot(snapshot).await
+                } else {
+                    cursor.at_snapshot(snapshot).await
+                }
+            })
+        }?);
+        Ok(())
+    };
+    // SAFETY: caller supplies a writable error slot if non-null.
+    match unsafe { guard(err, attempt) } {
+        Ok(()) => codes::OK,
         Err(code) => code,
     }
 }
@@ -835,6 +881,51 @@ pub unsafe extern "C" fn moraine_metadata_cursor_options(
             probe_ctx,
             err,
             MetadataCursor::options,
+        )
+    }
+}
+
+/// Resolves one snapshot; kind 0 selects `version`, 1 selects at/before
+/// `timestamp_micros`, and 2 selects at/after it. Results never exceed
+/// `newest`.
+///
+/// # Safety
+/// The cursor, outputs, probe, and error follow the cursor-open contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn moraine_metadata_cursor_select_snapshot(
+    cursor: *mut MoraineMetadataCursor,
+    kind: i32,
+    version: u64,
+    timestamp_micros: i64,
+    newest: u64,
+    out_items: *mut *mut crate::dumps::MoraineSnapshotRow,
+    out_len: *mut usize,
+    probe: MoraineInterruptProbe,
+    probe_ctx: *mut c_void,
+    err: *mut MoraineError,
+) -> i32 {
+    // SAFETY: forwarded caller contract.
+    unsafe {
+        next_page(
+            cursor,
+            out_items,
+            out_len,
+            probe,
+            probe_ctx,
+            err,
+            async |cursor| {
+                let selection = match kind {
+                    0 => SnapshotSelection::Version(version),
+                    1 => SnapshotSelection::AtOrBefore(timestamp_micros),
+                    2 => SnapshotSelection::AtOrAfter(timestamp_micros),
+                    _ => {
+                        return Err(moraine::Error::Constraint(
+                            "invalid snapshot selection".into(),
+                        ));
+                    }
+                };
+                cursor.select_snapshot(selection, newest).await
+            },
         )
     }
 }
