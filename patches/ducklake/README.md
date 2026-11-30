@@ -178,3 +178,13 @@ optional metadata-manager hook immediately before orphan deletion. Moraine
 commits deletion reservations against a fresh catalog view and returns the
 approved subset. The function deletes and reports only that subset. Dry runs
 create no reservations; other metadata backends retain their existing policy.
+
+`0014-fix-ordered-copy-for-duckdb-2.0.patch` ports DuckDB's ordered-copy
+compatibility fix to the selected source. Sorted writes preserve order through
+the logical copy operator instead of assuming the physical plan is a
+`PhysicalCopyToFile`; DuckDB can select its batch writer. The sorting and
+compaction integration tests cover the resulting plan.
+
+Differential tests explicitly create the reference catalog at format 1.0,
+matching Moraine's default. Upstream's default format is 2.0-dev1 and includes
+snapshot-tag and expiry semantics outside this migration.
