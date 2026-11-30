@@ -8,6 +8,7 @@ use crate::{
     store::handle::{OwnedReadHandle, ReadSession},
 };
 
+/// An immutable read point whose migration marker has been checked.
 pub(super) struct PinnedRead {
     pub(super) handle: OwnedReadHandle,
     pub(super) revision: u64,
@@ -87,9 +88,16 @@ impl ReadOnlyCatalog {
     /// ```
     pub async fn index_read_scope(&self) -> Result<IndexReadScope> {
         self.refuse_if_closed()?;
-        let (handle, revision) = if let Some(pinned) = &self.pinned {
-            (pinned.handle.clone(), pinned.revision)
-        } else if let Some(scopes) = &self.reader_scopes {
+        if let Some(pinned) = &self.pinned {
+            return Ok(IndexReadScope {
+                reads: self.clone(),
+                identity: IndexReadIdentity {
+                    store: Arc::downgrade(&self.store),
+                    sequence: pinned.revision,
+                },
+            });
+        }
+        let (handle, revision) = if let Some(scopes) = &self.reader_scopes {
             let reader = Box::pin(scopes.acquire()).await?;
             let revision = reader.revision;
             (OwnedReadHandle::Checkpoint(reader), revision)
@@ -127,6 +135,113 @@ mod tests {
         Catalog, CatalogOptions,
         store::key::{EntityKey, Key},
     };
+
+    /// Nested scopes reuse validation without reading the store again.
+    #[tokio::test]
+    async fn nested_scopes_reuse_migration_validation() {
+        let objects = Arc::new(InMemory::new());
+        let options = CatalogOptions::default();
+        let writer = Catalog::open(objects.clone(), options.clone())
+            .await
+            .unwrap();
+        // Retain a cleared marker so each unnecessary validation reaches
+        // storage even when an absent key would be excluded by key bounds.
+        let write = writer.begin_write_tx().unwrap();
+        write
+            .delete(Key::Sys(crate::store::key::SysKey::Migration).encode())
+            .unwrap();
+        writer.commit_write_tx(write).await.unwrap();
+        writer.close().await.unwrap();
+        let reader = Catalog::open_read_only(objects, options).await.unwrap();
+        let scope = reader.index_read_scope().await.unwrap();
+        let before = reader.cache_tally();
+        crate::transaction::commit::refuse_mid_migration(
+            scope.reads().pinned_read_handle().unwrap(),
+        )
+        .await
+        .unwrap();
+        let validation = reader.cache_tally().since(before);
+        assert!(validation.block_hits + validation.block_misses > 0);
+        let before = reader.cache_tally();
+        for _ in 0..3 {
+            let nested = scope.reads().index_read_scope().await.unwrap();
+            assert_eq!(nested.identity(), scope.identity());
+        }
+        let reads = reader.cache_tally().since(before);
+        assert_eq!(
+            reads.block_hits + reads.block_misses + reads.metadata_hits + reads.metadata_misses,
+            0,
+            "{reads:?}"
+        );
+        let before = reader.cache_tally();
+        crate::store::read::read_global_options(scope.reads().pinned_read_handle().unwrap())
+            .await
+            .unwrap();
+        let single = reader.cache_tally().since(before);
+        assert!(single.block_hits + single.block_misses > 0);
+        let before = reader.cache_tally();
+        assert!(
+            crate::ffi_support::catalog_read::global_option(scope.reads(), "absent")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let actual = reader.cache_tally().since(before);
+        assert_eq!(
+            actual.block_hits + actual.block_misses + actual.metadata_hits + actual.metadata_misses,
+            single.block_hits + single.block_misses + single.metadata_hits + single.metadata_misses
+        );
+        drop(scope);
+        reader.close().await.unwrap();
+    }
+
+    /// A later migration refuses new views without changing a validated pin.
+    #[tokio::test]
+    async fn migration_validation_is_bound_to_the_pinned_revision() {
+        use crate::store::{key::SysKey, proto, value};
+
+        let catalog = Catalog::open(Arc::new(InMemory::new()), CatalogOptions::default())
+            .await
+            .unwrap();
+        let scope = catalog.index_read_scope().await.unwrap();
+        let write = catalog.begin_write_tx().unwrap();
+        let head = crate::store::read::read_head(crate::store::handle::ReadHandle::Tx(&write))
+            .await
+            .unwrap()
+            .unwrap();
+        let (head_key, head_value) =
+            crate::transaction::commit::head_stamp(head.snapshot_id, head.batch_seq);
+        write.put(head_key, head_value.unwrap()).unwrap();
+        write
+            .put(
+                Key::Sys(SysKey::Migration).encode(),
+                value::encode_value(&proto::MigrationValue {
+                    from_format: 1,
+                    to_format: 2,
+                    cursor: vec![],
+                }),
+            )
+            .unwrap();
+        catalog.commit_write_tx(write).await.unwrap();
+        assert!(matches!(
+            catalog.index_read_scope().await,
+            Err(crate::Error::Migration(_))
+        ));
+        assert!(matches!(
+            crate::ffi_support::catalog_read::global_option(&catalog, "absent").await,
+            Err(crate::Error::Migration(_))
+        ));
+        let nested = scope.reads().index_read_scope().await.unwrap();
+        assert_eq!(nested.identity(), scope.identity());
+        assert!(
+            crate::ffi_support::catalog_read::global_option(nested.reads(), "absent")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        catalog.close().await.unwrap();
+        assert!(nested.reads().index_read_scope().await.is_err());
+    }
 
     #[tokio::test]
     async fn read_scope_refuses_an_unpinned_read_surface() {

@@ -124,7 +124,9 @@ async fn dump_range<T>(
 ) -> Result<Vec<T>> {
     let session = catalog.begin_read().await?;
     let result = read::consistent(session.handle(), || async {
-        crate::transaction::commit::refuse_mid_migration(session.handle()).await?;
+        if catalog.pinned_read_handle().is_none() {
+            crate::transaction::commit::refuse_mid_migration(session.handle()).await?;
+        }
         let mut cursor = EntityCursor::open(
             session.handle(),
             kind,
