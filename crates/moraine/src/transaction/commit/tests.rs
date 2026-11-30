@@ -5246,7 +5246,6 @@ fn log_options(
 ) -> crate::catalog::CatalogOptions {
     crate::catalog::CatalogOptions {
         commit_log: Some(provider),
-        commit_log_fold_poll: std::time::Duration::from_millis(10),
         reader_poll_interval: std::time::Duration::from_millis(10),
         ..crate::catalog::CatalogOptions::default()
     }
@@ -5295,12 +5294,18 @@ async fn a_committer_sweeps_a_dropped_index_through_the_log() {
     .unwrap();
     let request = MaintenanceRequest {
         batch_size: 2,
-        pace: std::time::Duration::ZERO,
         ..MaintenanceRequest::default()
     };
     let swept = committer.maintain(request).await.unwrap();
     assert_eq!(swept.indexes_swept, 1);
     assert_eq!(swept.index_entries_reclaimed, 3);
+    assert_eq!(
+        provider
+            .log
+            .maintenance_batches
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2
+    );
 
     assert!(
         settles(async || index_entry_count(&folder).await == 0).await,

@@ -223,17 +223,6 @@ impl Store {
     }
 }
 
-/// What [`Catalog::demote`] left: the slots it folded on the way, and
-/// the format the store now carries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct Demoted {
-    /// Slots folded into the store before it was stamped.
-    pub folded: u64,
-    /// The format the store was stamped at: the one below the log's.
-    pub format: u64,
-}
-
 /// Options for opening a catalog.
 ///
 /// # Examples
@@ -288,17 +277,6 @@ pub struct CatalogOptions {
     /// the process. `None` (the default) falls back to the registered
     /// provider, and to the store's own log when none is registered.
     pub commit_log: Option<Arc<dyn crate::CommitLogProvider>>,
-    /// How many slots a process holding the store folds before it writes
-    /// its memtable out and truncates the log below the replay point. A
-    /// cold open replays at most this many slots. Defaults to 256.
-    pub commit_log_flush_slots: u64,
-    /// How often a process holding the store looks for slots other
-    /// committers landed, when it is not losing races to them. One listing
-    /// per poll. Defaults to two seconds.
-    pub commit_log_fold_poll: Duration,
-    /// How old a slot must be before truncation may delete it, so a reader
-    /// mid-replay is not pulled out from under. Defaults to five minutes.
-    pub commit_log_retention: Duration,
     /// Local directory under which each store's block cache and the parsed
     /// Parquet metadata cache keep their disk tiers, recovered by the next
     /// process to open them. When set, warm queries skip repeat object-store
@@ -377,9 +355,6 @@ impl Default for CatalogOptions {
             flush_on_commit: false,
             wal_store: None,
             commit_log: None,
-            commit_log_flush_slots: 256,
-            commit_log_fold_poll: Duration::from_secs(2),
-            commit_log_retention: Duration::from_mins(5),
             cache_dir: None,
             cache_identity: None,
             cache_size: None,
@@ -491,7 +466,7 @@ async fn open_writer_db(
 }
 
 /// How the library opens the store at `options.path` as its writer: the
-/// catalog's own writer open, declined when a fold would stall.
+/// catalog's own writer open. The caller owns fold admission.
 struct Folder {
     object_store: Arc<dyn ObjectStore>,
     options: CatalogOptions,
@@ -500,22 +475,6 @@ struct Folder {
 #[async_trait::async_trait]
 impl crate::TakeStore for Folder {
     async fn take(&self) -> Result<Option<(Db, Arc<dyn crate::WriterSession>)>> {
-        // Reserve room for the fold's L0 file. At the ceiling, leave the
-        // durable slots for maintenance to fold after compaction frees space.
-        let ceiling = slatedb::config::Settings::default().l0_max_ssts;
-        let l0_files = census::l0_files(&self.options.path, Arc::clone(&self.object_store)).await?;
-        if usize::try_from(l0_files).unwrap_or(usize::MAX) + 1 >= ceiling {
-            warn!(
-                l0_files,
-                ceiling,
-                "not folding: the store is at its limit of unmerged files and nothing has \
-                 compacted it. Commits carry on and the log grows until a compactor serves \
-                 this lake."
-            );
-
-            return Ok(None);
-        }
-
         // Boxed: the open is a catalog open of its own.
         Box::pin(open_writer_db(
             Arc::clone(&self.object_store),
@@ -539,11 +498,6 @@ fn catalog_hooks(
         inspect: Arc::new(inspect_head_stamp),
         path: options.path.clone(),
         object_store: Arc::clone(object_store),
-        settings: crate::CommitLogSettings {
-            flush_every: options.commit_log_flush_slots.max(1),
-            retention: options.commit_log_retention,
-            poll: options.commit_log_fold_poll,
-        },
     }
 }
 
@@ -1731,119 +1685,44 @@ impl Catalog {
         ))
     }
 
-    /// Whether this handle commits through a commit log, where a batch of
-    /// its own contends with every other committer's.
-    pub(crate) fn commits_through_log(&self) -> bool {
-        self.store.commit_log().is_some()
-    }
-
-    /// Takes a lake off its commit log, so a binary without the log's
-    /// provider can open it again.
-    ///
-    /// Adoption stamped the store at the log-resident format and put its
-    /// commits in the log; a binary without the provider refuses such a
-    /// store rather than commit past a log it cannot read. This is the
-    /// way back: take the store, fold every slot, stamp it at the format
-    /// below the log's, write that out, and let go. The provider's own
-    /// log is then dead weight the provider removes — the base object
-    /// and any slot — since this crate cannot reach into a log it only
-    /// knows through plugs.
-    ///
-    /// Stop every committer first. Taking the store fences them off the
-    /// store, but not off the log: a slot landing after the fold is a
-    /// commit this would leave behind, so a tail that is not empty after
-    /// the fold is refused rather than folded again and raced.
-    ///
-    /// A store already below the log's format is left as it is, with
-    /// nothing folded and without taking it, so an interrupted demote
-    /// can be run again. Demoting is one way where the provider numbers
-    /// its slots above a store's own rows: a demoted store has rows up
-    /// there, and such a provider refuses to adopt it again.
+    /// Whether the stored catalog format requires a commit-log provider.
+    /// This inspection never adopts the log or takes the writer.
     ///
     /// # Errors
-    ///
-    /// [`Error::Configuration`] without a commit-log provider — the lake
-    /// was adopted with one and must be left with it; [`Error::Constraint`]
-    /// if the store is at its limit of unmerged files, since the stamp is
-    /// one more write and would stall, or if a committer landed a slot
-    /// after the fold; otherwise the store's error.
-    pub async fn demote(
+    /// Returns an error if the catalog is absent or cannot be read.
+    pub async fn requires_commit_log(
         object_store: Arc<dyn ObjectStore>,
-        options: CatalogOptions,
-    ) -> Result<Demoted> {
-        if commit_log_provider(&options).is_none() {
-            return Err(Error::Configuration(
-                "demoting needs the commit-log provider the lake was adopted with".to_string(),
-            ));
-        }
-
-        // Read before taking: an open with the provider adopts a store
-        // below the log's format, which a demoted store must not be again.
-        let (reader, _counters) = StoreBuilder::new(&options.path, Arc::clone(&object_store))
-            .wal_object_store(
-                options
-                    .wal_store
-                    .as_ref()
-                    .map(|wal| Arc::clone(wal.object_store())),
-            )
+        options: &CatalogOptions,
+    ) -> Result<bool> {
+        let (reader, _) = StoreBuilder::new(&options.path, object_store)
+            .wal_object_store(wal_object_store(options))
             .open_reader()
             .await?;
-        let format = crate::store::read::read_format(ReadHandle::Reader(&reader)).await?;
-        reader.close().await.map_err(Error::from)?;
-        match format {
-            None => {
-                return Err(Error::NotFound(format!(
-                    "no catalog at {}: nothing to demote",
-                    options.path
-                )));
-            }
-            Some(format) if !commit::uses_commit_log(&format) => {
-                return Ok(Demoted {
-                    folded: 0,
-                    format: format.format_version,
-                });
-            }
-            Some(_) => {}
-        }
+        let format = commit::validate_format(ReadHandle::Reader(&reader), true).await;
+        let closed = reader.close().await;
+        let format = format?;
+        closed?;
+        let format = format.ok_or_else(|| Error::NotFound("no catalog to detach".into()))?;
+        Ok(commit::uses_commit_log(&format))
+    }
 
-        // The stamp is one more write and a flush. A store at its limit
-        // would stall on it and never come back.
-        let ceiling = slatedb::config::Settings::default().l0_max_ssts;
-        let l0_files = census::l0_files(&options.path, Arc::clone(&object_store)).await?;
-        if usize::try_from(l0_files).unwrap_or(usize::MAX) + 1 >= ceiling {
-            return Err(Error::Constraint(format!(
-                "the store holds {l0_files} unmerged files against a limit of {ceiling}; \
-                 compact it before demoting, or the stamp cannot be written"
-            )));
-        }
-
-        let Some(provider) = commit_log_provider(&options) else {
-            return Err(Error::Configuration(
-                "the store opened without a commit log to leave".to_string(),
-            ));
-        };
-        let (db, session, format) = open_writer_db(Arc::clone(&object_store), &options).await?;
-        let demoted_format = if format == commit::FORMAT_WITH_COMMIT_LOG {
+    /// Clears the commit-log requirement and durably flushes the format stamp.
+    /// The caller must hold the writer, fold the entire log, stop all
+    /// committers, and keep them stopped until the provider's log is
+    /// removed.
+    ///
+    /// # Errors
+    /// Returns an error for an absent or unsupported format, or a failed write.
+    pub async fn detach_commit_log(db: &Db) -> Result<()> {
+        let tx = db.begin(slatedb::IsolationLevel::Snapshot)?;
+        let format = commit::validate_format(ReadHandle::Tx(&tx), true).await;
+        tx.rollback();
+        let format = format?.ok_or_else(|| Error::NotFound("no catalog to detach".into()))?;
+        let demoted_format = if format.format_version == commit::FORMAT_WITH_COMMIT_LOG {
             MIN_FORMAT_VERSION
         } else {
-            format
+            format.format_version
         };
-        let store = provider.holding(db.clone(), session, catalog_hooks(&object_store, &options));
-
-        // The open replayed every slot; anything that landed since is a
-        // committer still writing, and a second look that finds more says so.
-        let folded = store.fold_tail().await?;
-        if store.fold_tail().await? > 0 {
-            let _ = store.close().await;
-            return Err(Error::Constraint(
-                "a slot landed after the fold: a committer is still writing this lake; stop \
-                 every committer before demoting"
-                    .to_string(),
-            ));
-        }
-
-        // The format below the log's, with no batch origin: what the
-        // bootstrap writes for a store that was never adopted.
         let mut batch = slatedb::WriteBatch::new();
         batch.put(
             crate::store::key::Key::Sys(crate::store::key::SysKey::Format).encode(),
@@ -1855,21 +1734,9 @@ impl Catalog {
         );
         drop(
             db.write_with_options(batch, &slatedb::config::WriteOptions::default())
-                .await
-                .map_err(Error::from)?,
+                .await?,
         );
-        commit::flush_memtable(&db).await?;
-        store.close().await?;
-        info!(
-            folded,
-            format = demoted_format,
-            "demoted the lake off its commit log"
-        );
-
-        Ok(Demoted {
-            folded,
-            format: demoted_format,
-        })
+        commit::flush_memtable(db).await
     }
 
     /// Opens the catalog **read-only** in `object_store` at `options.path`,

@@ -101,25 +101,20 @@ compactor nor its collector, the same as `CatalogOptions::external_compaction`.
 | `inspect: Inspect` | A check run on every slot before it is folded. A refused slot is not folded and the fold stops with the refusal. |
 | `path` | The store's path, as it was opened. |
 | `object_store` | The store's object store, as it was opened. |
-| `settings: CommitLogSettings` | Flush threshold, polling interval, and retention. |
 
 `TakeStore::take` opens the store as its writer through the catalog's own writer
 open, over a fresh writer session from the provider, and the open's replay is
-the fold. It returns `None` when the store is one file short of SlateDB's
-`l0_max_ssts` ceiling. The library then folds nothing and the log grows until a
-compactor serves the lake.
+the fold. The enterprise runner checks every subspace's L0 pressure before
+opening; core does not choose whether a maintenance fold should run.
 
 The catalog's `inspect` is the head-stamp check: every slot past the first
 carries one `sys/head` write. Any other count is `Error::Corruption`.
 
-`CommitLogSettings` carries the catalog's commit-log options as values the
-library reads. The catalog interprets none of them.
-
-| Field | Source option | Default |
-|---|---|---|
-| `flush_every` | `commit_log_flush_slots`, at least 1 | 256 |
-| `retention` | `commit_log_retention` | 5 minutes |
-| `poll` | `commit_log_fold_poll` | 2 seconds |
+Flush thresholds, polling, retention, and cleanup delays belong to the
+enterprise provider. Core carries no corresponding options or settings record.
+`CommitStore::maintenance_batch_completed` is an awaited, default no-op hook
+after a bounded reclamation batch. Enterprise implements its pacing; core owns
+key selection, scanning, and durable deletion.
 
 `ReaderSession::open_fixed_reader` receives the catalog-configured reader
 builder, reader options, and administrator. The provider captures and protects
@@ -145,11 +140,16 @@ the hooks as a live catalog would hand them, including `take` for opening
 a writer without a live catalog. A live catalog keeps its commit store private;
 only writer and reader sessions support provider downcasting.
 
-`Catalog::demote(object_store, options)` takes a lake back off its log: it takes
-the store, folds every slot, stamps the format below the log's, writes that out,
-and lets go. It returns `Error::Configuration` without the provider the lake was
-adopted with, and `Error::Constraint` when the store is at its L0 ceiling or a
-committer landed a slot after the fold.
+Enterprise owns demotion: check the stored requirement, enforce L0 headroom,
+open a writer through the hooks, fold and reject continuing writes, stamp the
+transition, close the writer, then remove log objects. All committers must stay
+stopped throughout. Errors close the acquired writer before returning.
+
+`Catalog::requires_commit_log` inspects the stored format without adoption.
+`Catalog::detach_commit_log` validates the format, clears its log requirement,
+and flushes the stamp through a caller-held writer. Core retains the key layout,
+format-version rules, and durable transition; enterprise retains retry and log
+cleanup orchestration. An already detached catalog skips writer acquisition.
 
 ## Provider registration
 

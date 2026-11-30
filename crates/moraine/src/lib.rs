@@ -316,13 +316,13 @@ pub use catalog::{
     BuildStep, CATALOG_VERSION, Catalog, CatalogCursor, CatalogOptions, CatalogSnapshot,
     CensusRequest, ColumnAlteration, ColumnDef, ColumnId, ColumnInfo, ColumnOrder, ColumnStats,
     CommitMember, CompactStoreReport, CompactStoreRequest, CompactionTarget, DataFile, DataFileId,
-    DataFileInfo, DeleteFile, DeleteFileId, DeleteFileInfo, Demoted, ExcludedPositions,
-    FileColumnStats, FileIndexEntry, FileIndexRemoval, FileRowCandidate, FlushedDataFile,
-    IndexComparison, IndexDef, IndexEntry, IndexId, IndexInfo, IndexMaintenance, IndexPredicate,
-    IndexPredicateRows, IndexReadIdentity, IndexReadScope, IndexState, IndexVerification,
-    InlineChunk, LiveCount, LocatedDeletion, LocatedRowScan, MAX_CATALOG_VERSION, MacroId,
-    MacroImplementationDef, MacroInfo, MacroParameterDef, MaintenanceBoundary, MaintenanceCoverage,
-    MaintenanceKind, MaintenanceProgress, MaintenanceReport, MaintenanceRequest, MaintenanceState,
+    DataFileInfo, DeleteFile, DeleteFileId, DeleteFileInfo, ExcludedPositions, FileColumnStats,
+    FileIndexEntry, FileIndexRemoval, FileRowCandidate, FlushedDataFile, IndexComparison, IndexDef,
+    IndexEntry, IndexId, IndexInfo, IndexMaintenance, IndexPredicate, IndexPredicateRows,
+    IndexReadIdentity, IndexReadScope, IndexState, IndexVerification, InlineChunk, LiveCount,
+    LocatedDeletion, LocatedRowScan, MAX_CATALOG_VERSION, MacroId, MacroImplementationDef,
+    MacroInfo, MacroParameterDef, MaintenanceBoundary, MaintenanceCoverage, MaintenanceKind,
+    MaintenanceProgress, MaintenanceReport, MaintenanceRequest, MaintenanceState,
     MaintenanceStatusPass, MaintenanceStatusStep, MappingId, MappingInfo, MergeOutcome,
     MigrationRequest, NameMappingDef, OptionScope, PartitionColumnDef, PartitionId, PartitionSpec,
     ReadOnlyCatalog, ReadScope, RecentRow, RowSummaryProgress, RowSummaryPublish,
@@ -332,9 +332,8 @@ pub use catalog::{
     ViewId, ViewInfo, serves_catalog_version, store_paths_overlap,
 };
 pub use commit_log::{
-    CatalogHooks, CommitLogProvider, CommitLogSettings, CommitStore, Inspect, ReaderSession,
-    SlotAdoption, SlotCommit, SlotEnvelope, SlotOffer, SlotWrite, TakeStore, WriterSession,
-    register_commit_log,
+    CatalogHooks, CommitLogProvider, CommitStore, Inspect, ReaderSession, SlotAdoption, SlotCommit,
+    SlotEnvelope, SlotOffer, SlotWrite, TakeStore, WriterSession, register_commit_log,
 };
 pub use data_file::{DataStore, SidecarSweep, SidecarTally, sidecar_tally};
 pub use error::{Error, Result};

@@ -21,7 +21,6 @@ use std::{
     any::Any,
     fmt,
     sync::{Arc, OnceLock},
-    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -153,6 +152,10 @@ pub trait CommitStore: fmt::Debug + Send + Sync + 'static {
     /// As [`write_at`](Self::write_at).
     async fn fold_tail(&self) -> Result<u64>;
 
+    /// Notifies the provider after a bounded maintenance batch.
+    /// Providers may yield here to regulate maintenance writes.
+    async fn maintenance_batch_completed(&self) {}
+
     /// Writes a held store out and lets it go, and closes the store or
     /// reader this was built over. The catalog closes neither itself.
     ///
@@ -235,8 +238,8 @@ pub trait ReaderSession: Any + Send + Sync + 'static {
 /// The catalog uses its normal writer open, whose WAL replay folds the log.
 #[async_trait]
 pub trait TakeStore: Send + Sync + 'static {
-    /// Opens the store as its writer, or declines for now — as when the
-    /// store is at its limit of unmerged files and a fold would stall.
+    /// Opens the store as its writer. Callers check admission before opening;
+    /// `None` permits implementations to decline an unavailable writer.
     ///
     /// # Errors
     ///
@@ -250,7 +253,7 @@ pub type Inspect = Arc<dyn Fn(u64, &SlotEnvelope) -> Result<()> + Send + Sync>;
 
 /// What the catalog hands the library with a store or reader: how to open
 /// the store as its writer, what every folded slot must carry, where the
-/// store lives, and its flush, polling, and retention settings.
+/// store lives.
 #[derive(Clone)]
 pub struct CatalogHooks {
     /// How to open the store as its writer.
@@ -261,30 +264,14 @@ pub struct CatalogHooks {
     pub path: String,
     /// The store's object store, as it was opened.
     pub object_store: Arc<dyn ObjectStore>,
-    /// Flush, polling, and retention settings.
-    pub settings: CommitLogSettings,
 }
 
 impl fmt::Debug for CatalogHooks {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CatalogHooks")
             .field("path", &self.path)
-            .field("settings", &self.settings)
             .finish_non_exhaustive()
     }
-}
-
-/// The commit-log options of [`CatalogOptions`](crate::CatalogOptions), as
-/// values the library reads. The catalog interprets none of them.
-#[derive(Debug, Clone)]
-pub struct CommitLogSettings {
-    /// After this many folded slots a holder writes its memtable out and
-    /// truncates the log below the replay point.
-    pub flush_every: u64,
-    /// How old a slot must be before truncation may delete it.
-    pub retention: Duration,
-    /// How often a holder looks for slots its peers landed.
-    pub poll: Duration,
 }
 
 /// What a commit-log library hands the catalog, for the store at a path on
