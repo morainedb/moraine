@@ -48,6 +48,7 @@ fn slot_sequence(stride: u64, ordinal: u64) -> u64 {
 /// One log: what the bucket would hold, shared by every process over it.
 #[derive(Default)]
 pub(crate) struct TestLog {
+    pub(crate) maintenance_batches: AtomicU64,
     slots: Mutex<BTreeMap<u64, SlotEnvelope>>,
     /// Slots a peer landed after this process last read: no listing shows
     /// them until an offer meets them.
@@ -478,10 +479,10 @@ impl TestStore {
             closed: AtomicBool::new(false),
             poll: Mutex::new(None),
         });
-        if matches!(store.side, Side::Holder(_)) && !store.hooks.settings.poll.is_zero() {
+        if matches!(store.side, Side::Holder(_)) {
             let (stop, mut stopped) = tokio::sync::watch::channel(false);
             let weak = Arc::downgrade(&store);
-            let interval = store.hooks.settings.poll;
+            let interval = Duration::from_secs(2);
             let task = tokio::spawn(async move {
                 loop {
                     tokio::select! {
@@ -543,7 +544,7 @@ impl TestStore {
             .folded_since_flush
             .fetch_add(1, Ordering::AcqRel)
             .saturating_add(1);
-        if since >= self.hooks.settings.flush_every {
+        if since >= 256 {
             self.write_out(db).await?;
         }
 
@@ -561,7 +562,7 @@ impl TestStore {
         self.folded_since_flush.store(0, Ordering::Release);
         let directory = slatedb::config::GarbageCollectorDirectoryOptions {
             interval: None,
-            min_age: self.hooks.settings.retention,
+            min_age: Duration::from_mins(5),
             dry_run: false,
         };
         slatedb::GarbageCollectorBuilder::new(
@@ -634,6 +635,10 @@ impl TestStore {
 
 #[async_trait]
 impl CommitStore for TestStore {
+    async fn maintenance_batch_completed(&self) {
+        self.log.maintenance_batches.fetch_add(1, Ordering::SeqCst);
+    }
+
     async fn adopted(&self) -> Result<bool> {
         Ok(self.log.wal_base().is_some())
     }

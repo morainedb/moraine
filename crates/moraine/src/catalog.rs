@@ -23,12 +23,12 @@ pub use census::{
 #[cfg(test)]
 pub(crate) use handle::BACKFILL_FILE_READ_CONCURRENCY;
 pub use handle::{
-    Catalog, CatalogOptions, CommitMember, Demoted, ExcludedPositions, IndexComparison,
-    IndexPredicate, IndexPredicateRows, IndexReadIdentity, IndexReadScope, IndexVerification,
-    LocatedDeletion, LocatedRowScan, MaintenanceBoundary, MaintenanceCoverage, MaintenanceKind,
-    MaintenanceProgress, MaintenanceReport, MaintenanceRequest, MaintenanceState,
-    MaintenanceStatusPass, MaintenanceStatusStep, MigrationRequest, ReadOnlyCatalog,
-    RowSummaryProgress, RowSummaryPublish,
+    Catalog, CatalogOptions, CommitMember, ExcludedPositions, IndexComparison, IndexPredicate,
+    IndexPredicateRows, IndexReadIdentity, IndexReadScope, IndexVerification, LocatedDeletion,
+    LocatedRowScan, MaintenanceBoundary, MaintenanceCoverage, MaintenanceKind, MaintenanceProgress,
+    MaintenanceReport, MaintenanceRequest, MaintenanceState, MaintenanceStatusPass,
+    MaintenanceStatusStep, MigrationRequest, ReadOnlyCatalog, RowSummaryProgress,
+    RowSummaryPublish,
 };
 pub(crate) use handle::{InlineScan, Store};
 pub use snapshot::CatalogSnapshot;

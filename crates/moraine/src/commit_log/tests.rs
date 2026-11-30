@@ -1141,19 +1141,20 @@ async fn a_demoted_lake_opens_without_its_provider() {
         Err(crate::Error::Migration(_))
     ));
 
-    let demoted = Box::pin(Catalog::demote(object_store.clone(), adopted.clone()))
+    let _demoted = Box::pin(demote(object_store.clone(), adopted.clone()))
         .await
         .unwrap();
-    assert_eq!(
-        demoted.format,
-        crate::transaction::commit::MAX_FORMAT_VERSION
+    assert!(
+        !Catalog::requires_commit_log(object_store.clone(), &adopted)
+            .await
+            .unwrap()
     );
 
     // Again is a no-op, so a demote interrupted after the stamp can be rerun.
-    let again = Box::pin(Catalog::demote(object_store.clone(), adopted.clone()))
+    let again = Box::pin(demote(object_store.clone(), adopted.clone()))
         .await
         .unwrap();
-    assert_eq!(again.folded, 0);
+    assert_eq!(again, 0);
 
     // A plain open now succeeds, and sees what was committed through the log.
     let plain = Catalog::open(object_store.clone(), options_at("lake"))
@@ -1172,7 +1173,7 @@ async fn demoting_needs_the_provider() {
     let object_store = Arc::new(InMemory::new());
     bootstrapped(object_store.clone(), "lake").await;
     assert!(matches!(
-        Box::pin(Catalog::demote(object_store, options_at("lake"))).await,
+        Box::pin(demote(object_store, options_at("lake"))).await,
         Err(crate::Error::Configuration(_))
     ));
 }
@@ -1205,3 +1206,34 @@ async fn acknowledged_log_commits_are_visible_to_fixed_readers() {
 }
 
 mod name_migration;
+
+async fn demote(
+    object_store: Arc<dyn object_store::ObjectStore>,
+    options: CatalogOptions,
+) -> crate::Result<u64> {
+    let provider = options
+        .commit_log
+        .as_ref()
+        .ok_or_else(|| crate::Error::Configuration("provider required".into()))?;
+    if !Catalog::requires_commit_log(object_store.clone(), &options).await? {
+        return Ok(0);
+    }
+    let hooks = Catalog::commit_log_hooks(&object_store, &options);
+    let (db, session) = hooks
+        .take
+        .take()
+        .await?
+        .ok_or_else(|| crate::Error::Constraint("writer unavailable".into()))?;
+    let store = provider.holding(db.clone(), session, hooks);
+    let result = async {
+        let folded = store.fold_tail().await?;
+        if store.fold_tail().await? > 0 {
+            return Err(crate::Error::Constraint("active committer".into()));
+        }
+        Catalog::detach_commit_log(&db).await?;
+        Ok(folded)
+    }
+    .await;
+    let closed = store.close().await;
+    result.and_then(|folded| closed.map(|()| folded))
+}

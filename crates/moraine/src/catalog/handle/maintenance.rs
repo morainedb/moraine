@@ -3,7 +3,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     sync::Arc,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use futures::{StreamExt, TryStreamExt, stream};
@@ -129,10 +129,6 @@ pub struct MaintenanceRequest {
     pub sweep_orphaned_inline_tables: bool,
     /// Maximum entries deleted per commit. Must be nonzero.
     pub batch_size: usize,
-    /// Time between two batches when they commit through a commit log,
-    /// where each is a slot every other committer races against. Ignored
-    /// on a store without one.
-    pub pace: Duration,
 }
 
 impl Default for MaintenanceRequest {
@@ -142,7 +138,6 @@ impl Default for MaintenanceRequest {
             sweep_orphaned_file_column_stats: true,
             sweep_orphaned_inline_tables: true,
             batch_size: 65_536,
-            pace: Duration::from_secs(1),
         }
     }
 }
@@ -644,12 +639,12 @@ impl Catalog {
         let mut report = MaintenanceReport::default();
         if request.sweep_orphaned_file_column_stats {
             report.file_column_stats_reclaimed = self
-                .reclaim_orphaned_file_column_stats(request.batch_size, request.pace)
+                .reclaim_orphaned_file_column_stats(request.batch_size)
                 .await?;
         }
         if request.sweep_orphaned_inline_tables {
             let (tables, records) = self
-                .reclaim_orphaned_inline_tables(request.batch_size, request.pace)
+                .reclaim_orphaned_inline_tables(request.batch_size)
                 .await?;
             report.inline_tables_swept = tables;
             report.inline_records_reclaimed = records;
@@ -706,7 +701,7 @@ impl Catalog {
                 }
                 if !live.contains(&index_id) {
                     let reclaimed = self
-                        .reclaim_dead_range(kind, index_id, request.batch_size, request.pace)
+                        .reclaim_dead_range(kind, index_id, request.batch_size)
                         .await?;
                     if reclaimed > 0 {
                         report.indexes_swept += 1;
@@ -959,11 +954,7 @@ impl Catalog {
     /// Deletes every `inline/*` record of a table the catalog records
     /// nowhere, `batch_size` keys per commit. Returns the tables swept and
     /// the keys deleted.
-    async fn reclaim_orphaned_inline_tables(
-        &self,
-        batch_size: usize,
-        pace: Duration,
-    ) -> Result<(u64, u64)> {
+    async fn reclaim_orphaned_inline_tables(&self, batch_size: usize) -> Result<(u64, u64)> {
         let session = self.begin_read().await?;
         let registered = store_inline::scan_all_inline_schema_keys(session.handle()).await;
         session.finish();
@@ -990,7 +981,7 @@ impl Catalog {
                 self.commit_own_rows(batch.iter().map(|key| (key.clone(), None)).collect())
                     .await?;
                 reclaimed += batch.len() as u64;
-                self.pace_own_rows(pace).await;
+                self.maintenance_batch_completed().await;
             }
             // Inlined keys fold into no projection, so the maintained ones
             // still hold what the batches removed.
@@ -1009,11 +1000,7 @@ impl Catalog {
     /// Deletes the statistics of every data file absent from both live
     /// state and history, `batch_size` per commit, and returns how many
     /// records went.
-    async fn reclaim_orphaned_file_column_stats(
-        &self,
-        batch_size: usize,
-        pace: Duration,
-    ) -> Result<u64> {
+    async fn reclaim_orphaned_file_column_stats(&self, batch_size: usize) -> Result<u64> {
         let scope = self.index_read_scope().await?;
         let session = scope.reads().begin_read().await?;
         let handle = session.handle();
@@ -1073,7 +1060,7 @@ impl Catalog {
             if batch.len() >= batch_size {
                 total += batch.len() as u64;
                 self.commit_own_rows(std::mem::take(&mut batch)).await?;
-                self.pace_own_rows(pace).await;
+                self.maintenance_batch_completed().await;
             }
         }
         if !batch.is_empty() {
@@ -1084,12 +1071,9 @@ impl Catalog {
         Ok(total)
     }
 
-    /// Waits `pace` between two batches of this handle's own rows when they
-    /// commit through a commit log, where each is a slot every other
-    /// committer races against. Direct writes contend with nobody.
-    async fn pace_own_rows(&self, pace: Duration) {
-        if self.commits_through_log() && !pace.is_zero() {
-            tokio::time::sleep(pace).await;
+    async fn maintenance_batch_completed(&self) {
+        if let Some(log) = self.store.commit_log() {
+            log.store.maintenance_batch_completed().await;
         }
     }
 
@@ -1102,7 +1086,6 @@ impl Catalog {
         kind: IndexKind,
         index_id: u64,
         batch_size: usize,
-        pace: Duration,
     ) -> Result<u64> {
         let started = Instant::now();
         // One scan for the whole range. Its snapshot predates every delete
@@ -1148,7 +1131,7 @@ impl Catalog {
                     "reclaiming a dead index's entries"
                 );
             }
-            self.pace_own_rows(pace).await;
+            self.maintenance_batch_completed().await;
         }
         drop(entries);
         session.finish();
@@ -1227,10 +1210,7 @@ mod tests {
         }
         catalog.commit_write_tx(tx).await.unwrap();
         assert_eq!(
-            catalog
-                .reclaim_orphaned_file_column_stats(1, std::time::Duration::ZERO)
-                .await
-                .unwrap(),
+            catalog.reclaim_orphaned_file_column_stats(1).await.unwrap(),
             1
         );
         let session = catalog.begin_read().await.unwrap();
