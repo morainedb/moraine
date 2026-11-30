@@ -512,6 +512,27 @@ surface](0006-extension-surface.md).
 - A commit whose future is dropped at any await never strands the members
   sharing its batch, and a stalled write reports `CommitOutcomeUnknown`.
 
+## Typed adapter publication
+
+Changing the extension from metadata-table rows to typed operations preserves
+this protocol. The adapter validates changes against the transaction's original
+snapshot, including conflicts committed before its publication attempt starts.
+A re-drive may update allocation and statistics premises, but cannot replace
+that baseline with the latest head and thereby erase an intervening conflict.
+
+All changes of one client transaction publish atomically. The existing group
+commit contract still assigns each member its own snapshot; adopting the REST
+manager interface does not adopt the REST group endpoint's shared snapshot.
+The core and an external commit-log provider expose the same outcome semantics.
+
+The adapter distinguishes rejection, acknowledged publication, and an unknown
+outcome. Unknown publication is terminal for automatic retry and cannot trigger
+file deletion. After acknowledgement, failures while applying final ids or
+options to DuckLake's local state cannot change publication into rejection.
+The adapter returns the committed transaction's result, not a later observed
+catalog head. The extension mapping is specified in
+[the extension surface](0006-extension-surface.md#typed-metadata-adapter).
+
 ## Alternatives
 
 - **Pessimistic locking with a lease record a writer must hold.** Rejected: it
