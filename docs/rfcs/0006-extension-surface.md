@@ -276,31 +276,32 @@ rollback.
 
 ### Typed route
 
-With `moraine_typed_commits` on, `FlushChangesServerSide` publishes a commit
-as one `CommitRequest` when the route expresses every change in it: new data
-files and inline rows with their statistics; delete files, including one
-replacing a data file's earlier delete file, inline deletions, and tombstones;
-inlined-data flushes of one inline table per table, bounded at the snapshot
-the flush read; adjacent-file merges, whose sources go outright with their
-files scheduled for removal while the output keeps their row ids and
-snapshots; and the catalog changes the manager's hooks capture in statement
-order, which are schema and table creation under the identities
-DuckLake assigned, table and column renames, added and dropped columns, and
-drops of committed schemas and tables. The request orders deletes, then the
-captured catalog changes, then appends; a table created in the same
+With `moraine_typed_commits` on, `FlushChangesServerSide` publishes a commit as
+one `CommitRequest` when the route expresses every change in it: new data files
+and inline rows with their statistics; delete files, including one replacing a
+data file's earlier delete file, inline deletions, and tombstones; inlined-data
+flushes of one inline table per table, bounded at the snapshot the flush read;
+adjacent-file merges, whose sources go outright with their files scheduled for
+removal while the output keeps their row ids and snapshots; delete rewrites,
+whose sources and their delete files end at the commit while the outputs begin
+there under the preserved row ids; and the catalog changes the manager's hooks
+capture in statement order, which are schema and table creation under the
+identities DuckLake assigned, table and column renames, added and dropped
+columns, and drops of committed schemas and tables. The request orders deletes,
+then the captured catalog changes, then appends; a table created in the same
 transaction is a placeholder its files and rows reference, and the receipt
 points DuckLake's local entries at the allocated ids. Views, macros, nested
 field changes, type changes, constraint and default changes, partitioning,
-sorting, comments, dropping what the transaction created, flushes of inline
-file deletions or of several inline tables of one table, delete rewrites,
-snapshot expiry, tags, name mappings, option changes, preserved row ids, a
-delete that matched no rows, and a table without committed statistics keep the
-SQL loop above for that commit. The request's baseline is
-the transaction's snapshot, which the manager always fetches while the setting
-is on, and the core's baseline check stands in for DuckLake's conflict check.
-DuckLake computes the statistics: the shim starts from `GetTableStats`, merges
-each file and inline chunk with DuckLake's own `MergeFileStats` and
-`MergeStats`, and sends both the row it read and the row it computed, as
+sorting, comments, dropping what the transaction created, flushes of inline file
+deletions or of several inline tables of one table, snapshot expiry, tags, name
+mappings, option changes, preserved row ids, a delete that matched no rows, and
+a table without committed statistics keep the SQL loop above for that commit.
+The request's baseline is the transaction's snapshot, which the manager always
+fetches while the setting is on, and the core's baseline check stands in for
+DuckLake's conflict check. DuckLake computes the statistics: the shim starts
+from `GetTableStats`, merges each file and inline chunk with DuckLake's own
+`MergeFileStats` and `MergeStats`, and sends both the row it read and the row it
+computed, as
 [the commit protocol](0003-commit-protocol.md#typed-adapter-publication)
 requires. A conflict rethrows and rollback removes the files; an unknown
 outcome marks the files client-owned so rollback keeps them; success records

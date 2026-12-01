@@ -269,6 +269,10 @@ private:
 	//! merge of its sources into its outputs.
 	void AddMerges(duckdb::DuckLakeTransaction &flush_transaction, duckdb::DuckLakeSnapshot transaction_snapshot,
 	               void *request);
+	//! Adds the transaction's delete rewrites: each compaction as one rewrite
+	//! of its sources into its outputs.
+	void AddRewrites(duckdb::DuckLakeTransaction &flush_transaction, duckdb::DuckLakeSnapshot transaction_snapshot,
+	                 void *request);
 	//! A catalog change the typed route cannot express was made.
 	bool unsupported_ddl = false;
 	//! Tables this transaction created, by their transaction-local id.

@@ -455,6 +455,16 @@ pub struct MergedSource {
     pub path_is_relative: bool,
 }
 
+/// A data file written by a delete rewrite: the source's live rows under
+/// their original ids, dated to the commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RewrittenFile {
+    /// The file.
+    pub file: DataFile,
+    /// The first row id the file carries, when the rewrite preserved them.
+    pub row_id_start: Option<u64>,
+}
+
 /// The UUID and data path an external client assigned a schema or table
 /// before committing it.
 #[derive(Debug, Clone, PartialEq, Eq)]

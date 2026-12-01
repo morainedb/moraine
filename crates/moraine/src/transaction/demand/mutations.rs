@@ -5,8 +5,8 @@ use super::{
     DeleteFile, DeleteFileId, EntityKey, FileIndexEntry, FileIndexRemoval, FlushedDataFile,
     IndexDef, IndexEntry, IndexId, IndexMaintenance, IndexState, InlineChunk, Kind, MacroId,
     MacroImplementationDef, MergedSource, OptionScope, PartitionColumnDef, PartitionId,
-    PathIdentity, ReplacedDeleteFile, Result, SchemaId, SnapshotId, SortId, SortKeyDef, TableId,
-    TagTarget, Transaction, ViewId,
+    PathIdentity, ReplacedDeleteFile, Result, RewrittenFile, SchemaId, SnapshotId, SortId,
+    SortKeyDef, TableId, TagTarget, Transaction, ViewId,
 };
 
 impl Transaction {
@@ -35,6 +35,26 @@ impl Transaction {
     ) -> Result<SchemaId> {
         self.namespace(Kind::Schema, 0, Some(name)).await?;
         self.inner.create_schema_identified(name, identity)
+    }
+    /// Rewrites live data files without their deleted rows: sources and
+    /// their delete files end here with history, outputs begin here under
+    /// preserved row ids, and the row count and bytes move with them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::NotFound`] if the table or a source is not
+    /// live, or [`crate::Error::Constraint`] if no source is named or an
+    /// output's row ids run past the table's allocation.
+    pub async fn rewrite_data_files(
+        &mut self,
+        table: TableId,
+        sources: &[DataFileId],
+        outputs: &[RewrittenFile],
+    ) -> Result<Vec<DataFileId>> {
+        self.definition(table).await?;
+        self.data_files_of(table).await?;
+        self.delete_files_of(table).await?;
+        self.inner.rewrite_data_files(table, sources, outputs)
     }
     /// Merges live data files into files the caller already wrote: sources
     /// go outright and are scheduled for removal, outputs are registered

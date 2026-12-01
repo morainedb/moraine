@@ -1584,3 +1584,74 @@ fn typed_commits_route_merges_without_metadata_sql() {
         vec![vec!["50"]]
     );
 }
+
+/// A delete rewrite on the typed route ends the source and its delete file
+/// with history, registers the output at the commit, and keeps time travel.
+#[test]
+#[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
+fn typed_commits_route_delete_rewrites_without_metadata_sql() {
+    let store = TempDir::new("typed-commit-rewrite");
+    let data = TempDir::new("typed-commit-rewrite-data");
+    run_ducklake_sql(
+        store.path(),
+        data.path(),
+        "CALL lake.set_option('data_inlining_row_limit', 0);
+         CREATE TABLE lake.main.items(id BIGINT);
+         INSERT INTO lake.main.items SELECT range FROM range(100);
+         DELETE FROM lake.main.items WHERE id < 10;",
+    );
+    let queries = query_log(
+        store.path(),
+        data.path(),
+        "lake",
+        &[
+            "SET moraine_typed_commits = true;",
+            "CALL ducklake_rewrite_data_files('lake', delete_threshold => 0.0);",
+        ],
+    );
+    let writes: Vec<&String> = queries
+        .iter()
+        .filter(|query| {
+            let statement = query.trim_start().to_ascii_uppercase();
+            (statement.starts_with("INSERT")
+                || statement.starts_with("UPDATE")
+                || statement.starts_with("DELETE")
+                || statement.starts_with("DROP"))
+                && query.contains("__ducklake_metadata_lake")
+        })
+        .collect();
+    assert!(
+        writes.is_empty(),
+        "typed commits still write metadata through SQL: {writes:#?}"
+    );
+    assert_eq!(
+        csv_rows(&run_ducklake_sql(
+            store.path(),
+            data.path(),
+            "SELECT count(*), min(id), max(id), count(DISTINCT rowid), min(rowid), max(rowid)
+             FROM lake.main.items;"
+        )),
+        vec![vec!["90", "10", "99", "90", "10", "99"]]
+    );
+    assert_eq!(
+        csv_rows(&run_ducklake_sql(
+            store.path(),
+            data.path(),
+            "SELECT (SELECT count(*) FROM __ducklake_metadata_lake.ducklake_data_file WHERE end_snapshot IS NULL),
+                    (SELECT count(*) FROM __ducklake_metadata_lake.ducklake_data_file WHERE end_snapshot IS NOT NULL),
+                    (SELECT count(*) FROM __ducklake_metadata_lake.ducklake_delete_file WHERE end_snapshot IS NOT NULL),
+                    (SELECT count(*) FROM __ducklake_metadata_lake.ducklake_delete_file WHERE end_snapshot IS NULL),
+                    (SELECT record_count FROM __ducklake_metadata_lake.ducklake_table_stats);"
+        )),
+        vec![vec!["1", "1", "1", "0", "90"]]
+    );
+    assert_eq!(
+        csv_rows(&run_ducklake_sql(
+            store.path(),
+            data.path(),
+            "SELECT (SELECT count(*) FROM lake.main.items AT (VERSION => 2)),
+                    (SELECT count(*) FROM lake.main.items AT (VERSION => 3));"
+        )),
+        vec![vec!["100", "90"]]
+    );
+}

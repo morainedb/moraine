@@ -11,8 +11,8 @@ use moraine::{
     ColumnAlteration, ColumnDef, ColumnId, ColumnRef, ColumnStats, DataFile, DataFileId,
     DeleteFile, FileColumnStats, FlushedDataFile, MacroId, MacroImplementationDef,
     MacroParameterDef, MergedSource, ObjectRef, OptionScope, PathIdentity, Placeholder,
-    ReplacedDeleteFile, RequestOperation as Op, SchemaId, SnapshotId, SortKeyDef, TableCounts,
-    TableId, TagTarget, ViewId, ffi_support::staged::Cell,
+    ReplacedDeleteFile, RequestOperation as Op, RewrittenFile, SchemaId, SnapshotId, SortKeyDef,
+    TableCounts, TableId, TagTarget, ViewId, ffi_support::staged::Cell,
 };
 
 use crate::error::AbiError;
@@ -460,12 +460,21 @@ fn inline_operation(kind: i32, cursor: &mut Cursor<'_>) -> Result<Op, AbiError> 
             sources: Vec::new(),
             outputs: Vec::new(),
         },
+        34 => Op::RewriteDataFiles {
+            table: TableId::new(cursor.u64()?),
+            sources: cursor
+                .rest_u64()?
+                .into_iter()
+                .map(DataFileId::new)
+                .collect(),
+            outputs: Vec::new(),
+        },
         _ => return Err(AbiError::invalid_argument("unreachable operation kind")),
     })
 }
 
 fn operation_name(kind: i32) -> Result<&'static str, AbiError> {
-    const NAMES: [&str; 34] = [
+    const NAMES: [&str; 35] = [
         "create_schema",
         "drop_schema",
         "create_table",
@@ -500,6 +509,7 @@ fn operation_name(kind: i32) -> Result<&'static str, AbiError> {
         "set_commit_info",
         "inline_file_delete",
         "merge_data_files",
+        "rewrite_data_files",
     ];
     usize::try_from(kind)
         .ok()
@@ -515,7 +525,7 @@ pub(super) fn detail(kind: i32, cells: &[Cell], last: &mut Op) -> Result<(), Abi
     match kind {
         0..=2 => shape_detail(kind, cells, last),
         3 | 4 => macro_detail(kind, cells, last),
-        5..=9 => file_detail(kind, cells, last),
+        5..=10 => file_detail(kind, cells, last),
         _ => Err(AbiError::invalid_argument(format!(
             "commit request: unknown detail kind {kind}"
         ))),
@@ -697,6 +707,19 @@ fn file_detail(kind: i32, cells: &[Cell], last: &mut Op) -> Result<(), AbiError>
                 _ => Err(mismatch("flushed file")),
             }
         }
+        10 => {
+            let mut cursor = Cursor::new("rewritten_file", cells);
+            let row_id_start = cursor.opt_u64()?;
+            let file = cursor.data_file()?;
+            cursor.finish()?;
+            match last {
+                Op::RewriteDataFiles { outputs, .. } => {
+                    outputs.push(RewrittenFile { file, row_id_start });
+                    Ok(())
+                }
+                _ => Err(mismatch("rewritten file")),
+            }
+        }
         9 => {
             let mut cursor = Cursor::new("merged_source", cells);
             let source = MergedSource {
@@ -736,6 +759,7 @@ fn last_file(last: &mut Op) -> Option<&mut DataFile> {
         Op::RegisterDataFile { file, .. } => Some(file),
         Op::FlushInlinedData { flushed, .. } => flushed.last_mut().map(|entry| &mut entry.file),
         Op::MergeDataFiles { outputs, .. } => outputs.last_mut().map(|entry| &mut entry.file),
+        Op::RewriteDataFiles { outputs, .. } => outputs.last_mut().map(|entry| &mut entry.file),
         _ => None,
     }
 }

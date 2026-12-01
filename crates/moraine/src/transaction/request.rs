@@ -9,8 +9,8 @@ use crate::{
     catalog::{
         ColumnAlteration, ColumnDef, ColumnId, ColumnStats, DataFile, DataFileId, DeleteFile,
         DeleteFileId, FlushedDataFile, InlineChunk, MacroId, MacroImplementationDef, MergedSource,
-        OptionScope, PartitionColumnDef, PathIdentity, ReplacedDeleteFile, SchemaId, SnapshotId,
-        SortKeyDef, Store, TableId, TagTarget, ViewId, projection::ProjectionCache,
+        OptionScope, PartitionColumnDef, PathIdentity, ReplacedDeleteFile, RewrittenFile, SchemaId,
+        SnapshotId, SortKeyDef, Store, TableId, TagTarget, ViewId, projection::ProjectionCache,
     },
     transaction::{
         commit::{self, Batch, StageOnto, Staging},
@@ -254,6 +254,12 @@ pub enum RequestOperation {
         table: TableId,
         sources: Vec<MergedSource>,
         outputs: Vec<FlushedDataFile>,
+    },
+    /// [`Transaction::rewrite_data_files`].
+    RewriteDataFiles {
+        table: TableId,
+        sources: Vec<DataFileId>,
+        outputs: Vec<RewrittenFile>,
     },
 }
 
@@ -630,6 +636,13 @@ async fn replay_inline(
             outputs,
         } => {
             tx.merge_data_files(*table, sources, outputs).await?;
+        }
+        Op::RewriteDataFiles {
+            table,
+            sources,
+            outputs,
+        } => {
+            tx.rewrite_data_files(*table, sources, outputs).await?;
         }
         _ => return Ok(false),
     }

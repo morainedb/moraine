@@ -15,8 +15,8 @@ use crate::{
         DataFileId, DeleteFile, DeleteFileId, FileIndexEntry, FileIndexRemoval, FlushedDataFile,
         IndexDef, IndexEntry, IndexId, IndexMaintenance, IndexState, InlineChunk, MacroId,
         MacroImplementationDef, MergedSource, OptionScope, PartitionColumnDef, PartitionId,
-        PathIdentity, ReplacedDeleteFile, SchemaId, SnapshotId, SortId, SortKeyDef, TableId,
-        TagTarget, ViewId,
+        PathIdentity, ReplacedDeleteFile, RewrittenFile, SchemaId, SnapshotId, SortId, SortKeyDef,
+        TableId, TagTarget, ViewId,
     },
     error::{Error, Result},
     store::{
@@ -2804,6 +2804,158 @@ impl Transaction {
         Ok(ids)
     }
 
+    /// Rewrites live data files without their deleted rows: each source and
+    /// the delete files targeting it end at this commit, with history, and
+    /// the outputs begin here under the row ids the rewrite preserved. The
+    /// table's row count and bytes move from the sources to the outputs;
+    /// column bounds are left as they were, which stays conservative.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotFound`] if the table or a source is not live, or
+    /// an output's statistics name a column that is not.
+    /// Returns [`Error::Constraint`] if no source is named or an output's
+    /// row ids run past the ids the table had allocated when this commit
+    /// began.
+    pub fn rewrite_data_files(
+        &mut self,
+        table: TableId,
+        sources: &[DataFileId],
+        outputs: &[RewrittenFile],
+    ) -> Result<Vec<DataFileId>> {
+        self.live_table(table)?;
+        if sources.is_empty() {
+            return Err(Error::Constraint(format!(
+                "rewrite_data_files on table {table} names no sources"
+            )));
+        }
+        let mut removed_bytes = 0u64;
+        let mut removed_rows = 0u64;
+        for source in sources {
+            let value = self
+                .state
+                .data_files
+                .get(&table.get())
+                .and_then(|files| files.get(&source.get()))
+                .map(|value| (**value).clone())
+                .ok_or_else(|| Error::NotFound(format!("data file {source} of table {table}")))?;
+            removed_bytes = removed_bytes.saturating_add(value.file_size_bytes);
+            removed_rows = removed_rows.saturating_add(value.record_count);
+            let cascaded: Vec<u64> = self
+                .state
+                .delete_files_targeting(table.get(), source.get())
+                .map(|delete| delete.delete_file_id)
+                .collect();
+            for delete_file_id in cascaded {
+                self.state.delete_delete_file(table.get(), delete_file_id);
+            }
+            self.state.delete_data_file(table.get(), source.get());
+        }
+        let tstat = self.live_table_stats(table)?;
+        self.state.put_table_stats(TableStatsValue {
+            record_count: tstat.record_count.saturating_sub(removed_rows),
+            file_size_bytes: tstat.file_size_bytes.saturating_sub(removed_bytes),
+            ..tstat
+        });
+        let tstat = self.live_table_stats(table)?;
+        let ceiling = self.inherited_row_ids(table, &tstat);
+        let ids = outputs
+            .iter()
+            .map(|output| self.register_rewritten_file(table, output, ceiling))
+            .collect::<Result<Vec<_>>>()?;
+        self.ops.push(Operation::ExpireDeleteFile {
+            table_id: table.get(),
+        });
+        Ok(ids)
+    }
+
+    /// Stores a registered file's per-column statistics.
+    fn put_file_column_stats_of(
+        &mut self,
+        table: TableId,
+        data_file_id: u64,
+        stats: &[crate::catalog::FileColumnStats],
+    ) {
+        for entry in stats {
+            self.state.put_file_column_stats(FileColumnStatsValue {
+                data_file_id,
+                table_id: table.get(),
+                column_id: entry.column_id.get(),
+                column_size_bytes: entry.column_size_bytes,
+                value_count: entry.value_count,
+                null_count: entry.null_count,
+                min_value: entry.min_value.clone(),
+                max_value: entry.max_value.clone(),
+                contains_nan: entry.contains_nan,
+                extra_stats: entry.extra_stats.clone(),
+                variant_stats: vec![],
+                min_is_exact: None,
+                max_is_exact: None,
+            });
+        }
+    }
+
+    /// Registers one rewritten file at this commit's snapshot: row ids
+    /// preserved when given, its rows and bytes folded into the table's
+    /// statistics.
+    fn register_rewritten_file(
+        &mut self,
+        table: TableId,
+        output: &RewrittenFile,
+        inherited_row_ids: u64,
+    ) -> Result<DataFileId> {
+        if let Some(start) = output.row_id_start {
+            let end = start.checked_add(output.file.record_count).ok_or_else(|| {
+                Error::Constraint(format!(
+                    "rewrite_data_files: file {}'s row-id range overflows u64",
+                    output.file.path
+                ))
+            })?;
+            if end > inherited_row_ids {
+                return Err(Error::Constraint(format!(
+                    "rewrite_data_files: file {} covers row ids up to {end}, past the \
+                     {inherited_row_ids} table {table} had allocated when this commit began",
+                    output.file.path
+                )));
+            }
+        }
+        for entry in &output.file.column_stats {
+            self.live_column(table, entry.column_id)?;
+        }
+        let partition_id = self.resolve_file_partition(table, &output.file.partition_values)?;
+        let data_file_id = self.alloc_file_id();
+        let tstat = self.live_table_stats(table)?;
+        self.state.put_table_stats(TableStatsValue {
+            record_count: tstat.record_count.saturating_add(output.file.record_count),
+            file_size_bytes: tstat
+                .file_size_bytes
+                .saturating_add(output.file.file_size_bytes),
+            ..tstat
+        });
+        self.state.put_data_file(DataFileValue {
+            data_file_id,
+            table_id: table.get(),
+            begin_snapshot: self.new_snapshot_id,
+            end_snapshot: None,
+            file_order: None,
+            path: output.file.path.clone(),
+            path_is_relative: output.file.path_is_relative,
+            file_format: output.file.file_format.clone(),
+            record_count: output.file.record_count,
+            file_size_bytes: output.file.file_size_bytes,
+            footer_size: output.file.footer_size,
+            row_id_start: output.row_id_start,
+            partition_id,
+            encryption_key: output.file.encryption_key.clone(),
+            mapping_id: None,
+            partial_max: None,
+            partition_values: file_partition_values(&output.file.partition_values),
+            row_group_count: None,
+        });
+        self.put_file_column_stats_of(table, data_file_id, &output.file.column_stats);
+        Ok(DataFileId::new(data_file_id))
+    }
+
     /// Removes a data file's record, statistics, and delete files without
     /// history mirrors.
     fn remove_data_file_outright(&mut self, table: TableId, file: DataFileId) {
@@ -2990,23 +3142,7 @@ impl Transaction {
             partition_values: file_partition_values(&flush.file.partition_values),
             row_group_count: None,
         });
-        for entry in &flush.file.column_stats {
-            self.state.put_file_column_stats(FileColumnStatsValue {
-                data_file_id,
-                table_id: table.get(),
-                column_id: entry.column_id.get(),
-                column_size_bytes: entry.column_size_bytes,
-                value_count: entry.value_count,
-                null_count: entry.null_count,
-                min_value: entry.min_value.clone(),
-                max_value: entry.max_value.clone(),
-                contains_nan: entry.contains_nan,
-                extra_stats: entry.extra_stats.clone(),
-                variant_stats: vec![],
-                min_is_exact: None,
-                max_is_exact: None,
-            });
-        }
+        self.put_file_column_stats_of(table, data_file_id, &flush.file.column_stats);
 
         Ok(DataFileId::new(data_file_id))
     }

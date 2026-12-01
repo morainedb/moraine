@@ -10,9 +10,9 @@ use crate::{
         FileIndexEntry, FileIndexRemoval, FlushedDataFile, IndexDef, IndexEntry, IndexId,
         IndexInfo, IndexMaintenance, IndexState, InlineChunk, MacroId, MacroImplementationDef,
         MacroInfo, MappingInfo, MergedSource, OptionScope, PartitionColumnDef, PartitionId,
-        PartitionSpec, PathIdentity, ReplacedDeleteFile, SchemaId, SchemaInfo, SnapshotId,
-        SnapshotInfo, SortId, SortKeyDef, SortSpec, TableId, TableInfo, TableStats, TagEntry,
-        TagTarget, ViewId, ViewInfo,
+        PartitionSpec, PathIdentity, ReplacedDeleteFile, RewrittenFile, SchemaId, SchemaInfo,
+        SnapshotId, SnapshotInfo, SortId, SortKeyDef, SortSpec, TableId, TableInfo, TableStats,
+        TagEntry, TagTarget, ViewId, ViewInfo,
     },
     store::{
         handle::ReadHandle,

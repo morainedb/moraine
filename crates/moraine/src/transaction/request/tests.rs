@@ -1094,3 +1094,102 @@ async fn a_merge_schedules_sources_and_keeps_counts() {
         .await
         .unwrap();
 }
+
+/// A delete rewrite ends the source and its delete file with history,
+/// registers the output at the commit under the preserved row ids, and
+/// moves the row count to the output.
+#[tokio::test]
+async fn a_rewrite_ends_its_source_with_history() {
+    let catalog = open().await;
+    let (table, baseline) = seed_table(&catalog, "orders").await;
+    let registered = catalog
+        .commit_request(&CommitRequest {
+            baseline,
+            operations: vec![RequestOperation::RegisterDataFile {
+                placeholder: Placeholder::new(1),
+                table: ObjectRef::Existing(table),
+                file: parquet("orders-1.parquet"),
+                column_refs: Vec::new(),
+            }],
+        })
+        .await
+        .unwrap();
+    let CreatedId::DataFile(source) = registered.created[0].1 else {
+        panic!("file placeholder resolved to {:?}", registered.created[0].1);
+    };
+    let deleted = register_delete(
+        &catalog,
+        registered.snapshot.unwrap(),
+        table,
+        source,
+        "orders-1-del.parquet",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let mut rewritten = parquet("orders-1-rewritten.parquet");
+    rewritten.record_count = 9;
+    let receipt = catalog
+        .commit_request(&CommitRequest {
+            baseline: deleted.snapshot.unwrap(),
+            operations: vec![RequestOperation::RewriteDataFiles {
+                table,
+                sources: vec![source],
+                outputs: vec![RewrittenFile {
+                    file: rewritten,
+                    row_id_start: Some(0),
+                }],
+            }],
+        })
+        .await
+        .unwrap();
+    let rewrite = receipt.snapshot.unwrap().get();
+
+    let records = crate::ffi_support::metadata_cursor::MetadataCursor::open(
+        &catalog,
+        crate::ffi_support::staged::TableKind::DataFile,
+        Some(table.get()),
+        None,
+    )
+    .await
+    .unwrap()
+    .data_files()
+    .await
+    .unwrap()
+    .records;
+    let ended = records
+        .iter()
+        .find(|record| record.data_file_id == source.get())
+        .expect("the source keeps its history");
+    assert_eq!(ended.end_snapshot, Some(rewrite));
+    let output = records
+        .iter()
+        .find(|record| record.data_file_id != source.get())
+        .expect("the output");
+    assert_eq!(output.begin_snapshot, rewrite);
+    assert_eq!(output.row_id_start, Some(0));
+    let delete_records = crate::ffi_support::metadata_cursor::MetadataCursor::open(
+        &catalog,
+        crate::ffi_support::staged::TableKind::DeleteFile,
+        Some(table.get()),
+        None,
+    )
+    .await
+    .unwrap()
+    .delete_files()
+    .await
+    .unwrap()
+    .records;
+    assert_eq!(delete_records.len(), 1);
+    assert_eq!(delete_records[0].end_snapshot, Some(rewrite));
+    catalog
+        .commit(async |tx| {
+            let stats = tx.table_stats(table).await?.expect("stats");
+            assert_eq!(stats.record_count, 9);
+            assert_eq!(stats.file_size_bytes, 1_000);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
