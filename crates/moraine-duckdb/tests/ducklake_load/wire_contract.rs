@@ -1312,3 +1312,82 @@ fn typed_commits_route_deletes_without_metadata_sql() {
         vec![vec!["1", "1"]]
     );
 }
+
+/// With typed commits enabled, catalog changes publish without metadata SQL
+/// writes, keeping DuckLake's identities, defaults, and time travel.
+#[test]
+#[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
+fn typed_commits_route_ddl_without_metadata_sql() {
+    let store = TempDir::new("typed-commit-ddl");
+    let data = TempDir::new("typed-commit-ddl-data");
+    run_ducklake_sql(
+        store.path(),
+        data.path(),
+        "CALL lake.set_option('data_inlining_row_limit', 10);",
+    );
+    let queries = query_log(
+        store.path(),
+        data.path(),
+        "lake",
+        &[
+            "SET moraine_typed_commits = true;",
+            "CREATE SCHEMA lake.sales;",
+            "BEGIN; CREATE TABLE lake.sales.orders(id BIGINT NOT NULL, note VARCHAR DEFAULT 'none'); \
+             INSERT INTO lake.sales.orders VALUES (1, 'a'), (2, 'b'); COMMIT;",
+            "INSERT INTO lake.sales.orders SELECT range, 'bulk' FROM range(10, 110);",
+            "ALTER TABLE lake.sales.orders ADD COLUMN qty INTEGER DEFAULT 7;",
+            "ALTER TABLE lake.sales.orders RENAME COLUMN note TO memo;",
+            "ALTER TABLE lake.sales.orders RENAME TO purchases;",
+            "ALTER TABLE lake.sales.purchases DROP COLUMN memo;",
+            "CREATE TABLE lake.sales.scratch(i BIGINT);",
+            "DROP TABLE lake.sales.scratch;",
+        ],
+    );
+    let writes: Vec<&String> = queries
+        .iter()
+        .filter(|query| {
+            let statement = query.trim_start().to_ascii_uppercase();
+            (statement.starts_with("INSERT")
+                || statement.starts_with("UPDATE")
+                || statement.starts_with("DELETE"))
+                && query.contains("__ducklake_metadata_lake")
+        })
+        .collect();
+    assert!(
+        writes.is_empty(),
+        "typed commits still write metadata through SQL: {writes:#?}"
+    );
+    assert_eq!(
+        csv_rows(&run_ducklake_sql(
+            store.path(),
+            data.path(),
+            "SELECT count(*), min(id), max(id), min(qty), max(qty) FROM lake.sales.purchases;"
+        )),
+        vec![vec!["102", "1", "109", "7", "7"]]
+    );
+    assert_eq!(
+        csv_rows(&run_ducklake_sql(
+            store.path(),
+            data.path(),
+            "SELECT column_name FROM (DESCRIBE lake.sales.purchases) ORDER BY column_name;"
+        )),
+        vec![vec!["id"], vec!["qty"]]
+    );
+    // Time travel still reads the dropped column at the snapshot that had it.
+    assert_eq!(
+        csv_rows(&run_ducklake_sql(
+            store.path(),
+            data.path(),
+            "SELECT note FROM lake.sales.orders AT (VERSION => 3) WHERE id = 2;"
+        )),
+        vec![vec!["b"]]
+    );
+    assert_eq!(
+        csv_rows(&run_ducklake_sql(
+            store.path(),
+            data.path(),
+            "SELECT count(*) FROM (SHOW ALL TABLES) WHERE schema = 'sales';"
+        )),
+        vec![vec!["1"]]
+    );
+}

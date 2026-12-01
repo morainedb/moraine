@@ -6,6 +6,7 @@
 #include "duckdb/main/client_context_state.hpp"
 
 struct MoraineFileChangeRow;
+struct MoraineCommitReceipt;
 
 namespace moraine_duckdb {
 
@@ -24,6 +25,36 @@ public:
 
 	//! The context whose statement reached this catalog.
 	duckdb::weak_ptr<duckdb::ClientContext> parent;
+};
+
+//! One catalog change captured for the typed commit route.
+struct CapturedChange {
+	enum class Kind {
+		CreateSchema,
+		DropSchema,
+		CreateTable,
+		DropTable,
+		RenameTable,
+		AddColumn,
+		RenameColumn,
+		DropColumn
+	};
+	Kind kind;
+	//! The schema or table the change targets: transaction-local for a created one.
+	uint64_t id = 0;
+	//! The created entry's oid, for reconciling DuckLake's local entry after commit.
+	uint64_t oid = 0;
+	//! The owning schema of a created table.
+	uint64_t schema_id = 0;
+	duckdb::string name;
+	duckdb::string uuid;
+	duckdb::DuckLakePath path;
+	//! Created-table columns, or the one added column once its entry arrives.
+	duckdb::vector<duckdb::DuckLakeColumnInfo> columns;
+	//! The renamed or dropped column's field id.
+	uint64_t column_id = 0;
+	//! An added column awaiting the table version that carries it.
+	bool awaiting_column = false;
 };
 
 //! The metadata manager DuckLake creates for a lake whose metadata path
@@ -83,6 +114,19 @@ public:
 	//! Note option changes, which the typed route leaves to the SQL loop.
 	duckdb::idx_t SetConfigOption(const duckdb::DuckLakeConfigOption &option) override;
 	bool ResetConfigOption(const duckdb::DuckLakeConfigOption &option) override;
+
+	//! Capture catalog changes in statement order for the typed route; a
+	//! shape the route does not publish marks the transaction for the SQL loop.
+	void OnCreateSchema(duckdb::DuckLakeSchemaEntry &schema) override;
+	void OnCreateTable(duckdb::DuckLakeSchemaEntry &schema, const duckdb::CreateTableInfo &info,
+	                   const duckdb::DuckLakeTableEntry &table) override;
+	void OnCreateView(duckdb::DuckLakeViewEntry &view) override;
+	void OnCreateMacro(duckdb::MacroCatalogEntry &macro) override;
+	void OnAlterEntry(duckdb::CatalogEntry &entry, const duckdb::AlterInfo &info) override;
+	void OnDropEntry(duckdb::CatalogEntry &entry) override;
+	void OnEntryChanged(duckdb::CatalogEntry &entry) override;
+	void OnDropFile(duckdb::TableIndex table_id, duckdb::DataFileIndex data_file_id, const duckdb::string &path,
+	                duckdb::idx_t row_count, duckdb::idx_t file_size_bytes) override;
 
 	using duckdb::DuckLakeMetadataManager::GetColumnMappings;
 	duckdb::vector<duckdb::DuckLakeColumnMappingInfo> GetColumnMappings(duckdb::optional_idx start_from) override;
@@ -208,6 +252,20 @@ private:
 
 	//! Whether this transaction set or reset a catalog option.
 	bool options_changed = false;
+
+	duckdb::vector<CapturedChange> captured_changes;
+	//! Tables this transaction created, by transaction-local id, as their
+	//! latest local version.
+	duckdb::unordered_map<uint64_t, duckdb::optional_ptr<const duckdb::DuckLakeTableEntry>> local_tables;
+	//! Points DuckLake's local entries for created schemas and tables at the
+	//! ids the commit allocated.
+	void ReconcileCreatedEntries(const MoraineCommitReceipt &receipt);
+	//! A catalog change the typed route cannot express was made.
+	bool unsupported_ddl = false;
+	//! Tables this transaction created, by their transaction-local id.
+	duckdb::unordered_set<uint64_t> created_tables;
+	//! Schemas this transaction created, by their transaction-local id.
+	duckdb::unordered_set<uint64_t> created_schemas;
 
 	//! Whether `moraine_typed_commits` is on for the driving connection.
 	bool TypedCommitsEnabled() const;
