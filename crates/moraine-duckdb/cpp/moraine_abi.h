@@ -3175,6 +3175,22 @@ int32_t moraine_inline_table_registered(struct MoraineCatalogHandle *handle,
                                         void *probe_ctx,
                                         struct MoraineError *err);
 
+// Writes to `*out_count` how many live rows `table_id` holds at
+// `snapshot` under `schema_version`: the count behind DuckLake's
+// `SELECT COUNT(*) FROM ducklake_inlined_data_<t>_<v>` at a snapshot.
+//
+// # Safety
+//
+// Same pointer contract as [`moraine_inline_scan_open`].
+int32_t moraine_inline_net_row_count(struct MoraineCatalogHandle *handle,
+                                     uint64_t table_id,
+                                     uint64_t schema_version,
+                                     uint64_t snapshot,
+                                     uint64_t *out_count,
+                                     MoraineInterruptProbe probe,
+                                     void *probe_ctx,
+                                     struct MoraineError *err);
+
 // Re-registers every inlined schema version left deregistered while it
 // still holds rows, writing how many were re-listed to `*out_repaired`.
 //

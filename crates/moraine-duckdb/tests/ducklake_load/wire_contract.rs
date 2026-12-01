@@ -189,11 +189,11 @@ fn ducklakes_catalog_access_set_is_pinned() {
     // serves; the two dynamic inline families carry the ids this workload
     // happens to allocate.
     let expected = [
-        "ducklake_column RW",
+        "ducklake_column W",
         "ducklake_column_mapping RW",
         "ducklake_data_file RW",
         "ducklake_delete_file RW",
-        "ducklake_file_column_stats RW",
+        "ducklake_file_column_stats W",
         "ducklake_file_partition_value R",
         "ducklake_files_scheduled_for_deletion R",
         "ducklake_inlined_data_1_1 RW",
@@ -1045,6 +1045,141 @@ fn parquet_change_feeds_avoid_metadata_sql() {
             vec!["3", "delete", "1"],
             vec!["4", "update_postimage", "3"],
             vec!["4", "update_preimage", "2"]
+        ]
+    );
+}
+
+/// Exact row counts for aggregate pruning come from typed file, delete, and
+/// inline reads.
+#[test]
+#[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
+fn net_row_counts_avoid_metadata_sql() {
+    let store = TempDir::new("typed-net-row-counts");
+    let data = TempDir::new("typed-net-row-counts-data");
+    run_ducklake_sql(
+        store.path(),
+        data.path(),
+        "CALL lake.set_option('data_inlining_row_limit', 0);
+         CREATE TABLE lake.main.items(id BIGINT);
+         INSERT INTO lake.main.items SELECT range FROM range(100);
+         DELETE FROM lake.main.items WHERE id = 2;
+         CALL lake.set_option('data_inlining_row_limit', 10);
+         INSERT INTO lake.main.items VALUES (100), (101), (102);
+         DELETE FROM lake.main.items WHERE id = 1;
+         DELETE FROM lake.main.items WHERE id = 101;",
+    );
+    let queries = query_log(
+        store.path(),
+        data.path(),
+        "lake",
+        &[
+            "SELECT count(*) FROM lake.main.items;",
+            "SELECT min(id), max(id) FROM lake.main.items;",
+        ],
+    );
+    assert!(
+        !queries.iter().any(|query| ducklake_tables_named_in(query)
+            .iter()
+            .any(|name| name == "ducklake_data_file"
+                || name == "ducklake_delete_file"
+                || name.starts_with("ducklake_inlined_"))),
+        "net row counts still use metadata SQL: {queries:#?}"
+    );
+    assert_eq!(
+        csv_rows(&run_ducklake_sql(
+            store.path(),
+            data.path(),
+            "SELECT count(*) FROM lake.main.items
+             UNION ALL
+             SELECT count(*) FROM lake.main.items WHERE id >= 0;"
+        )),
+        vec![vec!["100"], vec!["100"]]
+    );
+}
+
+/// Column id allocation after a drop reads the column history without SQL.
+#[test]
+#[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
+fn next_column_id_avoids_metadata_sql() {
+    let store = TempDir::new("typed-next-column-id");
+    let data = TempDir::new("typed-next-column-id-data");
+    run_ducklake_sql(
+        store.path(),
+        data.path(),
+        "CREATE TABLE lake.main.t(a BIGINT, b BIGINT);
+         INSERT INTO lake.main.t VALUES (1, 2);
+         ALTER TABLE lake.main.t DROP COLUMN b;",
+    );
+    let queries = query_log(
+        store.path(),
+        data.path(),
+        "lake",
+        &[
+            "ALTER TABLE lake.main.t ADD COLUMN c BIGINT;",
+            "INSERT INTO lake.main.t VALUES (3, 4);",
+        ],
+    );
+    assert!(
+        !queries.iter().any(|query| query.contains("MAX(column_id)")),
+        "column id allocation still uses metadata SQL: {queries:#?}"
+    );
+    assert_eq!(
+        csv_rows(&run_ducklake_sql(
+            store.path(),
+            data.path(),
+            "SELECT (SELECT max(column_id) FROM __ducklake_metadata_lake.ducklake_column WHERE column_name = 'c')
+                  > (SELECT max(column_id) FROM __ducklake_metadata_lake.ducklake_column WHERE column_name = 'b');"
+        )),
+        vec![vec!["true"]],
+        "the dropped column's id is not reused"
+    );
+    assert_eq!(
+        csv_rows(&run_ducklake_sql(
+            store.path(),
+            data.path(),
+            "SELECT a, coalesce(c, -1) AS c FROM lake.main.t ORDER BY a;"
+        )),
+        vec![vec!["1", "-1"], vec!["3", "4"]]
+    );
+}
+
+/// Table size summaries count files through typed reads.
+#[test]
+#[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
+fn table_sizes_avoid_metadata_sql() {
+    let store = TempDir::new("typed-table-sizes");
+    let data = TempDir::new("typed-table-sizes-data");
+    run_ducklake_sql(
+        store.path(),
+        data.path(),
+        "CALL lake.set_option('data_inlining_row_limit', 0);
+         CREATE TABLE lake.main.items(id BIGINT);
+         CREATE TABLE lake.main.empty(id BIGINT);
+         INSERT INTO lake.main.items SELECT range FROM range(100);
+         DELETE FROM lake.main.items WHERE id = 1;",
+    );
+    let sizes = "SELECT table_name, file_count, delete_file_count, file_size_bytes > 0, \
+                 delete_file_size_bytes > 0 FROM ducklake_table_info('lake') ORDER BY table_name;";
+    let queries = query_log(
+        store.path(),
+        data.path(),
+        "lake",
+        &[
+            sizes,
+            "SELECT database_name FROM pragma_database_size() WHERE database_name = 'lake';",
+        ],
+    );
+    assert!(
+        !queries.iter().any(|query| ducklake_tables_named_in(query)
+            .iter()
+            .any(|name| name == "ducklake_data_file" || name == "ducklake_delete_file")),
+        "table sizes still use metadata SQL: {queries:#?}"
+    );
+    assert_eq!(
+        csv_rows(&run_ducklake_sql(store.path(), data.path(), sizes)),
+        vec![
+            vec!["empty", "0", "0", "false", "false"],
+            vec!["items", "1", "1", "true", "true"]
         ]
     );
 }

@@ -161,6 +161,50 @@ pub async fn scan_inline(
     record
 }
 
+/// Rows per window while counting; bodies are skipped, so this only bounds
+/// the row records held at once.
+const COUNT_WINDOW_ROWS: usize = 65_536;
+
+/// Live rows of `table_id` at `snapshot` whose chunk was written under
+/// `schema_version` — the read model behind `moraine_inline_net_row_count`.
+///
+/// # Errors
+///
+/// Returns an error if the underlying store scan fails or decodes
+/// corrupt bytes.
+#[doc(hidden)]
+pub async fn inline_net_row_count(
+    catalog: &ReadOnlyCatalog,
+    table_id: u64,
+    schema_version: u64,
+    snapshot: u64,
+) -> Result<u64> {
+    let mut cursor = InlineScanCursor::open(
+        catalog,
+        table_id,
+        InlineScanKind::Table,
+        snapshot,
+        0,
+        Some(schema_version),
+        InlineBodies::Skip,
+    )
+    .await?;
+    let mut count = 0u64;
+    loop {
+        match cursor.next_window(COUNT_WINDOW_ROWS).await {
+            Ok(window) if window.rows.is_empty() => break,
+            Ok(window) => count += window.rows.len() as u64,
+            Err(error) => {
+                cursor.finish();
+                return Err(error);
+            }
+        }
+    }
+    cursor.finish();
+
+    Ok(count)
+}
+
 /// Every `(schema_version, arrow_schema)` recorded for `table_id`, in
 /// schema-version order — the read model behind `moraine_inline_schemas`.
 ///
@@ -1032,5 +1076,69 @@ mod tests {
         );
 
         catalog.close().await.unwrap();
+    }
+
+    /// `inline_net_row_count` counts one schema version's live rows at a
+    /// snapshot: tombstoned rows and other versions are excluded.
+    #[tokio::test]
+    async fn net_row_count_counts_one_versions_live_rows() {
+        let catalog = open().await;
+        let db_tx = catalog.begin_write_tx().unwrap();
+        let mut tx = StagedTransaction::begin_detached(&catalog, db_tx);
+        for schema_version in [0, 1] {
+            tx.stage(RowOperation::InlineSchema {
+                table_id: 1,
+                schema_version,
+                arrow_schema: b"schema".to_vec(),
+            });
+        }
+        tx.stage(RowOperation::InlineInsert {
+            table_id: 1,
+            schema_version: 0,
+            begin_snapshot: 1,
+            row_id_start: 0,
+            row_count: 2,
+            arrow_body: b"chunk-a".to_vec().into(),
+        });
+        tx.stage(RowOperation::InlineInsert {
+            table_id: 1,
+            schema_version: 1,
+            begin_snapshot: 1,
+            row_id_start: 2,
+            row_count: 1,
+            arrow_body: b"chunk-b".to_vec().into(),
+        });
+        tx.stage(RowOperation::Insert {
+            table: TableKind::Snapshot,
+            cells: snapshot_row(1),
+        });
+        tx.stage(RowOperation::Insert {
+            table: TableKind::SnapshotChanges,
+            cells: snapshot_changes_row(1),
+        });
+        tx.commit().await.unwrap();
+
+        let db_tx2 = catalog.begin_write_tx().unwrap();
+        let mut inline_delete = StagedTransaction::begin_detached(&catalog, db_tx2);
+        inline_delete.stage(RowOperation::InlineInlineDelete {
+            table_id: 1,
+            row_id: 1,
+            end_snapshot: 2,
+        });
+        inline_delete.stage(RowOperation::Insert {
+            table: TableKind::Snapshot,
+            cells: snapshot_row(2),
+        });
+        inline_delete.stage(RowOperation::Insert {
+            table: TableKind::SnapshotChanges,
+            cells: snapshot_changes_row(2),
+        });
+        inline_delete.commit().await.unwrap();
+
+        assert_eq!(inline_net_row_count(&catalog, 1, 0, 1).await.unwrap(), 2);
+        assert_eq!(inline_net_row_count(&catalog, 1, 0, 2).await.unwrap(), 1);
+        assert_eq!(inline_net_row_count(&catalog, 1, 1, 2).await.unwrap(), 1);
+        assert_eq!(inline_net_row_count(&catalog, 1, 7, 2).await.unwrap(), 0);
+        assert_eq!(inline_net_row_count(&catalog, 9, 0, 2).await.unwrap(), 0);
     }
 }

@@ -23,6 +23,28 @@ duckdb::idx_t MoraineMetadataManager::GetBeginSnapshotForTable(duckdb::TableInde
 	return begin.GetIndex();
 }
 
+duckdb::idx_t MoraineMetadataManager::GetNextColumnId(duckdb::TableIndex table_id) {
+	duckdb::optional_idx highest;
+	auto track = [&](const std::vector<duckdb::Value> &row, size_t index) {
+		if (row[index].IsNull()) {
+			return;
+		}
+		auto column_id = row[index].GetValue<duckdb::idx_t>();
+		if (!highest.IsValid() || column_id > highest.GetIndex()) {
+			highest = column_id;
+		}
+	};
+	// Dropped columns keep their ids reserved, and before 1.1 a column added
+	// and dropped in one transaction left its id only in the file statistics.
+	VisitMetadata("ducklake_column", {}, table_id.index, [&](const std::vector<duckdb::Value> &row) { track(row, 0); });
+	VisitMetadata("ducklake_file_column_stats", {}, table_id.index,
+	              [&](const std::vector<duckdb::Value> &row) { track(row, 2); });
+	if (!highest.IsValid()) {
+		throw duckdb::InternalException("Invalid result for GetNextColumnId");
+	}
+	return highest.GetIndex() + 1;
+}
+
 duckdb::idx_t MoraineMetadataManager::GetBeginSnapshotForSchemaVersion(duckdb::TableIndex table_id,
                                                                        duckdb::idx_t schema_version) {
 	auto &catalog = transaction.GetCatalog();

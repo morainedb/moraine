@@ -118,6 +118,13 @@ public:
 	GetGlobalTableStats(duckdb::DuckLakeSnapshot snapshot,
 	                    const duckdb::vector<duckdb::TableIndex> &table_ids = {}) override;
 	duckdb::map<duckdb::TableIndex, duckdb::idx_t> GetTableRecordCounts(duckdb::DuckLakeSnapshot snapshot) override;
+	duckdb::idx_t GetNetDataFileRowCount(duckdb::TableIndex table_id, duckdb::DuckLakeSnapshot snapshot) override;
+	duckdb::optional_idx GetNetDataFileRowCountForStats(duckdb::TableIndex table_id,
+	                                                    duckdb::DuckLakeSnapshot snapshot) override;
+	duckdb::idx_t GetNetInlinedRowCount(const duckdb::Identifier &inlined_table_name,
+	                                    duckdb::DuckLakeSnapshot snapshot) override;
+	duckdb::vector<duckdb::DuckLakeTableSizeInfo> GetTableSizes(duckdb::DuckLakeSnapshot snapshot) override;
+	duckdb::idx_t GetNextColumnId(duckdb::TableIndex table_id) override;
 	bool TryWriteAppendStats(const duckdb::DuckLakeGlobalStatsInfo &stats) override;
 	void FlushAppendStats() override;
 	void ClearAppendStats() override;
@@ -169,6 +176,10 @@ private:
 	                                  bool deletion);
 
 	std::vector<std::vector<duckdb::Value>> TableStatisticsRows(const char *name, duckdb::TableIndex table_id);
+	//! Visible data-file rows minus visible delete-file and inline deletions.
+	//! Unset when `require_exact` and a partially visible file hides the count.
+	duckdb::optional_idx NetDataFileRowCount(duckdb::TableIndex table_id, duckdb::DuckLakeSnapshot snapshot,
+	                                         bool require_exact, bool exclude_new_files);
 	duckdb::vector<duckdb::DuckLakeGlobalStatsInfo> pending_statistics;
 
 	struct PendingInlineAppend {
