@@ -659,3 +659,52 @@ fn identity_initial_default_and_column_refs_cross_the_boundary() {
         moraine_detach(handle);
     }
 }
+
+/// A view's identity cells and a column tag cross the boundary.
+#[test]
+fn view_identity_and_column_tags_cross_the_boundary() {
+    let lake = TempDir::new("commit-request-view-identity");
+    let handle = attach_ok(lake.path());
+    let mut arena = StrArena::new();
+    let seeded = seed_table(handle, &mut arena);
+
+    let request = new_request();
+    let mut cells = vec![u64_cell(1)];
+    cells.extend(existing(0));
+    cells.extend([
+        arena.cell("recent"),
+        arena.cell("duckdb"),
+        arena.cell("SELECT 1 AS x"),
+        arena.cell("0190f5a0-0000-7000-8000-00000000beef"),
+        arena.cell("\"x\""),
+    ]);
+    assert_eq!(add(request, 14, &cells), codes::OK);
+    let mut cells = vec![u64_cell(2)];
+    cells.extend(existing(0));
+    cells.push(arena.cell("items"));
+    assert_eq!(add(request, 2, &cells), codes::OK);
+    add_bigint_column(request, &mut arena, "id");
+    let mut cells = Vec::new();
+    cells.extend(created(2));
+    cells.extend([u64_cell(2), u64_cell(2), u64_cell(0)]);
+    cells.extend([arena.cell("comment"), arena.cell("the id")]);
+    assert_eq!(add(request, 35, &cells), codes::OK);
+    let _ = seeded;
+
+    let (code, mut receipt, err) = submit(handle, request, head(handle));
+    assert_eq!(code, codes::OK, "{}", message(&err));
+    // SAFETY: written by the submit above.
+    let created_ids = unsafe { std::slice::from_raw_parts(receipt.created, receipt.created_len) };
+    assert!(
+        created_ids
+            .iter()
+            .any(|created| created.placeholder == 1 && created.kind == 3),
+        "the view placeholder resolves to a view id"
+    );
+    // SAFETY: freed exactly once; request freed exactly once; detached once.
+    unsafe {
+        moraine_commit_receipt_free(&raw mut receipt);
+        moraine_commit_request_free(request);
+        moraine_detach(handle);
+    }
+}

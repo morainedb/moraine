@@ -1193,3 +1193,113 @@ async fn a_rewrite_ends_its_source_with_history() {
         .await
         .unwrap();
 }
+
+/// A view keeps the identity and aliases the client assigned, a column
+/// tag ends its earlier value into history, and an altered default carries
+/// its type.
+#[tokio::test]
+async fn views_column_tags_and_defaults_land_on_the_records() {
+    let catalog = open().await;
+    let (table, baseline) = seed_table(&catalog, "orders").await;
+    let found = std::sync::Mutex::new(None);
+    catalog
+        .commit(async |tx| {
+            let schema = tx.schema_by_name("main").await?.expect("main").id;
+            let columns = tx.columns_of(table).await?;
+            let a = columns
+                .iter()
+                .find(|column| column.name == "a")
+                .expect("a")
+                .id;
+            *found.lock().unwrap() = Some((schema, a));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (schema, a) = found.into_inner().unwrap().unwrap();
+    let main = ObjectRef::Existing(schema);
+    let a = ColumnRef::Existing(a);
+
+    let receipt = catalog
+        .commit_request(&CommitRequest {
+            baseline,
+            operations: vec![
+                RequestOperation::CreateView {
+                    placeholder: Placeholder::new(1),
+                    schema: main,
+                    name: "recent".into(),
+                    dialect: "duckdb".into(),
+                    sql: "SELECT a FROM orders".into(),
+                    uuid: Some("0190f5a0-0000-7000-8000-00000000beef".into()),
+                    column_aliases: Some("\"first\"".into()),
+                },
+                RequestOperation::SetColumnTag {
+                    table: ObjectRef::Existing(table),
+                    column: a,
+                    key: "comment".into(),
+                    value: "primary".into(),
+                },
+                RequestOperation::SetColumnTag {
+                    table: ObjectRef::Existing(table),
+                    column: a,
+                    key: "comment".into(),
+                    value: "key".into(),
+                },
+                RequestOperation::AlterColumn {
+                    table: ObjectRef::Existing(table),
+                    column: a,
+                    alteration: ColumnAlteration {
+                        default_value: Some(Some("now()".into())),
+                        default_value_type: Some("expression".into()),
+                        default_value_dialect: Some("duckdb".into()),
+                        ..ColumnAlteration::default()
+                    },
+                },
+            ],
+        })
+        .await
+        .unwrap();
+    let snapshot = receipt.snapshot.unwrap().get();
+
+    let views = crate::ffi_support::metadata_cursor::MetadataCursor::open(
+        &catalog,
+        crate::ffi_support::staged::TableKind::View,
+        None,
+        None,
+    )
+    .await
+    .unwrap()
+    .views()
+    .await
+    .unwrap()
+    .records;
+    assert_eq!(views.len(), 1);
+    assert_eq!(views[0].view_uuid, "0190f5a0-0000-7000-8000-00000000beef");
+    assert_eq!(views[0].column_aliases.as_deref(), Some("\"first\""));
+
+    let columns = crate::ffi_support::metadata_cursor::MetadataCursor::open(
+        &catalog,
+        crate::ffi_support::staged::TableKind::Column,
+        Some(table.get()),
+        None,
+    )
+    .await
+    .unwrap()
+    .columns()
+    .await
+    .unwrap()
+    .records;
+    let altered = columns
+        .iter()
+        .find(|record| record.column_name == "a" && record.end_snapshot.is_none())
+        .expect("the live column a");
+    assert_eq!(altered.default_value.as_deref(), Some("now()"));
+    assert_eq!(altered.default_value_type.as_deref(), Some("expression"));
+    assert_eq!(altered.default_value_dialect.as_deref(), Some("duckdb"));
+    let tags: Vec<(Option<u64>, &str)> = altered
+        .tags
+        .iter()
+        .map(|tag| (tag.end_snapshot, tag.value.as_str()))
+        .collect();
+    assert_eq!(tags, vec![(Some(snapshot), "primary"), (None, "key")]);
+}

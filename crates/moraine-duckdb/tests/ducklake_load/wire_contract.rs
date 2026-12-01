@@ -1392,6 +1392,122 @@ fn typed_commits_route_ddl_without_metadata_sql() {
     );
 }
 
+/// Fails if any logged query writes a metadata table through SQL.
+fn assert_no_metadata_writes(queries: &[String]) {
+    let writes: Vec<&String> = queries
+        .iter()
+        .filter(|query| {
+            let statement = query.trim_start().to_ascii_uppercase();
+            (statement.starts_with("INSERT")
+                || statement.starts_with("UPDATE")
+                || statement.starts_with("DELETE")
+                || statement.starts_with("DROP"))
+                && query.contains("__ducklake_metadata_lake")
+        })
+        .collect();
+    assert!(
+        writes.is_empty(),
+        "typed commits still write metadata through SQL: {writes:#?}"
+    );
+}
+
+/// Views, macros, comments, nullability and default changes, partitioning,
+/// and sorting publish through the typed route and read back as DuckLake
+/// wrote them.
+#[test]
+#[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
+fn typed_commits_route_views_macros_and_alterations_without_metadata_sql() {
+    let store = TempDir::new("typed-commit-catalog");
+    let data = TempDir::new("typed-commit-catalog-data");
+    run_ducklake_sql(
+        store.path(),
+        data.path(),
+        "CREATE TABLE lake.main.orders(id BIGINT, qty INTEGER, note VARCHAR);
+         INSERT INTO lake.main.orders VALUES (1, 2, 'a'), (2, 3, 'b');",
+    );
+    let queries = query_log(
+        store.path(),
+        data.path(),
+        "lake",
+        &[
+            "SET moraine_typed_commits = true;",
+            "CREATE VIEW lake.main.big(order_id, amount) AS SELECT id, qty FROM lake.main.orders WHERE qty > 2;",
+            "CREATE MACRO lake.main.twice(x) AS x * 2;",
+            "CREATE MACRO lake.main.scratch(x) AS x + 1;",
+            "DROP MACRO lake.main.scratch;",
+            "ALTER TABLE lake.main.orders ALTER COLUMN id SET NOT NULL;",
+            "ALTER TABLE lake.main.orders ALTER COLUMN qty SET DEFAULT 5;",
+            "COMMENT ON TABLE lake.main.orders IS 'orders placed';",
+            "COMMENT ON COLUMN lake.main.orders.note IS 'free text';",
+            "COMMENT ON VIEW lake.main.big IS 'the big ones';",
+            "ALTER TABLE lake.main.orders SET PARTITIONED BY (qty);",
+            "ALTER TABLE lake.main.orders SET SORTED BY (id DESC);",
+            "INSERT INTO lake.main.orders(id, note) VALUES (3, 'c');",
+            "CREATE VIEW lake.main.gone AS SELECT 1;",
+            "DROP VIEW lake.main.gone;",
+        ],
+    );
+    assert_no_metadata_writes(&queries);
+    assert_eq!(
+        csv_rows(&run_ducklake_sql(
+            store.path(),
+            data.path(),
+            "SELECT order_id, amount FROM lake.main.big ORDER BY order_id;"
+        )),
+        vec![vec!["2", "3"], vec!["3", "5"]]
+    );
+    assert_eq!(
+        csv_rows(&run_ducklake_sql(
+            store.path(),
+            data.path(),
+            "SELECT lake.main.twice(21), (SELECT count(*) FROM (SHOW ALL TABLES) WHERE name = 'gone');"
+        )),
+        vec![vec!["42", "0"]]
+    );
+    assert_eq!(
+        csv_rows(&run_ducklake_sql(
+            store.path(),
+            data.path(),
+            "SELECT column_name, \"null\", \"default\"
+             FROM (DESCRIBE lake.main.orders) ORDER BY column_name;"
+        )),
+        vec![
+            vec!["id", "NO", "NULL"],
+            vec!["note", "YES", "NULL"],
+            vec!["qty", "YES", "5"],
+        ]
+    );
+    assert_eq!(
+        csv_rows(&run_ducklake_sql(
+            store.path(),
+            data.path(),
+            "SELECT (SELECT value FROM __ducklake_metadata_lake.ducklake_tag
+                     WHERE key = 'comment' AND end_snapshot IS NULL AND object_id = 1),
+                    (SELECT value FROM __ducklake_metadata_lake.ducklake_tag
+                     WHERE key = 'comment' AND end_snapshot IS NULL AND object_id <> 1),
+                    (SELECT value FROM __ducklake_metadata_lake.ducklake_column_tag
+                     WHERE key = 'comment' AND end_snapshot IS NULL),
+                    (SELECT count(*) FROM __ducklake_metadata_lake.ducklake_partition_info
+                     WHERE end_snapshot IS NULL),
+                    (SELECT expression || ' ' || sort_direction
+                     FROM __ducklake_metadata_lake.ducklake_sort_expression
+                     JOIN __ducklake_metadata_lake.ducklake_sort_info USING (sort_id)
+                     WHERE end_snapshot IS NULL),
+                    (SELECT count(*) FROM __ducklake_metadata_lake.ducklake_macro WHERE end_snapshot IS NULL),
+                    (SELECT count(*) FROM __ducklake_metadata_lake.ducklake_view WHERE end_snapshot IS NULL);"
+        )),
+        vec![vec![
+            "orders placed",
+            "the big ones",
+            "free text",
+            "1",
+            "id DESC",
+            "1",
+            "1"
+        ]]
+    );
+}
+
 /// A second delete file on one data file replaces the first through the
 /// typed route, scheduling the old file for removal.
 #[test]

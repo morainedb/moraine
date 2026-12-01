@@ -656,6 +656,60 @@ impl Transaction {
         self.relation(schema, name).await?;
         self.inner.create_view(schema, name, dialect, sql)
     }
+    /// Creates a view under the UUID an external client assigned, with the
+    /// column aliases it recorded verbatim.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Constraint`] if `uuid` is empty, and
+    /// otherwise what [`Self::create_view`] returns.
+    pub async fn create_view_identified(
+        &mut self,
+        schema: SchemaId,
+        name: &str,
+        dialect: &str,
+        sql: &str,
+        column_aliases: Option<&str>,
+        uuid: &str,
+    ) -> Result<ViewId> {
+        self.relation(schema, name).await?;
+        self.inner
+            .create_view_identified(schema, name, dialect, sql, column_aliases, uuid)
+    }
+
+    /// Sets a tag on a column, ending its earlier value into history.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::NotFound`] if the table or column is not
+    /// live, or [`crate::Error::Constraint`] if the key is empty.
+    pub async fn set_column_tag(
+        &mut self,
+        table: TableId,
+        column: ColumnId,
+        key: &str,
+        value: &str,
+    ) -> Result<()> {
+        self.definition(table).await?;
+        self.inner.set_column_tag(table, column, key, value)
+    }
+
+    /// Removes a column's tag, ending its live value into history.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::NotFound`] if the table or column is not
+    /// live, or [`crate::Error::Constraint`] if the key is empty.
+    pub async fn remove_column_tag(
+        &mut self,
+        table: TableId,
+        column: ColumnId,
+        key: &str,
+    ) -> Result<()> {
+        self.definition(table).await?;
+        self.inner.remove_column_tag(table, column, key)
+    }
+
     /// Replaces a view's definition as a new version.
     ///
     /// # Errors

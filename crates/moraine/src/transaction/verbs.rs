@@ -23,9 +23,9 @@ use crate::{
         index_encoding::{Direction, IndexKeyValue, NullOrder, encode_ordered_index_entry},
         key::EntityKey,
         proto::{
-            ColumnValue, DataFileValue, DeleteFileValue, FileColumnStatsValue, FilePartitionValue,
-            GcFileValue, IndexValue, MacroImplementation, MacroParameter, MacroValue,
-            PartitionColumn, PartitionValue, SchemaValue, SortExpression, SortValue,
+            ColumnTag, ColumnValue, DataFileValue, DeleteFileValue, FileColumnStatsValue,
+            FilePartitionValue, GcFileValue, IndexValue, MacroImplementation, MacroParameter,
+            MacroValue, PartitionColumn, PartitionValue, SchemaValue, SortExpression, SortValue,
             TableColumnStatsValue, TableStatsValue, TableValue, TagEntry, TagValue, ViewValue,
         },
     },
@@ -689,6 +689,8 @@ impl Transaction {
             column_type,
             nulls_allowed,
             default_value,
+            default_value_type,
+            default_value_dialect,
         } = alteration;
         // The index encoding is type-bound, so a type change on an indexed
         // column would invalidate its entries.
@@ -697,10 +699,17 @@ impl Transaction {
                 "column {column} of table {table} is indexed; drop the index before changing its type"
             )));
         }
+        let (default_value_type, default_value_dialect) = if default_value.is_some() {
+            (default_value_type, default_value_dialect)
+        } else {
+            (value.default_value_type, value.default_value_dialect)
+        };
         self.state.put_column(ColumnValue {
             column_type: column_type.unwrap_or(value.column_type),
             nulls_allowed: nulls_allowed.unwrap_or(value.nulls_allowed),
             default_value: default_value.unwrap_or(value.default_value),
+            default_value_type,
+            default_value_dialect,
             begin_snapshot: self.new_snapshot_id,
             ..value
         });
@@ -2104,6 +2113,43 @@ impl Transaction {
         dialect: &str,
         sql: &str,
     ) -> Result<ViewId> {
+        let uuid = Uuid::new_v4().to_string();
+        self.create_view_rows(schema, name, dialect, sql, None, &uuid)
+    }
+
+    /// Creates a view under the UUID an external client assigned, with the
+    /// column aliases it recorded verbatim.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Constraint`] if `uuid` is empty, and otherwise what
+    /// [`Self::create_view`] returns.
+    pub fn create_view_identified(
+        &mut self,
+        schema: SchemaId,
+        name: &str,
+        dialect: &str,
+        sql: &str,
+        column_aliases: Option<&str>,
+        uuid: &str,
+    ) -> Result<ViewId> {
+        if uuid.is_empty() {
+            return Err(Error::Constraint(format!(
+                "view {name} identity needs a uuid"
+            )));
+        }
+        self.create_view_rows(schema, name, dialect, sql, column_aliases, uuid)
+    }
+
+    fn create_view_rows(
+        &mut self,
+        schema: SchemaId,
+        name: &str,
+        dialect: &str,
+        sql: &str,
+        column_aliases: Option<&str>,
+        uuid: &str,
+    ) -> Result<ViewId> {
         path_safe_name("view", name)?;
         let Some(schema_rec) = self.state.schemas.get(&schema.get()) else {
             return Err(Error::NotFound(format!("schema {schema}")));
@@ -2114,14 +2160,14 @@ impl Transaction {
 
         self.state.put_view(ViewValue {
             view_id,
-            view_uuid: Uuid::new_v4().to_string(),
+            view_uuid: uuid.to_owned(),
             begin_snapshot: self.new_snapshot_id,
             end_snapshot: None,
             schema_id: schema.get(),
             view_name: name.to_owned(),
             dialect: dialect.to_owned(),
             sql: sql.to_owned(),
-            column_aliases: None,
+            column_aliases: column_aliases.map(str::to_owned),
             column_tags: Vec::new(),
         });
         self.ops.push(Operation::CreateView {
@@ -2414,9 +2460,55 @@ impl Transaction {
         true
     }
 
+    /// Sets a tag on a column. An existing value for the key ends into the
+    /// column's tag history and the new value begins at this commit's
+    /// snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotFound`] if the table or column is not live, or
+    /// [`Error::Constraint`] if the key is empty.
+    pub fn set_column_tag(
+        &mut self,
+        table: TableId,
+        column: ColumnId,
+        key: &str,
+        value: &str,
+    ) -> Result<()> {
+        nonempty_name("tag key", key)?;
+        let mut record = self.live_column(table, column)?;
+        end_live_column_tag(&mut record, key, self.new_snapshot_id);
+        record.tags.push(ColumnTag {
+            begin_snapshot: self.new_snapshot_id,
+            end_snapshot: None,
+            key: key.to_owned(),
+            value: value.to_owned(),
+        });
+        self.state.put_column(record);
+        self.mark_altered(table.get());
+        Ok(())
+    }
+
+    /// Removes a column's tag: its live value ends into the column's tag
+    /// history. Removing an absent key is a no-op.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotFound`] if the table or column is not live, or
+    /// [`Error::Constraint`] if the key is empty.
+    pub fn remove_column_tag(&mut self, table: TableId, column: ColumnId, key: &str) -> Result<()> {
+        nonempty_name("tag key", key)?;
+        let mut record = self.live_column(table, column)?;
+        if end_live_column_tag(&mut record, key, self.new_snapshot_id) {
+            self.state.put_column(record);
+            self.mark_altered(table.get());
+        }
+        Ok(())
+    }
+
     /// Sets a tag on a schema, table, or view. An existing value for the
     /// key ends into the object's tag history and the new value begins at
-    /// this commit's snapshot. Column tags are not reachable here.
+    /// this commit's snapshot. Column tags go through [`Self::set_column_tag`].
     ///
     /// # Errors
     ///
@@ -3192,6 +3284,21 @@ fn path_safe_name(what: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Ends the live entry for `key` among a column's tags; false if none was live.
+fn end_live_column_tag(column: &mut ColumnValue, key: &str, new_snapshot_id: u64) -> bool {
+    match column
+        .tags
+        .iter_mut()
+        .find(|tag| tag.key == key && tag.end_snapshot.is_none())
+    {
+        Some(live) => {
+            live.end_snapshot = Some(new_snapshot_id);
+            true
+        }
+        None => false,
+    }
+}
+
 /// A file's partition values as stored records, indexed by key position.
 fn file_partition_values(values: &[String]) -> Vec<FilePartitionValue> {
     values
@@ -3732,6 +3839,7 @@ mod tests {
                     column_type: Some("VARCHAR".into()),
                     nulls_allowed: Some(false),
                     default_value: Some(Some("''".into())),
+                    ..ColumnAlteration::default()
                 },
             )
             .unwrap();

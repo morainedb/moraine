@@ -8,6 +8,12 @@
 struct MoraineFileChangeRow;
 struct MoraineCommitReceipt;
 
+namespace duckdb {
+struct AlterTableInfo;
+struct SetCommentInfo;
+struct SetColumnCommentInfo;
+} // namespace duckdb
+
 namespace moraine_duckdb {
 
 struct MetadataTableSpec;
@@ -37,7 +43,20 @@ struct CapturedChange {
 		RenameTable,
 		AddColumn,
 		RenameColumn,
-		DropColumn
+		AlterColumn,
+		DropColumn,
+		SetPartitioning,
+		ClearPartitioning,
+		SetSorting,
+		ClearSorting,
+		CreateView,
+		DropView,
+		CreateMacro,
+		DropMacro,
+		SetTag,
+		RemoveTag,
+		SetColumnTag,
+		RemoveColumnTag
 	};
 	Kind kind;
 	//! The schema or table the change targets: transaction-local for a created one.
@@ -51,10 +70,27 @@ struct CapturedChange {
 	duckdb::DuckLakePath path;
 	//! Created-table columns, or the one added column once its entry arrives.
 	duckdb::vector<duckdb::DuckLakeColumnInfo> columns;
-	//! The renamed or dropped column's field id.
+	//! The renamed, altered, dropped, or tagged column's field id.
 	uint64_t column_id = 0;
-	//! An added column awaiting the table version that carries it.
+	//! An added or altered column, partitioning, or sorting awaiting the
+	//! table version that carries it.
 	bool awaiting_column = false;
+	//! A created view's query.
+	duckdb::string sql;
+	//! A created view's column aliases, as DuckLake quotes them.
+	bool has_aliases = false;
+	duckdb::string aliases;
+	//! A created macro's definition, and whether it is a scalar or table macro.
+	duckdb::DuckLakeMacroInfo macro_info;
+	duckdb::CatalogType entry_type = duckdb::CatalogType::INVALID;
+	//! A tag's target kind (0 schema, 1 table, 2 view), key, and value.
+	uint64_t tag_kind = 0;
+	duckdb::string key;
+	duckdb::string value;
+	//! A new partitioning: field ids with their transforms.
+	duckdb::vector<std::pair<uint64_t, duckdb::string>> partition_fields;
+	//! A new sorting.
+	duckdb::vector<duckdb::DuckLakeSortFieldInfo> sort_fields;
 };
 
 //! The metadata manager DuckLake creates for a lake whose metadata path
@@ -275,6 +311,15 @@ private:
 	                 void *request);
 	//! A catalog change the typed route cannot express was made.
 	bool unsupported_ddl = false;
+	//! Captures one ALTER TABLE as a change, or marks it unsupported.
+	void CaptureTableAlteration(const duckdb::DuckLakeTableEntry &table, const duckdb::AlterTableInfo &alter);
+	//! Captures a table or view comment as a tag change.
+	void CaptureComment(duckdb::CatalogEntry &entry, const duckdb::SetCommentInfo &info);
+	//! Captures a column comment as a column tag change.
+	void CaptureColumnComment(duckdb::CatalogEntry &entry, const duckdb::SetColumnCommentInfo &info);
+	//! Completes a captured change with the altered table version that
+	//! carries its column, partitioning, or sorting.
+	void CompleteCapturedChange(CapturedChange &change, const duckdb::DuckLakeTableEntry &table);
 	//! Tables this transaction created, by their transaction-local id.
 	duckdb::unordered_set<uint64_t> created_tables;
 	//! Schemas this transaction created, by their transaction-local id.

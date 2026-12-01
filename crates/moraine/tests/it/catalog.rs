@@ -379,6 +379,7 @@ async fn type_promotion_is_time_travel_correct() {
                     column_type: Some("BIGINT".into()),
                     nulls_allowed: None,
                     default_value: None,
+                    ..ColumnAlteration::default()
                 },
             )
             .await?;

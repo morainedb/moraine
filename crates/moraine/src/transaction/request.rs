@@ -139,6 +139,10 @@ pub enum RequestOperation {
         name: String,
         dialect: String,
         sql: String,
+        /// The UUID an external client assigned; `None` mints one.
+        uuid: Option<String>,
+        /// The column aliases an external client recorded, verbatim.
+        column_aliases: Option<String>,
     },
     AlterView {
         view: ViewId,
@@ -209,6 +213,19 @@ pub enum RequestOperation {
     },
     RemoveTag {
         target: TagTarget,
+        key: String,
+    },
+    /// [`Transaction::set_column_tag`].
+    SetColumnTag {
+        table: ObjectRef<TableId>,
+        column: ColumnRef,
+        key: String,
+        value: String,
+    },
+    /// [`Transaction::remove_column_tag`].
+    RemoveColumnTag {
+        table: ObjectRef<TableId>,
+        column: ColumnRef,
         key: String,
     },
     SetOption {
@@ -484,10 +501,24 @@ async fn replay_definition(
             name,
             dialect,
             sql,
+            uuid,
+            column_aliases,
         } => {
-            let id = tx
-                .create_view(resolved.schema(*schema)?, name, dialect, sql)
-                .await?;
+            let schema = resolved.schema(*schema)?;
+            let id = match uuid {
+                Some(uuid) => {
+                    tx.create_view_identified(
+                        schema,
+                        name,
+                        dialect,
+                        sql,
+                        column_aliases.as_deref(),
+                        uuid,
+                    )
+                    .await?
+                }
+                None => tx.create_view(schema, name, dialect, sql).await?,
+            };
             resolved.record(*placeholder, CreatedId::View(id))?;
         }
         Op::AlterView { view, dialect, sql } => tx.alter_view(*view, dialect, sql).await?,
@@ -719,6 +750,24 @@ async fn replay_data(
         }
         Op::SetTag { target, key, value } => tx.set_tag(*target, key, value).await?,
         Op::RemoveTag { target, key } => tx.remove_tag(*target, key).await?,
+        Op::SetColumnTag {
+            table,
+            column,
+            key,
+            value,
+        } => {
+            tx.set_column_tag(
+                resolved.table(*table)?,
+                resolved.column(*column)?,
+                key,
+                value,
+            )
+            .await?;
+        }
+        Op::RemoveColumnTag { table, column, key } => {
+            tx.remove_column_tag(resolved.table(*table)?, resolved.column(*column)?, key)
+                .await?;
+        }
         Op::SetOption { scope, key, value } => tx.set_option(*scope, key, value).await?,
         Op::UnsetOption { scope, key } => tx.unset_option(*scope, key).await?,
         _ => {

@@ -290,10 +290,18 @@ fn definition_operation(kind: i32, cursor: &mut Cursor<'_>) -> Result<Op, AbiErr
                 let nulls_allowed = cursor.opt_bool()?;
                 let changes_default = cursor.bool()?;
                 let default_value = cursor.opt_str()?;
+                // Optional: the new default's type and dialect.
+                let (default_value_type, default_value_dialect) = if cursor.remaining() {
+                    (cursor.opt_str()?, cursor.opt_str()?)
+                } else {
+                    (None, None)
+                };
                 ColumnAlteration {
                     column_type,
                     nulls_allowed,
                     default_value: changes_default.then_some(default_value),
+                    default_value_type,
+                    default_value_dialect,
                 }
             },
         },
@@ -322,13 +330,28 @@ fn definition_operation(kind: i32, cursor: &mut Cursor<'_>) -> Result<Op, AbiErr
 /// Kinds 14 through 18: view and macro operations.
 fn view_macro_operation(kind: i32, cursor: &mut Cursor<'_>) -> Result<Op, AbiError> {
     Ok(match kind {
-        14 => Op::CreateView {
-            placeholder: cursor.placeholder()?,
-            schema: cursor.object(SchemaId::new)?,
-            name: cursor.str()?,
-            dialect: cursor.str()?,
-            sql: cursor.str()?,
-        },
+        14 => {
+            let placeholder = cursor.placeholder()?;
+            let schema = cursor.object(SchemaId::new)?;
+            let name = cursor.str()?;
+            let dialect = cursor.str()?;
+            let sql = cursor.str()?;
+            // Optional: the identity an external client assigned.
+            let (uuid, column_aliases) = if cursor.remaining() {
+                (Some(cursor.str()?), cursor.opt_str()?)
+            } else {
+                (None, None)
+            };
+            Op::CreateView {
+                placeholder,
+                schema,
+                name,
+                dialect,
+                sql,
+                uuid,
+                column_aliases,
+            }
+        }
         15 => Op::AlterView {
             view: ViewId::new(cursor.u64()?),
             dialect: cursor.str()?,
@@ -432,7 +455,8 @@ fn data_operation(kind: i32, cursor: &mut Cursor<'_>) -> Result<Op, AbiError> {
     })
 }
 
-/// Kinds 29 through 33: inlined-data, commit-record, and merge operations.
+/// Kinds 29 through 36: inlined-data, commit-record, maintenance, and
+/// column-tag operations.
 fn inline_operation(kind: i32, cursor: &mut Cursor<'_>) -> Result<Op, AbiError> {
     Ok(match kind {
         29 => Op::InlineDelete {
@@ -469,12 +493,23 @@ fn inline_operation(kind: i32, cursor: &mut Cursor<'_>) -> Result<Op, AbiError> 
                 .collect(),
             outputs: Vec::new(),
         },
+        35 => Op::SetColumnTag {
+            table: cursor.object(TableId::new)?,
+            column: cursor.column()?,
+            key: cursor.str()?,
+            value: cursor.str()?,
+        },
+        36 => Op::RemoveColumnTag {
+            table: cursor.object(TableId::new)?,
+            column: cursor.column()?,
+            key: cursor.str()?,
+        },
         _ => return Err(AbiError::invalid_argument("unreachable operation kind")),
     })
 }
 
 fn operation_name(kind: i32) -> Result<&'static str, AbiError> {
-    const NAMES: [&str; 35] = [
+    const NAMES: [&str; 37] = [
         "create_schema",
         "drop_schema",
         "create_table",
@@ -510,6 +545,8 @@ fn operation_name(kind: i32) -> Result<&'static str, AbiError> {
         "inline_file_delete",
         "merge_data_files",
         "rewrite_data_files",
+        "set_column_tag",
+        "remove_column_tag",
     ];
     usize::try_from(kind)
         .ok()

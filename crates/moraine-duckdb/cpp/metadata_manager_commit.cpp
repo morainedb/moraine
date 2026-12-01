@@ -146,7 +146,24 @@ constexpr int32_t kRenameTable = 3;
 constexpr int32_t kDropTable = 5;
 constexpr int32_t kAddColumn = 6;
 constexpr int32_t kRenameColumn = 7;
+constexpr int32_t kAlterColumn = 8;
 constexpr int32_t kDropColumn = 9;
+constexpr int32_t kSetPartitioning = 10;
+constexpr int32_t kClearPartitioning = 11;
+constexpr int32_t kSetSorting = 12;
+constexpr int32_t kClearSorting = 13;
+constexpr int32_t kCreateView = 14;
+constexpr int32_t kDropView = 16;
+constexpr int32_t kCreateMacro = 17;
+constexpr int32_t kDropMacro = 18;
+constexpr int32_t kSetTag = 25;
+constexpr int32_t kRemoveTag = 26;
+constexpr int32_t kSetColumnTag = 35;
+constexpr int32_t kRemoveColumnTag = 36;
+constexpr int32_t kPartitionColumnDetail = 1;
+constexpr int32_t kSortKeyDetail = 2;
+constexpr int32_t kMacroImplementationDetail = 3;
+constexpr int32_t kMacroParameterDetail = 4;
 constexpr int32_t kColumnDetail = 0;
 constexpr int32_t kPartitionValueDetail = 5;
 constexpr int32_t kColumnStatsDetail = 6;
@@ -257,6 +274,116 @@ void AddCapturedChanges(const duckdb::vector<CapturedChange> &changes, RequestHa
 			ObjectRef(record, change.id);
 			record.ExistingColumn(change.column_id);
 			request.Add(kDropColumn, record);
+			break;
+		case Kind::AlterColumn: {
+			// Nullability and the default as the altered entry carries them;
+			// the type stays.
+			auto &column = change.columns[0];
+			ObjectRef(record, change.id);
+			record.ExistingColumn(change.column_id);
+			record.Null();
+			record.Bool(column.nulls_allowed);
+			record.Bool(true);
+			OptValue(record, column.default_value);
+			record.OptStr(!column.default_value_type.empty(), column.default_value_type);
+			record.Str("duckdb");
+			request.Add(kAlterColumn, record);
+			break;
+		}
+		case Kind::SetPartitioning:
+			ObjectRef(record, change.id);
+			request.Add(kSetPartitioning, record);
+			for (auto &field : change.partition_fields) {
+				CellRecord detail;
+				detail.ExistingColumn(field.first);
+				detail.Str(field.second);
+				request.AddDetail(kPartitionColumnDetail, detail);
+			}
+			break;
+		case Kind::ClearPartitioning:
+			ObjectRef(record, change.id);
+			request.Add(kClearPartitioning, record);
+			break;
+		case Kind::SetSorting:
+			ObjectRef(record, change.id);
+			request.Add(kSetSorting, record);
+			for (auto &field : change.sort_fields) {
+				CellRecord detail;
+				detail.Str(field.expression);
+				detail.Str(field.dialect);
+				detail.Str(field.sort_direction == duckdb::OrderType::DESCENDING ? "DESC" : "ASC");
+				detail.Str(field.null_order == duckdb::OrderByNullType::NULLS_FIRST ? "NULLS_FIRST" : "NULLS_LAST");
+				request.AddDetail(kSortKeyDetail, detail);
+			}
+			break;
+		case Kind::ClearSorting:
+			ObjectRef(record, change.id);
+			request.Add(kClearSorting, record);
+			break;
+		case Kind::CreateView:
+			record.U64(change.id);
+			ObjectRef(record, change.schema_id);
+			record.Str(change.name);
+			record.Str("duckdb");
+			record.Str(change.sql);
+			record.Str(change.uuid);
+			record.OptStr(change.has_aliases, change.aliases);
+			request.Add(kCreateView, record);
+			break;
+		case Kind::DropView:
+			record.U64(change.id);
+			request.Add(kDropView, record);
+			break;
+		case Kind::CreateMacro:
+			record.U64(change.id);
+			ObjectRef(record, change.schema_id);
+			record.Str(change.name);
+			request.Add(kCreateMacro, record);
+			for (auto &implementation : change.macro_info.implementations) {
+				CellRecord detail;
+				detail.Str(implementation.dialect);
+				detail.Str(implementation.sql);
+				detail.Str(implementation.type);
+				request.AddDetail(kMacroImplementationDetail, detail);
+				for (auto &parameter : implementation.parameters) {
+					CellRecord parameter_detail;
+					parameter_detail.Str(parameter.parameter_name.GetIdentifierName());
+					parameter_detail.Str(parameter.parameter_type);
+					OptValue(parameter_detail, parameter.default_value);
+					parameter_detail.Str(parameter.default_value_type);
+					request.AddDetail(kMacroParameterDetail, parameter_detail);
+				}
+			}
+			break;
+		case Kind::DropMacro:
+			record.U64(change.id);
+			request.Add(kDropMacro, record);
+			break;
+		case Kind::SetTag:
+			record.U64(change.tag_kind);
+			record.U64(change.id);
+			record.Str(change.key);
+			record.Str(change.value);
+			request.Add(kSetTag, record);
+			break;
+		case Kind::RemoveTag:
+			record.U64(change.tag_kind);
+			record.U64(change.id);
+			record.Str(change.key);
+			request.Add(kRemoveTag, record);
+			break;
+		case Kind::SetColumnTag:
+			ObjectRef(record, change.id);
+			record.ExistingColumn(change.column_id);
+			record.Str(change.key);
+			record.Str(change.value);
+			request.Add(kSetColumnTag, record);
+			break;
+		case Kind::RemoveColumnTag:
+			ObjectRef(record, change.id);
+			record.ExistingColumn(change.column_id);
+			record.Str(change.key);
+			request.Add(kRemoveColumnTag, record);
 			break;
 		}
 	}
@@ -507,6 +634,10 @@ void MoraineMetadataManager::ReconcileCreatedEntries(const MoraineCommitReceipt 
 				oids[{duckdb::CatalogType::SCHEMA_ENTRY, created.id}] = change.oid;
 			} else if (change.kind == CapturedChange::Kind::CreateTable && created.kind == 1) {
 				oids[{duckdb::CatalogType::TABLE_ENTRY, created.id}] = change.oid;
+			} else if (change.kind == CapturedChange::Kind::CreateView && created.kind == 3) {
+				oids[{duckdb::CatalogType::VIEW_ENTRY, created.id}] = change.oid;
+			} else if (change.kind == CapturedChange::Kind::CreateMacro && created.kind == 4) {
+				oids[{change.entry_type, created.id}] = change.oid;
 			}
 		}
 	}
@@ -539,10 +670,7 @@ bool MoraineMetadataManager::ResetConfigOption(const duckdb::DuckLakeConfigOptio
 
 bool MoraineMetadataManager::TypedRouteSupports(duckdb::DuckLakeTransaction &flush_transaction,
                                                 const duckdb::TransactionChangeInformation &changes) const {
-	bool uncaptured_changes = !changes.created_scalar_macros.empty() || !changes.created_table_macros.empty() ||
-	                          !changes.altered_views.empty() || !changes.dropped_views.empty() ||
-	                          !changes.dropped_scalar_macros.empty() || !changes.dropped_table_macros.empty();
-	if (unsupported_ddl || uncaptured_changes || changes.HasRefChanges() || !changes.expired_snapshots.empty()) {
+	if (unsupported_ddl || changes.HasRefChanges() || !changes.expired_snapshots.empty()) {
 		return false;
 	}
 	for (auto &change : captured_changes) {

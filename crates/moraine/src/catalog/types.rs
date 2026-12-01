@@ -835,6 +835,12 @@ pub struct ColumnInfo {
 /// (`Some(None)`) is distinct from "leave it" (`None`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ColumnAlteration {
+    /// The new default's type, when `default_value` changes it; `None`
+    /// clears the recorded type.
+    pub default_value_type: Option<String>,
+    /// The new default's dialect, when `default_value` changes it; `None`
+    /// clears the recorded dialect.
+    pub default_value_dialect: Option<String>,
     /// New column type, if changing.
     pub column_type: Option<String>,
     /// New nullability, if changing.

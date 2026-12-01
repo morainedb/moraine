@@ -185,8 +185,8 @@ Mutation methods on `Transaction` are async.
 |---|---|
 | Schemas | `create_schema`, `create_schema_identified` (under the UUID and path an external client assigned), `drop_schema` |
 | Tables | `create_table`, `create_table_identified` (under the UUID and path an external client assigned), `rename_table`, `set_table_schema`, `drop_table` |
-| Columns | `add_column`, `rename_column`, `alter_column`, `drop_column`. `ColumnDef` carries the default's type and dialect and an initial default verbatim for an external client. |
-| Views | `create_view`, `alter_view`, `drop_view` |
+| Columns | `add_column`, `rename_column`, `alter_column`, `drop_column`. `ColumnDef` carries the default's type and dialect and an initial default verbatim for an external client; `ColumnAlteration` carries the new default's type and dialect alongside it. |
+| Views | `create_view`, `create_view_identified` (under the UUID and column aliases an external client assigned), `alter_view`, `drop_view` |
 | Macros | `create_macro`, `drop_macro` |
 | Partitioning | `set_partitioning`, `clear_partitioning` |
 | Sorting | `set_sorting`, `clear_sorting`. A sort change does not advance the schema version. |
@@ -194,7 +194,7 @@ Mutation methods on `Transaction` are async.
 | Data files | `register_data_file`, carrying column statistics, partition values, and index entries. `expire_data_file`. `merge_data_files`, which removes the merged sources outright, schedules their files, and registers the outputs backdated under the sources' row ids and snapshots. `rewrite_data_files`, which ends the sources and their delete files with history, registers the outputs at the commit under preserved row ids, and moves the row count and bytes to them. |
 | Delete files | `register_delete_file`, carrying index removals; `register_delete_file_replacing`, which removes the data file's superseded delete file outright, schedules its removal, and records the new file from the earliest deletion it carries forward with its own deletions dated to the commit. `expire_delete_file` |
 | Statistics | `update_table_stats`, `update_column_stats` |
-| Tags | `set_tag`, `remove_tag` on a schema, table, or view. Column tags travel on the column record. |
+| Tags | `set_tag`, `remove_tag` on a schema, table, or view; `set_column_tag`, `remove_column_tag` on a column, whose tags travel on its record. |
 | Options | `set_option`, `unset_option`. An options-only commit mints no snapshot. |
 | Inlined data | `inline_insert`, `inline_insert_at` (rows keep the dense ids from a given start), `inline_delete`, `inline_file_delete` (positions of a data file deleted inline, combining with its delete file), `flush_inlined_data`, `flush_inlined_data_at` (draining only chunks at or below the snapshot the flushed files were read at, which a replay after a benign race needs) |
 | Commit record | `set_commit_info`: author, message, and extra information on the snapshot. No change-set entry; mints no snapshot by itself. |
