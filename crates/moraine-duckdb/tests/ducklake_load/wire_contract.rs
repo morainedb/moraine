@@ -1186,7 +1186,6 @@ fn typed_commits_route_appends_without_metadata_sql() {
         data.path(),
         "lake",
         &[
-            "SET moraine_typed_commits = true;",
             "INSERT INTO lake.main.items VALUES (2, 'inline'), (3, 'inline');",
             "INSERT INTO lake.main.items SELECT range, 'file' FROM range(10, 110);",
         ],
@@ -1249,7 +1248,6 @@ fn typed_commits_route_deletes_without_metadata_sql() {
         data.path(),
         "lake",
         &[
-            "SET moraine_typed_commits = true;",
             "DELETE FROM lake.main.items WHERE id = 5;",
             "DELETE FROM lake.main.items WHERE id = 101;",
             "DELETE FROM lake.main.items WHERE id BETWEEN 10 AND 59;",
@@ -1316,10 +1314,7 @@ fn typed_commits_route_whole_file_drops_without_metadata_sql() {
         store.path(),
         data.path(),
         "lake",
-        &[
-            "SET moraine_typed_commits = true;",
-            "DELETE FROM lake.main.items WHERE id < 50;",
-        ],
+        &["DELETE FROM lake.main.items WHERE id < 50;"],
     );
     assert_no_metadata_writes(&queries);
     assert_eq!(
@@ -1360,7 +1355,6 @@ fn typed_commits_route_ddl_without_metadata_sql() {
         data.path(),
         "lake",
         &[
-            "SET moraine_typed_commits = true;",
             "CREATE SCHEMA lake.sales;",
             "BEGIN; CREATE TABLE lake.sales.orders(id BIGINT NOT NULL, note VARCHAR DEFAULT 'none'); \
              INSERT INTO lake.sales.orders VALUES (1, 'a'), (2, 'b'); COMMIT;",
@@ -1504,7 +1498,6 @@ fn typed_commits_route_views_macros_and_alterations_without_metadata_sql() {
         data.path(),
         "lake",
         &[
-            "SET moraine_typed_commits = true;",
             "CREATE VIEW lake.main.big(order_id, amount) AS SELECT id, qty FROM lake.main.orders WHERE qty > 2;",
             "CREATE MACRO lake.main.twice(x) AS x * 2;",
             "CREATE MACRO lake.main.scratch(x) AS x + 1;",
@@ -1601,7 +1594,6 @@ fn typed_commits_route_type_field_view_and_option_changes_without_metadata_sql()
         data.path(),
         "lake",
         &[
-            "SET moraine_typed_commits = true;",
             "ALTER TABLE lake.main.t ALTER COLUMN id SET DATA TYPE BIGINT;",
             "ALTER TABLE lake.main.t ADD COLUMN s.c INTEGER DEFAULT 7;",
             "ALTER TABLE lake.main.t RENAME COLUMN s.b TO bb;",
@@ -1849,7 +1841,6 @@ fn typed_commits_replace_delete_files_without_metadata_sql() {
         data.path(),
         "lake",
         &[
-            "SET moraine_typed_commits = true;",
             "DELETE FROM lake.main.items WHERE id < 10;",
             "DELETE FROM lake.main.items WHERE id >= 90;",
         ],
@@ -1906,10 +1897,7 @@ fn typed_commits_route_inline_flushes_without_metadata_sql() {
         store.path(),
         data.path(),
         "lake",
-        &[
-            "SET moraine_typed_commits = true;",
-            "CALL ducklake_flush_inlined_data('lake');",
-        ],
+        &["CALL ducklake_flush_inlined_data('lake');"],
     );
     let writes: Vec<&String> = queries
         .iter()
@@ -1975,10 +1963,7 @@ fn typed_commits_route_merges_without_metadata_sql() {
         store.path(),
         data.path(),
         "lake",
-        &[
-            "SET moraine_typed_commits = true;",
-            "CALL ducklake_merge_adjacent_files('lake');",
-        ],
+        &["CALL ducklake_merge_adjacent_files('lake');"],
     );
     let writes: Vec<&String> = queries
         .iter()
@@ -2042,10 +2027,7 @@ fn typed_commits_route_delete_rewrites_without_metadata_sql() {
         store.path(),
         data.path(),
         "lake",
-        &[
-            "SET moraine_typed_commits = true;",
-            "CALL ducklake_rewrite_data_files('lake', delete_threshold => 0.0);",
-        ],
+        &["CALL ducklake_rewrite_data_files('lake', delete_threshold => 0.0);"],
     );
     let writes: Vec<&String> = queries
         .iter()
@@ -2300,8 +2282,8 @@ fn typed_commits_route_indexed_tables_without_metadata_sql() {
 }
 
 /// Snapshot expiry and file cleanup route typed: moraine plans the cascade
-/// DuckLake's cleanup would issue as SQL, and lands the same rows as the
-/// SQL loop does.
+/// DuckLake's cleanup would issue as SQL, and lands the same rows as stock
+/// DuckLake does.
 #[test]
 #[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
 fn typed_commits_route_snapshot_expiry_and_cleanup_without_metadata_sql() {
@@ -2319,11 +2301,7 @@ fn typed_commits_route_snapshot_expiry_and_cleanup_without_metadata_sql() {
          COMMENT ON TABLE lake.main.gone IS 'brief';
          DROP TABLE lake.main.gone;";
     run_ducklake_sql(typed.path(), typed_data.path(), workload);
-    run_ducklake_sql(
-        sql.path(),
-        sql_data.path(),
-        &format!("SET moraine_typed_commits = false; {workload}"),
-    );
+    run_reference_ducklake_sql(sql.path(), sql_data.path(), workload);
 
     let queries = query_log(
         typed.path(),
@@ -2335,11 +2313,10 @@ fn typed_commits_route_snapshot_expiry_and_cleanup_without_metadata_sql() {
         ],
     );
     assert_no_metadata_writes(&queries);
-    run_ducklake_sql(
+    run_reference_ducklake_sql(
         sql.path(),
         sql_data.path(),
-        "SET moraine_typed_commits = false;
-         CALL ducklake_expire_snapshots('lake', older_than => now());
+        "CALL ducklake_expire_snapshots('lake', older_than => now());
          CALL ducklake_cleanup_old_files('lake', cleanup_all => true);",
     );
 
@@ -2356,10 +2333,14 @@ fn typed_commits_route_snapshot_expiry_and_cleanup_without_metadata_sql() {
          UNION ALL SELECT 'scheduled', count(*)::VARCHAR FROM __ducklake_metadata_lake.ducklake_files_scheduled_for_deletion
          UNION ALL SELECT 'rows', (SELECT count(*) FROM lake.main.renamed)::VARCHAR;";
     let typed_state = csv_rows(&run_ducklake_sql(typed.path(), typed_data.path(), state));
-    let sql_state = csv_rows(&run_ducklake_sql(sql.path(), sql_data.path(), state));
+    let sql_state = csv_rows(&run_reference_ducklake_sql(
+        sql.path(),
+        sql_data.path(),
+        state,
+    ));
     assert_eq!(
         typed_state, sql_state,
-        "the planned cascade diverges from the SQL cascade"
+        "the planned cascade diverges from stock DuckLake's"
     );
     assert_eq!(
         typed_state[0],

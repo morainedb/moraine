@@ -36,10 +36,6 @@ void RegisterMoraineSettings(duckdb::DBConfig &config) {
 	config.AddExtensionOption("moraine_cache_auxiliary_percent",
 	                          "Share of moraine_cache_memory for parsed Parquet metadata, capped at 50",
 	                          duckdb::LogicalType::UBIGINT, duckdb::Value::UBIGINT(0));
-	config.AddExtensionOption("moraine_typed_commits",
-	                          "Publish DuckLake commits through typed requests where the route supports them, "
-	                          "else through metadata SQL",
-	                          duckdb::LogicalType::BOOLEAN, duckdb::Value::BOOLEAN(true));
 }
 
 bool SettingEnabled(duckdb::ClientContext &context, const char *name) {

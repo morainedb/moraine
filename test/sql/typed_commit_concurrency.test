@@ -4,8 +4,8 @@
 # Two DuckLake transactions racing over one moraine lake while append-only
 # commits take the typed route.
 #
-# With `moraine_typed_commits` on, an append publishes as one commit request
-# against the transaction's snapshot: the core replays a benign race itself
+# An append publishes as one commit request against the transaction's
+# snapshot: the core replays a benign race itself
 # and refuses a true conflict before staging anything. This runs through
 # DuckDB's sqllogictest runner, the one harness with several connections over
 # one instance, so two transactions can overlap.
@@ -40,15 +40,6 @@ CREATE TABLE lake.main.u(a BIGINT);
 
 statement ok
 CALL lake.set_option('data_inlining_row_limit', 10);
-
-statement ok
-SET moraine_typed_commits = true;
-
-statement ok con1
-SET moraine_typed_commits = true;
-
-statement ok con2
-SET moraine_typed_commits = true;
 
 # A benign race: two typed appends to the same table, one above the inlining
 # limit and one below. The loser replays against the winner's premise and

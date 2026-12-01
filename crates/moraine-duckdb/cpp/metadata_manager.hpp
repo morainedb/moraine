@@ -233,34 +233,14 @@ public:
 	                                    duckdb::DuckLakeSnapshot snapshot) override;
 	duckdb::vector<duckdb::DuckLakeTableSizeInfo> GetTableSizes(duckdb::DuckLakeSnapshot snapshot) override;
 	duckdb::idx_t GetNextColumnId(duckdb::TableIndex table_id) override;
-	bool TryWriteAppendStats(const duckdb::DuckLakeGlobalStatsInfo &stats) override;
-	void FlushAppendStats() override;
-	void ClearAppendStats() override;
-	bool TryWriteSnapshotChanges(duckdb::DuckLakeSnapshot snapshot, const duckdb::SnapshotChangeInfo &changes,
-	                             const duckdb::DuckLakeSnapshotCommit &commit_info) override;
-
-	//! Stages the snapshot using the same row contract as metadata INSERT.
-	bool TryWriteSnapshot(duckdb::DuckLakeSnapshot snapshot) override;
-	//! Appends inline chunks after their table definitions have been staged.
-	void FlushInlinedAppends(duckdb::DuckLakeSnapshot snapshot) override;
-	void ClearInlinedAppends() override;
-
-	//! Queues inline chunks and returns any table-creation SQL they require.
-	duckdb::string
-	WriteNewInlinedData(duckdb::DuckLakeSnapshot &commit_snapshot,
-	                    const duckdb::vector<duckdb::DuckLakeInlinedDataInfo> &new_data,
-	                    const duckdb::vector<duckdb::DuckLakeTableInfo> &new_tables,
-	                    const duckdb::vector<duckdb::DuckLakeTableInfo> &new_inlined_data_tables_result,
-	                    duckdb::vector<duckdb::unique_ptr<duckdb::SQLStatement>> &inlined_inserts) override;
 
 	duckdb::vector<duckdb::DuckLakeFileForCleanup>
 	PrepareOrphanDeletion(const duckdb::vector<duckdb::DuckLakeFileForCleanup> &files) override;
 
-	//! With typed commits on, moraine plans the expiry cascade from the
-	//! snapshots DuckLake selected and stages its rows on the metadata
-	//! transaction; off, DuckLake's SQL cascade runs.
+	//! Plans the expiry cascade from the snapshots DuckLake selected and
+	//! stages its rows on the metadata transaction.
 	void DeleteSnapshots(const duckdb::vector<duckdb::DuckLakeSnapshotInfo> &snapshots) override;
-	//! With typed commits on, the schedule rows go as staged deletes.
+	//! The schedule rows go as staged deletes.
 	void RemoveFilesScheduledForCleanup(const duckdb::vector<duckdb::DuckLakeFileForCleanup> &files) override;
 
 	duckdb::string DataFilePath(const duckdb::DuckLakeTableEntry &table, const duckdb::DuckLakePath &path);
@@ -295,31 +275,12 @@ private:
 	//! Unset when `require_exact` and a partially visible file hides the count.
 	duckdb::optional_idx NetDataFileRowCount(duckdb::TableIndex table_id, duckdb::DuckLakeSnapshot snapshot,
 	                                         bool require_exact, bool exclude_new_files);
-	duckdb::vector<duckdb::DuckLakeGlobalStatsInfo> pending_statistics;
-
-	struct PendingInlineAppend {
-		duckdb::string table_name;
-		// The transaction owns the data until its commit attempt completes.
-		duckdb::DuckLakeInlinedDataInfo entry;
-	};
-	duckdb::vector<PendingInlineAppend> pending_inline_appends;
-
-	//! Returns the latest committed inline registration at the pinned read point.
-	duckdb::string LatestInlineTableName(duckdb::idx_t table_id);
-
-	//! Appends one table's rows; false if there is no Appender support or no rows.
-	bool TryAppendInlinedData(duckdb::DuckLakeSnapshot &commit_snapshot, const duckdb::string &inlined_table_name,
-	                          const duckdb::DuckLakeInlinedDataInfo &entry, bool has_preserved_row_ids);
 
 	//! Registers [`ParentContextState`] on the metadata connection, once.
 	void RecordDrivingContext();
 
-	//! Options this transaction set or reset, published with its commit; on
-	//! the SQL route they are written through the base manager first.
+	//! Options this transaction set or reset, published with its commit.
 	duckdb::vector<PendingOption> pending_options;
-	//! Whether the pending options went through the SQL route, which then
-	//! takes the base manager's option lock.
-	bool options_via_sql = false;
 	duckdb::string ConfigOptionLockSql() const override;
 
 	duckdb::vector<CapturedChange> captured_changes;
@@ -374,8 +335,6 @@ private:
 	//! Schemas this transaction created, by their transaction-local id.
 	duckdb::unordered_set<uint64_t> created_schemas;
 
-	//! Whether `moraine_typed_commits` is on for the driving connection.
-	bool TypedCommitsEnabled() const;
 	//! Whether the transaction's changes are data changes the typed route
 	//! publishes: new data files, inline rows, delete files, and inline
 	//! deletions, with no catalog or maintenance change.

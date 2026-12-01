@@ -1023,22 +1023,12 @@ void MoraineMetadataManager::ReconcileCreatedEntries(const MoraineCommitReceipt 
 	}
 }
 
-bool MoraineMetadataManager::TypedCommitsEnabled() const {
-	auto context = transaction.context.lock();
-	return context && SettingEnabled(*context, "moraine_typed_commits");
-}
-
-bool MoraineMetadataManager::CanSkipSnapshotFetch(const duckdb::TransactionChangeInformation &changes) const {
-	if (TypedCommitsEnabled()) {
-		return false;
-	}
-	return duckdb::DuckLakeMetadataManager::CanSkipSnapshotFetch(changes);
+bool MoraineMetadataManager::CanSkipSnapshotFetch(const duckdb::TransactionChangeInformation &) const {
+	// The request's baseline is the transaction's snapshot, always fetched.
+	return false;
 }
 
 duckdb::idx_t MoraineMetadataManager::SetConfigOption(const duckdb::DuckLakeConfigOption &option) {
-	if (!TypedCommitsEnabled()) {
-		return duckdb::DuckLakeMetadataManager::SetConfigOption(option);
-	}
 	// Published with the commit; DuckLake only needs the rows the option had.
 	pending_options.push_back({option, false});
 	auto rows = ConfigOptionRowCount(option);
@@ -1046,21 +1036,15 @@ duckdb::idx_t MoraineMetadataManager::SetConfigOption(const duckdb::DuckLakeConf
 }
 
 bool MoraineMetadataManager::ResetConfigOption(const duckdb::DuckLakeConfigOption &option) {
-	if (!TypedCommitsEnabled()) {
-		return duckdb::DuckLakeMetadataManager::ResetConfigOption(option);
-	}
 	pending_options.push_back({option, true});
 	return ConfigOptionRowCount(option) > 0;
 }
 
 duckdb::string MoraineMetadataManager::ConfigOptionLockSql() const {
-	// The typed request carries its options; only the SQL route locks them.
-	// DuckLake flushes an options-only transaction when this is non-empty
-	// and reads it again only inside the SQL loop, so a marker stands in.
-	if (!options_via_sql && TypedCommitsEnabled()) {
-		return pending_options.empty() ? duckdb::string() : duckdb::string("-- options travel with the typed request");
-	}
-	return duckdb::DuckLakeMetadataManager::ConfigOptionLockSql();
+	// The request carries its options. DuckLake flushes an options-only
+	// transaction when this is non-empty and never executes it here, so a
+	// marker stands in.
+	return pending_options.empty() ? duckdb::string() : duckdb::string("-- options travel with the typed request");
 }
 
 bool MoraineMetadataManager::TypedRouteSupports(duckdb::DuckLakeTransaction &flush_transaction,

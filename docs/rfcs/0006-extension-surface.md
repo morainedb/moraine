@@ -152,10 +152,7 @@ when given.
 | `moraine_cache_auxiliary_percent` | `CatalogOptions::cache_auxiliary_percent`, capped at 50 | one eightieth of the budget |
 | `moraine_working_memory`, `moraine_staging_memory`, `moraine_commit_memory`, `moraine_store_memory`, `moraine_summary_memory`, `moraine_host_memory`, `moraine_host_headroom` | `moraine_configure_memory` → `configure_memory(MemoryBudgets)`, once per process, before the host check | the read path's defaults |
 
-`moraine_summary_scan_threads` and `moraine_typed_commits` are read per
-statement rather than at attach. `moraine_typed_commits` (boolean, default
-true) routes commits through the typed adapter below where that route
-supports them; off, every commit takes the metadata SQL loop.
+`moraine_summary_scan_threads` is read per statement rather than at attach.
 
 ## Catalog tables
 
@@ -203,14 +200,13 @@ into the `inline/*` keyspace, as specified in
 
 `MoraineMetadataManager` is registered under the `moraine:` metadata prefix and
 opts every DuckLake commit into the server-side route by calling
-`SetRetrialsServerSide(true)`. Inside `FlushChangesServerSide` the shim runs
-DuckLake's own `RunCommitLoop`, which generates the commit's rows and drives
-them through the ordinary DML hooks under DuckLake's retry budget. A data-only
-commit never spends that budget: the core's batch rebases the head-derived
-values DuckLake stamped and re-drives a benign lost race itself, as
-[the commit protocol](0003-commit-protocol.md) specifies. A commit that is not
-data-only cannot be rebased, so a lost race returns `COMMIT_CONFLICT` and
-DuckLake's loop re-drives it.
+`SetRetrialsServerSide(true)`. Inside `FlushChangesServerSide` the shim
+publishes the commit as one `CommitRequest`, described under
+[the typed route](#typed-route); DuckLake's own `RunCommitLoop` never runs
+against a moraine catalog, and no commit writes metadata through SQL. The
+core replays a benign lost race itself and refuses a true conflict before
+staging anything, as [the commit protocol](0003-commit-protocol.md)
+specifies; DuckLake's loop re-drives a refused commit.
 
 The metadata manager reads the latest snapshot through a metadata cursor at the
 transaction's pinned head, avoiding SQL planning and a scan of retained history.
@@ -276,8 +272,8 @@ rollback.
 
 ### Typed route
 
-With `moraine_typed_commits` on, its default, `FlushChangesServerSide` publishes
-a commit as one `CommitRequest` when the route expresses every change in it: new
+`FlushChangesServerSide` publishes a commit as one `CommitRequest`, which
+expresses every change DuckLake makes: new
 data files and inline rows with their statistics; delete files, including one
 replacing a data file's earlier delete file, inline deletions, tombstones, and
 data files a delete emptied, which end with history; inlined-data flushes of one
