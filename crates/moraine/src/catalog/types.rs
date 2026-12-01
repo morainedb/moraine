@@ -425,6 +425,17 @@ pub struct ColumnStats {
     pub max_is_exact: Option<bool>,
 }
 
+/// The identity an external client assigned a table before committing it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableIdentity {
+    /// The table's UUID.
+    pub uuid: String,
+    /// The table's data path.
+    pub path: String,
+    /// Whether `path` is relative to the schema's path.
+    pub path_is_relative: bool,
+}
+
 /// A live schema.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SchemaInfo {
@@ -747,6 +758,14 @@ pub struct ColumnDef {
     /// `LIST`'s single child is conventionally named `element`, as DuckLake
     /// names it.
     pub children: Vec<ColumnDef>,
+    /// What rows written before the column read for it; set by an external
+    /// client adding a column with a default.
+    pub initial_default: Option<String>,
+    /// How `default_value` is interpreted, `literal` or `expression`; the
+    /// client's convention, stored verbatim.
+    pub default_value_type: Option<String>,
+    /// The SQL dialect of an expression default, stored verbatim.
+    pub default_value_dialect: Option<String>,
 }
 
 /// A live column: its definition plus identity and position.

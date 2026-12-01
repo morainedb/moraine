@@ -15,7 +15,7 @@ use crate::{
         DataFileId, DeleteFile, DeleteFileId, FileIndexEntry, FileIndexRemoval, FlushedDataFile,
         IndexDef, IndexEntry, IndexId, IndexMaintenance, IndexState, InlineChunk, MacroId,
         MacroImplementationDef, OptionScope, PartitionColumnDef, PartitionId, SchemaId, SnapshotId,
-        SortId, SortKeyDef, TableId, TagTarget, ViewId,
+        SortId, SortKeyDef, TableId, TableIdentity, TagTarget, ViewId,
     },
     error::{Error, Result},
     store::{
@@ -328,6 +328,33 @@ impl Transaction {
         name: &str,
         columns: &[ColumnDef],
     ) -> Result<TableId> {
+        self.create_table_rows(schema, name, columns, None)
+    }
+
+    /// [`Self::create_table`] under a caller-chosen `identity`: the UUID and
+    /// data path an external client already assigned the table.
+    pub fn create_table_identified(
+        &mut self,
+        schema: SchemaId,
+        name: &str,
+        columns: &[ColumnDef],
+        identity: &TableIdentity,
+    ) -> Result<TableId> {
+        if identity.uuid.is_empty() || identity.path.is_empty() {
+            return Err(Error::Constraint(format!(
+                "table {name} identity needs a uuid and a path"
+            )));
+        }
+        self.create_table_rows(schema, name, columns, Some(identity))
+    }
+
+    fn create_table_rows(
+        &mut self,
+        schema: SchemaId,
+        name: &str,
+        columns: &[ColumnDef],
+        identity: Option<&TableIdentity>,
+    ) -> Result<TableId> {
         if !self.state.schemas.contains_key(&schema.get()) {
             return Err(Error::NotFound(format!("schema {schema}")));
         }
@@ -342,15 +369,23 @@ impl Transaction {
         validate_column_defs(columns)?;
 
         let table_id = self.alloc_catalog_id();
+        let (table_uuid, path, path_is_relative) = match identity {
+            Some(identity) => (
+                identity.uuid.clone(),
+                identity.path.clone(),
+                identity.path_is_relative,
+            ),
+            None => (Uuid::new_v4().to_string(), format!("{name}/"), true),
+        };
         self.state.put_table(TableValue {
             table_id,
-            table_uuid: Uuid::new_v4().to_string(),
+            table_uuid,
             begin_snapshot: self.new_snapshot_id,
             end_snapshot: None,
             schema_id: schema.get(),
             table_name: name.to_owned(),
-            path: format!("{name}/"),
-            path_is_relative: true,
+            path,
+            path_is_relative,
             next_column_id: column_node_count(columns) + 1,
         });
         // Field ids and positions are both assigned from 1 in pre-order.
@@ -2812,12 +2847,12 @@ fn new_column(
         column_order,
         column_name: def.name.clone(),
         column_type: def.column_type.clone(),
-        initial_default: None,
+        initial_default: def.initial_default.clone(),
         default_value: def.default_value.clone(),
         nulls_allowed: def.nulls_allowed,
         parent_column,
-        default_value_type: None,
-        default_value_dialect: None,
+        default_value_type: def.default_value_type.clone(),
+        default_value_dialect: def.default_value_dialect.clone(),
         tags: vec![],
     }
 }
@@ -2882,6 +2917,7 @@ mod tests {
             nulls_allowed: true,
             default_value: None,
             children: fields.to_vec(),
+            ..Default::default()
         }
     }
 
@@ -2912,6 +2948,7 @@ mod tests {
             nulls_allowed: true,
             default_value: None,
             children: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -3152,6 +3189,7 @@ mod tests {
                     nulls_allowed: true,
                     default_value: None,
                     children: Vec::new(),
+                    ..Default::default()
                 }],
             )
             .unwrap();

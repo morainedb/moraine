@@ -11,7 +11,7 @@ use crate::{
         IndexInfo, IndexMaintenance, IndexState, InlineChunk, MacroId, MacroImplementationDef,
         MacroInfo, MappingInfo, OptionScope, PartitionColumnDef, PartitionId, PartitionSpec,
         SchemaId, SchemaInfo, SnapshotId, SnapshotInfo, SortId, SortKeyDef, SortSpec, TableId,
-        TableInfo, TableStats, TagEntry, TagTarget, ViewId, ViewInfo,
+        TableIdentity, TableInfo, TableStats, TagEntry, TagTarget, ViewId, ViewInfo,
     },
     store::{
         handle::ReadHandle,

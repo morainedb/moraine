@@ -11,7 +11,8 @@ use moraine::{
     ColumnAlteration, ColumnDef, ColumnId, ColumnRef, ColumnStats, DataFile, DataFileId,
     DeleteFile, FileColumnStats, FlushedDataFile, MacroId, MacroImplementationDef,
     MacroParameterDef, ObjectRef, OptionScope, Placeholder, RequestOperation as Op, SchemaId,
-    SnapshotId, SortKeyDef, TableCounts, TableId, TagTarget, ViewId, ffi_support::staged::Cell,
+    SnapshotId, SortKeyDef, TableCounts, TableId, TableIdentity, TagTarget, ViewId,
+    ffi_support::staged::Cell,
 };
 
 use crate::error::AbiError;
@@ -144,6 +145,15 @@ impl<'a> Cursor<'a> {
         Ok(values)
     }
 
+    /// Three cells: uuid, path, and whether the path is relative.
+    fn table_identity(&mut self) -> Result<TableIdentity, AbiError> {
+        Ok(TableIdentity {
+            uuid: self.str()?,
+            path: self.str()?,
+            path_is_relative: self.bool()?,
+        })
+    }
+
     /// Whether cells remain unread.
     pub(super) fn remaining(&self) -> bool {
         self.next < self.cells.len()
@@ -214,8 +224,10 @@ impl<'a> Cursor<'a> {
 pub(super) fn operation(kind: i32, cells: &[Cell]) -> Result<Op, AbiError> {
     let name = operation_name(kind)?;
     let mut cursor = Cursor::new(name, cells);
-    let operation = if kind < 19 {
+    let operation = if kind < 14 {
         definition_operation(kind, &mut cursor)?
+    } else if kind < 19 {
+        view_macro_operation(kind, &mut cursor)?
     } else {
         data_operation(kind, &mut cursor)?
     };
@@ -223,8 +235,7 @@ pub(super) fn operation(kind: i32, cells: &[Cell]) -> Result<Op, AbiError> {
     Ok(operation)
 }
 
-/// Kinds 0 through 18: schema, table, column, layout, view, and macro
-/// operations.
+/// Kinds 0 through 13: schema, table, column, and layout operations.
 fn definition_operation(kind: i32, cursor: &mut Cursor<'_>) -> Result<Op, AbiError> {
     Ok(match kind {
         0 => Op::CreateSchema {
@@ -239,6 +250,10 @@ fn definition_operation(kind: i32, cursor: &mut Cursor<'_>) -> Result<Op, AbiErr
             schema: cursor.object(SchemaId::new)?,
             name: cursor.str()?,
             columns: Vec::new(),
+            identity: cursor
+                .remaining()
+                .then(|| cursor.table_identity())
+                .transpose()?,
         },
         3 => Op::RenameTable {
             table: TableId::new(cursor.u64()?),
@@ -294,6 +309,13 @@ fn definition_operation(kind: i32, cursor: &mut Cursor<'_>) -> Result<Op, AbiErr
         13 => Op::ClearSorting {
             table: cursor.object(TableId::new)?,
         },
+        _ => return Err(AbiError::invalid_argument("unreachable operation kind")),
+    })
+}
+
+/// Kinds 14 through 18: view and macro operations.
+fn view_macro_operation(kind: i32, cursor: &mut Cursor<'_>) -> Result<Op, AbiError> {
+    Ok(match kind {
         14 => Op::CreateView {
             placeholder: cursor.placeholder()?,
             schema: cursor.object(SchemaId::new)?,
@@ -330,6 +352,7 @@ fn data_operation(kind: i32, cursor: &mut Cursor<'_>) -> Result<Op, AbiError> {
             placeholder: cursor.placeholder()?,
             table: cursor.object(TableId::new)?,
             file: cursor.data_file()?,
+            column_refs: Vec::new(),
         },
         20 => Op::ExpireDataFile {
             table: TableId::new(cursor.u64()?),
@@ -462,7 +485,7 @@ pub(super) fn detail(kind: i32, cells: &[Cell], last: &mut Op) -> Result<(), Abi
     match kind {
         0..=2 => shape_detail(kind, cells, last),
         3 | 4 => macro_detail(kind, cells, last),
-        5..=7 => file_detail(kind, cells, last),
+        5..=8 => file_detail(kind, cells, last),
         _ => Err(AbiError::invalid_argument(format!(
             "commit request: unknown detail kind {kind}"
         ))),
@@ -480,14 +503,20 @@ fn shape_detail(kind: i32, cells: &[Cell], last: &mut Op) -> Result<(), AbiError
     match kind {
         0 => {
             let mut cursor = Cursor::new("column", cells);
-            let column = ColumnDef {
+            let mut column = ColumnDef {
                 name: cursor.str()?,
                 column_type: cursor.str()?,
                 nulls_allowed: cursor.bool()?,
                 default_value: cursor.opt_str()?,
-                children: Vec::new(),
+                ..Default::default()
             };
             let depth = cursor.u64()?;
+            // Optional: the default's type and dialect, and the initial default.
+            if cursor.remaining() {
+                column.default_value_type = cursor.opt_str()?;
+                column.default_value_dialect = cursor.opt_str()?;
+                column.initial_default = cursor.opt_str()?;
+            }
             cursor.finish()?;
             let columns = match last {
                 Op::CreateTable { columns, .. } => columns,
@@ -631,6 +660,19 @@ fn file_detail(kind: i32, cells: &[Cell], last: &mut Op) -> Result<(), AbiError>
                     Ok(())
                 }
                 _ => Err(mismatch("flushed file")),
+            }
+        }
+        8 => {
+            let mut cursor = Cursor::new("column_ref", cells);
+            let provisional = ColumnId::new(cursor.u64()?);
+            let column = cursor.column()?;
+            cursor.finish()?;
+            match last {
+                Op::RegisterDataFile { column_refs, .. } => {
+                    column_refs.push((provisional, column));
+                    Ok(())
+                }
+                _ => Err(mismatch("column reference")),
             }
         }
         _ => Err(mismatch("file")),

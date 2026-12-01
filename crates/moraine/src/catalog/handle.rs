@@ -1092,6 +1092,7 @@ impl ReadOnlyCatalog {
     ///                 nulls_allowed: false,
     ///                 default_value: None,
     ///                 children: Vec::new(),
+    ///                 ..Default::default()
     ///             }],
     ///         ).await?;
     ///         // The Arrow bytes are the caller's to produce; moraine stores
@@ -2201,6 +2202,7 @@ impl Catalog {
     ///                 nulls_allowed: false,
     ///                 default_value: None,
     ///                 children: Vec::new(),
+    ///                 ..Default::default()
     ///             }],
     ///         ).await?;
     ///         Ok(())

@@ -184,8 +184,8 @@ Mutation methods on `Transaction` are async.
 | Group | Operations |
 |---|---|
 | Schemas | `create_schema`, `drop_schema` |
-| Tables | `create_table`, `rename_table`, `set_table_schema`, `drop_table` |
-| Columns | `add_column`, `rename_column`, `alter_column`, `drop_column` |
+| Tables | `create_table`, `create_table_identified` (under the UUID and path an external client assigned), `rename_table`, `set_table_schema`, `drop_table` |
+| Columns | `add_column`, `rename_column`, `alter_column`, `drop_column`. `ColumnDef` carries the default's type and dialect and an initial default verbatim for an external client. |
 | Views | `create_view`, `alter_view`, `drop_view` |
 | Macros | `create_macro`, `drop_macro` |
 | Partitioning | `set_partitioning`, `clear_partitioning` |

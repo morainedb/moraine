@@ -193,6 +193,7 @@ async fn seed_attach_measurement(
             nulls_allowed: true,
             default_value: None,
             children: Vec::new(),
+            ..Default::default()
         })
         .collect();
     let mut table_ids = Vec::with_capacity(tables);
@@ -501,6 +502,7 @@ async fn measure_commit_latency_against_the_endpoint() {
                             nulls_allowed: true,
                             default_value: None,
                             children: Vec::new(),
+                            ..Default::default()
                         }],
                     )
                     .await?;
@@ -621,6 +623,7 @@ async fn seed_index_lookup_measurement(
                     nulls_allowed: true,
                     default_value: None,
                     children: Vec::new(),
+                    ..Default::default()
                 })
                 .collect();
             let table = tx.create_table(schema, "lookups", &columns).await?;
@@ -1049,6 +1052,7 @@ async fn seed_located_lookup_measurement(
                         nulls_allowed: false,
                         default_value: None,
                         children: Vec::new(),
+                        ..Default::default()
                     }],
                 )
                 .await?;

@@ -265,6 +265,7 @@ async fn indexed_catalog(entries: u64) -> (Catalog, Arc<InMemory>, TableId, Inde
                     nulls_allowed: false,
                     default_value: None,
                     children: Vec::new(),
+                    ..Default::default()
                 }],
             )?;
             let column = tx.columns_of(table)[0].id;
@@ -620,6 +621,7 @@ async fn verb_commit_scaling() {
                 nulls_allowed: true,
                 default_value: None,
                 children: Vec::new(),
+                ..Default::default()
             };
             catalog
                 .commit(async |tx| {

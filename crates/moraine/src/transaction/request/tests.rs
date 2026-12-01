@@ -6,7 +6,8 @@ use super::*;
 use crate::{
     Error,
     catalog::{
-        Catalog, CatalogOptions, ColumnDef, ColumnStats, DataFile, DataFileId, OptionScope, TableId,
+        Catalog, CatalogOptions, ColumnDef, ColumnId, ColumnStats, DataFile, DataFileId,
+        OptionScope, SchemaId, TableId, TableIdentity,
     },
 };
 
@@ -21,7 +22,7 @@ fn column(name: &str) -> ColumnDef {
         name: name.to_string(),
         column_type: "BIGINT".to_string(),
         nulls_allowed: true,
-        ..ColumnDef::default()
+        ..Default::default()
     }
 }
 
@@ -85,11 +86,13 @@ async fn request_resolves_placeholders_and_reports_created_ids() {
                     schema: ObjectRef::Created(schema),
                     name: "orders".to_string(),
                     columns: vec![column("id"), column("amount")],
+                    identity: None,
                 },
                 RequestOperation::RegisterDataFile {
                     placeholder: file,
                     table: ObjectRef::Created(table),
                     file: parquet("orders-1.parquet"),
+                    column_refs: Vec::new(),
                 },
                 RequestOperation::UpdateTableStats {
                     table: ObjectRef::Created(table),
@@ -157,6 +160,7 @@ async fn request_conflicts_with_an_alteration_after_its_baseline() {
                 placeholder: Placeholder::new(1),
                 table: ObjectRef::Existing(table),
                 file: parquet("orders-1.parquet"),
+                column_refs: Vec::new(),
             }],
         })
         .await
@@ -197,6 +201,7 @@ async fn request_tolerates_benign_commits_after_its_baseline() {
                 placeholder: Placeholder::new(1),
                 table: ObjectRef::Existing(orders),
                 file: parquet("orders-1.parquet"),
+                column_refs: Vec::new(),
             }],
         })
         .await
@@ -256,6 +261,7 @@ async fn malformed_requests_are_refused() {
                 placeholder: Placeholder::new(1),
                 table: ObjectRef::Created(Placeholder::new(9)),
                 file: parquet("orders-1.parquet"),
+                column_refs: Vec::new(),
             }],
         })
         .await
@@ -351,6 +357,7 @@ async fn inline_file_deletes_record_positions() {
                 placeholder: file,
                 table: ObjectRef::Existing(table),
                 file: parquet("orders-1.parquet"),
+                column_refs: Vec::new(),
             }],
         })
         .await
@@ -505,6 +512,7 @@ async fn request_statistics_rebase_over_a_concurrent_append() {
                     placeholder: Placeholder::new(1),
                     table: ObjectRef::Existing(table),
                     file: parquet("orders-1.parquet"),
+                    column_refs: Vec::new(),
                 },
                 RequestOperation::UpdateTableStats {
                     table: ObjectRef::Existing(table),
@@ -539,4 +547,136 @@ async fn request_statistics_rebase_over_a_concurrent_append() {
         })
         .await
         .unwrap();
+}
+
+/// A created table keeps the identity the client assigned, and a column
+/// added with an initial default records it.
+#[tokio::test]
+async fn identity_and_initial_defaults_land_on_the_records() {
+    let catalog = open().await;
+    let (table, baseline) = seed_table(&catalog, "orders").await;
+    let created = Placeholder::new(1);
+    let receipt = catalog
+        .commit_request(&CommitRequest {
+            baseline,
+            operations: vec![
+                RequestOperation::CreateTable {
+                    placeholder: created,
+                    schema: ObjectRef::Existing(SchemaId::new(0)),
+                    name: "events".to_string(),
+                    columns: vec![column("id")],
+                    identity: Some(TableIdentity {
+                        uuid: "0190f5a0-0000-7000-8000-000000000042".to_string(),
+                        path: "custom/events/".to_string(),
+                        path_is_relative: true,
+                    }),
+                },
+                RequestOperation::AddColumn {
+                    placeholder: Placeholder::new(2),
+                    table: ObjectRef::Existing(table),
+                    def: ColumnDef {
+                        initial_default: Some("7".to_string()),
+                        default_value: Some("7".to_string()),
+                        default_value_type: Some("literal".to_string()),
+                        ..column("c")
+                    },
+                },
+            ],
+        })
+        .await
+        .unwrap();
+    let CreatedId::Table { id: events, .. } = &receipt.created[0].1 else {
+        panic!("table placeholder resolved to {:?}", receipt.created[0].1);
+    };
+    let CreatedId::Column(added) = receipt.created[1].1 else {
+        panic!("column placeholder resolved to {:?}", receipt.created[1].1);
+    };
+
+    let mut tables = crate::ffi_support::metadata_cursor::MetadataCursor::open(
+        &catalog,
+        crate::ffi_support::staged::TableKind::Table,
+        Some(events.get()),
+        None,
+    )
+    .await
+    .unwrap();
+    let record = tables.tables().await.unwrap().records.remove(0);
+    assert_eq!(record.table_uuid, "0190f5a0-0000-7000-8000-000000000042");
+    assert_eq!(record.path, "custom/events/");
+    assert!(record.path_is_relative);
+
+    let mut columns = crate::ffi_support::metadata_cursor::MetadataCursor::open(
+        &catalog,
+        crate::ffi_support::staged::TableKind::Column,
+        Some(table.get()),
+        None,
+    )
+    .await
+    .unwrap();
+    let records = columns.columns().await.unwrap().records;
+    let column = records
+        .iter()
+        .find(|record| record.column_id == added.get())
+        .expect("the added column");
+    assert_eq!(column.initial_default.as_deref(), Some("7"));
+    assert_eq!(column.default_value_type.as_deref(), Some("literal"));
+}
+
+/// File statistics naming a created table's columns by provisional id
+/// resolve to the ids the commit allocated.
+#[tokio::test]
+async fn file_statistics_resolve_created_columns() {
+    let catalog = open().await;
+    let baseline = catalog
+        .commit(async |tx| tx.create_schema("seed").await.map(|_| ()))
+        .await
+        .unwrap();
+    let table = Placeholder::new(1);
+    let mut file = parquet("orders-1.parquet");
+    file.column_stats = vec![crate::catalog::FileColumnStats {
+        column_id: ColumnId::new(900),
+        column_size_bytes: 10,
+        value_count: Some(10),
+        null_count: Some(0),
+        min_value: Some("1".to_string()),
+        max_value: Some("9".to_string()),
+        contains_nan: None,
+        extra_stats: None,
+    }];
+    let receipt = catalog
+        .commit_request(&CommitRequest {
+            baseline,
+            operations: vec![
+                RequestOperation::CreateTable {
+                    placeholder: table,
+                    schema: ObjectRef::Existing(SchemaId::new(0)),
+                    name: "orders".to_string(),
+                    columns: vec![column("id"), column("amount")],
+                    identity: None,
+                },
+                RequestOperation::RegisterDataFile {
+                    placeholder: Placeholder::new(2),
+                    table: ObjectRef::Created(table),
+                    file,
+                    column_refs: vec![(ColumnId::new(900), ColumnRef::Defined { table, index: 1 })],
+                },
+            ],
+        })
+        .await
+        .unwrap();
+    let CreatedId::Table { id, columns } = &receipt.created[0].1 else {
+        panic!("table placeholder resolved to {:?}", receipt.created[0].1);
+    };
+
+    let mut stats = crate::ffi_support::metadata_cursor::MetadataCursor::open(
+        &catalog,
+        crate::ffi_support::staged::TableKind::FileColumnStats,
+        Some(id.get()),
+        None,
+    )
+    .await
+    .unwrap();
+    let records = stats.file_column_stats().await.unwrap().records;
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].column_id, columns[1].get());
 }

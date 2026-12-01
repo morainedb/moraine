@@ -5,7 +5,7 @@ use super::{
     DeleteFile, DeleteFileId, EntityKey, FileIndexEntry, FileIndexRemoval, FlushedDataFile,
     IndexDef, IndexEntry, IndexId, IndexMaintenance, IndexState, InlineChunk, Kind, MacroId,
     MacroImplementationDef, OptionScope, PartitionColumnDef, PartitionId, Result, SchemaId,
-    SnapshotId, SortId, SortKeyDef, TableId, TagTarget, Transaction, ViewId,
+    SnapshotId, SortId, SortKeyDef, TableId, TableIdentity, TagTarget, Transaction, ViewId,
 };
 
 impl Transaction {
@@ -19,6 +19,24 @@ impl Transaction {
     pub async fn create_schema(&mut self, name: &str) -> Result<SchemaId> {
         self.namespace(Kind::Schema, 0, Some(name)).await?;
         self.inner.create_schema(name)
+    }
+    /// [`Self::create_table`] under the UUID and data path an external
+    /// client already assigned the table.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::create_table`]; also [`crate::Error::Constraint`] when the
+    /// identity lacks a uuid or a path.
+    pub async fn create_table_identified(
+        &mut self,
+        schema: SchemaId,
+        name: &str,
+        columns: &[ColumnDef],
+        identity: &TableIdentity,
+    ) -> Result<TableId> {
+        self.relation(schema, name).await?;
+        self.inner
+            .create_table_identified(schema, name, columns, identity)
     }
     /// Drops a schema.
     ///

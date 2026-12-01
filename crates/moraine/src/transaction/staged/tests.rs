@@ -595,6 +595,7 @@ async fn staged_columns_advance_the_field_id_counter() {
                     nulls_allowed: true,
                     default_value: None,
                     children: Vec::new(),
+                    ..Default::default()
                 },
             )?));
             Ok(())

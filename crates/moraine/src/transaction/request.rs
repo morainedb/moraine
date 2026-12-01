@@ -9,8 +9,8 @@ use crate::{
     catalog::{
         ColumnAlteration, ColumnDef, ColumnId, ColumnStats, DataFile, DataFileId, DeleteFile,
         DeleteFileId, FlushedDataFile, InlineChunk, MacroId, MacroImplementationDef, OptionScope,
-        PartitionColumnDef, SchemaId, SnapshotId, SortKeyDef, Store, TableId, TagTarget, ViewId,
-        projection::ProjectionCache,
+        PartitionColumnDef, SchemaId, SnapshotId, SortKeyDef, Store, TableId, TableIdentity,
+        TagTarget, ViewId, projection::ProjectionCache,
     },
     transaction::{
         commit::{self, Batch, StageOnto, Staging},
@@ -78,11 +78,13 @@ pub enum RequestOperation {
     DropSchema {
         schema: SchemaId,
     },
+    /// `identity`, when given, is the UUID and path the client assigned.
     CreateTable {
         placeholder: Placeholder,
         schema: ObjectRef<SchemaId>,
         name: String,
         columns: Vec<ColumnDef>,
+        identity: Option<TableIdentity>,
     },
     RenameTable {
         table: TableId,
@@ -153,10 +155,14 @@ pub enum RequestOperation {
     DropMacro {
         macro_id: MacroId,
     },
+    /// `column_refs` maps a provisional column id in the file's statistics
+    /// to the column it stands for, so statistics of a table the request
+    /// creates resolve to the ids the commit allocates.
     RegisterDataFile {
         placeholder: Placeholder,
         table: ObjectRef<TableId>,
         file: DataFile,
+        column_refs: Vec<(ColumnId, ColumnRef)>,
     },
     ExpireDataFile {
         table: TableId,
@@ -421,9 +427,16 @@ async fn replay_definition(
             schema,
             name,
             columns,
+            identity,
         } => {
             let schema = resolved.schema(*schema)?;
-            let id = tx.create_table(schema, name, columns).await?;
+            let id = match identity {
+                Some(identity) => {
+                    tx.create_table_identified(schema, name, columns, identity)
+                        .await?
+                }
+                None => tx.create_table(schema, name, columns).await?,
+            };
             let columns = tx
                 .columns_of(id)
                 .await?
@@ -606,9 +619,17 @@ async fn replay_data(
             placeholder,
             table,
             file,
+            column_refs,
         } => {
+            let mut file = file.clone();
+            for stats in &mut file.column_stats {
+                if let Some((_, column)) = column_refs.iter().find(|(id, _)| *id == stats.column_id)
+                {
+                    stats.column_id = resolved.column(*column)?;
+                }
+            }
             let id = tx
-                .register_data_file(resolved.table(*table)?, file.clone(), &[])
+                .register_data_file(resolved.table(*table)?, file, &[])
                 .await?;
             resolved.record(*placeholder, CreatedId::DataFile(id))?;
         }

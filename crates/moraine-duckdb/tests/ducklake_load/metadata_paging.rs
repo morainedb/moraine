@@ -37,6 +37,7 @@ fn options_stream_with_fixed_facts_under_a_small_memory_budget() {
                                 nulls_allowed: true,
                                 default_value: None,
                                 children: Vec::new(),
+                                ..Default::default()
                             }],
                         )
                         .await?;
@@ -105,6 +106,7 @@ fn staged_statistics_scan_stays_bounded_after_a_delete() {
                             nulls_allowed: true,
                             default_value: None,
                             children: Vec::new(),
+                            ..Default::default()
                         }],
                     )
                     .await?;

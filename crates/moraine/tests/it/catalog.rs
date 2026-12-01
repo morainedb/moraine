@@ -347,6 +347,7 @@ async fn type_promotion_is_time_travel_correct() {
         nulls_allowed: true,
         default_value: None,
         children: Vec::new(),
+        ..Default::default()
     };
     let before = catalog
         .commit(async |tx| {
@@ -732,6 +733,7 @@ async fn a_variant_column_is_storable_on_every_column_verb_but_never_indexable()
         nulls_allowed: true,
         default_value: None,
         children: Vec::new(),
+        ..Default::default()
     };
 
     catalog

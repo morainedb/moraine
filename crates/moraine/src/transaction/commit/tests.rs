@@ -272,6 +272,7 @@ fn renaming_one_column_stages_no_write_for_any_sibling() {
         nulls_allowed: true,
         default_value: None,
         children: Vec::new(),
+        ..Default::default()
     };
 
     let snap0 = proto::SnapshotValue {
@@ -369,6 +370,7 @@ fn register_then_expire_in_one_commit_stages_no_orphaned_file_column_stats() {
                 nulls_allowed: true,
                 default_value: None,
                 children: Vec::new(),
+                ..Default::default()
             }],
         )
         .unwrap();
@@ -541,6 +543,7 @@ async fn verb_ddl_records_schema_changed_table_ids() {
                     nulls_allowed: true,
                     default_value: None,
                     children: Vec::new(),
+                    ..Default::default()
                 }],
             )?;
             tx.rename_table(table, "t2")?;
@@ -604,6 +607,7 @@ async fn catalog_with_two_column_table() -> (crate::catalog::Catalog, crate::cat
                 nulls_allowed: true,
                 default_value: None,
                 children: Vec::new(),
+                ..Default::default()
             };
             let created = tx.create_table(schema, "t", &[column("a"), column("b")])?;
             table.set(Some(created));
@@ -3112,6 +3116,7 @@ async fn maintain_does_not_read_a_swept_range_block_by_block() {
                 nulls_allowed: true,
                 default_value: None,
                 children: Vec::new(),
+                ..Default::default()
             };
             table.set(Some(tx.create_table(schema, "t", &[column])?));
             Ok(())
@@ -3324,6 +3329,7 @@ async fn maintain_streams_a_dead_range_in_one_scan() {
                 nulls_allowed: true,
                 default_value: None,
                 children: Vec::new(),
+                ..Default::default()
             };
             table.set(Some(tx.create_table(schema, "t", &[column])?));
             Ok(())
@@ -3734,6 +3740,7 @@ async fn caller_owned_snapshot_matches_a_fresh_scan() {
         nulls_allowed: true,
         default_value: None,
         children: Vec::new(),
+        ..Default::default()
     };
 
     let keep = std::cell::Cell::new(None);
@@ -3828,6 +3835,7 @@ async fn seeded_catalog(tables: usize) -> (crate::catalog::Catalog, Vec<crate::c
         nulls_allowed: true,
         default_value: None,
         children: Vec::new(),
+        ..Default::default()
     };
 
     let ids = std::cell::RefCell::new(Vec::new());
@@ -4208,6 +4216,7 @@ async fn an_incremental_refresh_matches_a_full_rematerialization() {
                     nulls_allowed: true,
                     default_value: None,
                     children: Vec::new(),
+                    ..Default::default()
                 }],
             )
             .map(|_| ())
@@ -4611,6 +4620,7 @@ async fn seeded_wide_catalog(
             nulls_allowed: true,
             default_value: None,
             children: Vec::new(),
+            ..Default::default()
         })
         .collect();
 
@@ -4770,6 +4780,7 @@ async fn a_commit_landing_mid_materialization_is_invisible_to_the_whole_pass() {
                     nulls_allowed: true,
                     default_value: None,
                     children: Vec::new(),
+                    ..Default::default()
                 }],
             )?;
             tx.register_data_file(tables[0], bulk_file("mid.parquet", 3), &[])
@@ -5231,6 +5242,7 @@ async fn folder_with_table(
                 nulls_allowed: true,
                 default_value: None,
                 children: Vec::new(),
+                ..Default::default()
             };
             let created = tx.create_table(schema, "t", &[column("a"), column("b")])?;
             table.set(Some(created));

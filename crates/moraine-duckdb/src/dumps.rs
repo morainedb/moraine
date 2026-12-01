@@ -91,6 +91,7 @@ pub(crate) mod test_support {
                                     nulls_allowed: false,
                                     default_value: None,
                                     children: Vec::new(),
+                                    ..Default::default()
                                 },
                                 ColumnDef {
                                     name: "amount".into(),
@@ -98,6 +99,7 @@ pub(crate) mod test_support {
                                     nulls_allowed: true,
                                     default_value: None,
                                     children: Vec::new(),
+                                    ..Default::default()
                                 },
                             ],
                         )

@@ -322,6 +322,7 @@ mod tests {
                         nulls_allowed: true,
                         default_value: None,
                         children: Vec::new(),
+                        ..Default::default()
                     }],
                 )?));
                 Ok(())
