@@ -694,6 +694,64 @@ impl Transaction {
         self.definition(table).await?;
         self.inner.inline_insert(table, chunk, index_entries)
     }
+    /// [`Self::inline_insert`] with the rows keeping the dense ids from
+    /// `row_id_start`, for rows a rewrite re-inlines under their original
+    /// identities. The row-id counter moves past them when they lie above
+    /// it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::inline_insert`].
+    pub async fn inline_insert_at(
+        &mut self,
+        table: TableId,
+        chunk: &InlineChunk,
+        row_id_start: u64,
+        index_entries: &[FileIndexEntry],
+    ) -> Result<u64> {
+        self.definition(table).await?;
+        self.inner
+            .inline_insert_at(table, chunk, row_id_start, index_entries)
+    }
+    /// Deletes rows of a data file by recording their positions inline
+    /// instead of writing a delete file; the deletions apply from this
+    /// commit's snapshot on and combine with the file's delete file.
+    ///
+    /// `index_entries` names the values the dead rows were indexed under,
+    /// for every live equality index; each entry's row id must be one of
+    /// `row_ids`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::NotFound`] if the table or data file is not
+    /// live, or if an entry names an index not live on the table. Returns
+    /// [`crate::Error::Constraint`] if no rows are named, if the table has
+    /// live indexes and no entries are supplied, or if an entry names a
+    /// row outside `row_ids`.
+    pub async fn inline_file_delete(
+        &mut self,
+        table: TableId,
+        data_file: DataFileId,
+        row_ids: &[u64],
+        index_entries: &[FileIndexRemoval],
+    ) -> Result<()> {
+        self.definition(table).await?;
+        self.data_files_of(table).await?;
+        self.inner
+            .inline_file_delete(table, data_file, row_ids, index_entries)
+    }
+    /// Records the author, message, and extra information the commit's
+    /// snapshot carries; an absent value clears an earlier one. Sets no
+    /// change-set entry and mints no snapshot by itself.
+    pub fn set_commit_info(
+        &mut self,
+        author: Option<&str>,
+        commit_message: Option<&str>,
+        commit_extra_info: Option<&str>,
+    ) {
+        self.inner
+            .set_commit_info(author, commit_message, commit_extra_info);
+    }
     /// Tombstones one inlined row: the row stays visible to reads below
     /// this commit's snapshot and disappears from here on. Table
     /// statistics are unchanged.

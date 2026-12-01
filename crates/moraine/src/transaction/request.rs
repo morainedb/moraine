@@ -202,9 +202,17 @@ pub enum RequestOperation {
         scope: OptionScope,
         key: String,
     },
+    /// `row_id_start` keeps the rows' ids as [`Transaction::inline_insert_at`]
+    /// does; absent, ids are allocated.
     InlineInsert {
         table: ObjectRef<TableId>,
         chunk: InlineChunk,
+        row_id_start: Option<u64>,
+    },
+    InlineFileDelete {
+        table: ObjectRef<TableId>,
+        data_file: ObjectRef<DataFileId>,
+        row_ids: Vec<u64>,
     },
     InlineDelete {
         table: ObjectRef<TableId>,
@@ -214,6 +222,11 @@ pub enum RequestOperation {
         table: TableId,
         schema_version: u64,
         flushed: Vec<FlushedDataFile>,
+    },
+    SetCommitInfo {
+        author: Option<String>,
+        commit_message: Option<String>,
+        commit_extra_info: Option<String>,
     },
 }
 
@@ -365,6 +378,7 @@ async fn replay(
     for operation in &request.operations {
         if !replay_definition(operation, tx, resolved).await?
             && !replay_table_shape(operation, tx, resolved).await?
+            && !replay_inline(operation, tx, resolved).await?
         {
             replay_data(operation, tx, resolved).await?;
         }
@@ -505,7 +519,66 @@ async fn replay_table_shape(
     Ok(true)
 }
 
-/// Replays a file, statistics, tag, option, or inlined-data operation.
+/// Replays an inlined-data or commit-record operation; false when
+/// `operation` is none of those.
+async fn replay_inline(
+    operation: &RequestOperation,
+    tx: &mut Transaction,
+    resolved: &mut Resolved,
+) -> Result<bool> {
+    use RequestOperation as Op;
+    match operation {
+        Op::InlineInsert {
+            table,
+            chunk,
+            row_id_start,
+        } => {
+            let table = resolved.table(*table)?;
+            match row_id_start {
+                Some(start) => tx.inline_insert_at(table, chunk, *start, &[]).await?,
+                None => tx.inline_insert(table, chunk, &[]).await?,
+            };
+        }
+        Op::InlineFileDelete {
+            table,
+            data_file,
+            row_ids,
+        } => {
+            tx.inline_file_delete(
+                resolved.table(*table)?,
+                resolved.data_file(*data_file)?,
+                row_ids,
+                &[],
+            )
+            .await?;
+        }
+        Op::SetCommitInfo {
+            author,
+            commit_message,
+            commit_extra_info,
+        } => tx.set_commit_info(
+            author.as_deref(),
+            commit_message.as_deref(),
+            commit_extra_info.as_deref(),
+        ),
+        Op::InlineDelete { table, row_id } => {
+            tx.inline_delete(resolved.table(*table)?, *row_id, &[])
+                .await?;
+        }
+        Op::FlushInlinedData {
+            table,
+            schema_version,
+            flushed,
+        } => {
+            tx.flush_inlined_data(*table, *schema_version, flushed)
+                .await?;
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+/// Replays a file, statistics, tag, or option operation.
 async fn replay_data(
     operation: &RequestOperation,
     tx: &mut Transaction,
@@ -562,22 +635,6 @@ async fn replay_data(
         Op::RemoveTag { target, key } => tx.remove_tag(*target, key).await?,
         Op::SetOption { scope, key, value } => tx.set_option(*scope, key, value).await?,
         Op::UnsetOption { scope, key } => tx.unset_option(*scope, key).await?,
-        Op::InlineInsert { table, chunk } => {
-            tx.inline_insert(resolved.table(*table)?, chunk, &[])
-                .await?;
-        }
-        Op::InlineDelete { table, row_id } => {
-            tx.inline_delete(resolved.table(*table)?, *row_id, &[])
-                .await?;
-        }
-        Op::FlushInlinedData {
-            table,
-            schema_version,
-            flushed,
-        } => {
-            tx.flush_inlined_data(*table, *schema_version, flushed)
-                .await?;
-        }
         _ => {
             return Err(Error::Constraint(
                 "commit request operation is not a data operation".into(),

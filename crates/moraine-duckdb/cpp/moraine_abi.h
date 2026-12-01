@@ -2903,7 +2903,8 @@ int32_t moraine_commit_request_add_detail(struct MoraineCommitRequestHandle *req
                                           struct MoraineError *err);
 
 // Appends an inline insert of `row_count` rows: `arrow_schema` and `body`
-// are Arrow IPC bytes, copied. `table_kind` is `0` for an existing table
+// are Arrow IPC bytes, copied. With `has_row_id_start`, the rows keep the
+// dense ids from `row_id_start`. `table_kind` is `0` for an existing table
 // (`table_id` its id) or `1` for a created one (`table_id` its placeholder).
 //
 // # Safety
@@ -2919,6 +2920,8 @@ int32_t moraine_commit_request_inline_insert(struct MoraineCommitRequestHandle *
                                              const uint8_t *body,
                                              size_t body_len,
                                              uint64_t row_count,
+                                             bool has_row_id_start,
+                                             uint64_t row_id_start,
                                              struct MoraineError *err);
 
 // Commits the request against `baseline`, the snapshot the client

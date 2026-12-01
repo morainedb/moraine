@@ -28,7 +28,7 @@ use crate::{
         },
     },
     transaction::{
-        index_maintenance::StagedIndexEntry, inline::InlineStage, operations::Operation,
+        index_maintenance::StagedIndexEntry, inline::InlineStage, operations::Operation, staged,
     },
 };
 
@@ -114,6 +114,7 @@ impl IndexShape {
 pub(crate) struct Transaction {
     pub(crate) state: CatalogSnapshot,
     ops: Vec<Operation>,
+    commit_info: CommitInfo,
     index_entries: Vec<StagedIndexEntry>,
     inline_ops: Vec<InlineStage>,
     /// Next `chunk_seq` per `(table_id, schema_version)`.
@@ -121,6 +122,8 @@ pub(crate) struct Transaction {
     /// Per table, the row-id counter as it stood before this commit first
     /// allocated from it.
     inherited_row_ids: HashMap<u64, u64>,
+    /// Tables whose inline file-deletion marker this commit has written.
+    file_delete_tables: HashSet<u64>,
     /// Writes staged as they are, beside the entity diff: records for
     /// files the commit's read scope did not load, which the diff would
     /// otherwise drop as unknown.
@@ -130,10 +133,20 @@ pub(crate) struct Transaction {
     new_snapshot_id: u64,
 }
 
+/// The author, message, and extra information a commit records on its
+/// snapshot; each absent unless set.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct CommitInfo {
+    pub(crate) author: Option<String>,
+    pub(crate) commit_message: Option<String>,
+    pub(crate) commit_extra_info: Option<String>,
+}
+
 /// A finished transaction's accumulated products, consumed by the commit
 /// protocol.
 pub(crate) struct TransactionParts {
     pub(crate) operations: Vec<Operation>,
+    pub(crate) commit_info: CommitInfo,
     pub(crate) index_entries: Vec<StagedIndexEntry>,
     pub(crate) inline_ops: Vec<InlineStage>,
     pub(crate) raw_writes: Vec<crate::transaction::commit::StagedWrite>,
@@ -158,10 +171,12 @@ impl Transaction {
         Self {
             state,
             ops: Vec::new(),
+            commit_info: CommitInfo::default(),
             index_entries: Vec::new(),
             inline_ops: Vec::new(),
             chunk_seqs: HashMap::new(),
             inherited_row_ids: HashMap::new(),
+            file_delete_tables: HashSet::new(),
             raw_writes: Vec::new(),
             next_catalog_id,
             next_file_id,
@@ -174,9 +189,25 @@ impl Transaction {
         &self.ops
     }
 
+    /// Records the author, message, and extra information the snapshot
+    /// carries. An absent value clears what an earlier call set.
+    pub(crate) fn set_commit_info(
+        &mut self,
+        author: Option<&str>,
+        commit_message: Option<&str>,
+        commit_extra_info: Option<&str>,
+    ) {
+        self.commit_info = CommitInfo {
+            author: author.map(str::to_owned),
+            commit_message: commit_message.map(str::to_owned),
+            commit_extra_info: commit_extra_info.map(str::to_owned),
+        };
+    }
+
     pub(crate) fn into_parts(self) -> TransactionParts {
         TransactionParts {
             operations: self.ops,
+            commit_info: self.commit_info,
             index_entries: self.index_entries,
             inline_ops: self.inline_ops,
             raw_writes: self.raw_writes,
@@ -2332,6 +2363,29 @@ impl Transaction {
         chunk: &InlineChunk,
         index_entries: &[FileIndexEntry],
     ) -> Result<u64> {
+        self.inline_insert_rows(table, chunk, None, index_entries)
+    }
+
+    /// [`Self::inline_insert`] with the chunk's rows keeping the dense ids
+    /// from `row_id_start`, as rows re-inlined by a rewrite do. The table's
+    /// row-id counter moves past them when they lie above it.
+    pub fn inline_insert_at(
+        &mut self,
+        table: TableId,
+        chunk: &InlineChunk,
+        row_id_start: u64,
+        index_entries: &[FileIndexEntry],
+    ) -> Result<u64> {
+        self.inline_insert_rows(table, chunk, Some(row_id_start), index_entries)
+    }
+
+    fn inline_insert_rows(
+        &mut self,
+        table: TableId,
+        chunk: &InlineChunk,
+        preserved_row_id_start: Option<u64>,
+        index_entries: &[FileIndexEntry],
+    ) -> Result<u64> {
         self.live_table(table)?;
         if chunk.row_count == 0 {
             return Err(Error::Constraint(format!(
@@ -2362,9 +2416,12 @@ impl Transaction {
         }
 
         let tstat = self.live_table_stats(table)?;
-        let row_id_start = self.allocate_row_ids(table, &tstat);
+        let allocated = self.allocate_row_ids(table, &tstat);
+        let row_id_start = preserved_row_id_start.unwrap_or(allocated);
         self.state.put_table_stats(TableStatsValue {
-            next_row_id: tstat.next_row_id.saturating_add(chunk.row_count),
+            next_row_id: tstat
+                .next_row_id
+                .max(row_id_start.saturating_add(chunk.row_count)),
             record_count: tstat.record_count.saturating_add(chunk.row_count),
             ..tstat
         });
@@ -2450,6 +2507,90 @@ impl Transaction {
         self.stage_delete_file_index_entries(table, index_entries)?;
         self.ops.push(Operation::InlineDelete {
             table_id: table.get(),
+        });
+
+        Ok(())
+    }
+
+    /// Deletes rows of a data file by recording their positions inline
+    /// instead of writing a delete file. The deletions apply from this
+    /// commit's snapshot on and combine with any delete file the data file
+    /// already carries. Table statistics are unchanged.
+    ///
+    /// `index_entries` names the values the dead rows were indexed under,
+    /// for every live equality index; each entry's row id must be one of
+    /// `row_ids`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotFound`] if the table is not live, if the data
+    /// file is not live on it, or if an `index_entries` entry names an
+    /// index not live on it. Returns [`Error::Constraint`] if no rows are
+    /// named, if the table has live indexes and no entries are supplied,
+    /// or if an entry names a row outside `row_ids`.
+    pub fn inline_file_delete(
+        &mut self,
+        table: TableId,
+        data_file: DataFileId,
+        row_ids: &[u64],
+        index_entries: &[FileIndexRemoval],
+    ) -> Result<()> {
+        self.live_table(table)?;
+        if row_ids.is_empty() {
+            return Err(Error::Constraint(format!(
+                "inline_file_delete on table {table} names no rows"
+            )));
+        }
+        if !self
+            .state
+            .data_files
+            .get(&table.get())
+            .is_some_and(|files| files.contains_key(&data_file.get()))
+        {
+            return Err(Error::NotFound(format!(
+                "data file {data_file} of table {table}"
+            )));
+        }
+        let live_index_count = self
+            .state
+            .indexes
+            .get(&table.get())
+            .map_or(0, imbl::OrdMap::len);
+        if live_index_count > 0 && index_entries.is_empty() {
+            return Err(Error::Constraint(format!(
+                "inline_file_delete on indexed table {table} must supply index entries"
+            )));
+        }
+        for entry in index_entries {
+            if !row_ids.contains(&entry.row_id) {
+                return Err(Error::Constraint(format!(
+                    "inline_file_delete: index entry names row {}, which is not deleted on \
+                     table {table}",
+                    entry.row_id
+                )));
+            }
+        }
+        for entry in index_entries {
+            self.mark_index_supplied(entry.index)?;
+        }
+
+        if self.file_delete_tables.insert(table.get()) {
+            self.raw_writes
+                .push(staged::inline::inline_file_delete_table_write(table.get()));
+        }
+        for row_id in row_ids {
+            self.raw_writes
+                .push(staged::inline::inline_file_delete_write(
+                    table.get(),
+                    data_file.get(),
+                    *row_id,
+                    self.new_snapshot_id,
+                ));
+        }
+        self.stage_delete_file_index_entries(table, index_entries)?;
+        self.ops.push(Operation::RegisterDeleteFile {
+            table_id: table.get(),
+            data_file_id: data_file.get(),
         });
 
         Ok(())

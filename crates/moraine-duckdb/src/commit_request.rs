@@ -223,7 +223,8 @@ pub unsafe extern "C" fn moraine_commit_request_add_detail(
 }
 
 /// Appends an inline insert of `row_count` rows: `arrow_schema` and `body`
-/// are Arrow IPC bytes, copied. `table_kind` is `0` for an existing table
+/// are Arrow IPC bytes, copied. With `has_row_id_start`, the rows keep the
+/// dense ids from `row_id_start`. `table_kind` is `0` for an existing table
 /// (`table_id` its id) or `1` for a created one (`table_id` its placeholder).
 ///
 /// # Safety
@@ -241,6 +242,8 @@ pub unsafe extern "C" fn moraine_commit_request_inline_insert(
     body: *const u8,
     body_len: usize,
     row_count: u64,
+    has_row_id_start: bool,
+    row_id_start: u64,
     err: *mut MoraineError,
 ) -> i32 {
     let attempt = || -> Result<(), AbiError> {
@@ -269,7 +272,11 @@ pub unsafe extern "C" fn moraine_commit_request_inline_insert(
         // SAFETY: caller contract for `request`.
         unsafe { &*request }
             .operations()?
-            .push(RequestOperation::InlineInsert { table, chunk });
+            .push(RequestOperation::InlineInsert {
+                table,
+                chunk,
+                row_id_start: has_row_id_start.then_some(row_id_start),
+            });
         Ok(())
     };
     // SAFETY: `err` validity is this function's own safety contract.

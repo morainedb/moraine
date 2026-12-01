@@ -5,7 +5,7 @@ use object_store::memory::InMemory;
 use super::*;
 use crate::{
     Error,
-    catalog::{Catalog, CatalogOptions, ColumnDef, DataFile, OptionScope, TableId},
+    catalog::{Catalog, CatalogOptions, ColumnDef, DataFile, DataFileId, OptionScope, TableId},
 };
 
 async fn open() -> Catalog {
@@ -273,4 +273,179 @@ async fn malformed_requests_are_refused() {
         })
         .await
         .unwrap();
+}
+
+/// Commit information lands on the snapshot record, and a request that
+/// sets it alone still mints nothing.
+#[tokio::test]
+async fn commit_info_lands_on_the_snapshot_record() {
+    let catalog = open().await;
+    let (_, baseline) = seed_table(&catalog, "orders").await;
+
+    let receipt = catalog
+        .commit_request(&CommitRequest {
+            baseline,
+            operations: vec![
+                RequestOperation::SetCommitInfo {
+                    author: Some("alex".to_string()),
+                    commit_message: Some("nightly load".to_string()),
+                    commit_extra_info: None,
+                },
+                RequestOperation::CreateSchema {
+                    placeholder: Placeholder::new(1),
+                    name: "sales".to_string(),
+                },
+            ],
+        })
+        .await
+        .unwrap();
+    let snapshot = receipt.snapshot.unwrap();
+
+    let mut cursor = crate::ffi_support::metadata_cursor::MetadataCursor::open(
+        &catalog,
+        crate::ffi_support::staged::TableKind::Snapshot,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let records = cursor.snapshots().await.unwrap().records;
+    let record = records
+        .iter()
+        .find(|record| record.snapshot_id == snapshot.get())
+        .expect("the minted snapshot");
+    assert_eq!(record.author.as_deref(), Some("alex"));
+    assert_eq!(record.commit_message.as_deref(), Some("nightly load"));
+    assert_eq!(record.commit_extra_info, None);
+
+    let info_only = catalog
+        .commit_request(&CommitRequest {
+            baseline: snapshot,
+            operations: vec![RequestOperation::SetCommitInfo {
+                author: Some("nobody".to_string()),
+                commit_message: None,
+                commit_extra_info: None,
+            }],
+        })
+        .await
+        .unwrap();
+    assert_eq!(info_only.snapshot, None);
+}
+
+/// Inline file deletions record the named positions against the data file
+/// at the commit's snapshot, and refuse an unknown file or no rows.
+#[tokio::test]
+async fn inline_file_deletes_record_positions() {
+    let catalog = open().await;
+    let (table, baseline) = seed_table(&catalog, "orders").await;
+    let file = Placeholder::new(1);
+    let registered = catalog
+        .commit_request(&CommitRequest {
+            baseline,
+            operations: vec![RequestOperation::RegisterDataFile {
+                placeholder: file,
+                table: ObjectRef::Existing(table),
+                file: parquet("orders-1.parquet"),
+            }],
+        })
+        .await
+        .unwrap();
+    let CreatedId::DataFile(file_id) = registered.created[0].1 else {
+        panic!("file placeholder resolved to {:?}", registered.created[0].1);
+    };
+
+    let deleted = catalog
+        .commit_request(&CommitRequest {
+            baseline: registered.snapshot.unwrap(),
+            operations: vec![RequestOperation::InlineFileDelete {
+                table: ObjectRef::Existing(table),
+                data_file: ObjectRef::Existing(file_id),
+                row_ids: vec![2, 5],
+            }],
+        })
+        .await
+        .unwrap();
+    let snapshot = deleted.snapshot.unwrap().get();
+    assert_eq!(
+        crate::ffi_support::inline::inline_file_deletes(&catalog, table.get())
+            .await
+            .unwrap(),
+        vec![(file_id.get(), 2, snapshot), (file_id.get(), 5, snapshot)]
+    );
+
+    let unknown_file = catalog
+        .commit_request(&CommitRequest {
+            baseline: deleted.snapshot.unwrap(),
+            operations: vec![RequestOperation::InlineFileDelete {
+                table: ObjectRef::Existing(table),
+                data_file: ObjectRef::Existing(DataFileId::new(file_id.get() + 50)),
+                row_ids: vec![1],
+            }],
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(unknown_file, Error::NotFound(_)), "{unknown_file}");
+    let no_rows = catalog
+        .commit_request(&CommitRequest {
+            baseline: deleted.snapshot.unwrap(),
+            operations: vec![RequestOperation::InlineFileDelete {
+                table: ObjectRef::Existing(table),
+                data_file: ObjectRef::Existing(file_id),
+                row_ids: Vec::new(),
+            }],
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(no_rows, Error::Constraint(_)), "{no_rows}");
+}
+
+/// A preserved row-id start keeps the rows' identities and moves the
+/// table's counter past them.
+#[tokio::test]
+async fn preserved_inline_row_ids_are_kept() {
+    let catalog = open().await;
+    let (table, baseline) = seed_table(&catalog, "orders").await;
+    let chunk = |rows: u64| crate::catalog::InlineChunk {
+        schema_version: 0,
+        arrow_schema: b"schema".to_vec(),
+        arrow_body: b"body".to_vec(),
+        row_count: rows,
+    };
+
+    let preserved = catalog
+        .commit_request(&CommitRequest {
+            baseline,
+            operations: vec![RequestOperation::InlineInsert {
+                table: ObjectRef::Existing(table),
+                chunk: chunk(3),
+                row_id_start: Some(100),
+            }],
+        })
+        .await
+        .unwrap();
+    let allocated = catalog
+        .commit_request(&CommitRequest {
+            baseline: preserved.snapshot.unwrap(),
+            operations: vec![RequestOperation::InlineInsert {
+                table: ObjectRef::Existing(table),
+                chunk: chunk(2),
+                row_id_start: None,
+            }],
+        })
+        .await
+        .unwrap();
+
+    let record = crate::ffi_support::inline::scan_inline(
+        &catalog,
+        table.get(),
+        crate::ffi_support::inline::InlineScanKind::Table,
+        allocated.snapshot.unwrap().get(),
+        0,
+        None,
+    )
+    .await
+    .unwrap();
+    let mut row_ids: Vec<u64> = record.rows.iter().map(|row| row.row_id).collect();
+    row_ids.sort_unstable();
+    assert_eq!(row_ids, vec![100, 101, 102, 103, 104]);
 }

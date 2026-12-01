@@ -135,6 +135,15 @@ impl<'a> Cursor<'a> {
         }
     }
 
+    /// Every remaining cell as an unsigned integer.
+    pub(super) fn rest_u64(&mut self) -> Result<Vec<u64>, AbiError> {
+        let mut values = Vec::with_capacity(self.cells.len().saturating_sub(self.next));
+        while self.next < self.cells.len() {
+            values.push(self.u64()?);
+        }
+        Ok(values)
+    }
+
     pub(super) fn placeholder(&mut self) -> Result<Placeholder, AbiError> {
         self.u64().map(Placeholder::new)
     }
@@ -363,12 +372,22 @@ fn data_operation(kind: i32, cursor: &mut Cursor<'_>) -> Result<Op, AbiError> {
             schema_version: cursor.u64()?,
             flushed: Vec::new(),
         },
+        31 => Op::SetCommitInfo {
+            author: cursor.opt_str()?,
+            commit_message: cursor.opt_str()?,
+            commit_extra_info: cursor.opt_str()?,
+        },
+        32 => Op::InlineFileDelete {
+            table: cursor.object(TableId::new)?,
+            data_file: cursor.object(DataFileId::new)?,
+            row_ids: cursor.rest_u64()?,
+        },
         _ => return Err(AbiError::invalid_argument("unreachable operation kind")),
     })
 }
 
 fn operation_name(kind: i32) -> Result<&'static str, AbiError> {
-    const NAMES: [&str; 31] = [
+    const NAMES: [&str; 33] = [
         "create_schema",
         "drop_schema",
         "create_table",
@@ -400,6 +419,8 @@ fn operation_name(kind: i32) -> Result<&'static str, AbiError> {
         "unset_option",
         "inline_delete",
         "flush_inlined_data",
+        "set_commit_info",
+        "inline_file_delete",
     ];
     usize::try_from(kind)
         .ok()

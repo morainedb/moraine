@@ -727,14 +727,14 @@ pub(crate) fn inline_schema_undrop_write(
 /// written idempotently by every path that stages a deletion into it or
 /// removes one from it (the removal path heals stores written before the
 /// marker existed).
-pub(super) fn inline_file_delete_table_write(table_id: u64) -> commit::StagedWrite {
+pub(crate) fn inline_file_delete_table_write(table_id: u64) -> commit::StagedWrite {
     (
         Key::Inline(InlineKey::FileDeleteTable { table_id }).encode(),
         Some(value::encode_value(&proto::InlineFileDeleteTableValue {})),
     )
 }
 
-pub(super) fn inline_file_delete_write(
+pub(crate) fn inline_file_delete_write(
     table_id: u64,
     data_file_id: u64,
     row_id: u64,

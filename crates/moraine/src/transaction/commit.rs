@@ -1277,6 +1277,7 @@ fn snapshot_record(
     (next_catalog_id, next_file_id): (u64, u64),
     schema_changed_table_ids: Vec<u64>,
     ours: &ChangeSet,
+    commit_info: super::verbs::CommitInfo,
 ) -> proto::SnapshotValue {
     proto::SnapshotValue {
         snapshot_id,
@@ -1285,9 +1286,9 @@ fn snapshot_record(
         next_catalog_id,
         next_file_id,
         changes_made: ours.to_changes_made(),
-        author: None,
-        commit_message: None,
-        commit_extra_info: None,
+        author: commit_info.author,
+        commit_message: commit_info.commit_message,
+        commit_extra_info: commit_info.commit_extra_info,
         schema_changed_table_ids,
         deleted_data_file_ids: ours.deleted_data_file_ids.iter().copied().collect(),
         deletes_untargeted_files: ours.deletes_untargeted_files,
@@ -1324,6 +1325,7 @@ async fn finish_and_stage(
     let new_id = head + 1;
     let TransactionParts {
         operations,
+        commit_info,
         index_entries,
         inline_ops,
         raw_writes,
@@ -1389,6 +1391,7 @@ async fn finish_and_stage(
         (next_catalog_id, next_file_id),
         schema_changed_table_ids,
         &ours,
+        commit_info,
     );
     writes.extend(changelog);
     writes.push((

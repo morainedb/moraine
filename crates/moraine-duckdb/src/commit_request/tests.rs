@@ -344,6 +344,8 @@ fn inline_rows_cross_the_boundary() {
             body.as_ptr(),
             body.len(),
             3,
+            false,
+            0,
             &raw mut err,
         )
     };
@@ -461,4 +463,64 @@ fn malformed_records_are_invalid_arguments() {
     );
     // SAFETY: freed once.
     unsafe { moraine_commit_request_free(request) };
+}
+
+/// Commit information and inline file deletions cross as records 31 and 32.
+#[test]
+fn commit_info_and_inline_file_deletes_cross_the_boundary() {
+    let lake = TempDir::new("commit-request-file-deletes");
+    let handle = attach_ok(lake.path());
+    let mut arena = StrArena::new();
+    let table_id = seed_table(handle, &mut arena);
+
+    let request = new_request();
+    assert_eq!(
+        add(request, 31, &[arena.cell("alex"), null_cell(), null_cell()]),
+        codes::OK
+    );
+    let mut cells = vec![u64_cell(7)];
+    cells.extend(existing(table_id));
+    cells.extend([
+        arena.cell("orders-1.parquet"),
+        bool_cell(true),
+        arena.cell("parquet"),
+        u64_cell(10),
+        u64_cell(1_000),
+        u64_cell(100),
+        null_cell(),
+    ]);
+    assert_eq!(add(request, 19, &cells), codes::OK);
+    let mut cells = Vec::new();
+    cells.extend(existing(table_id));
+    cells.extend(created(7));
+    cells.extend([u64_cell(2), u64_cell(5)]);
+    assert_eq!(add(request, 32, &cells), codes::OK);
+    let (code, mut receipt, err) = submit(handle, request, head(handle));
+    assert_eq!(code, codes::OK, "{}", message(&err));
+    // SAFETY: written by the submit above.
+    let file_id = unsafe { std::slice::from_raw_parts(receipt.created, receipt.created_len) }
+        .iter()
+        .find(|entry| entry.kind == 5)
+        .map(|entry| entry.id)
+        .expect("file id");
+    let snapshot = receipt.snapshot_id;
+
+    // SAFETY: attached and not detached.
+    let handle_ref = unsafe { &*handle };
+    let deletes = handle_ref
+        .block_on(moraine::ffi_support::inline::inline_file_deletes(
+            handle_ref.catalog.reads(),
+            table_id,
+        ))
+        .unwrap();
+    assert_eq!(
+        deletes,
+        vec![(file_id, 2, snapshot), (file_id, 5, snapshot)]
+    );
+    // SAFETY: freed once each; detached once.
+    unsafe {
+        moraine_commit_receipt_free(&raw mut receipt);
+        moraine_commit_request_free(request);
+        moraine_detach(handle);
+    }
 }
