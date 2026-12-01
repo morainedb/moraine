@@ -360,11 +360,11 @@ bool MoraineMetadataManager::TypedRouteSupports(duckdb::DuckLakeTransaction &flu
 		}
 		for (auto &file_entry : table_changes.new_delete_files) {
 			for (auto &file : file_entry.second) {
-				// A second delete file on one data file replaces the first and
-				// schedules it for removal, which the request cannot express yet.
-				if (file.overwrites_existing_delete || file.overwritten_delete_file.delete_file_id.IsValid() ||
-				    file.source != duckdb::DeleteFileSource::REGULAR || file.begin_snapshot.IsValid() ||
-				    file.max_snapshot.IsValid() || file.format != duckdb::DeleteFileFormat::PARQUET ||
+				// A replacing file dates its deletions; any other dated file is a flush.
+				bool replacing = file.overwritten_delete_file.delete_file_id.IsValid();
+				if (file.source != duckdb::DeleteFileSource::REGULAR ||
+				    (!replacing && (file.begin_snapshot.IsValid() || file.max_snapshot.IsValid())) ||
+				    (replacing && !file.begin_snapshot.IsValid()) || file.format != duckdb::DeleteFileFormat::PARQUET ||
 				    duckdb::DuckLakeTransaction::IsTransactionLocal(file.data_file_id.index)) {
 					return false;
 				}
@@ -464,6 +464,16 @@ void MoraineMetadataManager::FlushChangesTyped(duckdb::DuckLakeTransaction &flus
 				record.U64(file.file_size_bytes);
 				record.U64(file.footer_size);
 				record.OptStr(!file.encryption_key.empty(), file.encryption_key);
+				if (file.overwritten_delete_file.delete_file_id.IsValid()) {
+					// The superseded delete file's record goes, and its file is
+					// scheduled for removal by its data-path-relative path.
+					auto removed = duckdb::DuckLakeMetadataManager::GetRelativePath(file.overwritten_delete_file.path,
+					                                                                lake.DataPath(), lake.Separator());
+					record.U64(file.overwritten_delete_file.delete_file_id.index);
+					record.Str(removed.path);
+					record.Bool(removed.path_is_relative);
+					record.U64(file.begin_snapshot.GetIndex());
+				}
 				request.Add(kRegisterDeleteFile, record);
 			}
 		}

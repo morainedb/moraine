@@ -9,8 +9,8 @@ use crate::{
     catalog::{
         ColumnAlteration, ColumnDef, ColumnId, ColumnStats, DataFile, DataFileId, DeleteFile,
         DeleteFileId, FlushedDataFile, InlineChunk, MacroId, MacroImplementationDef, OptionScope,
-        PartitionColumnDef, PathIdentity, SchemaId, SnapshotId, SortKeyDef, Store, TableId,
-        TagTarget, ViewId, projection::ProjectionCache,
+        PartitionColumnDef, PathIdentity, ReplacedDeleteFile, SchemaId, SnapshotId, SortKeyDef,
+        Store, TableId, TagTarget, ViewId, projection::ProjectionCache,
     },
     transaction::{
         commit::{self, Batch, StageOnto, Staging},
@@ -172,11 +172,14 @@ pub enum RequestOperation {
     },
     /// `data_file` overrides `file.data_file_id`, so a delete file can
     /// target a data file the same request registers.
+    /// `replacing`, when given, names the data file's live delete file the
+    /// new one supersedes.
     RegisterDeleteFile {
         placeholder: Placeholder,
         table: ObjectRef<TableId>,
         data_file: ObjectRef<DataFileId>,
         file: DeleteFile,
+        replacing: Option<ReplacedDeleteFile>,
     },
     ExpireDeleteFile {
         table: TableId,
@@ -648,12 +651,18 @@ async fn replay_data(
             table,
             data_file,
             file,
+            replacing,
         } => {
             let mut file = file.clone();
             file.data_file_id = resolved.data_file(*data_file)?;
-            let id = tx
-                .register_delete_file(resolved.table(*table)?, file, &[])
-                .await?;
+            let table = resolved.table(*table)?;
+            let id = match replacing {
+                Some(replaced) => {
+                    tx.register_delete_file_replacing(table, file, replaced, &[])
+                        .await?
+                }
+                None => tx.register_delete_file(table, file, &[]).await?,
+            };
             resolved.record(*placeholder, CreatedId::DeleteFile(id))?;
         }
         Op::ExpireDeleteFile { table, file } => tx.expire_delete_file(*table, *file).await?,

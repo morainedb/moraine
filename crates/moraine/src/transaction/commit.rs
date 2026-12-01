@@ -2,7 +2,7 @@
 //! itself builds on these.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashSet},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -1326,6 +1326,7 @@ async fn finish_and_stage(
     let TransactionParts {
         operations,
         commit_info,
+        removed_outright,
         index_entries,
         inline_ops,
         raw_writes,
@@ -1369,6 +1370,15 @@ async fn finish_and_stage(
     index_maintenance::apply_poison(&mut state, &poisoned);
 
     let mut writes = diff_writes(base, &state, new_id);
+    // A record removed outright keeps its current-key delete and loses the
+    // history mirror the diff minted for it.
+    if !removed_outright.is_empty() {
+        let mirrors: HashSet<Vec<u8>> = removed_outright
+            .iter()
+            .map(|entity| Key::history(*entity, new_id).encode())
+            .collect();
+        writes.retain(|(key, _)| !mirrors.contains(key));
+    }
     writes.extend(inline_writes);
     writes.extend(raw_writes);
     let schema_changed = operations.iter().any(Operation::is_schema_changing);

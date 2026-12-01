@@ -425,6 +425,23 @@ pub struct ColumnStats {
     pub max_is_exact: Option<bool>,
 }
 
+/// A live delete file a new one supersedes: its record is removed outright
+/// and its file scheduled for removal, as DuckLake does when a second delete
+/// file lands on one data file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplacedDeleteFile {
+    /// The superseded delete file.
+    pub id: DeleteFileId,
+    /// The earliest snapshot whose deletions the new file carries forward;
+    /// the new record begins there and dates its own deletions to the commit.
+    pub deletes_since: SnapshotId,
+    /// Its path for the removal schedule, relative to the data path when
+    /// `path_is_relative`.
+    pub path: String,
+    /// Whether `path` is relative to the catalog's data path.
+    pub path_is_relative: bool,
+}
+
 /// The UUID and data path an external client assigned a schema or table
 /// before committing it.
 #[derive(Debug, Clone, PartialEq, Eq)]

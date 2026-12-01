@@ -15,16 +15,17 @@ use crate::{
         DataFileId, DeleteFile, DeleteFileId, FileIndexEntry, FileIndexRemoval, FlushedDataFile,
         IndexDef, IndexEntry, IndexId, IndexMaintenance, IndexState, InlineChunk, MacroId,
         MacroImplementationDef, OptionScope, PartitionColumnDef, PartitionId, PathIdentity,
-        SchemaId, SnapshotId, SortId, SortKeyDef, TableId, TagTarget, ViewId,
+        ReplacedDeleteFile, SchemaId, SnapshotId, SortId, SortKeyDef, TableId, TagTarget, ViewId,
     },
     error::{Error, Result},
     store::{
         index_encoding::{Direction, IndexKeyValue, NullOrder, encode_ordered_index_entry},
+        key::EntityKey,
         proto::{
             ColumnValue, DataFileValue, DeleteFileValue, FileColumnStatsValue, FilePartitionValue,
-            IndexValue, MacroImplementation, MacroParameter, MacroValue, PartitionColumn,
-            PartitionValue, SchemaValue, SortExpression, SortValue, TableColumnStatsValue,
-            TableStatsValue, TableValue, TagEntry, TagValue, ViewValue,
+            GcFileValue, IndexValue, MacroImplementation, MacroParameter, MacroValue,
+            PartitionColumn, PartitionValue, SchemaValue, SortExpression, SortValue,
+            TableColumnStatsValue, TableStatsValue, TableValue, TagEntry, TagValue, ViewValue,
         },
     },
     transaction::{
@@ -124,6 +125,8 @@ pub(crate) struct Transaction {
     inherited_row_ids: HashMap<u64, u64>,
     /// Tables whose inline file-deletion marker this commit has written.
     file_delete_tables: HashSet<u64>,
+    /// Versioned records removed without a history mirror.
+    removed_outright: Vec<EntityKey>,
     /// Writes staged as they are, beside the entity diff: records for
     /// files the commit's read scope did not load, which the diff would
     /// otherwise drop as unknown.
@@ -147,6 +150,7 @@ pub(crate) struct CommitInfo {
 pub(crate) struct TransactionParts {
     pub(crate) operations: Vec<Operation>,
     pub(crate) commit_info: CommitInfo,
+    pub(crate) removed_outright: Vec<EntityKey>,
     pub(crate) index_entries: Vec<StagedIndexEntry>,
     pub(crate) inline_ops: Vec<InlineStage>,
     pub(crate) raw_writes: Vec<crate::transaction::commit::StagedWrite>,
@@ -177,6 +181,7 @@ impl Transaction {
             chunk_seqs: HashMap::new(),
             inherited_row_ids: HashMap::new(),
             file_delete_tables: HashSet::new(),
+            removed_outright: Vec::new(),
             raw_writes: Vec::new(),
             next_catalog_id,
             next_file_id,
@@ -208,6 +213,7 @@ impl Transaction {
         TransactionParts {
             operations: self.ops,
             commit_info: self.commit_info,
+            removed_outright: self.removed_outright,
             index_entries: self.index_entries,
             inline_ops: self.inline_ops,
             raw_writes: self.raw_writes,
@@ -1764,7 +1770,73 @@ impl Transaction {
         file: DeleteFile,
         index_entries: &[FileIndexRemoval],
     ) -> Result<DeleteFileId> {
+        self.register_delete_file_rows(table, file, index_entries, None)
+    }
+
+    /// [`Self::register_delete_file`] for a data file that already has a
+    /// live delete file: `replacing` names it, its record is removed without
+    /// a history mirror, and its file is scheduled for removal. The new file
+    /// carries every deletion the old one did.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::register_delete_file`], and [`Error::Constraint`] when
+    /// `replacing` is not the data file's live delete file.
+    pub fn register_delete_file_replacing(
+        &mut self,
+        table: TableId,
+        file: DeleteFile,
+        replacing: &ReplacedDeleteFile,
+        index_entries: &[FileIndexRemoval],
+    ) -> Result<DeleteFileId> {
+        self.register_delete_file_rows(table, file, index_entries, Some(replacing))
+    }
+
+    /// Removes the superseded delete file's record outright and schedules its
+    /// file, after checking it is the data file's live delete file.
+    fn remove_replaced_delete_file(
+        &mut self,
+        table: TableId,
+        data_file: DataFileId,
+        replaced: &ReplacedDeleteFile,
+    ) -> Result<()> {
+        let targets: Vec<u64> = self
+            .state
+            .delete_files_targeting(table.get(), data_file.get())
+            .map(|value| value.delete_file_id)
+            .collect();
+        if targets != [replaced.id.get()] {
+            return Err(Error::Constraint(format!(
+                "delete file {} is not the live delete file of data file {data_file} on table {table}",
+                replaced.id
+            )));
+        }
+        self.state
+            .delete_delete_file(table.get(), replaced.id.get());
+        self.removed_outright.push(EntityKey::DeleteFile {
+            table_id: table.get(),
+            delete_file_id: replaced.id.get(),
+        });
+        self.state.put_gc_file(GcFileValue {
+            data_file_id: replaced.id.get(),
+            path: replaced.path.clone(),
+            path_is_relative: replaced.path_is_relative,
+            schedule_start_micros: crate::transaction::commit::now_micros(),
+        });
+        Ok(())
+    }
+
+    fn register_delete_file_rows(
+        &mut self,
+        table: TableId,
+        file: DeleteFile,
+        index_entries: &[FileIndexRemoval],
+        replacing: Option<&ReplacedDeleteFile>,
+    ) -> Result<DeleteFileId> {
         self.live_table(table)?;
+        if let Some(replaced) = replacing {
+            self.remove_replaced_delete_file(table, file.data_file_id, replaced)?;
+        }
         let data_file = self
             .state
             .data_files
@@ -1820,10 +1892,17 @@ impl Transaction {
             self.mark_index_supplied(entry.index)?;
         }
         let delete_file_id = self.alloc_file_id();
+        // A replacing file carries the superseded deletions with their own
+        // snapshots, so it begins where they did and dates the rest to this
+        // commit.
+        let (begin_snapshot, partial_max) = match replacing {
+            Some(replaced) => (replaced.deletes_since.get(), Some(self.new_snapshot_id)),
+            None => (self.new_snapshot_id, None),
+        };
         self.state.put_delete_file(DeleteFileValue {
             delete_file_id,
             table_id: table.get(),
-            begin_snapshot: self.new_snapshot_id,
+            begin_snapshot,
             end_snapshot: None,
             data_file_id: file.data_file_id.get(),
             path: file.path,
@@ -1833,7 +1912,7 @@ impl Transaction {
             file_size_bytes: file.file_size_bytes,
             footer_size: file.footer_size,
             encryption_key: file.encryption_key,
-            partial_max: None,
+            partial_max,
             row_group_count: None,
         });
 

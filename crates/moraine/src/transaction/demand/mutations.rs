@@ -4,8 +4,9 @@ use super::{
     ColumnAlteration, ColumnDef, ColumnId, ColumnOrder, ColumnStats, DataFile, DataFileId,
     DeleteFile, DeleteFileId, EntityKey, FileIndexEntry, FileIndexRemoval, FlushedDataFile,
     IndexDef, IndexEntry, IndexId, IndexMaintenance, IndexState, InlineChunk, Kind, MacroId,
-    MacroImplementationDef, OptionScope, PartitionColumnDef, PartitionId, PathIdentity, Result,
-    SchemaId, SnapshotId, SortId, SortKeyDef, TableId, TagTarget, Transaction, ViewId,
+    MacroImplementationDef, OptionScope, PartitionColumnDef, PartitionId, PathIdentity,
+    ReplacedDeleteFile, Result, SchemaId, SnapshotId, SortId, SortKeyDef, TableId, TagTarget,
+    Transaction, ViewId,
 };
 
 impl Transaction {
@@ -34,6 +35,27 @@ impl Transaction {
     ) -> Result<SchemaId> {
         self.namespace(Kind::Schema, 0, Some(name)).await?;
         self.inner.create_schema_identified(name, identity)
+    }
+    /// [`Self::register_delete_file`] for a data file that already has a
+    /// live delete file, which `replacing` names: its record is removed
+    /// without a history mirror and its file scheduled for removal.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::register_delete_file`], and [`crate::Error::Constraint`]
+    /// when `replacing` is not the data file's live delete file.
+    pub async fn register_delete_file_replacing(
+        &mut self,
+        table: TableId,
+        file: DeleteFile,
+        replacing: &ReplacedDeleteFile,
+        index_entries: &[FileIndexRemoval],
+    ) -> Result<DeleteFileId> {
+        self.definition(table).await?;
+        self.data_files_of(table).await?;
+        self.delete_files_of(table).await?;
+        self.inner
+            .register_delete_file_replacing(table, file, replacing, index_entries)
     }
     /// [`Self::create_table`] under the UUID and data path an external
     /// client already assigned the table.

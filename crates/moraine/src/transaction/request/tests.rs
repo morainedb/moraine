@@ -729,3 +729,139 @@ async fn created_schemas_keep_their_identity() {
     assert_eq!(schema.path, "cold/archive/");
     assert!(!schema.path_is_relative);
 }
+
+/// One delete-file registration against `data_file`, optionally replacing
+/// an earlier one.
+async fn register_delete(
+    catalog: &Catalog,
+    baseline: SnapshotId,
+    table: TableId,
+    data_file: DataFileId,
+    path: &str,
+    replacing: Option<ReplacedDeleteFile>,
+) -> Result<CommitReceipt> {
+    catalog
+        .commit_request(&CommitRequest {
+            baseline,
+            operations: vec![RequestOperation::RegisterDeleteFile {
+                placeholder: Placeholder::new(1),
+                table: ObjectRef::Existing(table),
+                data_file: ObjectRef::Existing(data_file),
+                file: DeleteFile {
+                    data_file_id: data_file,
+                    path: path.to_string(),
+                    path_is_relative: true,
+                    format: "parquet".to_string(),
+                    delete_count: 1,
+                    file_size_bytes: 10,
+                    footer_size: 1,
+                    encryption_key: None,
+                },
+                replacing,
+            }],
+        })
+        .await
+}
+
+/// A delete file replacing the data file's live one removes the old record
+/// outright and schedules its file; naming the wrong file is refused.
+#[tokio::test]
+async fn a_replacing_delete_file_removes_the_old_record_outright() {
+    let catalog = open().await;
+    let (table, baseline) = seed_table(&catalog, "orders").await;
+    let registered = catalog
+        .commit_request(&CommitRequest {
+            baseline,
+            operations: vec![RequestOperation::RegisterDataFile {
+                placeholder: Placeholder::new(1),
+                table: ObjectRef::Existing(table),
+                file: parquet("orders-1.parquet"),
+                column_refs: Vec::new(),
+            }],
+        })
+        .await
+        .unwrap();
+    let CreatedId::DataFile(data_file) = registered.created[0].1 else {
+        panic!("file placeholder resolved to {:?}", registered.created[0].1);
+    };
+    let first = register_delete(
+        &catalog,
+        registered.snapshot.unwrap(),
+        table,
+        data_file,
+        "orders-1-del-1.parquet",
+        None,
+    )
+    .await
+    .unwrap();
+    let CreatedId::DeleteFile(old) = first.created[0].1 else {
+        panic!(
+            "delete file placeholder resolved to {:?}",
+            first.created[0].1
+        );
+    };
+    let replaced = |id: DeleteFileId| ReplacedDeleteFile {
+        id,
+        path: "main/orders/orders-1-del-1.parquet".to_string(),
+        path_is_relative: true,
+        deletes_since: first.snapshot.unwrap(),
+    };
+
+    let wrong = register_delete(
+        &catalog,
+        first.snapshot.unwrap(),
+        table,
+        data_file,
+        "orders-1-del-2.parquet",
+        Some(replaced(DeleteFileId::new(old.get() + 40))),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(wrong, Error::Constraint(_)), "{wrong}");
+    let second = register_delete(
+        &catalog,
+        first.snapshot.unwrap(),
+        table,
+        data_file,
+        "orders-1-del-2.parquet",
+        Some(replaced(old)),
+    )
+    .await
+    .unwrap();
+    let CreatedId::DeleteFile(new) = second.created[0].1 else {
+        panic!(
+            "delete file placeholder resolved to {:?}",
+            second.created[0].1
+        );
+    };
+
+    let mut deletes = crate::ffi_support::metadata_cursor::MetadataCursor::open(
+        &catalog,
+        crate::ffi_support::staged::TableKind::DeleteFile,
+        Some(table.get()),
+        None,
+    )
+    .await
+    .unwrap();
+    let records = deletes.delete_files().await.unwrap().records;
+    let ids: Vec<u64> = records.iter().map(|record| record.delete_file_id).collect();
+    assert_eq!(
+        ids,
+        vec![new.get()],
+        "the old record left no history mirror"
+    );
+    assert_eq!(records[0].begin_snapshot, first.snapshot.unwrap().get());
+    assert_eq!(records[0].partial_max, second.snapshot.map(SnapshotId::get));
+    let mut scheduled = crate::ffi_support::metadata_cursor::MetadataCursor::open(
+        &catalog,
+        crate::ffi_support::staged::TableKind::FilesScheduledForDeletion,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let scheduled = scheduled.scheduled_deletions().await.unwrap().records;
+    assert_eq!(scheduled.len(), 1);
+    assert_eq!(scheduled[0].data_file_id, old.get());
+    assert_eq!(scheduled[0].path, "main/orders/orders-1-del-1.parquet");
+}

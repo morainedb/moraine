@@ -10,9 +10,9 @@
 use moraine::{
     ColumnAlteration, ColumnDef, ColumnId, ColumnRef, ColumnStats, DataFile, DataFileId,
     DeleteFile, FileColumnStats, FlushedDataFile, MacroId, MacroImplementationDef,
-    MacroParameterDef, ObjectRef, OptionScope, PathIdentity, Placeholder, RequestOperation as Op,
-    SchemaId, SnapshotId, SortKeyDef, TableCounts, TableId, TagTarget, ViewId,
-    ffi_support::staged::Cell,
+    MacroParameterDef, ObjectRef, OptionScope, PathIdentity, Placeholder, ReplacedDeleteFile,
+    RequestOperation as Op, SchemaId, SnapshotId, SortKeyDef, TableCounts, TableId, TagTarget,
+    ViewId, ffi_support::staged::Cell,
 };
 
 use crate::error::AbiError;
@@ -376,6 +376,17 @@ fn data_operation(kind: i32, cursor: &mut Cursor<'_>) -> Result<Op, AbiError> {
                 footer_size: cursor.u64()?,
                 encryption_key: cursor.opt_str()?,
             },
+            replacing: cursor
+                .remaining()
+                .then(|| -> Result<ReplacedDeleteFile, AbiError> {
+                    Ok(ReplacedDeleteFile {
+                        id: moraine::DeleteFileId::new(cursor.u64()?),
+                        path: cursor.str()?,
+                        path_is_relative: cursor.bool()?,
+                        deletes_since: SnapshotId::new(cursor.u64()?),
+                    })
+                })
+                .transpose()?,
         },
         22 => Op::ExpireDeleteFile {
             table: TableId::new(cursor.u64()?),

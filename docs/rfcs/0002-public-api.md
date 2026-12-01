@@ -192,7 +192,7 @@ Mutation methods on `Transaction` are async.
 | Sorting | `set_sorting`, `clear_sorting`. A sort change does not advance the schema version. |
 | Indexes | `create_index`, `create_index_ordered`, `create_index_ordered_with_maintenance`, `create_index_staged`, `create_index_staged_ordered`, `create_index_staged_ordered_with_maintenance`, `build_index_step`, `record_index_verification`, `drop_index` |
 | Data files | `register_data_file`, carrying column statistics, partition values, and index entries. `expire_data_file` |
-| Delete files | `register_delete_file`, carrying index removals. `expire_delete_file` |
+| Delete files | `register_delete_file`, carrying index removals; `register_delete_file_replacing`, which removes the data file's superseded delete file outright, schedules its removal, and records the new file from the earliest deletion it carries forward with its own deletions dated to the commit. `expire_delete_file` |
 | Statistics | `update_table_stats`, `update_column_stats` |
 | Tags | `set_tag`, `remove_tag` on a schema, table, or view. Column tags travel on the column record. |
 | Options | `set_option`, `unset_option`. An options-only commit mints no snapshot. |
