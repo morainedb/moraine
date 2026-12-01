@@ -200,6 +200,7 @@
 
 pub mod abi;
 pub mod arrow_ipc;
+pub mod commit_request;
 pub mod dumps;
 pub mod error;
 pub mod inline;
