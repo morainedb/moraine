@@ -185,8 +185,8 @@ Mutation methods on `Transaction` are async.
 |---|---|
 | Schemas | `create_schema`, `create_schema_identified` (under the UUID and path an external client assigned), `drop_schema` |
 | Tables | `create_table`, `create_table_identified` (under the UUID and path an external client assigned), `rename_table`, `set_table_schema`, `drop_table` |
-| Columns | `add_column`, `rename_column`, `alter_column`, `drop_column`. `ColumnDef` carries the default's type and dialect and an initial default verbatim for an external client; `ColumnAlteration` carries the new default's type and dialect alongside it. |
-| Views | `create_view`, `create_view_identified` (under the UUID and column aliases an external client assigned), `alter_view`, `drop_view` |
+| Columns | `add_column`, `add_field` (beneath a struct column), `rename_column`, `alter_column`, `drop_column`. `ColumnDef` carries the default's type and dialect and an initial default verbatim for an external client; `ColumnAlteration` carries the new default's type and dialect alongside it and a recast initial default, and a type change drops the column's bounds, which were written in the old type. |
+| Views | `create_view`, `create_view_identified` (under the UUID and column aliases an external client assigned), `rename_view`, `alter_view`, `drop_view` |
 | Macros | `create_macro`, `drop_macro` |
 | Partitioning | `set_partitioning` (an empty spec is a live record of an unpartitioned table, as DuckLake writes a reset), `clear_partitioning` |
 | Sorting | `set_sorting`, `clear_sorting`. A sort change does not advance the schema version. |

@@ -1368,3 +1368,98 @@ async fn statistics_merge_when_the_baseline_row_did_not_exist() {
         .await
         .unwrap();
 }
+
+/// A view rename keeps the view's id, a field lands beneath its parent, and
+/// a type change recasts the initial default and drops the column's bounds.
+#[tokio::test]
+async fn renames_fields_and_type_changes_replay() {
+    let catalog = open().await;
+    let (table, _) = seed_table(&catalog, "orders").await;
+    let found = std::sync::Mutex::new(None);
+    let baseline = catalog
+        .commit(async |tx| {
+            let schema = tx.schema_by_name("main").await?.expect("main").id;
+            let columns = tx.columns_of(table).await?;
+            let a = columns
+                .iter()
+                .find(|column| column.name == "a")
+                .expect("a")
+                .id;
+            let view = tx
+                .create_view(schema, "recent", "duckdb", "SELECT a FROM orders")
+                .await?;
+            let parent = tx
+                .add_column(
+                    table,
+                    &ColumnDef {
+                        name: "s".into(),
+                        column_type: "struct".into(),
+                        nulls_allowed: true,
+                        children: vec![column("x")],
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            tx.update_column_stats(
+                table,
+                a,
+                ColumnStats {
+                    min_value: Some("1".into()),
+                    max_value: Some("9".into()),
+                    ..ColumnStats::default()
+                },
+            )
+            .await?;
+            *found.lock().unwrap() = Some((a, view, parent));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (a, view, parent) = found.into_inner().unwrap().unwrap();
+
+    let receipt = catalog
+        .commit_request(&CommitRequest {
+            baseline,
+            operations: vec![
+                RequestOperation::RenameView {
+                    view,
+                    new_name: "latest".into(),
+                },
+                RequestOperation::AddField {
+                    placeholder: Placeholder::new(1),
+                    table: ObjectRef::Existing(table),
+                    parent: ColumnRef::Existing(parent),
+                    def: column("y"),
+                },
+                RequestOperation::AlterColumn {
+                    table: ObjectRef::Existing(table),
+                    column: ColumnRef::Existing(a),
+                    alteration: ColumnAlteration {
+                        column_type: Some("DOUBLE".into()),
+                        initial_default: Some(Some("1.0".into())),
+                        ..ColumnAlteration::default()
+                    },
+                },
+            ],
+        })
+        .await
+        .unwrap();
+    assert!(matches!(receipt.created[0].1, CreatedId::Column(_)));
+    catalog
+        .commit(async |tx| {
+            let columns = tx.columns_of(table).await?;
+            let y = columns.iter().find(|column| column.name == "y").expect("y");
+            assert_eq!(y.parent_column, Some(parent));
+            let a_now = columns.iter().find(|column| column.name == "a").expect("a");
+            assert_eq!(a_now.column_type, "DOUBLE");
+            let stats = tx.column_stats(table, a).await?.expect("stats row stays");
+            assert_eq!(stats.min_value, None);
+            assert_eq!(stats.max_value, None);
+            let schema = tx.schema_by_name("main").await?.expect("main").id;
+            assert!(tx.view_by_name(schema, "latest").await?.is_some());
+            assert!(tx.view_by_name(schema, "recent").await?.is_none());
+            Ok(())
+        })
+        .await
+        .unwrap();
+}

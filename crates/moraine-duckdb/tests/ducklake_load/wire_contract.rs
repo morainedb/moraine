@@ -1599,6 +1599,64 @@ fn typed_commits_route_views_macros_and_alterations_without_metadata_sql() {
     );
 }
 
+/// Type changes, nested field changes, view renames, and option changes
+/// publish through the typed route and read back as DuckLake wrote them.
+#[test]
+#[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
+fn typed_commits_route_type_field_view_and_option_changes_without_metadata_sql() {
+    let store = TempDir::new("typed-commit-late-catalog");
+    let data = TempDir::new("typed-commit-late-catalog-data");
+    run_ducklake_sql(
+        store.path(),
+        data.path(),
+        "CREATE TABLE lake.main.t(id INTEGER, s STRUCT(a INTEGER, b VARCHAR));
+         INSERT INTO lake.main.t VALUES (1, {'a': 10, 'b': 'x'}), (2, {'a': 20, 'b': 'y'});
+         CREATE VIEW lake.main.v AS SELECT id FROM lake.main.t;",
+    );
+    let queries = query_log(
+        store.path(),
+        data.path(),
+        "lake",
+        &[
+            "SET moraine_typed_commits = true;",
+            "ALTER TABLE lake.main.t ALTER COLUMN id SET DATA TYPE BIGINT;",
+            "ALTER TABLE lake.main.t ADD COLUMN s.c INTEGER DEFAULT 7;",
+            "ALTER TABLE lake.main.t RENAME COLUMN s.b TO bb;",
+            "ALTER TABLE lake.main.t DROP COLUMN s.a;",
+            "ALTER VIEW lake.main.v RENAME TO v2;",
+            "CALL lake.set_option('data_inlining_row_limit', 5);",
+            "INSERT INTO lake.main.t VALUES (3, {'bb': 'z', 'c': 8});",
+        ],
+    );
+    assert_no_metadata_writes(&queries);
+    assert_eq!(
+        csv_rows(&run_ducklake_sql(
+            store.path(),
+            data.path(),
+            "SELECT id, s.bb, s.c FROM lake.main.t ORDER BY id;"
+        )),
+        vec![
+            vec!["1", "x", "7"],
+            vec!["2", "y", "7"],
+            vec!["3", "z", "8"],
+        ]
+    );
+    assert_eq!(
+        csv_rows(&run_ducklake_sql(
+            store.path(),
+            data.path(),
+            "SELECT (SELECT count(*) FROM lake.main.v2),
+                    (SELECT column_type FROM __ducklake_metadata_lake.ducklake_column
+                     WHERE column_name = 'id' AND end_snapshot IS NULL),
+                    (SELECT value FROM __ducklake_metadata_lake.ducklake_metadata
+                     WHERE key = 'data_inlining_row_limit'),
+                    (SELECT count(*) FROM __ducklake_metadata_lake.ducklake_column
+                     WHERE column_name = 'a' AND end_snapshot IS NULL);"
+        )),
+        vec![vec!["3", "int64", "5", "0"]]
+    );
+}
+
 /// A second delete file on one data file replaces the first through the
 /// typed route, scheduling the old file for removal.
 #[test]

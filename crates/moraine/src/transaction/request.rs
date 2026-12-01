@@ -228,6 +228,18 @@ pub enum RequestOperation {
         column: ColumnRef,
         key: String,
     },
+    /// [`Transaction::rename_view`].
+    RenameView {
+        view: ViewId,
+        new_name: String,
+    },
+    /// [`Transaction::add_field`].
+    AddField {
+        placeholder: Placeholder,
+        table: ObjectRef<TableId>,
+        parent: ColumnRef,
+        def: ColumnDef,
+    },
     /// [`Transaction::register_inline_table`].
     RegisterInlineTable {
         table: ObjectRef<TableId>,
@@ -528,6 +540,7 @@ async fn replay_definition(
             resolved.record(*placeholder, CreatedId::View(id))?;
         }
         Op::AlterView { view, dialect, sql } => tx.alter_view(*view, dialect, sql).await?,
+        Op::RenameView { view, new_name } => tx.rename_view(*view, new_name).await?,
         Op::DropView { view } => tx.drop_view(*view).await?,
         Op::CreateMacro {
             placeholder,
@@ -561,6 +574,17 @@ async fn replay_table_shape(
             def,
         } => {
             let id = tx.add_column(resolved.table(*table)?, def).await?;
+            resolved.record(*placeholder, CreatedId::Column(id))?;
+        }
+        Op::AddField {
+            placeholder,
+            table,
+            parent,
+            def,
+        } => {
+            let id = tx
+                .add_field(resolved.table(*table)?, resolved.column(*parent)?, def)
+                .await?;
             resolved.record(*placeholder, CreatedId::Column(id))?;
         }
         Op::RenameColumn {

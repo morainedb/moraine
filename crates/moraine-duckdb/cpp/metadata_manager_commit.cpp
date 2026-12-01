@@ -165,6 +165,10 @@ constexpr int32_t kSetTag = 25;
 constexpr int32_t kRemoveTag = 26;
 constexpr int32_t kSetColumnTag = 35;
 constexpr int32_t kRemoveColumnTag = 36;
+constexpr int32_t kRenameView = 37;
+constexpr int32_t kAddField = 38;
+constexpr int32_t kSetOption = 27;
+constexpr int32_t kUnsetOption = 28;
 constexpr int32_t kPartitionColumnDetail = 1;
 constexpr int32_t kSortKeyDetail = 2;
 constexpr int32_t kMacroImplementationDetail = 3;
@@ -239,6 +243,8 @@ void ObjectRef(CellRecord &record, uint64_t id) {
 }
 
 // The captured catalog changes, in statement order.
+void AddChangedFields(const CapturedChange &change, RequestHandle &request, uint64_t &column_placeholder);
+
 void AddCapturedChanges(duckdb::vector<CapturedChange> &changes, RequestHandle &request) {
 	using Kind = CapturedChange::Kind;
 	uint64_t column_placeholder = 1ULL << 62;
@@ -408,7 +414,81 @@ void AddCapturedChanges(duckdb::vector<CapturedChange> &changes, RequestHandle &
 			record.Str(change.key);
 			request.Add(kRemoveColumnTag, record);
 			break;
+		case Kind::RenameView:
+			record.U64(change.id);
+			record.Str(change.name);
+			request.Add(kRenameView, record);
+			break;
+		case Kind::ChangedFields:
+			AddChangedFields(change, request, column_placeholder);
+			break;
 		}
+	}
+}
+
+// A field the change re-adds under its old id is a rename or a type change
+// of that field; a field it only ends is dropped; the rest are new fields
+// beneath an existing or newly added parent.
+void AddChangedFields(const CapturedChange &change, RequestHandle &request, uint64_t &column_placeholder) {
+	duckdb::unordered_set<uint64_t> dropped(change.dropped_fields.begin(), change.dropped_fields.end());
+	duckdb::unordered_set<uint64_t> readded;
+	for (auto &field : change.new_fields) {
+		if (dropped.count(field.column_info.id.index)) {
+			readded.insert(field.column_info.id.index);
+		}
+	}
+	for (auto field : change.dropped_fields) {
+		if (readded.count(field)) {
+			continue;
+		}
+		CellRecord record;
+		ObjectRef(record, change.id);
+		record.ExistingColumn(field);
+		request.Add(kDropColumn, record);
+	}
+	// New fields by DuckLake's provisional id, for the parents of later ones.
+	duckdb::unordered_map<uint64_t, uint64_t> placeholders;
+	for (auto &field : change.new_fields) {
+		auto &column = field.column_info;
+		CellRecord record;
+		if (readded.count(column.id.index)) {
+			ObjectRef(record, change.id);
+			record.ExistingColumn(column.id.index);
+			if (change.renames_field) {
+				record.Str(column.name.GetIdentifierName());
+				request.Add(kRenameColumn, record);
+				continue;
+			}
+			record.Str(column.type);
+			record.Bool(column.nulls_allowed);
+			record.Bool(true);
+			OptValue(record, column.default_value);
+			record.OptStr(!column.default_value_type.empty(), column.default_value_type);
+			record.Str("duckdb");
+			record.Bool(true);
+			OptValue(record, column.initial_default);
+			request.Add(kAlterColumn, record);
+			continue;
+		}
+		auto placeholder = column_placeholder++;
+		placeholders[column.id.index] = placeholder;
+		record.U64(placeholder);
+		ObjectRef(record, change.id);
+		auto parent = field.parent_idx.IsValid() ? field.parent_idx.GetIndex() : 0;
+		auto added_parent = placeholders.find(parent);
+		if (added_parent != placeholders.end()) {
+			record.U64(1);
+			record.U64(added_parent->second);
+			record.U64(0);
+		} else {
+			record.ExistingColumn(parent);
+		}
+		request.Add(kAddField, record);
+		// The new field's own fields arrive as later entries, each under its
+		// parent; only this level's definition goes with the record.
+		duckdb::DuckLakeColumnInfo leaf = column;
+		leaf.children.clear();
+		AddColumnDetails(request, leaf, 0);
 	}
 }
 
@@ -792,13 +872,31 @@ bool MoraineMetadataManager::CanSkipSnapshotFetch(const duckdb::TransactionChang
 }
 
 duckdb::idx_t MoraineMetadataManager::SetConfigOption(const duckdb::DuckLakeConfigOption &option) {
-	options_changed = true;
-	return duckdb::DuckLakeMetadataManager::SetConfigOption(option);
+	if (!TypedCommitsEnabled()) {
+		return duckdb::DuckLakeMetadataManager::SetConfigOption(option);
+	}
+	// Published with the commit; DuckLake only needs the rows the option had.
+	pending_options.push_back({option, false});
+	auto rows = ConfigOptionRowCount(option);
+	return rows == 0 ? 1 : rows;
 }
 
 bool MoraineMetadataManager::ResetConfigOption(const duckdb::DuckLakeConfigOption &option) {
-	options_changed = true;
-	return duckdb::DuckLakeMetadataManager::ResetConfigOption(option);
+	if (!TypedCommitsEnabled()) {
+		return duckdb::DuckLakeMetadataManager::ResetConfigOption(option);
+	}
+	pending_options.push_back({option, true});
+	return ConfigOptionRowCount(option) > 0;
+}
+
+duckdb::string MoraineMetadataManager::ConfigOptionLockSql() const {
+	// The typed request carries its options; only the SQL route locks them.
+	// DuckLake flushes an options-only transaction when this is non-empty
+	// and reads it again only inside the SQL loop, so a marker stands in.
+	if (!options_via_sql && TypedCommitsEnabled()) {
+		return pending_options.empty() ? duckdb::string() : duckdb::string("-- options travel with the typed request");
+	}
+	return duckdb::DuckLakeMetadataManager::ConfigOptionLockSql();
 }
 
 bool MoraineMetadataManager::TypedRouteSupports(duckdb::DuckLakeTransaction &flush_transaction,
@@ -819,7 +917,7 @@ bool MoraineMetadataManager::TypedRouteSupports(duckdb::DuckLakeTransaction &flu
 		}
 	}
 	if (flush_transaction.ExpiresSnapshotsOnCommit() || !flush_transaction.GetNewNameMaps().name_maps.empty() ||
-	    options_changed || !flush_transaction.GetFlushedInlinedFileDeletions().empty()) {
+	    !flush_transaction.GetFlushedInlinedFileDeletions().empty()) {
 		return false;
 	}
 	// One flushed inline table per table: the flushed files of a table all
@@ -831,7 +929,7 @@ bool MoraineMetadataManager::TypedRouteSupports(duckdb::DuckLakeTransaction &flu
 			return false;
 		}
 	}
-	bool publishes = !captured_changes.empty() || !dropped_files.empty();
+	bool publishes = !captured_changes.empty() || !dropped_files.empty() || !pending_options.empty();
 	// Index entries come from the staged route's maintenance, so a table
 	// with an index keeps the SQL loop, whatever this commit does to it.
 	auto &context = *transaction.GetConnection().context;
@@ -935,6 +1033,26 @@ void MoraineMetadataManager::FlushChangesTyped(duckdb::DuckLakeTransaction &flus
 		request.Add(kSetCommitInfo, record);
 	}
 
+	for (auto &pending : pending_options) {
+		CellRecord record;
+		if (pending.option.table_id.IsValid()) {
+			record.U64(2);
+			record.U64(pending.option.table_id.index);
+		} else if (pending.option.schema_id.IsValid()) {
+			record.U64(1);
+			record.U64(pending.option.schema_id.index);
+		} else {
+			record.U64(0);
+			record.U64(0);
+		}
+		record.Str(pending.option.option.key);
+		if (pending.reset) {
+			request.Add(kUnsetOption, record);
+		} else {
+			record.Str(pending.option.option.value);
+			request.Add(kSetOption, record);
+		}
+	}
 	for (auto &dropped : dropped_files) {
 		CellRecord record;
 		record.U64(dropped.first);

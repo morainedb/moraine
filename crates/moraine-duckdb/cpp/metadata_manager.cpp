@@ -75,6 +75,17 @@ void MoraineMetadataManager::FlushChangesServerSide(duckdb::DuckLakeTransaction 
 		FlushChangesTyped(flush_transaction, transaction_snapshot, transaction_changes);
 		return;
 	}
+	// Options recorded for a typed commit reach the SQL route the way DuckLake
+	// writes them, before the loop that locks them.
+	options_via_sql = true;
+	for (auto &pending : pending_options) {
+		if (pending.reset) {
+			duckdb::DuckLakeMetadataManager::ResetConfigOption(pending.option);
+		} else {
+			duckdb::DuckLakeMetadataManager::SetConfigOption(pending.option);
+		}
+	}
+	pending_options.clear();
 	flush_transaction.RunCommitLoop(transaction_snapshot, transaction_changes, retry_config);
 	// The loop recorded the id it stamped; the catalog's is authoritative.
 	// Monotone: the value is the catalog's last commit, which another

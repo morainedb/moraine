@@ -287,24 +287,24 @@ the output keeps their row ids and snapshots; delete rewrites, whose sources and
 their delete files end at the commit while the outputs begin there under the
 preserved row ids; and the catalog changes the manager's hooks capture in
 statement order, which are schema, table, view, and macro creation under the
-identities DuckLake assigned, table and column renames, added and dropped
-columns, nullability and default changes, partitioning and sorting, table, view,
-and column comments, and drops of committed schemas, tables, views, and macros.
-The request orders dropped files, then the captured catalog changes, then
-appends, then delete files and inline deletions, then compaction outputs, so
-ids land as DuckLake allocates them; a table created in the same transaction is
-a placeholder its files and rows reference, and the receipt points DuckLake's
-local entries at the allocated ids.
-View renames, nested field changes, type changes, comments on what the
-transaction created, dropping what the transaction created, flushes of inline
-file deletions or of several inline tables of one table, snapshot expiry, tags,
-name mappings, option changes, preserved row ids, a delete that matched no rows,
-a table without committed statistics, and a table with an index, whose entries
-the staged route's maintenance derives, keep the SQL loop above for that
-commit. The request's baseline is the transaction's snapshot, which the manager
-always fetches while the setting is on, and the core's baseline check stands in
-for DuckLake's conflict check. DuckLake computes the statistics: the shim starts
-from `GetTableStats`, merges each file and inline chunk with DuckLake's own
+identities DuckLake assigned, table, column, and view renames, added and dropped
+columns, nullability, default, and type changes, nested field additions,
+removals, and renames, partitioning and sorting, table, view, and column
+comments, option changes, and drops of committed schemas, tables, views, and
+macros. The request orders dropped files, then the captured catalog changes,
+then appends, then delete files and inline deletions, then compaction outputs,
+so ids land as DuckLake allocates them; a table created in the same transaction
+is a placeholder its files and rows reference, and the receipt points DuckLake's
+local entries at the allocated ids. Comments on what the transaction created,
+dropping what the transaction created, flushes of inline file deletions or of
+several inline tables of one table, snapshot expiry, tags, name mappings,
+preserved row ids, a delete that matched no rows, a table without committed
+statistics, and a table with an index, whose entries the staged route's
+maintenance derives, keep the SQL loop above for that commit. The request's
+baseline is the transaction's snapshot, which the manager always fetches while
+the setting is on, and the core's baseline check stands in for DuckLake's
+conflict check. DuckLake computes the statistics: the shim starts from
+`GetTableStats`, merges each file and inline chunk with DuckLake's own
 `MergeFileStats` and `MergeStats`, and sends both the row it read and the row it
 computed, as
 [the commit protocol](0003-commit-protocol.md#typed-adapter-publication)

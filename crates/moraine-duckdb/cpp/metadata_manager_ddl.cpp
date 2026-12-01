@@ -143,8 +143,23 @@ void MoraineMetadataManager::OnAlterEntry(duckdb::CatalogEntry &entry, const duc
 	case duckdb::AlterType::SET_COLUMN_COMMENT:
 		CaptureColumnComment(entry, info.Cast<duckdb::SetColumnCommentInfo>());
 		return;
+	case duckdb::AlterType::ALTER_VIEW: {
+		auto &alter = info.Cast<duckdb::AlterViewInfo>();
+		if (entry.type != duckdb::CatalogType::VIEW_ENTRY ||
+		    alter.alter_view_type != duckdb::AlterViewType::RENAME_VIEW ||
+		    duckdb::DuckLakeTransaction::IsTransactionLocal(
+		        entry.Cast<duckdb::DuckLakeViewEntry>().GetViewId().index)) {
+			unsupported_ddl = true;
+			return;
+		}
+		CapturedChange change;
+		change.kind = Kind::RenameView;
+		change.id = entry.Cast<duckdb::DuckLakeViewEntry>().GetViewId().index;
+		change.name = alter.Cast<duckdb::RenameViewInfo>().new_view_name.GetIdentifierName();
+		captured_changes.push_back(std::move(change));
+		return;
+	}
 	default:
-		// View renames and anything else keep the SQL loop.
 		unsupported_ddl = true;
 		return;
 	}
@@ -266,9 +281,17 @@ void MoraineMetadataManager::CaptureTableAlteration(const duckdb::DuckLakeTableE
 		change.kind = Kind::SetSorting;
 		change.awaiting_column = true;
 		break;
+	case duckdb::AlterTableType::ALTER_COLUMN_TYPE:
+	case duckdb::AlterTableType::ADD_FIELD:
+	case duckdb::AlterTableType::REMOVE_FIELD:
+	case duckdb::AlterTableType::RENAME_FIELD:
+		// The fields the change ends and writes arrive with the altered entry.
+		change.kind = Kind::ChangedFields;
+		change.renames_field = alter.alter_table_type == duckdb::AlterTableType::RENAME_FIELD;
+		change.awaiting_column = true;
+		break;
 	default:
-		// Type changes assign new field ids; nested field changes and
-		// table options keep the SQL loop too.
+		// Table options go through the option hooks.
 		unsupported_ddl = true;
 		return;
 	}
@@ -358,6 +381,14 @@ void MoraineMetadataManager::CompleteCapturedChange(CapturedChange &change, cons
 		for (auto &field : partition->fields) {
 			change.partition_fields.emplace_back(field.field_id.index, TransformName(field.transform));
 		}
+		return;
+	}
+	case Kind::ChangedFields: {
+		auto &changed = table.GetChangedFields();
+		for (auto &field : changed.dropped_fields) {
+			change.dropped_fields.push_back(field.index);
+		}
+		change.new_fields = changed.new_fields;
 		return;
 	}
 	case Kind::SetSorting: {

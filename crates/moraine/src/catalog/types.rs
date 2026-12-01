@@ -860,6 +860,9 @@ pub struct ColumnInfo {
 /// (`Some(None)`) is distinct from "leave it" (`None`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ColumnAlteration {
+    /// New initial default, if changing; `Some(None)` clears it. A type
+    /// change recasts it to the new type, as DuckLake does.
+    pub initial_default: Option<Option<String>>,
     /// The new default's type, when `default_value` changes it; `None`
     /// clears the recorded type.
     pub default_value_type: Option<String>,

@@ -237,6 +237,23 @@ impl Transaction {
         self.definition(table).await?;
         self.inner.add_column(table, def)
     }
+    /// Adds a field beneath a struct column.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::NotFound`] if the table or parent is not
+    /// live, or [`crate::Error::AlreadyExists`] if the parent has a field
+    /// of that name.
+    pub async fn add_field(
+        &mut self,
+        table: TableId,
+        parent: ColumnId,
+        def: &ColumnDef,
+    ) -> Result<ColumnId> {
+        self.definition(table).await?;
+        self.inner.add_field(table, parent, def)
+    }
+
     /// Renames a column. Renaming to the current name errors, matching
     /// SQL engines.
     ///
@@ -268,6 +285,10 @@ impl Transaction {
         alteration: ColumnAlteration,
     ) -> Result<()> {
         self.definition(table).await?;
+        if alteration.column_type.is_some() {
+            self.range(Kind::TableColumnStats, Some(table.get()))
+                .await?;
+        }
         self.inner.alter_column(table, column, alteration)
     }
     /// Drops a column.
@@ -729,6 +750,28 @@ impl Transaction {
     ) -> Result<()> {
         self.definition(table).await?;
         self.inner.remove_column_tag(table, column, key)
+    }
+
+    /// Renames a view within its schema.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::NotFound`] if the view does not exist, or
+    /// [`crate::Error::AlreadyExists`] if the name is taken in its schema.
+    pub async fn rename_view(&mut self, view: ViewId, new_name: &str) -> Result<()> {
+        self.point(EntityKey::View {
+            view_id: view.get(),
+        })
+        .await?;
+        let schema = self
+            .inner
+            .state
+            .views
+            .get(&view.get())
+            .map(|value| SchemaId::new(value.schema_id))
+            .ok_or_else(|| crate::Error::NotFound(format!("view {view}")))?;
+        self.relation(schema, new_name).await?;
+        self.inner.rename_view(view, new_name)
     }
 
     /// Replaces a view's definition as a new version.

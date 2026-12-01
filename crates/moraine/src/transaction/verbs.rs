@@ -692,6 +692,7 @@ impl Transaction {
             default_value,
             default_value_type,
             default_value_dialect,
+            initial_default,
         } = alteration;
         // The index encoding is type-bound, so a type change on an indexed
         // column would invalidate its entries.
@@ -705,18 +706,90 @@ impl Transaction {
         } else {
             (value.default_value_type, value.default_value_dialect)
         };
+        let type_changed = column_type
+            .as_ref()
+            .is_some_and(|new_type| *new_type != value.column_type);
         self.state.put_column(ColumnValue {
             column_type: column_type.unwrap_or(value.column_type),
             nulls_allowed: nulls_allowed.unwrap_or(value.nulls_allowed),
             default_value: default_value.unwrap_or(value.default_value),
             default_value_type,
             default_value_dialect,
+            initial_default: initial_default.unwrap_or(value.initial_default),
+            begin_snapshot: self.new_snapshot_id,
+            ..value
+        });
+        if type_changed {
+            // Bounds are written in the old type's text and no longer compare.
+            self.clear_column_bounds(table, column);
+        }
+        self.mark_altered(table.get());
+
+        Ok(())
+    }
+
+    /// Drops a column's table-level bounds, keeping its other statistics.
+    fn clear_column_bounds(&mut self, table: TableId, column: ColumnId) {
+        let Some(stats) = self
+            .state
+            .table_column_stats
+            .get(&table.get())
+            .and_then(|columns| columns.get(&column.get()))
+            .map(|value| (**value).clone())
+        else {
+            return;
+        };
+        self.state.put_table_column_stats(TableColumnStatsValue {
+            min_value: None,
+            max_value: None,
+            min_is_exact: None,
+            max_is_exact: None,
+            ..stats
+        });
+    }
+
+    /// Adds a field beneath a struct column, in DuckLake's model a column
+    /// whose parent is `parent`; `def` may carry fields of its own.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotFound`] if the table or parent is not live,
+    /// [`Error::AlreadyExists`] if the parent has a field of that name, or
+    /// [`Error::Constraint`] for an invalid definition.
+    pub fn add_field(
+        &mut self,
+        table: TableId,
+        parent: ColumnId,
+        def: &ColumnDef,
+    ) -> Result<ColumnId> {
+        validate_column_defs(std::slice::from_ref(def))?;
+        let value = self.live_table(table)?;
+        self.live_column(table, parent)?;
+        self.sibling_name_free(table, Some(parent.get()), &def.name)?;
+        let live_columns = self.state.columns.get(&table.get());
+        let live_max_id = live_columns
+            .and_then(|cols| cols.keys().max())
+            .copied()
+            .unwrap_or(0);
+        let mut next_id = value.next_column_id.max(live_max_id + 1);
+        let mut next_order = live_columns
+            .and_then(|cols| cols.values().map(|c| c.column_order).max())
+            .map_or(1, |max| max + 1);
+        let column_id = self.stage_column_tree(
+            table.get(),
+            def,
+            Some(parent.get()),
+            &mut next_id,
+            &mut next_order,
+        );
+        self.state.put_table(TableValue {
+            next_column_id: next_id,
             begin_snapshot: self.new_snapshot_id,
             ..value
         });
         self.mark_altered(table.get());
 
-        Ok(())
+        Ok(ColumnId::new(column_id))
     }
 
     /// Drops a column.
@@ -2180,6 +2253,33 @@ impl Transaction {
         });
 
         Ok(ViewId::new(view_id))
+    }
+
+    /// Renames a view within its schema as a new version.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotFound`] if the view does not exist, or
+    /// [`Error::AlreadyExists`] if a relation of that name exists in its
+    /// schema.
+    pub fn rename_view(&mut self, view: ViewId, new_name: &str) -> Result<()> {
+        path_safe_name("view", new_name)?;
+        let value = self
+            .state
+            .views
+            .get(&view.get())
+            .cloned()
+            .ok_or_else(|| Error::NotFound(format!("view {view}")))?;
+        self.relation_name_free(value.schema_id, new_name)?;
+        self.state.put_view(ViewValue {
+            view_name: new_name.to_owned(),
+            begin_snapshot: self.new_snapshot_id,
+            ..(*value).clone()
+        });
+        self.ops.push(Operation::AlterView {
+            view_id: view.get(),
+        });
+        Ok(())
     }
 
     /// Replaces a view's definition as a new version.

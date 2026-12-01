@@ -290,11 +290,19 @@ fn definition_operation(kind: i32, cursor: &mut Cursor<'_>) -> Result<Op, AbiErr
                 let nulls_allowed = cursor.opt_bool()?;
                 let changes_default = cursor.bool()?;
                 let default_value = cursor.opt_str()?;
-                // Optional: the new default's type and dialect.
+                // Optional: the new default's type and dialect, then the
+                // initial default behind a flag.
                 let (default_value_type, default_value_dialect) = if cursor.remaining() {
                     (cursor.opt_str()?, cursor.opt_str()?)
                 } else {
                     (None, None)
+                };
+                let initial_default = if cursor.remaining() {
+                    let changes_initial = cursor.bool()?;
+                    let initial = cursor.opt_str()?;
+                    changes_initial.then_some(initial)
+                } else {
+                    None
                 };
                 ColumnAlteration {
                     column_type,
@@ -302,6 +310,7 @@ fn definition_operation(kind: i32, cursor: &mut Cursor<'_>) -> Result<Op, AbiErr
                     default_value: changes_default.then_some(default_value),
                     default_value_type,
                     default_value_dialect,
+                    initial_default,
                 }
             },
         },
@@ -455,8 +464,8 @@ fn data_operation(kind: i32, cursor: &mut Cursor<'_>) -> Result<Op, AbiError> {
     })
 }
 
-/// Kinds 29 through 36: inlined-data, commit-record, maintenance, and
-/// column-tag operations.
+/// Kinds 29 through 38: inlined-data, commit-record, maintenance, tag, and
+/// late catalog operations.
 fn inline_operation(kind: i32, cursor: &mut Cursor<'_>) -> Result<Op, AbiError> {
     Ok(match kind {
         29 => Op::InlineDelete {
@@ -504,12 +513,22 @@ fn inline_operation(kind: i32, cursor: &mut Cursor<'_>) -> Result<Op, AbiError> 
             column: cursor.column()?,
             key: cursor.str()?,
         },
+        37 => Op::RenameView {
+            view: ViewId::new(cursor.u64()?),
+            new_name: cursor.str()?,
+        },
+        38 => Op::AddField {
+            placeholder: cursor.placeholder()?,
+            table: cursor.object(TableId::new)?,
+            parent: cursor.column()?,
+            def: ColumnDef::default(),
+        },
         _ => return Err(AbiError::invalid_argument("unreachable operation kind")),
     })
 }
 
 fn operation_name(kind: i32) -> Result<&'static str, AbiError> {
-    const NAMES: [&str; 37] = [
+    const NAMES: [&str; 39] = [
         "create_schema",
         "drop_schema",
         "create_table",
@@ -547,6 +566,8 @@ fn operation_name(kind: i32) -> Result<&'static str, AbiError> {
         "rewrite_data_files",
         "set_column_tag",
         "remove_column_tag",
+        "rename_view",
+        "add_field",
     ];
     usize::try_from(kind)
         .ok()
@@ -598,10 +619,10 @@ fn shape_detail(kind: i32, cells: &[Cell], last: &mut Op) -> Result<(), AbiError
             cursor.finish()?;
             let columns = match last {
                 Op::CreateTable { columns, .. } => columns,
-                Op::AddColumn { def, .. } if depth > 0 => {
+                Op::AddColumn { def, .. } | Op::AddField { def, .. } if depth > 0 => {
                     return nest(&mut def.children, column, depth - 1);
                 }
-                Op::AddColumn { def, .. } => {
+                Op::AddColumn { def, .. } | Op::AddField { def, .. } => {
                     *def = column;
                     return Ok(());
                 }

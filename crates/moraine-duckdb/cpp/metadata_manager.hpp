@@ -56,7 +56,9 @@ struct CapturedChange {
 		SetTag,
 		RemoveTag,
 		SetColumnTag,
-		RemoveColumnTag
+		RemoveColumnTag,
+		RenameView,
+		ChangedFields
 	};
 	Kind kind;
 	//! The schema or table the change targets: transaction-local for a created one.
@@ -93,6 +95,19 @@ struct CapturedChange {
 	duckdb::vector<std::pair<uint64_t, duckdb::string>> partition_fields;
 	//! A new sorting.
 	duckdb::vector<duckdb::DuckLakeSortFieldInfo> sort_fields;
+	//! A type, nested-field, or field-rename change: the fields it ends and
+	//! the fields it writes, re-added ones under their old ids.
+	duckdb::vector<uint64_t> dropped_fields;
+	duckdb::vector<duckdb::DuckLakeNewColumn> new_fields;
+	//! Whether the change is a field rename, whose re-added field changes
+	//! only its name.
+	bool renames_field = false;
+};
+
+//! A catalog option this transaction set or reset, published with its commit.
+struct PendingOption {
+	duckdb::DuckLakeConfigOption option;
+	bool reset = false;
 };
 
 //! The metadata manager DuckLake creates for a lake whose metadata path
@@ -288,8 +303,13 @@ private:
 	//! Registers [`ParentContextState`] on the metadata connection, once.
 	void RecordDrivingContext();
 
-	//! Whether this transaction set or reset a catalog option.
-	bool options_changed = false;
+	//! Options this transaction set or reset, published with its commit; on
+	//! the SQL route they are written through the base manager first.
+	duckdb::vector<PendingOption> pending_options;
+	//! Whether the pending options went through the SQL route, which then
+	//! takes the base manager's option lock.
+	bool options_via_sql = false;
+	duckdb::string ConfigOptionLockSql() const override;
 
 	duckdb::vector<CapturedChange> captured_changes;
 	//! Committed data files this transaction dropped whole, as (table, file).
