@@ -260,6 +260,11 @@ private:
 	//! Points DuckLake's local entries for created schemas and tables at the
 	//! ids the commit allocated.
 	void ReconcileCreatedEntries(const MoraineCommitReceipt &receipt);
+	//! Adds the transaction's inlined-data flushes: one per flushed inline
+	//! table, carrying the files written for it. `request` is the request
+	//! handle under construction.
+	void AddFlushes(duckdb::DuckLakeTransaction &flush_transaction, duckdb::DuckLakeSnapshot transaction_snapshot,
+	                void *request);
 	//! A catalog change the typed route cannot express was made.
 	bool unsupported_ddl = false;
 	//! Tables this transaction created, by their transaction-local id.

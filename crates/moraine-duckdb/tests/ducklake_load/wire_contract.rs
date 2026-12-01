@@ -1448,3 +1448,71 @@ fn typed_commits_replace_delete_files_without_metadata_sql() {
         vec![vec!["1", "1"]]
     );
 }
+
+/// With typed commits enabled, flushing inlined data registers the flushed
+/// file and drains the inline rows without metadata SQL writes.
+#[test]
+#[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
+fn typed_commits_route_inline_flushes_without_metadata_sql() {
+    let store = TempDir::new("typed-commit-flush");
+    let data = TempDir::new("typed-commit-flush-data");
+    run_ducklake_sql(
+        store.path(),
+        data.path(),
+        "CALL lake.set_option('data_inlining_row_limit', 10);
+         CREATE TABLE lake.main.items(id BIGINT, name VARCHAR);
+         INSERT INTO lake.main.items VALUES (1, 'a'), (2, 'b');
+         INSERT INTO lake.main.items VALUES (3, 'c');",
+    );
+    let queries = query_log(
+        store.path(),
+        data.path(),
+        "lake",
+        &[
+            "SET moraine_typed_commits = true;",
+            "CALL ducklake_flush_inlined_data('lake');",
+        ],
+    );
+    let writes: Vec<&String> = queries
+        .iter()
+        .filter(|query| {
+            let statement = query.trim_start().to_ascii_uppercase();
+            (statement.starts_with("INSERT")
+                || statement.starts_with("UPDATE")
+                || statement.starts_with("DELETE")
+                || statement.starts_with("DROP"))
+                && query.contains("__ducklake_metadata_lake")
+        })
+        .collect();
+    assert!(
+        writes.is_empty(),
+        "typed commits still write metadata through SQL: {writes:#?}"
+    );
+    assert_eq!(
+        csv_rows(&run_ducklake_sql(
+            store.path(),
+            data.path(),
+            "SELECT count(*), min(id), max(id), count(DISTINCT rowid) FROM lake.main.items;"
+        )),
+        vec![vec!["3", "1", "3", "3"]]
+    );
+    assert_eq!(
+        csv_rows(&run_ducklake_sql(
+            store.path(),
+            data.path(),
+            "SELECT (SELECT count(*) FROM __ducklake_metadata_lake.ducklake_data_file),
+                    (SELECT count(*) FROM __ducklake_metadata_lake.ducklake_inlined_data_tables);"
+        )),
+        vec![vec!["1", "1"]],
+        "the current inline table stays registered for later inserts, as on the SQL route"
+    );
+    // Time travel still reads the rows while they were inline.
+    assert_eq!(
+        csv_rows(&run_ducklake_sql(
+            store.path(),
+            data.path(),
+            "SELECT count(*) FROM lake.main.items AT (VERSION => 2);"
+        )),
+        vec![vec!["2"]]
+    );
+}

@@ -434,6 +434,7 @@ fn data_operation(kind: i32, cursor: &mut Cursor<'_>) -> Result<Op, AbiError> {
         30 => Op::FlushInlinedData {
             table: TableId::new(cursor.u64()?),
             schema_version: cursor.u64()?,
+            flush_snapshot: SnapshotId::new(cursor.u64()?),
             flushed: Vec::new(),
         },
         31 => Op::SetCommitInfo {

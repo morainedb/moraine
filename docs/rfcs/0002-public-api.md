@@ -196,7 +196,7 @@ Mutation methods on `Transaction` are async.
 | Statistics | `update_table_stats`, `update_column_stats` |
 | Tags | `set_tag`, `remove_tag` on a schema, table, or view. Column tags travel on the column record. |
 | Options | `set_option`, `unset_option`. An options-only commit mints no snapshot. |
-| Inlined data | `inline_insert`, `inline_insert_at` (rows keep the dense ids from a given start), `inline_delete`, `inline_file_delete` (positions of a data file deleted inline, combining with its delete file), `flush_inlined_data` |
+| Inlined data | `inline_insert`, `inline_insert_at` (rows keep the dense ids from a given start), `inline_delete`, `inline_file_delete` (positions of a data file deleted inline, combining with its delete file), `flush_inlined_data`, `flush_inlined_data_at` (draining only chunks at or below the snapshot the flushed files were read at, which a replay after a benign race needs) |
 | Commit record | `set_commit_info`: author, message, and extra information on the snapshot. No change-set entry; mints no snapshot by itself. |
 
 Column and name mappings, snapshot expiry, and file cleanup have no verb.

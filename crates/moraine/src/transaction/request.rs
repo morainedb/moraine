@@ -236,9 +236,12 @@ pub enum RequestOperation {
         table: ObjectRef<TableId>,
         row_id: u64,
     },
+    /// `flush_snapshot` is the snapshot the flushed rows were read at; chunks
+    /// inlined above it are left in place.
     FlushInlinedData {
         table: TableId,
         schema_version: u64,
+        flush_snapshot: SnapshotId,
         flushed: Vec<FlushedDataFile>,
     },
     SetCommitInfo {
@@ -609,9 +612,10 @@ async fn replay_inline(
         Op::FlushInlinedData {
             table,
             schema_version,
+            flush_snapshot,
             flushed,
         } => {
-            tx.flush_inlined_data(*table, *schema_version, flushed)
+            tx.flush_inlined_data_at(*table, *schema_version, *flush_snapshot, flushed)
                 .await?;
         }
         _ => return Ok(false),

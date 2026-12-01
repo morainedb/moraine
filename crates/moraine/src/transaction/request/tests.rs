@@ -865,3 +865,76 @@ async fn a_replacing_delete_file_removes_the_old_record_outright() {
     assert_eq!(scheduled[0].data_file_id, old.get());
     assert_eq!(scheduled[0].path, "main/orders/orders-1-del-1.parquet");
 }
+
+/// A flush bounded at the snapshot it read drains those chunks into the
+/// flushed file and leaves chunks inlined above it in place.
+#[tokio::test]
+async fn a_bounded_flush_leaves_later_inline_chunks() {
+    let catalog = open().await;
+    let (table, baseline) = seed_table(&catalog, "orders").await;
+    let chunk = |rows: u64| crate::catalog::InlineChunk {
+        schema_version: 0,
+        arrow_schema: b"schema".to_vec(),
+        arrow_body: b"body".to_vec(),
+        row_count: rows,
+    };
+    let inline = |baseline, rows| CommitRequest {
+        baseline,
+        operations: vec![RequestOperation::InlineInsert {
+            table: ObjectRef::Existing(table),
+            chunk: chunk(rows),
+            row_id_start: None,
+        }],
+    };
+    let first = catalog.commit_request(&inline(baseline, 3)).await.unwrap();
+    let read_at = first.snapshot.unwrap();
+    let second = catalog.commit_request(&inline(read_at, 2)).await.unwrap();
+
+    let mut file = parquet("orders-flush.parquet");
+    file.record_count = 3;
+    let flushed = catalog
+        .commit_request(&CommitRequest {
+            baseline: second.snapshot.unwrap(),
+            operations: vec![RequestOperation::FlushInlinedData {
+                table,
+                schema_version: 0,
+                flush_snapshot: read_at,
+                flushed: vec![crate::catalog::FlushedDataFile {
+                    file,
+                    row_id_start: 0,
+                    begin_snapshot: read_at,
+                    partial_max: None,
+                }],
+            }],
+        })
+        .await
+        .unwrap();
+
+    let record = crate::ffi_support::inline::scan_inline(
+        &catalog,
+        table.get(),
+        crate::ffi_support::inline::InlineScanKind::Table,
+        flushed.snapshot.unwrap().get(),
+        0,
+        None,
+    )
+    .await
+    .unwrap();
+    let mut row_ids: Vec<u64> = record.rows.iter().map(|row| row.row_id).collect();
+    row_ids.sort_unstable();
+    assert_eq!(
+        row_ids,
+        vec![3, 4],
+        "the later chunk survives the bounded flush"
+    );
+    catalog
+        .commit(async |tx| {
+            let files = tx.data_files_of(table).await?;
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].row_id_start, Some(0));
+            assert_eq!(tx.table_stats(table).await?.expect("stats").record_count, 5);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}

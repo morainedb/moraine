@@ -36,6 +36,25 @@ impl Transaction {
         self.namespace(Kind::Schema, 0, Some(name)).await?;
         self.inner.create_schema_identified(name, identity)
     }
+    /// [`Self::flush_inlined_data`] draining only the chunks committed at or
+    /// below `flush_snapshot`, the snapshot the flushed files were read at.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::flush_inlined_data`]; also [`crate::Error::Constraint`]
+    /// when `flush_snapshot` is not below this commit's snapshot.
+    pub async fn flush_inlined_data_at(
+        &mut self,
+        table: TableId,
+        schema_version: u64,
+        flush_snapshot: SnapshotId,
+        flushed: &[FlushedDataFile],
+    ) -> Result<Vec<DataFileId>> {
+        self.definition(table).await?;
+        self.data_files_of(table).await?;
+        self.inner
+            .flush_inlined_data_at(table, schema_version, flush_snapshot, flushed)
+    }
     /// [`Self::register_delete_file`] for a data file that already has a
     /// live delete file, which `replacing` names: its record is removed
     /// without a history mirror and its file scheduled for removal.

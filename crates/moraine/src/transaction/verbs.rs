@@ -2768,7 +2768,33 @@ impl Transaction {
         schema_version: u64,
         flushed: &[FlushedDataFile],
     ) -> Result<Vec<DataFileId>> {
+        let flush_snapshot = SnapshotId::new(self.new_snapshot_id);
+        self.flush_inlined_data_at(table, schema_version, flush_snapshot, flushed)
+    }
+
+    /// [`Self::flush_inlined_data`] draining only the chunks committed at or
+    /// below `flush_snapshot`, the snapshot the flushed files were read at.
+    /// Chunks a concurrent commit inlined above it stay, so a replay after a
+    /// benign race loses no rows.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::flush_inlined_data`]; also [`Error::Constraint`] when
+    /// `flush_snapshot` is not below this commit's snapshot.
+    pub fn flush_inlined_data_at(
+        &mut self,
+        table: TableId,
+        schema_version: u64,
+        flush_snapshot: SnapshotId,
+        flushed: &[FlushedDataFile],
+    ) -> Result<Vec<DataFileId>> {
         self.live_table(table)?;
+        if flush_snapshot.get() > self.new_snapshot_id {
+            return Err(Error::Constraint(format!(
+                "flush_inlined_data: flush snapshot {flush_snapshot} is above this commit's snapshot {}",
+                self.new_snapshot_id
+            )));
+        }
 
         let tstat = self.live_table_stats(table)?;
         let ceiling = self.inherited_row_ids(table, &tstat);
@@ -2780,7 +2806,7 @@ impl Transaction {
         self.inline_ops.push(InlineStage::Flush {
             table_id: table.get(),
             schema_version,
-            flush_snapshot: self.new_snapshot_id,
+            flush_snapshot: flush_snapshot.get(),
         });
         self.ops.push(Operation::FlushInlinedData {
             table_id: table.get(),
