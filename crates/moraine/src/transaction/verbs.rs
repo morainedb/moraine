@@ -1934,8 +1934,8 @@ impl Transaction {
             min_value: stats.min_value,
             max_value: stats.max_value,
             extra_stats: stats.extra_stats,
-            min_is_exact: None,
-            max_is_exact: None,
+            min_is_exact: stats.min_is_exact,
+            max_is_exact: stats.max_is_exact,
         });
         self.ops.push(Operation::UpdateStats {
             table_id: table.get(),
@@ -3666,6 +3666,8 @@ mod tests {
                     min_value: Some("9".into()),
                     max_value: Some("10".into()),
                     extra_stats: None,
+                    min_is_exact: None,
+                    max_is_exact: None,
                 },
             )
             .unwrap();
@@ -3689,6 +3691,8 @@ mod tests {
                     min_value: Some("1".into()),
                     max_value: Some("2".into()),
                     extra_stats: None,
+                    min_is_exact: None,
+                    max_is_exact: None,
                 },
             )
             .unwrap();

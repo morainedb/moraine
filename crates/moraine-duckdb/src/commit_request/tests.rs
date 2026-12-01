@@ -159,6 +159,21 @@ fn a_request_creates_a_table_with_a_file_and_reports_ids() {
     cells.extend(created(2));
     cells.extend([u64_cell(10), u64_cell(1_000)]);
     assert_eq!(add(request, 23, &cells), codes::OK);
+    let mut cells = Vec::new();
+    cells.extend(created(2));
+    cells.extend([u64_cell(2), u64_cell(2), u64_cell(0)]);
+    for _ in 0..2 {
+        cells.extend([
+            bool_cell(false),
+            null_cell(),
+            arena.cell("1"),
+            arena.cell("10"),
+            null_cell(),
+            bool_cell(true),
+            bool_cell(true),
+        ]);
+    }
+    assert_eq!(add(request, 24, &cells), codes::OK);
 
     let (code, receipt, err) = submit(handle, request, baseline);
     assert_eq!(code, codes::OK, "{}", message(&err));

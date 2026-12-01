@@ -5,7 +5,9 @@ use object_store::memory::InMemory;
 use super::*;
 use crate::{
     Error,
-    catalog::{Catalog, CatalogOptions, ColumnDef, DataFile, DataFileId, OptionScope, TableId},
+    catalog::{
+        Catalog, CatalogOptions, ColumnDef, ColumnStats, DataFile, DataFileId, OptionScope, TableId,
+    },
 };
 
 async fn open() -> Catalog {
@@ -91,8 +93,11 @@ async fn request_resolves_placeholders_and_reports_created_ids() {
                 },
                 RequestOperation::UpdateTableStats {
                     table: ObjectRef::Created(table),
-                    record_count: 10,
-                    file_size_bytes: 1_000,
+                    counts: TableCounts {
+                        record_count: 10,
+                        file_size_bytes: 1_000,
+                    },
+                    baseline: None,
                 },
             ],
         })
@@ -448,4 +453,90 @@ async fn preserved_inline_row_ids_are_kept() {
     let mut row_ids: Vec<u64> = record.rows.iter().map(|row| row.row_id).collect();
     row_ids.sort_unstable();
     assert_eq!(row_ids, vec![100, 101, 102, 103, 104]);
+}
+
+/// Statistics authored against the baseline carry onto a premise another
+/// append moved: counts as the client's difference, bounds widened by type.
+#[tokio::test]
+async fn request_statistics_rebase_over_a_concurrent_append() {
+    let catalog = open().await;
+    let (table, baseline) = seed_table(&catalog, "orders").await;
+    let column = {
+        let found = std::sync::Mutex::new(None);
+        catalog
+            .commit(async |tx| {
+                *found.lock().unwrap() = Some(tx.columns_of(table).await?[0].id);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        found.into_inner().unwrap().unwrap()
+    };
+    let baseline_counts = TableCounts {
+        record_count: 0,
+        file_size_bytes: 0,
+    };
+    let bounds = |min: &str, max: &str| ColumnStats {
+        contains_null: Some(false),
+        contains_nan: None,
+        min_value: Some(min.to_string()),
+        max_value: Some(max.to_string()),
+        extra_stats: None,
+        min_is_exact: Some(true),
+        max_is_exact: Some(true),
+    };
+
+    // Another writer appends ten rows between our baseline and our commit.
+    catalog
+        .commit(async |tx| {
+            tx.register_data_file(table, parquet("orders-0.parquet"), &[])
+                .await?;
+            tx.update_column_stats(table, column, bounds("5", "50"))
+                .await
+        })
+        .await
+        .unwrap();
+
+    let receipt = catalog
+        .commit_request(&CommitRequest {
+            baseline,
+            operations: vec![
+                RequestOperation::RegisterDataFile {
+                    placeholder: Placeholder::new(1),
+                    table: ObjectRef::Existing(table),
+                    file: parquet("orders-1.parquet"),
+                },
+                RequestOperation::UpdateTableStats {
+                    table: ObjectRef::Existing(table),
+                    counts: TableCounts {
+                        record_count: 10,
+                        file_size_bytes: 1_000,
+                    },
+                    baseline: Some(baseline_counts),
+                },
+                RequestOperation::UpdateColumnStats {
+                    table: ObjectRef::Existing(table),
+                    column: ColumnRef::Existing(column),
+                    stats: bounds("1", "20"),
+                    baseline: Some(ColumnStats::default()),
+                },
+            ],
+        })
+        .await
+        .unwrap();
+    assert!(receipt.snapshot.is_some());
+
+    catalog
+        .commit(async |tx| {
+            let stats = tx.table_stats(table).await?.expect("stats");
+            assert_eq!(stats.record_count, 20);
+            assert_eq!(stats.file_size_bytes, 2_000);
+            let column_stats = tx.column_stats(table, column).await?.expect("column stats");
+            assert_eq!(column_stats.min_value.as_deref(), Some("1"));
+            assert_eq!(column_stats.max_value.as_deref(), Some("50"));
+            assert_eq!(column_stats.min_is_exact, Some(true));
+            Ok(())
+        })
+        .await
+        .unwrap();
 }

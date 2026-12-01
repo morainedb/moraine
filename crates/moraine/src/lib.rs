@@ -365,7 +365,7 @@ pub use store::{
 };
 pub use transaction::{
     ColumnRef, CommitReceipt, CommitRequest, CreatedId, MigrationReport, ObjectRef, Placeholder,
-    RequestOperation, Transaction, WalStoreMove,
+    RequestOperation, TableCounts, Transaction, WalStoreMove,
 };
 
 mod maintenance_schedule;

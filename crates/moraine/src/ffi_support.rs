@@ -1372,6 +1372,8 @@ mod tests {
                         min_value: Some("1".into()),
                         max_value: Some("10".into()),
                         extra_stats: None,
+                        min_is_exact: None,
+                        max_is_exact: None,
                     },
                 )?;
                 tx.create_view(schema, "orders_v", "duckdb", "select * from orders")?;

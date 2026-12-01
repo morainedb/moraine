@@ -174,15 +174,22 @@ pub enum RequestOperation {
         table: TableId,
         file: DeleteFileId,
     },
+    /// `baseline` is the row the client read at its baseline snapshot; when
+    /// the premise differs, the client's change is applied to the premise as a
+    /// difference. Absent, the counts are stored verbatim.
     UpdateTableStats {
         table: ObjectRef<TableId>,
-        record_count: u64,
-        file_size_bytes: u64,
+        counts: TableCounts,
+        baseline: Option<TableCounts>,
     },
+    /// `baseline` is the row the client read at its baseline snapshot; when
+    /// the premise differs, the client's bounds are widened over the premise's
+    /// by the column's type. Absent, the statistics are stored verbatim.
     UpdateColumnStats {
         table: ObjectRef<TableId>,
         column: ColumnRef,
         stats: ColumnStats,
+        baseline: Option<ColumnStats>,
     },
     SetTag {
         target: TagTarget,
@@ -228,6 +235,15 @@ pub enum RequestOperation {
         commit_message: Option<String>,
         commit_extra_info: Option<String>,
     },
+}
+
+/// A table's row and byte counts as a statistics row carries them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TableCounts {
+    /// Live rows.
+    pub record_count: u64,
+    /// Total data file bytes.
+    pub file_size_bytes: u64,
 }
 
 /// One client transaction as an owned, replayable description. The
@@ -613,23 +629,24 @@ async fn replay_data(
         Op::ExpireDeleteFile { table, file } => tx.expire_delete_file(*table, *file).await?,
         Op::UpdateTableStats {
             table,
-            record_count,
-            file_size_bytes,
+            counts,
+            baseline,
         } => {
-            tx.update_table_stats(resolved.table(*table)?, *record_count, *file_size_bytes)
+            let table = resolved.table(*table)?;
+            let counts = rebased_counts(tx, table, *counts, *baseline).await?;
+            tx.update_table_stats(table, counts.record_count, counts.file_size_bytes)
                 .await?;
         }
         Op::UpdateColumnStats {
             table,
             column,
             stats,
+            baseline,
         } => {
-            tx.update_column_stats(
-                resolved.table(*table)?,
-                resolved.column(*column)?,
-                stats.clone(),
-            )
-            .await?;
+            let table = resolved.table(*table)?;
+            let column = resolved.column(*column)?;
+            let stats = rebased_column_stats(tx, table, column, stats, baseline.as_ref()).await?;
+            tx.update_column_stats(table, column, stats).await?;
         }
         Op::SetTag { target, key, value } => tx.set_tag(*target, key, value).await?,
         Op::RemoveTag { target, key } => tx.remove_tag(*target, key).await?,
@@ -642,6 +659,101 @@ async fn replay_data(
         }
     }
     Ok(())
+}
+
+/// The client's counts carried onto the premise: verbatim when the premise
+/// still shows the baseline row, else the premise plus the client's change.
+async fn rebased_counts(
+    tx: &mut Transaction,
+    table: TableId,
+    counts: TableCounts,
+    baseline: Option<TableCounts>,
+) -> Result<TableCounts> {
+    let Some(baseline) = baseline else {
+        return Ok(counts);
+    };
+    // Loads the row into the base view; the base, not the working state,
+    // is the premise before this request's own operations.
+    tx.table_stats(table).await?;
+    let Some(premise) = tx.base.table_stats(table) else {
+        return Ok(counts);
+    };
+    let premise = TableCounts {
+        record_count: premise.record_count,
+        file_size_bytes: premise.file_size_bytes,
+    };
+    if premise == baseline {
+        return Ok(counts);
+    }
+    let carry = |premise: u64, authored: u64, baseline: u64| {
+        let moved = i128::from(premise) + i128::from(authored) - i128::from(baseline);
+        u64::try_from(moved.max(0)).unwrap_or(u64::MAX)
+    };
+    Ok(TableCounts {
+        record_count: carry(
+            premise.record_count,
+            counts.record_count,
+            baseline.record_count,
+        ),
+        file_size_bytes: carry(
+            premise.file_size_bytes,
+            counts.file_size_bytes,
+            baseline.file_size_bytes,
+        ),
+    })
+}
+
+/// The client's column statistics carried onto the premise: verbatim when
+/// the premise still shows the baseline row, else widened over the premise's
+/// by the column's type, as a staged rebase widens them.
+async fn rebased_column_stats(
+    tx: &mut Transaction,
+    table: TableId,
+    column: ColumnId,
+    stats: &ColumnStats,
+    baseline: Option<&ColumnStats>,
+) -> Result<ColumnStats> {
+    use crate::transaction::staged::rebase::{Bound, merge_bound, merge_exact, merge_flag};
+    let Some(baseline) = baseline else {
+        return Ok(stats.clone());
+    };
+    // Loads the row into the base view, which is the premise before this
+    // request's own operations.
+    tx.column_stats(table, column).await?;
+    let Some(premise) = tx.base.column_stats(table, column) else {
+        return Ok(stats.clone());
+    };
+    if premise == *baseline {
+        return Ok(stats.clone());
+    }
+    let column_type = tx
+        .columns_of(table)
+        .await?
+        .into_iter()
+        .find(|info| info.id == column)
+        .map(|info| info.column_type)
+        .unwrap_or_default();
+    Ok(ColumnStats {
+        contains_null: merge_flag(premise.contains_null, stats.contains_null),
+        contains_nan: merge_flag(premise.contains_nan, stats.contains_nan),
+        min_value: merge_bound(
+            &column_type,
+            premise.min_value.as_deref(),
+            stats.min_value.as_deref(),
+            Bound::Lower,
+        ),
+        max_value: merge_bound(
+            &column_type,
+            premise.max_value.as_deref(),
+            stats.max_value.as_deref(),
+            Bound::Upper,
+        ),
+        extra_stats: (premise.extra_stats == stats.extra_stats)
+            .then(|| stats.extra_stats.clone())
+            .flatten(),
+        min_is_exact: merge_exact(premise.min_is_exact, stats.min_is_exact),
+        max_is_exact: merge_exact(premise.max_is_exact, stats.max_is_exact),
+    })
 }
 
 /// A [`CommitRequest`] as a commit-cycle member: replays the request onto

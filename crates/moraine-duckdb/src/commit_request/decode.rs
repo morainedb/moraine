@@ -11,7 +11,7 @@ use moraine::{
     ColumnAlteration, ColumnDef, ColumnId, ColumnRef, ColumnStats, DataFile, DataFileId,
     DeleteFile, FileColumnStats, FlushedDataFile, MacroId, MacroImplementationDef,
     MacroParameterDef, ObjectRef, OptionScope, Placeholder, RequestOperation as Op, SchemaId,
-    SnapshotId, SortKeyDef, TableId, TagTarget, ViewId, ffi_support::staged::Cell,
+    SnapshotId, SortKeyDef, TableCounts, TableId, TagTarget, ViewId, ffi_support::staged::Cell,
 };
 
 use crate::error::AbiError;
@@ -142,6 +142,31 @@ impl<'a> Cursor<'a> {
             values.push(self.u64()?);
         }
         Ok(values)
+    }
+
+    /// Whether cells remain unread.
+    pub(super) fn remaining(&self) -> bool {
+        self.next < self.cells.len()
+    }
+
+    fn table_counts(&mut self) -> Result<TableCounts, AbiError> {
+        Ok(TableCounts {
+            record_count: self.u64()?,
+            file_size_bytes: self.u64()?,
+        })
+    }
+
+    /// Seven cells: null and NaN flags, bounds, extra statistics, exactness.
+    fn column_stats(&mut self) -> Result<ColumnStats, AbiError> {
+        Ok(ColumnStats {
+            contains_null: self.opt_bool()?,
+            contains_nan: self.opt_bool()?,
+            min_value: self.opt_str()?,
+            max_value: self.opt_str()?,
+            extra_stats: self.opt_str()?,
+            min_is_exact: self.opt_bool()?,
+            max_is_exact: self.opt_bool()?,
+        })
     }
 
     pub(super) fn placeholder(&mut self) -> Result<Placeholder, AbiError> {
@@ -331,19 +356,20 @@ fn data_operation(kind: i32, cursor: &mut Cursor<'_>) -> Result<Op, AbiError> {
         },
         23 => Op::UpdateTableStats {
             table: cursor.object(TableId::new)?,
-            record_count: cursor.u64()?,
-            file_size_bytes: cursor.u64()?,
+            counts: cursor.table_counts()?,
+            baseline: cursor
+                .remaining()
+                .then(|| cursor.table_counts())
+                .transpose()?,
         },
         24 => Op::UpdateColumnStats {
             table: cursor.object(TableId::new)?,
             column: cursor.column()?,
-            stats: ColumnStats {
-                contains_null: cursor.opt_bool()?,
-                contains_nan: cursor.opt_bool()?,
-                min_value: cursor.opt_str()?,
-                max_value: cursor.opt_str()?,
-                extra_stats: cursor.opt_str()?,
-            },
+            stats: cursor.column_stats()?,
+            baseline: cursor
+                .remaining()
+                .then(|| cursor.column_stats())
+                .transpose()?,
         },
         25 => Op::SetTag {
             target: cursor.tag_target()?,
