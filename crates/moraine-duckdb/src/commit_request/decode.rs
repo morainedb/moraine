@@ -10,8 +10,8 @@
 use moraine::{
     ColumnAlteration, ColumnDef, ColumnId, ColumnRef, ColumnStats, DataFile, DataFileId,
     DeleteFile, FileColumnStats, FlushedDataFile, MacroId, MacroImplementationDef,
-    MacroParameterDef, ObjectRef, OptionScope, Placeholder, RequestOperation as Op, SchemaId,
-    SnapshotId, SortKeyDef, TableCounts, TableId, TableIdentity, TagTarget, ViewId,
+    MacroParameterDef, ObjectRef, OptionScope, PathIdentity, Placeholder, RequestOperation as Op,
+    SchemaId, SnapshotId, SortKeyDef, TableCounts, TableId, TagTarget, ViewId,
     ffi_support::staged::Cell,
 };
 
@@ -146,8 +146,8 @@ impl<'a> Cursor<'a> {
     }
 
     /// Three cells: uuid, path, and whether the path is relative.
-    fn table_identity(&mut self) -> Result<TableIdentity, AbiError> {
-        Ok(TableIdentity {
+    fn table_identity(&mut self) -> Result<PathIdentity, AbiError> {
+        Ok(PathIdentity {
             uuid: self.str()?,
             path: self.str()?,
             path_is_relative: self.bool()?,
@@ -241,6 +241,10 @@ fn definition_operation(kind: i32, cursor: &mut Cursor<'_>) -> Result<Op, AbiErr
         0 => Op::CreateSchema {
             placeholder: cursor.placeholder()?,
             name: cursor.str()?,
+            identity: cursor
+                .remaining()
+                .then(|| cursor.table_identity())
+                .transpose()?,
         },
         1 => Op::DropSchema {
             schema: SchemaId::new(cursor.u64()?),

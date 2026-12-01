@@ -4,8 +4,8 @@ use super::{
     ColumnAlteration, ColumnDef, ColumnId, ColumnOrder, ColumnStats, DataFile, DataFileId,
     DeleteFile, DeleteFileId, EntityKey, FileIndexEntry, FileIndexRemoval, FlushedDataFile,
     IndexDef, IndexEntry, IndexId, IndexMaintenance, IndexState, InlineChunk, Kind, MacroId,
-    MacroImplementationDef, OptionScope, PartitionColumnDef, PartitionId, Result, SchemaId,
-    SnapshotId, SortId, SortKeyDef, TableId, TableIdentity, TagTarget, Transaction, ViewId,
+    MacroImplementationDef, OptionScope, PartitionColumnDef, PartitionId, PathIdentity, Result,
+    SchemaId, SnapshotId, SortId, SortKeyDef, TableId, TagTarget, Transaction, ViewId,
 };
 
 impl Transaction {
@@ -20,6 +20,21 @@ impl Transaction {
         self.namespace(Kind::Schema, 0, Some(name)).await?;
         self.inner.create_schema(name)
     }
+    /// [`Self::create_schema`] under the UUID and data path an external
+    /// client already assigned the schema.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::create_schema`]; also [`crate::Error::Constraint`] when
+    /// the identity lacks a uuid or a path.
+    pub async fn create_schema_identified(
+        &mut self,
+        name: &str,
+        identity: &PathIdentity,
+    ) -> Result<SchemaId> {
+        self.namespace(Kind::Schema, 0, Some(name)).await?;
+        self.inner.create_schema_identified(name, identity)
+    }
     /// [`Self::create_table`] under the UUID and data path an external
     /// client already assigned the table.
     ///
@@ -32,7 +47,7 @@ impl Transaction {
         schema: SchemaId,
         name: &str,
         columns: &[ColumnDef],
-        identity: &TableIdentity,
+        identity: &PathIdentity,
     ) -> Result<TableId> {
         self.relation(schema, name).await?;
         self.inner

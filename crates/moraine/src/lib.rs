@@ -333,11 +333,11 @@ pub use catalog::{
     MaintenanceProgress, MaintenanceReport, MaintenanceRequest, MaintenanceState,
     MaintenanceStatusPass, MaintenanceStatusStep, MappingId, MappingInfo, MergeOutcome,
     MigrationRequest, NameMappingDef, OptionScope, PartitionColumnDef, PartitionId, PartitionSpec,
-    ReadOnlyCatalog, ReadScope, RecentRow, RowSummaryProgress, RowSummaryPublish,
+    PathIdentity, ReadOnlyCatalog, ReadScope, RecentRow, RowSummaryProgress, RowSummaryPublish,
     SUPERSEDED_CATALOG_VERSION, ScheduledDeletion, SchemaId, SchemaInfo, SnapshotId, SnapshotInfo,
     SortId, SortKeyDef, SortSpec, StoreCensus, StoreCheckpoint, StoreObjects, SubspaceCensus,
-    SubspaceMerge, SubspaceName, TableId, TableIdentity, TableInfo, TableStats, TagEntry,
-    TagTarget, Timestamp, ViewId, ViewInfo, serves_catalog_version, store_paths_overlap,
+    SubspaceMerge, SubspaceName, TableId, TableInfo, TableStats, TagEntry, TagTarget, Timestamp,
+    ViewId, ViewInfo, serves_catalog_version, store_paths_overlap,
 };
 pub use commit_log::{
     CatalogHooks, CommitLogProvider, CommitStore, Inspect, ReaderSession, SlotAdoption, SlotCommit,

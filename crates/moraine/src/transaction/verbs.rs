@@ -14,8 +14,8 @@ use crate::{
         CatalogSnapshot, ColumnAlteration, ColumnDef, ColumnId, ColumnOrder, ColumnStats, DataFile,
         DataFileId, DeleteFile, DeleteFileId, FileIndexEntry, FileIndexRemoval, FlushedDataFile,
         IndexDef, IndexEntry, IndexId, IndexMaintenance, IndexState, InlineChunk, MacroId,
-        MacroImplementationDef, OptionScope, PartitionColumnDef, PartitionId, SchemaId, SnapshotId,
-        SortId, SortKeyDef, TableId, TableIdentity, TagTarget, ViewId,
+        MacroImplementationDef, OptionScope, PartitionColumnDef, PartitionId, PathIdentity,
+        SchemaId, SnapshotId, SortId, SortKeyDef, TableId, TagTarget, ViewId,
     },
     error::{Error, Result},
     store::{
@@ -237,19 +237,50 @@ impl Transaction {
     /// exists, or [`Error::Constraint`] if the name is empty or unsafe in
     /// the storage path derived from it.
     pub fn create_schema(&mut self, name: &str) -> Result<SchemaId> {
+        self.create_schema_rows(name, None)
+    }
+
+    /// [`Self::create_schema`] under a caller-chosen `identity`: the UUID
+    /// and data path an external client already assigned the schema.
+    pub fn create_schema_identified(
+        &mut self,
+        name: &str,
+        identity: &PathIdentity,
+    ) -> Result<SchemaId> {
+        if identity.uuid.is_empty() || identity.path.is_empty() {
+            return Err(Error::Constraint(format!(
+                "schema {name} identity needs a uuid and a path"
+            )));
+        }
+        self.create_schema_rows(name, Some(identity))
+    }
+
+    fn create_schema_rows(
+        &mut self,
+        name: &str,
+        identity: Option<&PathIdentity>,
+    ) -> Result<SchemaId> {
         path_safe_name("schema", name)?;
         if self.state.schema_names.contains_key(name) {
             return Err(Error::AlreadyExists(format!("schema {name}")));
         }
         let schema_id = self.alloc_catalog_id();
+        let (schema_uuid, path, path_is_relative) = match identity {
+            Some(identity) => (
+                identity.uuid.clone(),
+                identity.path.clone(),
+                identity.path_is_relative,
+            ),
+            None => (Uuid::new_v4().to_string(), format!("{name}/"), true),
+        };
         self.state.put_schema(SchemaValue {
             schema_id,
-            schema_uuid: Uuid::new_v4().to_string(),
+            schema_uuid,
             begin_snapshot: self.new_snapshot_id,
             end_snapshot: None,
             schema_name: name.to_owned(),
-            path: format!("{name}/"),
-            path_is_relative: true,
+            path,
+            path_is_relative,
             parent_schema_id: None,
         });
         self.ops.push(Operation::CreateSchema {
@@ -338,7 +369,7 @@ impl Transaction {
         schema: SchemaId,
         name: &str,
         columns: &[ColumnDef],
-        identity: &TableIdentity,
+        identity: &PathIdentity,
     ) -> Result<TableId> {
         if identity.uuid.is_empty() || identity.path.is_empty() {
             return Err(Error::Constraint(format!(
@@ -353,7 +384,7 @@ impl Transaction {
         schema: SchemaId,
         name: &str,
         columns: &[ColumnDef],
-        identity: Option<&TableIdentity>,
+        identity: Option<&PathIdentity>,
     ) -> Result<TableId> {
         if !self.state.schemas.contains_key(&schema.get()) {
             return Err(Error::NotFound(format!("schema {schema}")));

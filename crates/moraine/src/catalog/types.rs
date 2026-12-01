@@ -425,14 +425,15 @@ pub struct ColumnStats {
     pub max_is_exact: Option<bool>,
 }
 
-/// The identity an external client assigned a table before committing it.
+/// The UUID and data path an external client assigned a schema or table
+/// before committing it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TableIdentity {
-    /// The table's UUID.
+pub struct PathIdentity {
+    /// The object's UUID.
     pub uuid: String,
-    /// The table's data path.
+    /// The object's data path.
     pub path: String,
-    /// Whether `path` is relative to the schema's path.
+    /// Whether `path` is relative to the parent's path.
     pub path_is_relative: bool,
 }
 

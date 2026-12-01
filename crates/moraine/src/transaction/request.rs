@@ -9,7 +9,7 @@ use crate::{
     catalog::{
         ColumnAlteration, ColumnDef, ColumnId, ColumnStats, DataFile, DataFileId, DeleteFile,
         DeleteFileId, FlushedDataFile, InlineChunk, MacroId, MacroImplementationDef, OptionScope,
-        PartitionColumnDef, SchemaId, SnapshotId, SortKeyDef, Store, TableId, TableIdentity,
+        PartitionColumnDef, PathIdentity, SchemaId, SnapshotId, SortKeyDef, Store, TableId,
         TagTarget, ViewId, projection::ProjectionCache,
     },
     transaction::{
@@ -71,9 +71,11 @@ pub enum ColumnRef {
 #[derive(Debug, Clone, PartialEq)]
 #[allow(missing_docs)]
 pub enum RequestOperation {
+    /// `identity`, when given, is the UUID and path the client assigned.
     CreateSchema {
         placeholder: Placeholder,
         name: String,
+        identity: Option<PathIdentity>,
     },
     DropSchema {
         schema: SchemaId,
@@ -84,7 +86,7 @@ pub enum RequestOperation {
         schema: ObjectRef<SchemaId>,
         name: String,
         columns: Vec<ColumnDef>,
-        identity: Option<TableIdentity>,
+        identity: Option<PathIdentity>,
     },
     RenameTable {
         table: TableId,
@@ -417,8 +419,15 @@ async fn replay_definition(
 ) -> Result<bool> {
     use RequestOperation as Op;
     match operation {
-        Op::CreateSchema { placeholder, name } => {
-            let id = tx.create_schema(name).await?;
+        Op::CreateSchema {
+            placeholder,
+            name,
+            identity,
+        } => {
+            let id = match identity {
+                Some(identity) => tx.create_schema_identified(name, identity).await?,
+                None => tx.create_schema(name).await?,
+            };
             resolved.record(*placeholder, CreatedId::Schema(id))?;
         }
         Op::DropSchema { schema } => tx.drop_schema(*schema).await?,

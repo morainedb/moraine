@@ -7,7 +7,7 @@ use crate::{
     Error,
     catalog::{
         Catalog, CatalogOptions, ColumnDef, ColumnId, ColumnStats, DataFile, DataFileId,
-        OptionScope, SchemaId, TableId, TableIdentity,
+        OptionScope, PathIdentity, SchemaId, TableId,
     },
 };
 
@@ -80,6 +80,7 @@ async fn request_resolves_placeholders_and_reports_created_ids() {
                 RequestOperation::CreateSchema {
                     placeholder: schema,
                     name: "sales".to_string(),
+                    identity: None,
                 },
                 RequestOperation::CreateTable {
                     placeholder: table,
@@ -305,6 +306,7 @@ async fn commit_info_lands_on_the_snapshot_record() {
                 RequestOperation::CreateSchema {
                     placeholder: Placeholder::new(1),
                     name: "sales".to_string(),
+                    identity: None,
                 },
             ],
         })
@@ -565,7 +567,7 @@ async fn identity_and_initial_defaults_land_on_the_records() {
                     schema: ObjectRef::Existing(SchemaId::new(0)),
                     name: "events".to_string(),
                     columns: vec![column("id")],
-                    identity: Some(TableIdentity {
+                    identity: Some(PathIdentity {
                         uuid: "0190f5a0-0000-7000-8000-000000000042".to_string(),
                         path: "custom/events/".to_string(),
                         path_is_relative: true,
@@ -679,4 +681,51 @@ async fn file_statistics_resolve_created_columns() {
     let records = stats.file_column_stats().await.unwrap().records;
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].column_id, columns[1].get());
+}
+
+/// A created schema keeps the identity the client assigned.
+#[tokio::test]
+async fn created_schemas_keep_their_identity() {
+    let catalog = open().await;
+    let (_, baseline) = seed_table(&catalog, "orders").await;
+    let schema_receipt = catalog
+        .commit_request(&CommitRequest {
+            baseline,
+            operations: vec![RequestOperation::CreateSchema {
+                placeholder: Placeholder::new(9),
+                name: "archive".to_string(),
+                identity: Some(PathIdentity {
+                    uuid: "0190f5a0-0000-7000-8000-000000000099".to_string(),
+                    path: "cold/archive/".to_string(),
+                    path_is_relative: false,
+                }),
+            }],
+        })
+        .await
+        .unwrap();
+    let CreatedId::Schema(archive) = schema_receipt.created[0].1 else {
+        panic!(
+            "schema placeholder resolved to {:?}",
+            schema_receipt.created[0].1
+        );
+    };
+    let mut schemas = crate::ffi_support::metadata_cursor::MetadataCursor::open(
+        &catalog,
+        crate::ffi_support::staged::TableKind::Schema,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let schema = schemas
+        .schemas()
+        .await
+        .unwrap()
+        .records
+        .into_iter()
+        .find(|record| record.schema_id == archive.get())
+        .expect("the created schema");
+    assert_eq!(schema.schema_uuid, "0190f5a0-0000-7000-8000-000000000099");
+    assert_eq!(schema.path, "cold/archive/");
+    assert!(!schema.path_is_relative);
 }
