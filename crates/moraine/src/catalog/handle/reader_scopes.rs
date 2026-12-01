@@ -9,7 +9,7 @@ use object_store::ObjectStore;
 use slatedb::DbReader;
 use tokio::{sync::Mutex, time::Instant};
 
-use super::{CatalogOptions, commit_log_provider, reader_session};
+use super::{CatalogOptions, commit_log_provider};
 use crate::{
     Error, Result,
     store::{
@@ -136,9 +136,18 @@ impl ReaderScopes {
         .cache_auxiliary_percent(self.options.cache_auxiliary_percent)
         .cache_puts(self.options.cache_puts)
         .cache_compaction_puts(self.options.cache_compaction_puts);
-        let session = commit_log_provider(&self.options)
-            .map(|provider| provider.reader_session(builder.log_store(), &self.options.path));
-        builder.reader_session(session)
+        builder.reader_session(self.session().cloned())
+    }
+
+    fn session(&self) -> Option<&Arc<dyn crate::ReaderSession>> {
+        self.session
+            .get_or_init(|| {
+                commit_log_provider(&self.options).map(|provider| {
+                    let log_store = self.wal_objects.as_ref().unwrap_or(&self.objects).clone();
+                    provider.reader_session(log_store, &self.options.path)
+                })
+            })
+            .as_ref()
     }
 
     /// The shared reader, while it is inside the reuse window. Past it a
@@ -216,10 +225,7 @@ impl ReaderScopes {
         if let Some(explicit) = &self.explicit {
             return Ok(explicit.clone());
         }
-        if let Some(session) = self
-            .session
-            .get_or_init(|| reader_session(self.objects.clone(), &self.options))
-        {
+        if let Some(session) = self.session() {
             return Box::pin(self.acquire_logged(session.as_ref())).await;
         }
         let mut readers = self.readers.lock().await;
