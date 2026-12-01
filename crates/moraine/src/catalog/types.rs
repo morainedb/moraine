@@ -442,6 +442,19 @@ pub struct ReplacedDeleteFile {
     pub path_is_relative: bool,
 }
 
+/// A data file a merge rewrites away: its records go outright and its file
+/// is scheduled for removal, since the merged output carries its rows under
+/// their original ids and snapshots.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergedSource {
+    /// The source data file.
+    pub id: DataFileId,
+    /// Its path for the removal schedule.
+    pub path: String,
+    /// Whether `path` is relative to the catalog's data path.
+    pub path_is_relative: bool,
+}
+
 /// The UUID and data path an external client assigned a schema or table
 /// before committing it.
 #[derive(Debug, Clone, PartialEq, Eq)]

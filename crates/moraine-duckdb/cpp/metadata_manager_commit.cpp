@@ -153,6 +153,8 @@ constexpr int32_t kColumnStatsDetail = 6;
 constexpr int32_t kColumnRefDetail = 8;
 constexpr int32_t kFlushInlinedData = 30;
 constexpr int32_t kFlushedFileDetail = 7;
+constexpr int32_t kMergeDataFiles = 33;
+constexpr int32_t kMergedSourceDetail = 9;
 
 void OptValue(CellRecord &record, const duckdb::Value &value) {
 	record.OptStr(!value.IsNull(), value.IsNull() ? std::string() : value.ToString());
@@ -370,6 +372,75 @@ void MoraineMetadataManager::AddFlushes(duckdb::DuckLakeTransaction &flush_trans
 	}
 }
 
+void MoraineMetadataManager::AddMerges(duckdb::DuckLakeTransaction &flush_transaction,
+                                       duckdb::DuckLakeSnapshot transaction_snapshot, void *request_handle) {
+	auto &request = *static_cast<RequestHandle *>(request_handle);
+	auto &lake = transaction.GetCatalog();
+	for (auto &entry : flush_transaction.GetLocalChanges().Changes()) {
+		auto table_id = entry.first;
+		if (entry.second.compactions.empty()) {
+			continue;
+		}
+		auto table_entry = lake.GetEntryById(flush_transaction, transaction_snapshot, table_id);
+		if (!table_entry) {
+			throw duckdb::InternalException("moraine: typed commit lost table %llu", table_id.index);
+		}
+		auto &table = table_entry->Cast<duckdb::DuckLakeTableEntry>();
+		for (auto &compaction : entry.second.compactions) {
+			// The output spans the sources' snapshots: it begins where the
+			// first did and, for several sources, is partial up to the latest.
+			auto begin_snapshot = compaction.source_files[0].file.begin_snapshot;
+			duckdb::optional_idx partial_max;
+			if (compaction.source_files.size() > 1) {
+				for (auto &source : compaction.source_files) {
+					auto source_max = source.max_partial_file_snapshot.IsValid()
+					                      ? source.max_partial_file_snapshot.GetIndex()
+					                      : source.file.begin_snapshot;
+					if (!partial_max.IsValid() || source_max > partial_max.GetIndex()) {
+						partial_max = source_max;
+					}
+				}
+			}
+			CellRecord record;
+			record.U64(table_id.index);
+			request.Add(kMergeDataFiles, record);
+			for (auto &source : compaction.source_files) {
+				auto removed = duckdb::DuckLakeMetadataManager::GetRelativePath(source.file.data.path, lake.DataPath(),
+				                                                                lake.Separator());
+				CellRecord detail;
+				detail.U64(source.file.id.index);
+				detail.Str(removed.path);
+				detail.Bool(removed.path_is_relative);
+				request.AddDetail(kMergedSourceDetail, detail);
+			}
+			duckdb::idx_t output_rows = 0;
+			for (auto &written : compaction.written_files) {
+				auto snapshot = transaction_snapshot;
+				auto info =
+				    duckdb::DuckLakeTransaction::BuildDataFileInfo(written, snapshot, table_id, duckdb::optional_idx());
+				auto path = duckdb::DuckLakeMetadataManager::GetRelativePath(info.file_name, table.DataPath(),
+				                                                             lake.Separator());
+				auto row_id_start =
+				    compaction.row_id_start.IsValid() ? compaction.row_id_start.GetIndex() + output_rows : 0;
+				output_rows += info.row_count;
+				CellRecord output;
+				output.U64(row_id_start);
+				output.U64(begin_snapshot);
+				output.OptU64(partial_max.IsValid(), partial_max.IsValid() ? partial_max.GetIndex() : 0);
+				output.Str(path.path);
+				output.Bool(path.path_is_relative);
+				output.Str("parquet");
+				output.U64(info.row_count);
+				output.U64(info.file_size_bytes);
+				output.U64(info.footer_size.IsValid() ? info.footer_size.GetIndex() : 0);
+				output.OptStr(!info.encryption_key.empty(), info.encryption_key);
+				request.AddDetail(kFlushedFileDetail, output);
+				AddFileColumnStats(request, info);
+			}
+		}
+	}
+}
+
 void MoraineMetadataManager::ReconcileCreatedEntries(const MoraineCommitReceipt &receipt) {
 	duckdb::ducklake_entry_oids_t oids;
 	for (size_t index = 0; index < receipt.created_len; index++) {
@@ -417,8 +488,9 @@ bool MoraineMetadataManager::TypedRouteSupports(duckdb::DuckLakeTransaction &flu
 	bool uncaptured_changes = !changes.created_scalar_macros.empty() || !changes.created_table_macros.empty() ||
 	                          !changes.altered_views.empty() || !changes.dropped_views.empty() ||
 	                          !changes.dropped_scalar_macros.empty() || !changes.dropped_table_macros.empty();
-	bool maintenance = !changes.tables_compacted.empty() || !changes.tables_merge_adjacent.empty() ||
-	                   !changes.tables_rewrite_delete.empty();
+	// Merges publish; rewriting deletes recomputes statistics the request
+	// cannot express yet.
+	bool maintenance = !changes.tables_rewrite_delete.empty();
 	if (unsupported_ddl || uncaptured_changes || maintenance || changes.HasRefChanges() ||
 	    !changes.expired_snapshots.empty()) {
 		return false;
@@ -452,9 +524,16 @@ bool MoraineMetadataManager::TypedRouteSupports(duckdb::DuckLakeTransaction &flu
 	for (auto &entry : flush_transaction.GetLocalChanges().Changes()) {
 		auto &table_changes = entry.second;
 		bool created_here = created_tables.count(entry.first.index) > 0;
-		if ((duckdb::DuckLakeTransaction::IsTransactionLocal(entry.first.index) && !created_here) ||
-		    !table_changes.compactions.empty() || !table_changes.compacted_files.empty()) {
+		if (duckdb::DuckLakeTransaction::IsTransactionLocal(entry.first.index) && !created_here) {
 			return false;
+		}
+		for (auto &compaction : table_changes.compactions) {
+			if (compaction.type != duckdb::CompactionType::MERGE_ADJACENT_TABLES || compaction.source_files.empty()) {
+				return false;
+			}
+		}
+		if (!table_changes.compactions.empty()) {
+			publishes = true;
 		}
 		for (auto &file_entry : table_changes.new_delete_files) {
 			for (auto &file : file_entry.second) {
@@ -581,6 +660,7 @@ void MoraineMetadataManager::FlushChangesTyped(duckdb::DuckLakeTransaction &flus
 	AddCapturedChanges(captured_changes, request);
 	bool schema_changed = flush_transaction.SchemaChangesMade();
 	AddFlushes(flush_transaction, transaction_snapshot, &request);
+	AddMerges(flush_transaction, transaction_snapshot, &request);
 	for (auto &entry : flush_transaction.GetLocalChanges().Changes()) {
 		auto table_id = entry.first;
 		auto &table_changes = entry.second;

@@ -10,9 +10,9 @@
 use moraine::{
     ColumnAlteration, ColumnDef, ColumnId, ColumnRef, ColumnStats, DataFile, DataFileId,
     DeleteFile, FileColumnStats, FlushedDataFile, MacroId, MacroImplementationDef,
-    MacroParameterDef, ObjectRef, OptionScope, PathIdentity, Placeholder, ReplacedDeleteFile,
-    RequestOperation as Op, SchemaId, SnapshotId, SortKeyDef, TableCounts, TableId, TagTarget,
-    ViewId, ffi_support::staged::Cell,
+    MacroParameterDef, MergedSource, ObjectRef, OptionScope, PathIdentity, Placeholder,
+    ReplacedDeleteFile, RequestOperation as Op, SchemaId, SnapshotId, SortKeyDef, TableCounts,
+    TableId, TagTarget, ViewId, ffi_support::staged::Cell,
 };
 
 use crate::error::AbiError;
@@ -228,8 +228,10 @@ pub(super) fn operation(kind: i32, cells: &[Cell]) -> Result<Op, AbiError> {
         definition_operation(kind, &mut cursor)?
     } else if kind < 19 {
         view_macro_operation(kind, &mut cursor)?
-    } else {
+    } else if kind < 29 {
         data_operation(kind, &mut cursor)?
+    } else {
+        inline_operation(kind, &mut cursor)?
     };
     cursor.finish()?;
     Ok(operation)
@@ -348,8 +350,7 @@ fn view_macro_operation(kind: i32, cursor: &mut Cursor<'_>) -> Result<Op, AbiErr
     })
 }
 
-/// Kinds 19 through 30: file, statistics, tag, option, and inlined-data
-/// operations.
+/// Kinds 19 through 28: file, statistics, tag, and option operations.
 fn data_operation(kind: i32, cursor: &mut Cursor<'_>) -> Result<Op, AbiError> {
     Ok(match kind {
         19 => Op::RegisterDataFile {
@@ -427,6 +428,13 @@ fn data_operation(kind: i32, cursor: &mut Cursor<'_>) -> Result<Op, AbiError> {
             scope: cursor.option_scope()?,
             key: cursor.str()?,
         },
+        _ => return Err(AbiError::invalid_argument("unreachable operation kind")),
+    })
+}
+
+/// Kinds 29 through 33: inlined-data, commit-record, and merge operations.
+fn inline_operation(kind: i32, cursor: &mut Cursor<'_>) -> Result<Op, AbiError> {
+    Ok(match kind {
         29 => Op::InlineDelete {
             table: cursor.object(TableId::new)?,
             row_id: cursor.u64()?,
@@ -447,12 +455,17 @@ fn data_operation(kind: i32, cursor: &mut Cursor<'_>) -> Result<Op, AbiError> {
             data_file: cursor.object(DataFileId::new)?,
             row_ids: cursor.rest_u64()?,
         },
+        33 => Op::MergeDataFiles {
+            table: TableId::new(cursor.u64()?),
+            sources: Vec::new(),
+            outputs: Vec::new(),
+        },
         _ => return Err(AbiError::invalid_argument("unreachable operation kind")),
     })
 }
 
 fn operation_name(kind: i32) -> Result<&'static str, AbiError> {
-    const NAMES: [&str; 33] = [
+    const NAMES: [&str; 34] = [
         "create_schema",
         "drop_schema",
         "create_table",
@@ -486,6 +499,7 @@ fn operation_name(kind: i32) -> Result<&'static str, AbiError> {
         "flush_inlined_data",
         "set_commit_info",
         "inline_file_delete",
+        "merge_data_files",
     ];
     usize::try_from(kind)
         .ok()
@@ -501,7 +515,7 @@ pub(super) fn detail(kind: i32, cells: &[Cell], last: &mut Op) -> Result<(), Abi
     match kind {
         0..=2 => shape_detail(kind, cells, last),
         3 | 4 => macro_detail(kind, cells, last),
-        5..=8 => file_detail(kind, cells, last),
+        5..=9 => file_detail(kind, cells, last),
         _ => Err(AbiError::invalid_argument(format!(
             "commit request: unknown detail kind {kind}"
         ))),
@@ -665,17 +679,38 @@ fn file_detail(kind: i32, cells: &[Cell], last: &mut Op) -> Result<(), AbiError>
             let partial_max = cursor.opt_u64()?.map(SnapshotId::new);
             let file = cursor.data_file()?;
             cursor.finish()?;
+            let flushed_file = FlushedDataFile {
+                file,
+                row_id_start,
+                begin_snapshot,
+                partial_max,
+            };
             match last {
                 Op::FlushInlinedData { flushed, .. } => {
-                    flushed.push(FlushedDataFile {
-                        file,
-                        row_id_start,
-                        begin_snapshot,
-                        partial_max,
-                    });
+                    flushed.push(flushed_file);
+                    Ok(())
+                }
+                Op::MergeDataFiles { outputs, .. } => {
+                    outputs.push(flushed_file);
                     Ok(())
                 }
                 _ => Err(mismatch("flushed file")),
+            }
+        }
+        9 => {
+            let mut cursor = Cursor::new("merged_source", cells);
+            let source = MergedSource {
+                id: DataFileId::new(cursor.u64()?),
+                path: cursor.str()?,
+                path_is_relative: cursor.bool()?,
+            };
+            cursor.finish()?;
+            match last {
+                Op::MergeDataFiles { sources, .. } => {
+                    sources.push(source);
+                    Ok(())
+                }
+                _ => Err(mismatch("merged source")),
             }
         }
         8 => {
@@ -700,6 +735,7 @@ fn last_file(last: &mut Op) -> Option<&mut DataFile> {
     match last {
         Op::RegisterDataFile { file, .. } => Some(file),
         Op::FlushInlinedData { flushed, .. } => flushed.last_mut().map(|entry| &mut entry.file),
+        Op::MergeDataFiles { outputs, .. } => outputs.last_mut().map(|entry| &mut entry.file),
         _ => None,
     }
 }

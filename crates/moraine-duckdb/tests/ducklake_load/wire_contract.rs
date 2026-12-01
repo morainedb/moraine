@@ -1516,3 +1516,71 @@ fn typed_commits_route_inline_flushes_without_metadata_sql() {
         vec![vec!["2"]]
     );
 }
+
+/// With typed commits enabled, merging adjacent files replaces the sources
+/// with the merged output without metadata SQL writes, and time travel still
+/// reads the rows at their original snapshots.
+#[test]
+#[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
+fn typed_commits_route_merges_without_metadata_sql() {
+    let store = TempDir::new("typed-commit-merge");
+    let data = TempDir::new("typed-commit-merge-data");
+    run_ducklake_sql(
+        store.path(),
+        data.path(),
+        "CALL lake.set_option('data_inlining_row_limit', 0);
+         CREATE TABLE lake.main.items(id BIGINT);
+         INSERT INTO lake.main.items SELECT range FROM range(50);
+         INSERT INTO lake.main.items SELECT range FROM range(50, 100);",
+    );
+    let queries = query_log(
+        store.path(),
+        data.path(),
+        "lake",
+        &[
+            "SET moraine_typed_commits = true;",
+            "CALL ducklake_merge_adjacent_files('lake');",
+        ],
+    );
+    let writes: Vec<&String> = queries
+        .iter()
+        .filter(|query| {
+            let statement = query.trim_start().to_ascii_uppercase();
+            (statement.starts_with("INSERT")
+                || statement.starts_with("UPDATE")
+                || statement.starts_with("DELETE")
+                || statement.starts_with("DROP"))
+                && query.contains("__ducklake_metadata_lake")
+        })
+        .collect();
+    assert!(
+        writes.is_empty(),
+        "typed commits still write metadata through SQL: {writes:#?}"
+    );
+    assert_eq!(
+        csv_rows(&run_ducklake_sql(
+            store.path(),
+            data.path(),
+            "SELECT count(*), min(id), max(id), count(DISTINCT rowid) FROM lake.main.items;"
+        )),
+        vec![vec!["100", "0", "99", "100"]]
+    );
+    assert_eq!(
+        csv_rows(&run_ducklake_sql(
+            store.path(),
+            data.path(),
+            "SELECT (SELECT count(*) FROM __ducklake_metadata_lake.ducklake_data_file),
+                    (SELECT count(*) FROM __ducklake_metadata_lake.ducklake_files_scheduled_for_deletion),
+                    (SELECT record_count FROM __ducklake_metadata_lake.ducklake_table_stats);"
+        )),
+        vec![vec!["1", "2", "100"]]
+    );
+    assert_eq!(
+        csv_rows(&run_ducklake_sql(
+            store.path(),
+            data.path(),
+            "SELECT count(*) FROM lake.main.items AT (VERSION => 2);"
+        )),
+        vec![vec!["50"]]
+    );
+}

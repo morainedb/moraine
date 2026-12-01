@@ -265,6 +265,10 @@ private:
 	//! handle under construction.
 	void AddFlushes(duckdb::DuckLakeTransaction &flush_transaction, duckdb::DuckLakeSnapshot transaction_snapshot,
 	                void *request);
+	//! Adds the transaction's adjacent-file merges: each compaction as one
+	//! merge of its sources into its outputs.
+	void AddMerges(duckdb::DuckLakeTransaction &flush_transaction, duckdb::DuckLakeSnapshot transaction_snapshot,
+	               void *request);
 	//! A catalog change the typed route cannot express was made.
 	bool unsupported_ddl = false;
 	//! Tables this transaction created, by their transaction-local id.

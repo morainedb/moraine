@@ -8,9 +8,9 @@ use crate::{
     Error, Result,
     catalog::{
         ColumnAlteration, ColumnDef, ColumnId, ColumnStats, DataFile, DataFileId, DeleteFile,
-        DeleteFileId, FlushedDataFile, InlineChunk, MacroId, MacroImplementationDef, OptionScope,
-        PartitionColumnDef, PathIdentity, ReplacedDeleteFile, SchemaId, SnapshotId, SortKeyDef,
-        Store, TableId, TagTarget, ViewId, projection::ProjectionCache,
+        DeleteFileId, FlushedDataFile, InlineChunk, MacroId, MacroImplementationDef, MergedSource,
+        OptionScope, PartitionColumnDef, PathIdentity, ReplacedDeleteFile, SchemaId, SnapshotId,
+        SortKeyDef, Store, TableId, TagTarget, ViewId, projection::ProjectionCache,
     },
     transaction::{
         commit::{self, Batch, StageOnto, Staging},
@@ -248,6 +248,12 @@ pub enum RequestOperation {
         author: Option<String>,
         commit_message: Option<String>,
         commit_extra_info: Option<String>,
+    },
+    /// [`Transaction::merge_data_files`].
+    MergeDataFiles {
+        table: TableId,
+        sources: Vec<MergedSource>,
+        outputs: Vec<FlushedDataFile>,
     },
 }
 
@@ -617,6 +623,13 @@ async fn replay_inline(
         } => {
             tx.flush_inlined_data_at(*table, *schema_version, *flush_snapshot, flushed)
                 .await?;
+        }
+        Op::MergeDataFiles {
+            table,
+            sources,
+            outputs,
+        } => {
+            tx.merge_data_files(*table, sources, outputs).await?;
         }
         _ => return Ok(false),
     }

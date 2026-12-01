@@ -938,3 +938,159 @@ async fn a_bounded_flush_leaves_later_inline_chunks() {
         .await
         .unwrap();
 }
+
+/// Two registered files merged into one: the table, the source ids, and
+/// the snapshots that registered each source and the merge.
+struct Merged {
+    table: TableId,
+    sources: (DataFileId, DataFileId),
+    first: SnapshotId,
+    second: SnapshotId,
+}
+
+async fn merge_two_files(catalog: &Catalog) -> Merged {
+    let (table, baseline) = seed_table(catalog, "orders").await;
+    let register = |baseline, path: &str| {
+        let mut file = parquet(path);
+        file.column_stats = vec![crate::catalog::FileColumnStats {
+            column_id: ColumnId::new(1),
+            column_size_bytes: 10,
+            value_count: Some(10),
+            null_count: Some(0),
+            min_value: Some("1".to_string()),
+            max_value: Some("9".to_string()),
+            contains_nan: None,
+            extra_stats: None,
+        }];
+        CommitRequest {
+            baseline,
+            operations: vec![RequestOperation::RegisterDataFile {
+                placeholder: Placeholder::new(1),
+                table: ObjectRef::Existing(table),
+                file,
+                column_refs: Vec::new(),
+            }],
+        }
+    };
+    let first = catalog
+        .commit_request(&register(baseline, "orders-1.parquet"))
+        .await
+        .unwrap();
+    let second = catalog
+        .commit_request(&register(first.snapshot.unwrap(), "orders-2.parquet"))
+        .await
+        .unwrap();
+    let source_id = |receipt: &CommitReceipt| match receipt.created[0].1 {
+        CreatedId::DataFile(id) => id,
+        ref other => panic!("file placeholder resolved to {other:?}"),
+    };
+    let sources = (source_id(&first), source_id(&second));
+    let source = |id: DataFileId, path: &str| MergedSource {
+        id,
+        path: path.to_string(),
+        path_is_relative: true,
+    };
+    let mut merged = parquet("orders-merged.parquet");
+    merged.record_count = 20;
+    catalog
+        .commit_request(&CommitRequest {
+            baseline: second.snapshot.unwrap(),
+            operations: vec![RequestOperation::MergeDataFiles {
+                table,
+                sources: vec![
+                    source(sources.0, "main/orders/orders-1.parquet"),
+                    source(sources.1, "main/orders/orders-2.parquet"),
+                ],
+                outputs: vec![crate::catalog::FlushedDataFile {
+                    file: merged,
+                    row_id_start: 0,
+                    begin_snapshot: first.snapshot.unwrap(),
+                    partial_max: second.snapshot,
+                }],
+            }],
+        })
+        .await
+        .unwrap();
+    Merged {
+        table,
+        sources,
+        first: first.snapshot.unwrap(),
+        second: second.snapshot.unwrap(),
+    }
+}
+
+/// A merge removes its sources outright with their statistics and registers
+/// the output under the sources' row ids and first snapshot.
+#[tokio::test]
+async fn a_merge_replaces_its_sources_outright() {
+    let catalog = open().await;
+    let merged = merge_two_files(&catalog).await;
+    let files = crate::ffi_support::metadata_cursor::MetadataCursor::open(
+        &catalog,
+        crate::ffi_support::staged::TableKind::DataFile,
+        Some(merged.table.get()),
+        None,
+    )
+    .await
+    .unwrap()
+    .data_files()
+    .await
+    .unwrap()
+    .records;
+    assert_eq!(files.len(), 1, "the sources left no history mirrors");
+    assert_eq!(files[0].begin_snapshot, merged.first.get());
+    assert_eq!(files[0].partial_max, Some(merged.second.get()));
+    assert_eq!(files[0].row_id_start, Some(0));
+    let stats = crate::ffi_support::metadata_cursor::MetadataCursor::open(
+        &catalog,
+        crate::ffi_support::staged::TableKind::FileColumnStats,
+        Some(merged.table.get()),
+        None,
+    )
+    .await
+    .unwrap()
+    .file_column_stats()
+    .await
+    .unwrap()
+    .records;
+    assert!(
+        stats
+            .iter()
+            .all(|record| record.data_file_id == files[0].data_file_id)
+    );
+}
+
+/// A merge schedules its sources for removal and moves the table's bytes
+/// without changing its row count.
+#[tokio::test]
+async fn a_merge_schedules_sources_and_keeps_counts() {
+    let catalog = open().await;
+    let merged = merge_two_files(&catalog).await;
+    let scheduled = crate::ffi_support::metadata_cursor::MetadataCursor::open(
+        &catalog,
+        crate::ffi_support::staged::TableKind::FilesScheduledForDeletion,
+        None,
+        None,
+    )
+    .await
+    .unwrap()
+    .scheduled_deletions()
+    .await
+    .unwrap()
+    .records;
+    let mut scheduled_ids: Vec<u64> = scheduled.iter().map(|record| record.data_file_id).collect();
+    scheduled_ids.sort_unstable();
+    assert_eq!(
+        scheduled_ids,
+        vec![merged.sources.0.get(), merged.sources.1.get()]
+    );
+    catalog
+        .commit(async |tx| {
+            let stats = tx.table_stats(merged.table).await?.expect("stats");
+            assert_eq!(stats.record_count, 20);
+            assert_eq!(stats.file_size_bytes, 1_000);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}

@@ -281,8 +281,10 @@ as one `CommitRequest` when the route expresses every change in it: new data
 files and inline rows with their statistics; delete files, including one
 replacing a data file's earlier delete file, inline deletions, and tombstones;
 inlined-data flushes of one inline table per table, bounded at the snapshot
-the flush read; and the catalog changes the manager's hooks capture in
-statement order, which are schema and table creation under the identities
+the flush read; adjacent-file merges, whose sources go outright with their
+files scheduled for removal while the output keeps their row ids and
+snapshots; and the catalog changes the manager's hooks capture in statement
+order, which are schema and table creation under the identities
 DuckLake assigned, table and column renames, added and dropped columns, and
 drops of committed schemas and tables. The request orders deletes, then the
 captured catalog changes, then appends; a table created in the same
@@ -290,7 +292,7 @@ transaction is a placeholder its files and rows reference, and the receipt
 points DuckLake's local entries at the allocated ids. Views, macros, nested
 field changes, type changes, constraint and default changes, partitioning,
 sorting, comments, dropping what the transaction created, flushes of inline
-file deletions or of several inline tables of one table, compaction, rewrites,
+file deletions or of several inline tables of one table, delete rewrites,
 snapshot expiry, tags, name mappings, option changes, preserved row ids, a
 delete that matched no rows, and a table without committed statistics keep the
 SQL loop above for that commit. The request's baseline is

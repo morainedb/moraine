@@ -14,8 +14,9 @@ use crate::{
         CatalogSnapshot, ColumnAlteration, ColumnDef, ColumnId, ColumnOrder, ColumnStats, DataFile,
         DataFileId, DeleteFile, DeleteFileId, FileIndexEntry, FileIndexRemoval, FlushedDataFile,
         IndexDef, IndexEntry, IndexId, IndexMaintenance, IndexState, InlineChunk, MacroId,
-        MacroImplementationDef, OptionScope, PartitionColumnDef, PartitionId, PathIdentity,
-        ReplacedDeleteFile, SchemaId, SnapshotId, SortId, SortKeyDef, TableId, TagTarget, ViewId,
+        MacroImplementationDef, MergedSource, OptionScope, PartitionColumnDef, PartitionId,
+        PathIdentity, ReplacedDeleteFile, SchemaId, SnapshotId, SortId, SortKeyDef, TableId,
+        TagTarget, ViewId,
     },
     error::{Error, Result},
     store::{
@@ -2739,6 +2740,106 @@ impl Transaction {
         });
 
         Ok(())
+    }
+
+    /// Merges live data files into files the caller already wrote. Each
+    /// source's records go outright, with its statistics and delete files,
+    /// and its file is scheduled for removal; the outputs are registered
+    /// backdated as flushed files are, keeping the sources' row ids and
+    /// snapshots so time travel reads them in place of the sources. Row
+    /// counts are unchanged; the table's bytes move from sources to outputs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotFound`] if the table or a source is not live.
+    /// Returns [`Error::Constraint`] if no source is named, or an output
+    /// fails the checks a flushed file must pass.
+    pub fn merge_data_files(
+        &mut self,
+        table: TableId,
+        sources: &[MergedSource],
+        outputs: &[FlushedDataFile],
+    ) -> Result<Vec<DataFileId>> {
+        self.live_table(table)?;
+        if sources.is_empty() {
+            return Err(Error::Constraint(format!(
+                "merge_data_files on table {table} names no sources"
+            )));
+        }
+        let mut removed_bytes = 0u64;
+        for source in sources {
+            let value = self
+                .state
+                .data_files
+                .get(&table.get())
+                .and_then(|files| files.get(&source.id.get()))
+                .map(|value| (**value).clone())
+                .ok_or_else(|| {
+                    Error::NotFound(format!("data file {} of table {table}", source.id))
+                })?;
+            removed_bytes = removed_bytes.saturating_add(value.file_size_bytes);
+            self.remove_data_file_outright(table, source.id);
+            self.state.put_gc_file(GcFileValue {
+                data_file_id: source.id.get(),
+                path: source.path.clone(),
+                path_is_relative: source.path_is_relative,
+                schedule_start_micros: crate::transaction::commit::now_micros(),
+            });
+        }
+
+        let tstat = self.live_table_stats(table)?;
+        self.state.put_table_stats(TableStatsValue {
+            file_size_bytes: tstat.file_size_bytes.saturating_sub(removed_bytes),
+            ..tstat
+        });
+        let tstat = self.live_table_stats(table)?;
+        let ceiling = self.inherited_row_ids(table, &tstat);
+        let ids = outputs
+            .iter()
+            .map(|output| self.register_flushed_file(table, output, ceiling))
+            .collect::<Result<Vec<_>>>()?;
+        self.ops.push(Operation::ExpireDataFile {
+            table_id: table.get(),
+        });
+        Ok(ids)
+    }
+
+    /// Removes a data file's record, statistics, and delete files without
+    /// history mirrors.
+    fn remove_data_file_outright(&mut self, table: TableId, file: DataFileId) {
+        let cascaded: Vec<u64> = self
+            .state
+            .delete_files_targeting(table.get(), file.get())
+            .map(|value| value.delete_file_id)
+            .collect();
+        for delete_file_id in cascaded {
+            self.state.delete_delete_file(table.get(), delete_file_id);
+            self.removed_outright.push(EntityKey::DeleteFile {
+                table_id: table.get(),
+                delete_file_id,
+            });
+        }
+        let columns: Vec<u64> = self
+            .state
+            .file_column_stats
+            .get(&table.get())
+            .map(|stats| {
+                stats
+                    .keys()
+                    .filter(|(data_file_id, _)| *data_file_id == file.get())
+                    .map(|(_, column_id)| *column_id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for column_id in columns {
+            self.state
+                .remove_file_column_stats(table.get(), file.get(), column_id);
+        }
+        self.state.delete_data_file(table.get(), file.get());
+        self.removed_outright.push(EntityKey::File {
+            table_id: table.get(),
+            data_file_id: file.get(),
+        });
     }
 
     /// Drains a table's inlined rows into data files the caller already

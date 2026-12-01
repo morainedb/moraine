@@ -4,9 +4,9 @@ use super::{
     ColumnAlteration, ColumnDef, ColumnId, ColumnOrder, ColumnStats, DataFile, DataFileId,
     DeleteFile, DeleteFileId, EntityKey, FileIndexEntry, FileIndexRemoval, FlushedDataFile,
     IndexDef, IndexEntry, IndexId, IndexMaintenance, IndexState, InlineChunk, Kind, MacroId,
-    MacroImplementationDef, OptionScope, PartitionColumnDef, PartitionId, PathIdentity,
-    ReplacedDeleteFile, Result, SchemaId, SnapshotId, SortId, SortKeyDef, TableId, TagTarget,
-    Transaction, ViewId,
+    MacroImplementationDef, MergedSource, OptionScope, PartitionColumnDef, PartitionId,
+    PathIdentity, ReplacedDeleteFile, Result, SchemaId, SnapshotId, SortId, SortKeyDef, TableId,
+    TagTarget, Transaction, ViewId,
 };
 
 impl Transaction {
@@ -35,6 +35,31 @@ impl Transaction {
     ) -> Result<SchemaId> {
         self.namespace(Kind::Schema, 0, Some(name)).await?;
         self.inner.create_schema_identified(name, identity)
+    }
+    /// Merges live data files into files the caller already wrote: sources
+    /// go outright and are scheduled for removal, outputs are registered
+    /// backdated under the sources' row ids and snapshots.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::NotFound`] if the table or a source is not
+    /// live, or [`crate::Error::Constraint`] if no source is named or an
+    /// output fails the checks a flushed file must pass.
+    pub async fn merge_data_files(
+        &mut self,
+        table: TableId,
+        sources: &[MergedSource],
+        outputs: &[FlushedDataFile],
+    ) -> Result<Vec<DataFileId>> {
+        self.definition(table).await?;
+        self.data_files_of(table).await?;
+        self.delete_files_of(table).await?;
+        self.ensure(super::Selection::Range(
+            Kind::FileColumnStats,
+            Some(table.get()),
+        ))
+        .await?;
+        self.inner.merge_data_files(table, sources, outputs)
     }
     /// [`Self::flush_inlined_data`] draining only the chunks committed at or
     /// below `flush_snapshot`, the snapshot the flushed files were read at.
