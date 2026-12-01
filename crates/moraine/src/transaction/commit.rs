@@ -1386,7 +1386,7 @@ async fn stage_entries(
     if let Some(derived) = derived {
         entries.poisoned.extend(derived.poisoned);
         entries.bytes = entries.bytes.saturating_add(derived.bytes);
-        entries.locator_writes = derived.locator_writes;
+        entries.locator_writes.extend(derived.locator_writes);
         index_maintenance::apply_deferred_maintenance(base, state, &derived.deferred, new_id);
     }
     index_maintenance::apply_poison(state, &entries.poisoned);

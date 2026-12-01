@@ -155,13 +155,10 @@ public:
 	//! snapshot resolves to at that read point.
 	duckdb::string GetLatestSnapshotQuery() const override;
 
-	//! DuckLake's server-side commit route, which the constructor opts
-	//! into: the commit's rows are generated and driven as on the
-	//! client-side route, under DuckLake's own retry budget — which a
-	//! data-only commit never spends, since the catalog's batch re-drives
-	//! its benign races itself — and the snapshot id the catalog landed is
-	//! then reported back, since the batch may have moved it above the id
-	//! DuckLake stamped.
+	//! DuckLake's server-side commit route, which the constructor opts into:
+	//! a typed request where the route supports the commit, else the SQL
+	//! loop. The snapshot id the catalog landed is reported back, since the
+	//! batch may have moved it above the id DuckLake stamped.
 	void FlushChangesServerSide(duckdb::DuckLakeTransaction &flush_transaction,
 	                            duckdb::DuckLakeSnapshot transaction_snapshot,
 	                            const duckdb::TransactionChangeInformation &transaction_changes,

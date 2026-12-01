@@ -1917,6 +1917,32 @@ impl Transaction {
     ///
     /// Returns [`Error::NotFound`] if the file is not live on the table.
     pub fn expire_data_file(&mut self, table: TableId, file: DataFileId) -> Result<()> {
+        self.end_data_file(table, file)?;
+        self.ops.push(Operation::ExpireDataFile {
+            table_id: table.get(),
+        });
+        Ok(())
+    }
+
+    /// Ends a data file a delete emptied, as [`Self::expire_data_file`]
+    /// does, recording a delete of that file rather than a compaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotFound`] if the file is not live on the table.
+    pub fn drop_data_file(&mut self, table: TableId, file: DataFileId) -> Result<()> {
+        self.end_data_file(table, file)?;
+        self.ops.push(Operation::DropDataFile {
+            table_id: table.get(),
+            data_file_id: file.get(),
+        });
+        Ok(())
+    }
+
+    /// Removes a data file and its delete files from the live state and
+    /// takes its rows, bytes, and the table's column bounds out of the
+    /// statistics.
+    fn end_data_file(&mut self, table: TableId, file: DataFileId) -> Result<()> {
         let data_file = self
             .state
             .data_files
@@ -1945,28 +1971,6 @@ impl Transaction {
             ..tstat
         });
         self.state.delete_table_column_stats_of(table.get());
-
-        self.ops.push(Operation::ExpireDataFile {
-            table_id: table.get(),
-        });
-        Ok(())
-    }
-
-    /// Ends a data file a delete emptied, as [`Self::expire_data_file`]
-    /// does, recording a delete of that file rather than a compaction.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::NotFound`] if the file is not live on the table.
-    pub fn drop_data_file(&mut self, table: TableId, file: DataFileId) -> Result<()> {
-        self.expire_data_file(table, file)?;
-        if let Some(Operation::ExpireDataFile { .. }) = self.ops.last() {
-            self.ops.pop();
-        }
-        self.ops.push(Operation::DropDataFile {
-            table_id: table.get(),
-            data_file_id: file.get(),
-        });
         Ok(())
     }
 
