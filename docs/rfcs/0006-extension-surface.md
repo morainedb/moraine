@@ -154,8 +154,8 @@ when given.
 
 `moraine_summary_scan_threads` and `moraine_typed_commits` are read per
 statement rather than at attach. `moraine_typed_commits` (boolean, default
-false) routes commits through the typed adapter below where that route
-supports them.
+true) routes commits through the typed adapter below where that route
+supports them; off, every commit takes the metadata SQL loop.
 
 ## Catalog tables
 
@@ -276,40 +276,52 @@ rollback.
 
 ### Typed route
 
-With `moraine_typed_commits` on, `FlushChangesServerSide` publishes a commit as
-one `CommitRequest` when the route expresses every change in it: new data files
-and inline rows with their statistics; delete files, including one replacing a
-data file's earlier delete file, inline deletions, tombstones, and data files a
-delete emptied, which end with history; inlined-data
-flushes of one inline table per table, bounded at the snapshot the flush read;
-adjacent-file merges, whose sources go outright with their files scheduled for
-removal while the output keeps their row ids and snapshots; delete rewrites,
-whose sources and their delete files end at the commit while the outputs begin
-there under the preserved row ids; and the catalog changes the manager's hooks
-capture in statement order, which are schema, table, view, and macro creation
-under the identities DuckLake assigned, table and column renames, added and
-dropped columns, nullability and default changes, partitioning and sorting,
-table, view, and column comments, and drops of committed schemas, tables,
-views, and macros. The request orders deletes,
-then the captured catalog changes, then appends; a table created in the same
-transaction is a placeholder its files and rows reference, and the receipt
-points DuckLake's local entries at the allocated ids. View renames, nested
-field changes, type changes, comments on what the transaction created, dropping
-what the transaction created, flushes of inline file deletions or of several
-inline tables of one table, snapshot expiry, tags, name mappings, option
-changes, preserved row ids, a delete that matched no rows, and a table without
-committed statistics keep the SQL loop above for that commit.
-The request's baseline is the transaction's snapshot, which the manager always
-fetches while the setting is on, and the core's baseline check stands in for
-DuckLake's conflict check. DuckLake computes the statistics: the shim starts
+With `moraine_typed_commits` on, its default, `FlushChangesServerSide` publishes
+a commit as one `CommitRequest` when the route expresses every change in it: new
+data files and inline rows with their statistics; delete files, including one
+replacing a data file's earlier delete file, inline deletions, tombstones, and
+data files a delete emptied, which end with history; inlined-data flushes of one
+inline table per table, bounded at the snapshot the flush read; adjacent-file
+merges, whose sources go outright with their files scheduled for removal while
+the output keeps their row ids and snapshots; delete rewrites, whose sources and
+their delete files end at the commit while the outputs begin there under the
+preserved row ids; and the catalog changes the manager's hooks capture in
+statement order, which are schema, table, view, and macro creation under the
+identities DuckLake assigned, table and column renames, added and dropped
+columns, nullability and default changes, partitioning and sorting, table, view,
+and column comments, and drops of committed schemas, tables, views, and macros.
+The request orders dropped files, then the captured catalog changes, then
+appends, then delete files and inline deletions, then compaction outputs, so
+ids land as DuckLake allocates them; a table created in the same transaction is
+a placeholder its files and rows reference, and the receipt points DuckLake's
+local entries at the allocated ids.
+View renames, nested field changes, type changes, comments on what the
+transaction created, dropping what the transaction created, flushes of inline
+file deletions or of several inline tables of one table, snapshot expiry, tags,
+name mappings, option changes, preserved row ids, a delete that matched no rows,
+a table without committed statistics, and a table with an index, whose entries
+the staged route's maintenance derives, keep the SQL loop above for that
+commit. The request's baseline is the transaction's snapshot, which the manager
+always fetches while the setting is on, and the core's baseline check stands in
+for DuckLake's conflict check. DuckLake computes the statistics: the shim starts
 from `GetTableStats`, merges each file and inline chunk with DuckLake's own
 `MergeFileStats` and `MergeStats`, and sends both the row it read and the row it
 computed, as
 [the commit protocol](0003-commit-protocol.md#typed-adapter-publication)
-requires. A conflict rethrows and rollback removes the files; an unknown
-outcome marks the files client-owned so rollback keeps them; success records
-the committed snapshot id and applies the server-side commit to DuckLake's
-local state.
+requires, with DuckLake's own conventions: a string bound holding a NUL is
+unknown, a column the table has no statistics row for gains none, a column
+added to a table with rows carries its default's statistics, and a table a
+delete dropped files from sends no column bounds, which the core dropped with
+the file. A created or reshaped table that inlines rows registers its
+inlined-data table in the same commit, and the core deregisters the empty
+versions it supersedes, as DuckLake does; a commit that creates an inline
+table without another schema change advances the schema version, which keys
+DuckLake's catalog cache. Data files take their ids before delete files, then
+compaction outputs, in DuckLake's order. A conflict rethrows and rollback
+removes the files; an unknown outcome marks the files client-owned so
+rollback keeps them, reported in DuckLake's words; success records the
+committed snapshot id and applies the server-side commit to DuckLake's local
+state.
 
 ## Typed metadata adapter
 
@@ -352,11 +364,12 @@ also ends an entire data file.
 ### Commits
 
 The manager captures catalog changes in statement order and submits an owned,
-replayable description of the complete transaction. Committed-row deletes
-precede ordered catalog changes; inserts use the table definitions at the end
-of the transaction. References to newly created objects are resolved within the
-same atomic commit. Existing objects are identified by id, not looked up again
-by name after a concurrent rename.
+replayable description of the complete transaction. Catalog changes precede
+inserts, which use the table definitions at the end of the transaction; data
+files take their ids before delete files, as DuckLake allocates them.
+References to newly created objects are resolved within the same atomic
+commit. Existing objects are identified by id, not looked up again by name
+after a concurrent rename.
 
 The core validates against the client's original snapshot and allocates final
 ids during publication. It returns the actual committed snapshot and the
@@ -368,11 +381,12 @@ only core-derived index entries retain derived-only provenance.
 
 One component owns each retry. The core replays only benign races, using the
 same immutable transaction description and the original conflict baseline.
-A rejected commit may release its unregistered files. An unknown outcome
-reports `PUBLICATION_UNKNOWN`, retains file ownership safely through rollback,
-and is never retried automatically. Acknowledged publication is reported as
-`PUBLISHED` before reconciling local DuckLake state, so a subsequent local
-failure cannot delete published files or repeat the commit.
+A rejected commit surfaces as DuckLake's transaction conflict and may release
+its unregistered files. An unknown outcome marks the files client-owned so
+rollback retains them, surfaces in DuckLake's wording, and is never retried
+automatically. The committed snapshot id is recorded before DuckLake's local
+state is reconciled, so a subsequent local failure cannot delete published
+files or repeat the commit.
 
 ### Compatibility boundary
 

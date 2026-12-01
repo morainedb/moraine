@@ -133,6 +133,7 @@ fn staged_statistics_scan_stays_bounded_after_a_delete() {
                                     max_value: Some(payload.clone()),
                                     contains_nan: None,
                                     extra_stats: None,
+                                    variant_stats: Vec::new(),
                                 }],
                             },
                             &[],

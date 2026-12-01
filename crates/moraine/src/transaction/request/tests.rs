@@ -644,6 +644,7 @@ async fn file_statistics_resolve_created_columns() {
         max_value: Some("9".to_string()),
         contains_nan: None,
         extra_stats: None,
+        variant_stats: Vec::new(),
     }];
     let receipt = catalog
         .commit_request(&CommitRequest {
@@ -961,6 +962,7 @@ async fn merge_two_files(catalog: &Catalog) -> Merged {
             max_value: Some("9".to_string()),
             contains_nan: None,
             extra_stats: None,
+            variant_stats: Vec::new(),
         }];
         CommitRequest {
             baseline,
@@ -1305,4 +1307,64 @@ async fn views_column_tags_and_defaults_land_on_the_records() {
         .map(|tag| (tag.end_snapshot, tag.value.as_str()))
         .collect();
     assert_eq!(tags, vec![(Some(snapshot), "primary"), (None, "key")]);
+}
+
+/// Two appends race onto a table without statistics: the one that commits
+/// second read no row, and its bounds still merge with the first's.
+#[tokio::test]
+async fn statistics_merge_when_the_baseline_row_did_not_exist() {
+    let catalog = open().await;
+    let (table, baseline) = seed_table(&catalog, "orders").await;
+    let found = std::sync::Mutex::new(None);
+    catalog
+        .commit(async |tx| {
+            let columns = tx.columns_of(table).await?;
+            *found.lock().unwrap() = columns
+                .iter()
+                .find(|column| column.name == "a")
+                .map(|c| c.id);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let a = found.into_inner().unwrap().unwrap();
+    let append = |path: &str, min: &str, max: &str| CommitRequest {
+        baseline,
+        operations: vec![
+            RequestOperation::RegisterDataFile {
+                placeholder: Placeholder::new(1),
+                table: ObjectRef::Existing(table),
+                file: parquet(path),
+                column_refs: Vec::new(),
+            },
+            RequestOperation::UpdateColumnStats {
+                table: ObjectRef::Existing(table),
+                column: ColumnRef::Existing(a),
+                stats: ColumnStats {
+                    contains_null: Some(false),
+                    min_value: Some(min.into()),
+                    max_value: Some(max.into()),
+                    ..ColumnStats::default()
+                },
+                baseline: None,
+            },
+        ],
+    };
+    catalog
+        .commit_request(&append("first.parquet", "100", "102"))
+        .await
+        .unwrap();
+    catalog
+        .commit_request(&append("second.parquet", "0", "49"))
+        .await
+        .unwrap();
+    catalog
+        .commit(async |tx| {
+            let stats = tx.column_stats(table, a).await?.expect("stats");
+            assert_eq!(stats.min_value.as_deref(), Some("0"));
+            assert_eq!(stats.max_value.as_deref(), Some("102"));
+            Ok(())
+        })
+        .await
+        .unwrap();
 }

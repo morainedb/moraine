@@ -157,6 +157,51 @@ fn schema_write_if_new(
     }
 }
 
+/// The `(table, version)` pairs whose schema records `ops` register.
+fn registering_versions(ops: &[InlineStage]) -> HashSet<(u64, u64)> {
+    ops.iter()
+        .filter_map(|op| match op {
+            InlineStage::Schema {
+                table_id,
+                schema_version,
+                ..
+            } => Some((*table_id, *schema_version)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Deregisters the versions below `schema_version` that hold no chunk and
+/// that this batch does not register itself, as DuckLake drops the empty
+/// inlined tables a new version supersedes; reads then skip them.
+async fn drop_empty_superseded_versions(
+    db_tx: &CommitSession,
+    table_id: u64,
+    schema_version: u64,
+    registering: &HashSet<(u64, u64)>,
+    writes: &mut Vec<StagedWrite>,
+) -> Result<()> {
+    let (registered, dropped, with_rows) = futures::try_join!(
+        store_inline::scan_inline_schemas(db_tx.handle(), table_id),
+        store_inline::scan_inline_dropped_schemas(db_tx.handle(), table_id),
+        store_inline::scan_inline_live_schema_versions(db_tx.handle(), table_id),
+    )?;
+    let dropped: HashSet<u64> = dropped.into_iter().collect();
+    for (version, _) in registered {
+        if version < schema_version
+            && !dropped.contains(&version)
+            && !with_rows.contains(&version)
+            && !registering.contains(&(table_id, version))
+        {
+            crate::transaction::staged::inline::translate_inline_schema_drop(
+                db_tx, table_id, version, writes,
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
 /// Refuses a commit that tombstones a row its own flush drains: the
 /// flushed file carries that row as live, so the tombstone would vanish.
 /// Such a row is deleted with a delete file against the flushed file.
@@ -203,6 +248,7 @@ pub(crate) async fn stage_inline_writes(
     let mut flushes = flushes.into_iter();
     // Versions whose schema record this batch has already settled.
     let mut settled: HashSet<(u64, u64)> = HashSet::new();
+    let registering = registering_versions(ops);
     for op in ops {
         match op {
             InlineStage::Schema {
@@ -214,12 +260,19 @@ pub(crate) async fn stage_inline_writes(
                     let recorded = recorded
                         .get(&(*table_id, *schema_version))
                         .and_then(Option::as_ref);
-                    writes.extend(schema_write_if_new(
-                        recorded,
-                        *table_id,
-                        *schema_version,
-                        arrow_schema,
-                    )?);
+                    let write =
+                        schema_write_if_new(recorded, *table_id, *schema_version, arrow_schema)?;
+                    if recorded.is_none() && write.is_some() {
+                        drop_empty_superseded_versions(
+                            db_tx,
+                            *table_id,
+                            *schema_version,
+                            &registering,
+                            &mut writes,
+                        )
+                        .await?;
+                    }
+                    writes.extend(write);
                 }
             }
             InlineStage::Insert {

@@ -709,10 +709,10 @@ MoraineInlineDataTableEntry::ReadProjectedRows(duckdb::ClientContext &context, M
 	state.read_handle = read_handle;
 	duckdb::vector<duckdb::LogicalType> source_types;
 	for (auto column : column_ids) {
-		source_types.push_back(column < kInlineUserColumnStart
-		                           ? duckdb::LogicalType::BIGINT
-		                           : bind_data.user_types.at(column - kInlineUserColumnStart));
-		state.wants_user_columns |= column >= kInlineUserColumnStart;
+		bool user_column = !duckdb::IsVirtualColumn(column) && column >= kInlineUserColumnStart;
+		source_types.push_back(user_column ? bind_data.user_types.at(column - kInlineUserColumnStart)
+		                                   : duckdb::LogicalType::BIGINT);
+		state.wants_user_columns |= user_column;
 	}
 	MoraineError error {};
 	if (moraine_inline_scan_open(read_handle, table_id_, scan_kind, snapshot, start, schema_version_,

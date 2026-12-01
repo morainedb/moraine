@@ -605,7 +605,8 @@ fn staging_memory_refusal_leaves_the_table_unchanged() {
     };
     let output = run_session_with_env(
         &attach,
-        "INSERT INTO lake.main.memory_rows VALUES (repeat('x', 65536));",
+        "SET moraine_typed_commits = false; \
+         INSERT INTO lake.main.memory_rows VALUES (repeat('x', 65536));",
         &[("MORAINE_STAGING_MEMORY_BYTES", "4096")],
     );
     assert!(!output.status.success());

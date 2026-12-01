@@ -72,9 +72,11 @@ struct CapturedChange {
 	duckdb::vector<duckdb::DuckLakeColumnInfo> columns;
 	//! The renamed, altered, dropped, or tagged column's field id.
 	uint64_t column_id = 0;
-	//! An added or altered column, partitioning, or sorting awaiting the
-	//! table version that carries it.
+	//! An added, altered, or renamed column, partitioning, or sorting
+	//! awaiting the table version that carries it.
 	bool awaiting_column = false;
+	//! The placeholder the request gave an added column.
+	uint64_t column_placeholder = 0;
 	//! A created view's query.
 	duckdb::string sql;
 	//! A created view's column aliases, as DuckLake quotes them.
@@ -292,9 +294,16 @@ private:
 	duckdb::vector<CapturedChange> captured_changes;
 	//! Committed data files this transaction dropped whole, as (table, file).
 	duckdb::vector<std::pair<uint64_t, uint64_t>> dropped_files;
-	//! Tables this transaction created, by transaction-local id, as their
-	//! latest local version.
+	//! The latest local version of each table this transaction created or
+	//! reshaped, by the id DuckLake uses for it.
 	duckdb::unordered_map<uint64_t, duckdb::optional_ptr<const duckdb::DuckLakeTableEntry>> local_tables;
+	//! Adds the inlined-data table registrations of created and reshaped
+	//! tables at the version this commit mints.
+	void AddInlineTableRegistrations(duckdb::DuckLakeTransaction &flush_transaction,
+	                                 duckdb::DuckLakeSnapshot transaction_snapshot,
+	                                 const duckdb::TransactionChangeInformation &transaction_changes, void *request);
+	//! Adds the default's statistics for each column added to a table with rows.
+	void AddAddedColumnStats(duckdb::DuckLakeTransaction &flush_transaction, void *request);
 	//! Points DuckLake's local entries for created schemas and tables at the
 	//! ids the commit allocated.
 	void ReconcileCreatedEntries(const MoraineCommitReceipt &receipt);

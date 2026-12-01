@@ -659,6 +659,24 @@ impl Transaction {
         self.relation(schema, name).await?;
         self.inner.create_view(schema, name, dialect, sql)
     }
+    /// Registers the inlined-data table of `table` at `schema_version` with
+    /// the Arrow schema its rows decode against.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::NotFound`] if the table is not live, or
+    /// [`crate::Error::Constraint`] if `arrow_schema` is empty.
+    pub async fn register_inline_table(
+        &mut self,
+        table: TableId,
+        schema_version: u64,
+        arrow_schema: &[u8],
+    ) -> Result<()> {
+        self.definition(table).await?;
+        self.inner
+            .register_inline_table(table, schema_version, arrow_schema)
+    }
+
     /// Creates a view under the UUID an external client assigned, with the
     /// column aliases it recorded verbatim.
     ///

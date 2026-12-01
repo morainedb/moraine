@@ -24,9 +24,10 @@ use crate::{
         key::EntityKey,
         proto::{
             ColumnTag, ColumnValue, DataFileValue, DeleteFileValue, FileColumnStatsValue,
-            FilePartitionValue, GcFileValue, IndexValue, MacroImplementation, MacroParameter,
-            MacroValue, PartitionColumn, PartitionValue, SchemaValue, SortExpression, SortValue,
-            TableColumnStatsValue, TableStatsValue, TableValue, TagEntry, TagValue, ViewValue,
+            FilePartitionValue, FileVariantStats, GcFileValue, IndexValue, MacroImplementation,
+            MacroParameter, MacroValue, PartitionColumn, PartitionValue, SchemaValue,
+            SortExpression, SortValue, TableColumnStatsValue, TableStatsValue, TableValue,
+            TagEntry, TagValue, ViewValue,
         },
     },
     transaction::{
@@ -788,25 +789,22 @@ impl Transaction {
 
     /// Sets a table's partition spec, replacing any spec already live; the
     /// old spec ends into history and files written under it keep
-    /// referencing it. Transforms are stored verbatim and never parsed.
+    /// referencing it. An empty spec is a live record of an unpartitioned
+    /// table, which is how DuckLake writes a reset;
+    /// [`Self::clear_partitioning`] ends the spec without one. Transforms
+    /// are stored verbatim and never parsed.
     ///
     /// # Errors
     ///
     /// Returns [`Error::NotFound`] if the table or any referenced column is
-    /// not live, or [`Error::Constraint`] if `columns` is empty (use
-    /// [`Self::clear_partitioning`]) or names one column twice.
+    /// not live, or [`Error::Constraint`] if `columns` names one column
+    /// twice.
     pub fn set_partitioning(
         &mut self,
         table: TableId,
         columns: &[PartitionColumnDef],
     ) -> Result<PartitionId> {
         self.live_table(table)?;
-        if columns.is_empty() {
-            return Err(Error::Constraint(format!(
-                "partition spec for table {table} needs at least one column; \
-                 use clear_partitioning to unpartition"
-            )));
-        }
         let mut seen = HashSet::with_capacity(columns.len());
         for key in columns {
             self.live_column(table, key.column)?;
@@ -2668,6 +2666,12 @@ impl Transaction {
             ..tstat
         });
 
+        // DuckLake keys cached table statistics on the snapshot's file
+        // counter, so an inline-only data change moves it as a file would.
+        if self.next_file_id == self.state.snapshot.next_file_id {
+            self.next_file_id += 1;
+        }
+
         let chunk_seq = self
             .chunk_seqs
             .entry((table.get(), chunk.schema_version))
@@ -2695,6 +2699,39 @@ impl Transaction {
         });
 
         Ok(row_id_start)
+    }
+
+    /// Registers the inlined-data table of `table` at `schema_version`, with
+    /// the Arrow schema its rows decode against, as DuckLake does in the
+    /// commit that creates or reshapes a table. The schema version advances
+    /// when nothing else in the commit moves it, since DuckLake keys its
+    /// catalog cache on it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotFound`] if the table is not live, or
+    /// [`Error::Constraint`] if `arrow_schema` is empty.
+    pub fn register_inline_table(
+        &mut self,
+        table: TableId,
+        schema_version: u64,
+        arrow_schema: &[u8],
+    ) -> Result<()> {
+        self.live_table(table)?;
+        if arrow_schema.is_empty() {
+            return Err(Error::Constraint(format!(
+                "register_inline_table on table {table} carries no Arrow schema"
+            )));
+        }
+        self.inline_ops.push(InlineStage::Schema {
+            table_id: table.get(),
+            schema_version,
+            arrow_schema: arrow_schema.to_vec(),
+        });
+        self.ops.push(Operation::RegisterInlineTable {
+            table_id: table.get(),
+        });
+        Ok(())
     }
 
     /// Tombstones one inlined row: the row stays visible to reads below
@@ -2983,7 +3020,7 @@ impl Transaction {
                 max_value: entry.max_value.clone(),
                 contains_nan: entry.contains_nan,
                 extra_stats: entry.extra_stats.clone(),
-                variant_stats: vec![],
+                variant_stats: variant_stats_values(&entry.variant_stats),
                 min_is_exact: None,
                 max_is_exact: None,
             });
@@ -3284,6 +3321,24 @@ fn path_safe_name(what: &str, name: &str) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// The stored rows of a file column's shredded variant field statistics.
+fn variant_stats_values(stats: &[crate::catalog::FileVariantStats]) -> Vec<FileVariantStats> {
+    stats
+        .iter()
+        .map(|field| FileVariantStats {
+            variant_path: field.variant_path.clone(),
+            shredded_type: field.shredded_type.clone(),
+            column_size_bytes: field.column_size_bytes,
+            value_count: field.value_count,
+            null_count: field.null_count,
+            min_value: field.min_value.clone(),
+            max_value: field.max_value.clone(),
+            contains_nan: field.contains_nan,
+            extra_stats: field.extra_stats.clone(),
+        })
+        .collect()
 }
 
 /// Ends the live entry for `key` among a column's tags; false if none was live.
@@ -4013,6 +4068,7 @@ mod tests {
             max_value: None,
             contains_nan: None,
             extra_stats: None,
+            variant_stats: Vec::new(),
         }];
         assert!(matches!(
             transaction.register_data_file(t, datafile(1, bad_stats), &[]),

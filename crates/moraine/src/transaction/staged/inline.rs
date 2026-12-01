@@ -688,7 +688,7 @@ pub(super) fn inline_schema_collapse_target(
 /// are retained for as long as their table lives, and a mint that changed
 /// no column writes the same bytes again, so this is what keeps the
 /// retention from growing with every mint.
-async fn translate_inline_schema_drop(
+pub(crate) async fn translate_inline_schema_drop(
     db_tx: &CommitSession,
     table_id: u64,
     schema_version: u64,

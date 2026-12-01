@@ -228,6 +228,12 @@ pub enum RequestOperation {
         column: ColumnRef,
         key: String,
     },
+    /// [`Transaction::register_inline_table`].
+    RegisterInlineTable {
+        table: ObjectRef<TableId>,
+        schema_version: u64,
+        arrow_schema: Vec<u8>,
+    },
     SetOption {
         scope: OptionScope,
         key: String,
@@ -675,6 +681,14 @@ async fn replay_inline(
         } => {
             tx.rewrite_data_files(*table, sources, outputs).await?;
         }
+        Op::RegisterInlineTable {
+            table,
+            schema_version,
+            arrow_schema,
+        } => {
+            tx.register_inline_table(resolved.table(*table)?, *schema_version, arrow_schema)
+                .await?;
+        }
         _ => return Ok(false),
     }
     Ok(true)
@@ -832,15 +846,16 @@ async fn rebased_column_stats(
     baseline: Option<&ColumnStats>,
 ) -> Result<ColumnStats> {
     use crate::transaction::staged::rebase::{Bound, merge_bound, merge_exact, merge_flag};
-    let Some(baseline) = baseline else {
-        return Ok(stats.clone());
-    };
     // Loads the row into the base view, which is the premise before this
     // request's own operations.
     tx.column_stats(table, column).await?;
     let Some(premise) = tx.base.column_stats(table, column) else {
         return Ok(stats.clone());
     };
+    // A request that read no row was computed from nothing; a premise that
+    // exists now came from a concurrent commit and merges like any other.
+    let absent = ColumnStats::default();
+    let baseline = baseline.unwrap_or(&absent);
     if premise == *baseline {
         return Ok(stats.clone());
     }

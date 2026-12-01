@@ -10,8 +10,12 @@
 #include "storage/ducklake_catalog_set.hpp"
 #include "storage/ducklake_inlined_data.hpp"
 #include "storage/ducklake_stats.hpp"
+#include "storage/ducklake_variant_stats.hpp"
+#include "storage/ducklake_schema_entry.hpp"
 #include "storage/ducklake_table_entry.hpp"
 #include "storage/ducklake_transaction.hpp"
+#include "duckdb/common/types/blob.hpp"
+#include "fault.hpp"
 #include "duckdb/common/types/column/column_data_collection.hpp"
 
 #include <memory>
@@ -168,6 +172,7 @@ constexpr int32_t kMacroParameterDetail = 4;
 constexpr int32_t kColumnDetail = 0;
 constexpr int32_t kPartitionValueDetail = 5;
 constexpr int32_t kColumnStatsDetail = 6;
+constexpr int32_t kVariantStatsDetail = 11;
 constexpr int32_t kColumnRefDetail = 8;
 constexpr int32_t kFlushInlinedData = 30;
 constexpr int32_t kFlushedFileDetail = 7;
@@ -181,14 +186,30 @@ void OptValue(CellRecord &record, const duckdb::Value &value) {
 }
 
 // The seven statistics cells of one column, as the request decodes them.
+// The value of a SQL string literal DuckLake formatted for its own SQL.
+std::string UnquoteSqlLiteral(const std::string &literal) {
+	if (literal.size() < 2 || literal.front() != '\'' || literal.back() != '\'') {
+		return literal;
+	}
+	std::string value = literal.substr(1, literal.size() - 2);
+	return duckdb::StringUtil::Replace(value, "''", "'");
+}
+
+// The base64 text DuckLake stores a file's encryption key as.
+std::string Base64Key(const std::string &key) {
+	return duckdb::Blob::ToBase64(duckdb::string_t(key));
+}
+
 void ColumnStatsCells(CellRecord &record, const duckdb::DuckLakeGlobalColumnStatsInfo &column) {
 	record.OptBool(column.has_contains_null, column.contains_null);
 	record.OptBool(column.has_contains_nan, column.contains_nan);
-	record.OptStr(column.has_min, column.min_val);
-	record.OptStr(column.has_max, column.max_val);
-	record.OptStr(column.has_extra_stats, column.extra_stats);
-	record.OptBool(column.has_min, column.min_is_exact);
-	record.OptBool(column.has_max, column.max_is_exact);
+	bool has_min = column.has_min && column.min_val.find('\0') == std::string::npos;
+	bool has_max = column.has_max && column.max_val.find('\0') == std::string::npos;
+	record.OptStr(has_min, column.min_val);
+	record.OptStr(has_max, column.max_val);
+	record.OptStr(column.has_extra_stats, UnquoteSqlLiteral(column.extra_stats));
+	record.OptBool(has_min, column.min_is_exact);
+	record.OptBool(has_max, column.max_is_exact);
 }
 
 // One column and, in pre-order, its children as column details.
@@ -218,7 +239,7 @@ void ObjectRef(CellRecord &record, uint64_t id) {
 }
 
 // The captured catalog changes, in statement order.
-void AddCapturedChanges(const duckdb::vector<CapturedChange> &changes, RequestHandle &request) {
+void AddCapturedChanges(duckdb::vector<CapturedChange> &changes, RequestHandle &request) {
 	using Kind = CapturedChange::Kind;
 	uint64_t column_placeholder = 1ULL << 62;
 	for (auto &change : changes) {
@@ -258,7 +279,8 @@ void AddCapturedChanges(const duckdb::vector<CapturedChange> &changes, RequestHa
 			request.Add(kRenameTable, record);
 			break;
 		case Kind::AddColumn:
-			record.U64(column_placeholder++);
+			change.column_placeholder = column_placeholder++;
+			record.U64(change.column_placeholder);
 			ObjectRef(record, change.id);
 			request.Add(kAddColumn, record);
 			for (auto &column : change.columns) {
@@ -404,7 +426,7 @@ void AddFlushedFile(RequestHandle &request, const duckdb::DuckLakeDataFile &file
 	record.U64(info.row_count);
 	record.U64(info.file_size_bytes);
 	record.U64(info.footer_size.IsValid() ? info.footer_size.GetIndex() : 0);
-	record.OptStr(!info.encryption_key.empty(), info.encryption_key);
+	record.OptStr(!info.encryption_key.empty(), Base64Key(info.encryption_key));
 	request.AddDetail(kFlushedFileDetail, record);
 }
 
@@ -428,8 +450,32 @@ void AddFileColumnStats(RequestHandle &request, const duckdb::DuckLakeFileInfo &
 		detail.OptBool(stats.has_contains_nan, stats.contains_nan);
 		std::string extra;
 		bool has_extra = stats.extra_stats && !stats.ExtraStatsUnknown() && stats.extra_stats->TrySerialize(extra);
-		detail.OptStr(has_extra, extra);
+		detail.OptStr(has_extra, UnquoteSqlLiteral(extra));
 		request.AddDetail(kColumnStatsDetail, detail);
+		if (!has_extra || stats.extra_stats->GetStatsType() != duckdb::DuckLakeExtraStatsType::VARIANT) {
+			continue;
+		}
+		// Each shredded variant field carries statistics of its own.
+		auto &variant = static_cast<duckdb::DuckLakeColumnVariantStats &>(*stats.extra_stats);
+		for (auto &field : variant.shredded_field_stats) {
+			auto &field_stats = field.second.field_stats;
+			CellRecord variant_detail;
+			variant_detail.Str(field.first);
+			variant_detail.Str(duckdb::DuckLakeTypes::ToString(field.second.shredded_type));
+			variant_detail.U64(field_stats.column_size_bytes);
+			bool field_counts = field_stats.has_null_count && field_stats.has_num_values &&
+			                    field_stats.null_count <= field_stats.num_values;
+			variant_detail.OptU64(field_counts, field_stats.num_values - field_stats.null_count);
+			variant_detail.OptU64(field_counts, field_stats.null_count);
+			variant_detail.OptStr(field_stats.has_min, field_stats.min);
+			variant_detail.OptStr(field_stats.has_max, field_stats.max);
+			variant_detail.OptBool(field_stats.has_contains_nan, field_stats.contains_nan);
+			std::string field_extra;
+			bool has_field_extra = field_stats.extra_stats && !field_stats.ExtraStatsUnknown() &&
+			                       field_stats.extra_stats->TrySerialize(field_extra);
+			variant_detail.OptStr(has_field_extra, UnquoteSqlLiteral(field_extra));
+			request.AddDetail(kVariantStatsDetail, variant_detail);
+		}
 	}
 }
 
@@ -445,15 +491,14 @@ const duckdb::DuckLakeGlobalColumnStatsInfo *FindColumn(const duckdb::DuckLakeGl
 
 // The inline table version the rows belong to: the latest registration not
 // predating the table's last schema change, else the snapshot's version.
-uint64_t InlineSchemaVersion(const duckdb::DuckLakeTableEntry &table, duckdb::idx_t last_change,
-                             duckdb::DuckLakeSnapshot snapshot) {
+std::optional<uint64_t> RegisteredInlineVersion(const duckdb::DuckLakeTableEntry &table, duckdb::idx_t last_change) {
 	std::optional<uint64_t> best;
 	for (auto &registration : table.GetInlinedDataTables()) {
 		if (registration.schema_version >= last_change && (!best || registration.schema_version > *best)) {
 			best = registration.schema_version;
 		}
 	}
-	return best ? *best : snapshot.schema_version;
+	return best;
 }
 
 } // namespace
@@ -566,7 +611,7 @@ void MoraineMetadataManager::AddMerges(duckdb::DuckLakeTransaction &flush_transa
 				output.U64(info.row_count);
 				output.U64(info.file_size_bytes);
 				output.U64(info.footer_size.IsValid() ? info.footer_size.GetIndex() : 0);
-				output.OptStr(!info.encryption_key.empty(), info.encryption_key);
+				output.OptStr(!info.encryption_key.empty(), Base64Key(info.encryption_key));
 				request.AddDetail(kFlushedFileDetail, output);
 				AddFileColumnStats(request, info);
 			}
@@ -615,10 +660,89 @@ void MoraineMetadataManager::AddRewrites(duckdb::DuckLakeTransaction &flush_tran
 				output.U64(info.row_count);
 				output.U64(info.file_size_bytes);
 				output.U64(info.footer_size.IsValid() ? info.footer_size.GetIndex() : 0);
-				output.OptStr(!info.encryption_key.empty(), info.encryption_key);
+				output.OptStr(!info.encryption_key.empty(), Base64Key(info.encryption_key));
 				request.AddDetail(kRewrittenFileDetail, output);
 				AddFileColumnStats(request, info);
 			}
+		}
+	}
+}
+
+void MoraineMetadataManager::AddInlineTableRegistrations(
+    duckdb::DuckLakeTransaction &flush_transaction, duckdb::DuckLakeSnapshot transaction_snapshot,
+    const duckdb::TransactionChangeInformation &transaction_changes, void *request_handle) {
+	auto &request = *static_cast<RequestHandle *>(request_handle);
+	auto &lake = transaction.GetCatalog();
+	auto driving = transaction.context.lock();
+	auto &context = *transaction.GetConnection().context;
+	// A created or reshaped table that inlines rows gets its inlined-data
+	// table at the version this commit mints, as DuckLake registers it.
+	auto register_table = [&](const duckdb::DuckLakeTableEntry &table, int32_t table_kind, uint64_t table_id) {
+		auto schema_id = table.ParentSchema().Cast<duckdb::DuckLakeSchemaEntry>().GetSchemaId();
+		if (!driving ||
+		    lake.DataInliningRowLimit(*driving, schema_id, duckdb::TableIndex(table.GetTableId().index)) == 0) {
+			return;
+		}
+		std::vector<DecodedInlineColumn> user_columns;
+		for (auto &column : table.GetColumns().Logical()) {
+			user_columns.push_back(DecodedInlineColumn {column.Name().GetIdentifierName(), column.Type()});
+		}
+		ArrowBytes schema(EncodeInlineSchema(context, user_columns));
+		MoraineError error {};
+		if (moraine_commit_request_inline_table(request.request, table_kind, table_id,
+		                                        transaction_snapshot.schema_version + 1, schema.bytes.data,
+		                                        schema.bytes.len, &error) != MORAINE_OK) {
+			ThrowMoraineError(error);
+		}
+	};
+	for (auto table_id : created_tables) {
+		auto local = local_tables.find(table_id);
+		if (local != local_tables.end() && local->second) {
+			register_table(*local->second, 1, table_id);
+		}
+	}
+	for (auto &table_id : transaction_changes.altered_tables_with_schema_version_changes) {
+		if (created_tables.count(table_id.index)) {
+			continue;
+		}
+		auto local = local_tables.find(table_id.index);
+		if (local != local_tables.end() && local->second) {
+			register_table(*local->second, 0, table_id.index);
+		}
+	}
+}
+
+void MoraineMetadataManager::AddAddedColumnStats(duckdb::DuckLakeTransaction &flush_transaction, void *request_handle) {
+	auto &request = *static_cast<RequestHandle *>(request_handle);
+	auto &lake = transaction.GetCatalog();
+	// A column added to a table with rows carries the statistics of its
+	// default for those rows, as DuckLake writes them with the alteration.
+	for (auto &change : captured_changes) {
+		if (change.kind != CapturedChange::Kind::AddColumn || change.columns.empty() ||
+		    created_tables.count(change.id)) {
+			continue;
+		}
+		auto local = local_tables.find(change.id);
+		if (local == local_tables.end() || !local->second) {
+			continue;
+		}
+		auto stats = lake.GetTableStats(flush_transaction, duckdb::TableIndex(change.id));
+		if (!stats || stats->record_count_unknown || stats->record_count == 0) {
+			continue;
+		}
+		duckdb::set<duckdb::FieldIndex> fields;
+		fields.insert(change.columns[0].id);
+		duckdb::DuckLakeNewGlobalStats globals;
+		globals.stats.column_stats = local->second->GetAddedFieldStats(fields, stats->record_count);
+		auto info = duckdb::DuckLakeTransaction::ConvertNewGlobalStats(duckdb::TableIndex(change.id), globals);
+		for (auto &column : info.column_stats) {
+			CellRecord record;
+			record.Existing(change.id);
+			record.U64(1);
+			record.U64(change.column_placeholder);
+			record.U64(0);
+			ColumnStatsCells(record, column);
+			request.Add(kUpdateColumnStats, record);
 		}
 	}
 }
@@ -700,6 +824,34 @@ bool MoraineMetadataManager::TypedRouteSupports(duckdb::DuckLakeTransaction &flu
 		}
 	}
 	bool publishes = !captured_changes.empty() || !dropped_files.empty();
+	// Index entries come from the staged route's maintenance, so a table
+	// with an index keeps the SQL loop, whatever this commit does to it.
+	auto &context = *transaction.GetConnection().context;
+	auto &catalog = ResolveMoraineCatalog(context, transaction.GetCatalog().MetadataDatabaseName());
+	duckdb::unordered_set<uint64_t> touched_tables;
+	for (auto &table_id : changes.GetChangedTables()) {
+		touched_tables.insert(table_id.index);
+	}
+	for (auto &dropped : dropped_files) {
+		touched_tables.insert(dropped.first);
+	}
+	for (auto &entry : flush_transaction.GetLocalChanges().Changes()) {
+		touched_tables.insert(entry.first.index);
+	}
+	for (auto table_id : touched_tables) {
+		if (created_tables.count(table_id) || duckdb::DuckLakeTransaction::IsTransactionLocal(table_id)) {
+			continue;
+		}
+		bool has_indexes = false;
+		MoraineError error {};
+		if (moraine_table_has_indexes(catalog.Handle(), table_id, &has_indexes, moraine_shim_is_interrupted, &context,
+		                              &error) != MORAINE_OK) {
+			ThrowMoraineError(error);
+		}
+		if (has_indexes) {
+			return false;
+		}
+	}
 	for (auto &entry : flush_transaction.GetLocalChanges().Changes()) {
 		auto &table_changes = entry.second;
 		bool created_here = created_tables.count(entry.first.index) > 0;
@@ -782,73 +934,13 @@ void MoraineMetadataManager::FlushChangesTyped(duckdb::DuckLakeTransaction &flus
 		request.Add(kExpireDataFile, record);
 	}
 	uint64_t placeholder = 1;
-	for (auto &entry : flush_transaction.GetLocalChanges().Changes()) {
-		auto table_id = entry.first;
-		auto &table_changes = entry.second;
-		for (auto &delete_entry : table_changes.new_inlined_data_deletes) {
-			for (auto row_id : delete_entry.second->rows) {
-				CellRecord record;
-				record.Existing(table_id.index);
-				record.U64(row_id);
-				request.Add(kInlineDelete, record);
-			}
-		}
-		if (table_changes.new_inlined_file_deletes) {
-			for (auto &file_entry : table_changes.new_inlined_file_deletes->file_deletes) {
-				if (file_entry.second.empty()) {
-					continue;
-				}
-				CellRecord record;
-				record.Existing(table_id.index);
-				record.Existing(file_entry.first);
-				for (auto row_id : file_entry.second) {
-					record.U64(row_id);
-				}
-				request.Add(kInlineFileDelete, record);
-			}
-		}
-		if (table_changes.new_delete_files.empty()) {
-			continue;
-		}
-		auto table_entry = lake.GetEntryById(flush_transaction, transaction_snapshot, table_id);
-		if (!table_entry) {
-			throw duckdb::InternalException("moraine: typed commit lost table %llu", table_id.index);
-		}
-		auto &table = table_entry->Cast<duckdb::DuckLakeTableEntry>();
-		for (auto &file_entry : table_changes.new_delete_files) {
-			for (auto &file : file_entry.second) {
-				auto path = duckdb::DuckLakeMetadataManager::GetRelativePath(file.file_name, table.DataPath(),
-				                                                             lake.Separator());
-				CellRecord record;
-				record.U64(placeholder++);
-				record.Existing(table_id.index);
-				record.Existing(file.data_file_id.index);
-				record.Str(path.path);
-				record.Bool(path.path_is_relative);
-				record.Str(duckdb::DeleteFileFormatToString(file.format));
-				record.U64(file.delete_count);
-				record.U64(file.file_size_bytes);
-				record.U64(file.footer_size);
-				record.OptStr(!file.encryption_key.empty(), file.encryption_key);
-				if (file.overwritten_delete_file.delete_file_id.IsValid()) {
-					// The superseded delete file's record goes, and its file is
-					// scheduled for removal by its data-path-relative path.
-					auto removed = duckdb::DuckLakeMetadataManager::GetRelativePath(file.overwritten_delete_file.path,
-					                                                                lake.DataPath(), lake.Separator());
-					record.U64(file.overwritten_delete_file.delete_file_id.index);
-					record.Str(removed.path);
-					record.Bool(removed.path_is_relative);
-					record.U64(file.begin_snapshot.GetIndex());
-				}
-				request.Add(kRegisterDeleteFile, record);
-			}
-		}
-	}
 	AddCapturedChanges(captured_changes, request);
 	bool schema_changed = flush_transaction.SchemaChangesMade();
+	AddInlineTableRegistrations(flush_transaction, transaction_snapshot, transaction_changes, &request);
+	AddAddedColumnStats(flush_transaction, &request);
+	// Data files take their ids before delete files, then compaction outputs,
+	// as DuckLake allocates them.
 	AddFlushes(flush_transaction, transaction_snapshot, &request);
-	AddMerges(flush_transaction, transaction_snapshot, &request);
-	AddRewrites(flush_transaction, transaction_snapshot, &request);
 	for (auto &entry : flush_transaction.GetLocalChanges().Changes()) {
 		auto table_id = entry.first;
 		auto &table_changes = entry.second;
@@ -877,8 +969,9 @@ void MoraineMetadataManager::FlushChangesTyped(duckdb::DuckLakeTransaction &flus
 		auto after = before;
 
 		duckdb::optional_ptr<const duckdb::DuckLakeTableEntry> table_entry;
-		if (created_here) {
-			table_entry = local_tables[table_id.index];
+		auto local = local_tables.find(table_id.index);
+		if (local != local_tables.end()) {
+			table_entry = local->second;
 		} else if (auto committed = lake.GetEntryById(flush_transaction, transaction_snapshot, table_id)) {
 			table_entry = &committed->Cast<duckdb::DuckLakeTableEntry>();
 		}
@@ -908,7 +1001,7 @@ void MoraineMetadataManager::FlushChangesTyped(duckdb::DuckLakeTransaction &flus
 			record.U64(info.row_count);
 			record.U64(info.file_size_bytes);
 			record.U64(info.footer_size.IsValid() ? info.footer_size.GetIndex() : 0);
-			record.OptStr(!info.encryption_key.empty(), info.encryption_key);
+			record.OptStr(!info.encryption_key.empty(), Base64Key(info.encryption_key));
 			request.Add(kRegisterDataFile, record);
 			if (created_here) {
 				// The file names the table's columns by DuckLake's pre-order field
@@ -957,19 +1050,46 @@ void MoraineMetadataManager::FlushChangesTyped(duckdb::DuckLakeTransaction &flus
 			after.stats.next_row_id += count;
 
 			uint64_t schema_version;
+			bool registers_inline_table = false;
 			if (created_here || transaction_changes.altered_tables_with_schema_version_changes.count(table_id)) {
 				// The commit mints the version the table's new shape carries.
 				schema_version = transaction_snapshot.schema_version + 1;
 			} else {
 				auto versions = GetTableSchemaVersions(table_id, transaction_snapshot);
-				schema_version = InlineSchemaVersion(
-				    table, versions.last_change.IsValid() ? versions.last_change.GetIndex() : 0, transaction_snapshot);
+				auto last_change = versions.last_change.IsValid() ? versions.last_change.GetIndex() : 0;
+				if (auto registered = RegisteredInlineVersion(table, last_change)) {
+					schema_version = *registered;
+				} else {
+					// A new inline table, as DuckLake places it: at the last
+					// shape change, else at the creation when the commit
+					// changes schemas anyway, else at a version this commit
+					// mints. DuckLake keys its catalog cache on the schema
+					// version, so a commit without other schema changes
+					// advances it either way.
+					if (versions.ChangedSinceCreation()) {
+						schema_version = last_change;
+					} else if (schema_changed) {
+						schema_version = versions.creation.IsValid() ? versions.creation.GetIndex()
+						                                             : transaction_snapshot.schema_version;
+					} else {
+						schema_version = transaction_snapshot.schema_version + 1;
+					}
+					registers_inline_table = true;
+					schema_changed = true;
+				}
 			}
 			std::vector<DecodedInlineColumn> user_columns;
 			for (auto &column : table.GetColumns().Logical()) {
 				user_columns.push_back(DecodedInlineColumn {column.Name().GetIdentifierName(), column.Type()});
 			}
 			ArrowBytes schema(EncodeInlineSchema(context, user_columns));
+			if (registers_inline_table) {
+				MoraineError error {};
+				if (moraine_commit_request_inline_table(request.request, 0, table_id.index, schema_version,
+				                                        schema.bytes.data, schema.bytes.len, &error) != MORAINE_OK) {
+					ThrowMoraineError(error);
+				}
+			}
 			for (auto &chunk : inlined.data->Chunks()) {
 				ArrowBytes body(EncodeInlineChunkRows(context, chunk, 0, 0, chunk.size()));
 				MoraineError error {};
@@ -1004,6 +1124,11 @@ void MoraineMetadataManager::FlushChangesTyped(duckdb::DuckLakeTransaction &flus
 			if (dropped_from) {
 				break;
 			}
+			// DuckLake only updates the rows a table with statistics has; a
+			// column whose statistics were removed stays without them.
+			if (!before_info.column_stats.empty() && !created_here && !FindColumn(before_info, column.column_id)) {
+				continue;
+			}
 			CellRecord record;
 			table_ref(record);
 			if (created_here) {
@@ -1021,6 +1146,79 @@ void MoraineMetadataManager::FlushChangesTyped(duckdb::DuckLakeTransaction &flus
 		}
 	}
 
+	for (auto &entry : flush_transaction.GetLocalChanges().Changes()) {
+		auto table_id = entry.first;
+		auto &table_changes = entry.second;
+		for (auto &delete_entry : table_changes.new_inlined_data_deletes) {
+			for (auto row_id : delete_entry.second->rows) {
+				CellRecord record;
+				record.Existing(table_id.index);
+				record.U64(row_id);
+				request.Add(kInlineDelete, record);
+			}
+		}
+		if (table_changes.new_inlined_file_deletes) {
+			for (auto &file_entry : table_changes.new_inlined_file_deletes->file_deletes) {
+				if (file_entry.second.empty()) {
+					continue;
+				}
+				CellRecord record;
+				record.Existing(table_id.index);
+				record.Existing(file_entry.first);
+				for (auto row_id : file_entry.second) {
+					record.U64(row_id);
+				}
+				request.Add(kInlineFileDelete, record);
+			}
+		}
+		if (table_changes.new_delete_files.empty()) {
+			continue;
+		}
+		auto table_entry = lake.GetEntryById(flush_transaction, transaction_snapshot, table_id);
+		if (!table_entry) {
+			throw duckdb::InternalException("moraine: typed commit lost table %llu", table_id.index);
+		}
+		auto &table = table_entry->Cast<duckdb::DuckLakeTableEntry>();
+		for (auto &file_entry : table_changes.new_delete_files) {
+			for (auto &file : file_entry.second) {
+				auto path = duckdb::DuckLakeMetadataManager::GetRelativePath(file.file_name, table.DataPath(),
+				                                                             lake.Separator());
+				CellRecord record;
+				record.U64(placeholder++);
+				record.Existing(table_id.index);
+				record.Existing(file.data_file_id.index);
+				record.Str(path.path);
+				record.Bool(path.path_is_relative);
+				record.Str(duckdb::DeleteFileFormatToString(file.format));
+				record.U64(file.delete_count);
+				record.U64(file.file_size_bytes);
+				record.U64(file.footer_size);
+				record.OptStr(!file.encryption_key.empty(), Base64Key(file.encryption_key));
+				if (file.overwritten_delete_file.delete_file_id.IsValid()) {
+					// The superseded delete file's record goes, and its file is
+					// scheduled for removal by its data-path-relative path.
+					auto removed = duckdb::DuckLakeMetadataManager::GetRelativePath(file.overwritten_delete_file.path,
+					                                                                lake.DataPath(), lake.Separator());
+					record.U64(file.overwritten_delete_file.delete_file_id.index);
+					record.Str(removed.path);
+					record.Bool(removed.path_is_relative);
+					record.U64(file.begin_snapshot.GetIndex());
+				}
+				request.Add(kRegisterDeleteFile, record);
+			}
+		}
+	}
+	AddMerges(flush_transaction, transaction_snapshot, &request);
+	AddRewrites(flush_transaction, transaction_snapshot, &request);
+
+	// A fault the driving session armed loses the acknowledgement of this commit.
+	{
+		auto parent_state = context.registered_state->Get<ParentContextState>(ParentContextState::KEY);
+		auto parent = parent_state ? parent_state->parent.lock() : nullptr;
+		if (TakeMoraineDroppedCommitAck(parent ? *parent : context)) {
+			moraine_fault_drop_next_commit_ack();
+		}
+	}
 	MoraineCommitReceipt receipt {};
 	MoraineError error {};
 	auto code = moraine_commit_request_submit(catalog.Handle(), request.request, transaction_snapshot.snapshot_id,
@@ -1028,7 +1226,18 @@ void MoraineMetadataManager::FlushChangesTyped(duckdb::DuckLakeTransaction &flus
 	if (code == MORAINE_COMMIT_OUTCOME_UNKNOWN) {
 		// The write may have landed: the files it names must survive rollback.
 		flush_transaction.SetFilesOwnedByClient();
-		ThrowMoraineError(error);
+		std::string message =
+		    error.message ? std::string(error.message) : std::string("moraine: commit outcome unknown");
+		moraine_error_free(error.message);
+		throw duckdb::TransactionException("DuckLake commit outcome unknown; files retained for reconciliation. %s",
+		                                   message);
+	}
+	if (code == MORAINE_COMMIT_CONFLICT) {
+		// DuckLake's own wording, which its retry logic and moraine's
+		// maintenance driver recognize as a transient refusal.
+		std::string message = error.message ? std::string(error.message) : std::string("moraine: commit conflict");
+		moraine_error_free(error.message);
+		throw duckdb::TransactionException("Transaction conflict - %s", message);
 	}
 	if (code != MORAINE_OK) {
 		ThrowMoraineError(error);

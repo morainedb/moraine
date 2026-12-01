@@ -9,10 +9,10 @@
 
 use moraine::{
     ColumnAlteration, ColumnDef, ColumnId, ColumnRef, ColumnStats, DataFile, DataFileId,
-    DeleteFile, FileColumnStats, FlushedDataFile, MacroId, MacroImplementationDef,
-    MacroParameterDef, MergedSource, ObjectRef, OptionScope, PathIdentity, Placeholder,
-    ReplacedDeleteFile, RequestOperation as Op, RewrittenFile, SchemaId, SnapshotId, SortKeyDef,
-    TableCounts, TableId, TagTarget, ViewId, ffi_support::staged::Cell,
+    DeleteFile, FileColumnStats, FileVariantStats, FlushedDataFile, MacroId,
+    MacroImplementationDef, MacroParameterDef, MergedSource, ObjectRef, OptionScope, PathIdentity,
+    Placeholder, ReplacedDeleteFile, RequestOperation as Op, RewrittenFile, SchemaId, SnapshotId,
+    SortKeyDef, TableCounts, TableId, TagTarget, ViewId, ffi_support::staged::Cell,
 };
 
 use crate::error::AbiError;
@@ -562,7 +562,8 @@ pub(super) fn detail(kind: i32, cells: &[Cell], last: &mut Op) -> Result<(), Abi
     match kind {
         0..=2 => shape_detail(kind, cells, last),
         3 | 4 => macro_detail(kind, cells, last),
-        5..=10 => file_detail(kind, cells, last),
+        5..=8 => file_detail(kind, cells, last),
+        9..=11 => compaction_detail(kind, cells, last),
         _ => Err(AbiError::invalid_argument(format!(
             "commit request: unknown detail kind {kind}"
         ))),
@@ -711,6 +712,7 @@ fn file_detail(kind: i32, cells: &[Cell], last: &mut Op) -> Result<(), AbiError>
                 max_value: cursor.opt_str()?,
                 contains_nan: cursor.opt_bool()?,
                 extra_stats: cursor.opt_str()?,
+                variant_stats: Vec::new(),
             };
             cursor.finish()?;
             last_file(last)
@@ -744,6 +746,47 @@ fn file_detail(kind: i32, cells: &[Cell], last: &mut Op) -> Result<(), AbiError>
                 _ => Err(mismatch("flushed file")),
             }
         }
+        8 => {
+            let mut cursor = Cursor::new("column_ref", cells);
+            let provisional = ColumnId::new(cursor.u64()?);
+            let column = cursor.column()?;
+            cursor.finish()?;
+            match last {
+                Op::RegisterDataFile { column_refs, .. } => {
+                    column_refs.push((provisional, column));
+                    Ok(())
+                }
+                _ => Err(mismatch("column reference")),
+            }
+        }
+        _ => Err(mismatch("file")),
+    }
+}
+
+/// Details 9 through 11: merged sources, rewritten files, and variant
+/// field statistics.
+fn compaction_detail(kind: i32, cells: &[Cell], last: &mut Op) -> Result<(), AbiError> {
+    match kind {
+        11 => {
+            let mut cursor = Cursor::new("variant_stats", cells);
+            let stats = FileVariantStats {
+                variant_path: cursor.str()?,
+                shredded_type: cursor.str()?,
+                column_size_bytes: cursor.u64()?,
+                value_count: cursor.opt_u64()?,
+                null_count: cursor.opt_u64()?,
+                min_value: cursor.opt_str()?,
+                max_value: cursor.opt_str()?,
+                contains_nan: cursor.opt_bool()?,
+                extra_stats: cursor.opt_str()?,
+            };
+            cursor.finish()?;
+            let column = last_file(last)
+                .and_then(|file| file.column_stats.last_mut())
+                .ok_or_else(|| mismatch("variant statistics"))?;
+            column.variant_stats.push(stats);
+            Ok(())
+        }
         10 => {
             let mut cursor = Cursor::new("rewritten_file", cells);
             let row_id_start = cursor.opt_u64()?;
@@ -773,20 +816,7 @@ fn file_detail(kind: i32, cells: &[Cell], last: &mut Op) -> Result<(), AbiError>
                 _ => Err(mismatch("merged source")),
             }
         }
-        8 => {
-            let mut cursor = Cursor::new("column_ref", cells);
-            let provisional = ColumnId::new(cursor.u64()?);
-            let column = cursor.column()?;
-            cursor.finish()?;
-            match last {
-                Op::RegisterDataFile { column_refs, .. } => {
-                    column_refs.push((provisional, column));
-                    Ok(())
-                }
-                _ => Err(mismatch("column reference")),
-            }
-        }
-        _ => Err(mismatch("file")),
+        _ => Err(mismatch("compaction")),
     }
 }
 

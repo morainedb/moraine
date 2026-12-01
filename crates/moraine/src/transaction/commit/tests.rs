@@ -401,6 +401,7 @@ fn register_then_expire_in_one_commit_stages_no_orphaned_file_column_stats() {
                     max_value: Some("2".into()),
                     contains_nan: None,
                     extra_stats: None,
+                    variant_stats: Vec::new(),
                 }],
             },
             &[],
@@ -4547,6 +4548,7 @@ async fn measure_changelog_read_cost() {
                             max_value: Some("9".into()),
                             contains_nan: None,
                             extra_stats: None,
+                            variant_stats: Vec::new(),
                         })
                         .collect();
                     let file = crate::catalog::DataFile {

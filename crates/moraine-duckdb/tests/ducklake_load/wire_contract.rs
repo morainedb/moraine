@@ -185,11 +185,11 @@ fn ducklakes_catalog_access_set_is_pinned() {
         })
         .collect();
 
-    // Pinned against DuckLake ac7595b0. Every entry is a table moraine
-    // serves; the two dynamic inline families carry the ids this workload
-    // happens to allocate.
+    // Pinned against DuckLake ac7595b0 with typed commits on, so catalog
+    // and data writes reach no table through SQL. Every entry is a table
+    // moraine serves; the two dynamic inline families carry the ids this
+    // workload happens to allocate.
     let expected = [
-        "ducklake_column W",
         "ducklake_column_mapping RW",
         "ducklake_data_file RW",
         "ducklake_delete_file RW",
@@ -208,11 +208,11 @@ fn ducklakes_catalog_access_set_is_pinned() {
         "ducklake_metadata RW",
         "ducklake_name_mapping RW",
         "ducklake_schema RW",
-        "ducklake_schema_versions RW",
+        "ducklake_schema_versions R",
         "ducklake_snapshot RW",
         // Change records are staged directly; only their reads execute SQL.
         "ducklake_snapshot_changes R",
-        "ducklake_table RW",
+        "ducklake_table R",
         // Table-statistics reads use scoped cursors; non-append writes retain SQL.
         "ducklake_table_column_stats W",
         "ducklake_table_stats W",

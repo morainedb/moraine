@@ -403,6 +403,29 @@ pub async fn dump_file_column_stats_of(
 
 /// Every `ducklake_snapshot`/`ducklake_snapshot_changes` row (merged).
 /// Snapshots are append-only, so this is the full history.
+/// Whether `table_id` has a live index, which a commit must then maintain.
+#[doc(hidden)]
+pub async fn table_has_indexes(catalog: &ReadOnlyCatalog, table_id: u64) -> Result<bool> {
+    let session = catalog.begin_read().await?;
+    let result = async {
+        let mut records = session
+            .handle()
+            .scan_prefix(
+                crate::store::key::current_table_prefix(
+                    crate::store::key::TableScopedKind::Index,
+                    table_id,
+                ),
+                ..,
+                crate::store::handle::ScanShape::bounded().reuse_only(),
+            )
+            .await?;
+        Ok(records.next().await?.is_some())
+    }
+    .await;
+    session.finish();
+    result
+}
+
 #[doc(hidden)]
 pub async fn dump_snapshots(catalog: &ReadOnlyCatalog) -> Result<Vec<SnapshotValue>> {
     let session = catalog.begin_read().await?;
@@ -1347,6 +1370,7 @@ mod tests {
                             max_value: Some("10".into()),
                             contains_nan: None,
                             extra_stats: None,
+                            variant_stats: Vec::new(),
                         }],
                     },
                     &[],
@@ -2063,6 +2087,7 @@ mod tests {
                                 max_value: Some("9".into()),
                                 contains_nan: None,
                                 extra_stats: None,
+                                variant_stats: Vec::new(),
                             }],
                         },
                         &[],

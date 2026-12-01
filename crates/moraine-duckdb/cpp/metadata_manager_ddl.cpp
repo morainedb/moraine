@@ -224,6 +224,7 @@ void MoraineMetadataManager::CaptureTableAlteration(const duckdb::DuckLakeTableE
 		change.kind = Kind::RenameColumn;
 		change.column_id = field.GetIndex();
 		change.name = rename.new_name.GetIdentifierName();
+		change.awaiting_column = true;
 		break;
 	}
 	case duckdb::AlterTableType::ADD_COLUMN: {
@@ -316,15 +317,23 @@ void MoraineMetadataManager::OnEntryChanged(duckdb::CatalogEntry &entry) {
 	}
 	auto &table = entry.Cast<duckdb::DuckLakeTableEntry>();
 	auto table_id = table.GetTableId().index;
-	if (created_tables.count(table_id)) {
-		local_tables[table_id] = &table;
-	}
+	local_tables[table_id] = &table;
 	if (captured_changes.empty()) {
 		return;
 	}
 	auto &last = captured_changes.back();
-	if (last.awaiting_column && last.id == table_id) {
-		CompleteCapturedChange(last, table);
+	if (!last.awaiting_column || last.id != table_id) {
+		return;
+	}
+	CompleteCapturedChange(last, table);
+	// DuckLake rewrites a sorted table's expressions for a renamed column.
+	if (last.kind == Kind::RenameColumn && table.GetSortData()) {
+		CapturedChange sorting;
+		sorting.kind = Kind::SetSorting;
+		sorting.id = table_id;
+		sorting.awaiting_column = true;
+		CompleteCapturedChange(sorting, table);
+		captured_changes.push_back(std::move(sorting));
 	}
 }
 
@@ -341,9 +350,9 @@ void MoraineMetadataManager::CompleteCapturedChange(CapturedChange &change, cons
 		return;
 	}
 	case Kind::SetPartitioning: {
+		// A reset is an empty live spec, as DuckLake records it.
 		auto partition = table.GetPartitionData();
-		if (!partition || partition->fields.empty()) {
-			change.kind = Kind::ClearPartitioning;
+		if (!partition) {
 			return;
 		}
 		for (auto &field : partition->fields) {

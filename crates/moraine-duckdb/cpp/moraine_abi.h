@@ -2924,6 +2924,23 @@ int32_t moraine_commit_request_inline_insert(struct MoraineCommitRequestHandle *
                                              uint64_t row_id_start,
                                              struct MoraineError *err);
 
+// Registers the inlined-data table of a table at `schema_version` with the
+// Arrow IPC schema its rows decode against. `table_kind` is `0` for an
+// existing table (`table_id` its id) or `1` for a created one (`table_id`
+// its placeholder).
+//
+// # Safety
+//
+// `request` as above; `arrow_schema`, when its length is nonzero, must be
+// readable for that length during the call.
+int32_t moraine_commit_request_inline_table(struct MoraineCommitRequestHandle *request,
+                                            int32_t table_kind,
+                                            uint64_t table_id,
+                                            uint64_t schema_version,
+                                            const uint8_t *arrow_schema,
+                                            size_t arrow_schema_len,
+                                            struct MoraineError *err);
+
 // Commits the request against `baseline`, the snapshot the client
 // validated its changes against, and writes the outcome to `*out`. The
 // request stays intact, so a caller re-validating at a newer snapshot can
@@ -3303,6 +3320,19 @@ int32_t moraine_inline_table_registered(struct MoraineCatalogHandle *handle,
                                         MoraineInterruptProbe probe,
                                         void *probe_ctx,
                                         struct MoraineError *err);
+
+// Reports whether `table_id` has a live index, into `out_has_indexes`.
+//
+// # Safety
+//
+// `handle` must be a live catalog handle, `out_has_indexes` and `err`
+// writable, and `probe`/`probe_ctx` valid for the call.
+int32_t moraine_table_has_indexes(struct MoraineCatalogHandle *handle,
+                                  uint64_t table_id,
+                                  bool *out_has_indexes,
+                                  MoraineInterruptProbe probe,
+                                  void *probe_ctx,
+                                  struct MoraineError *err);
 
 // Writes to `*out_count` how many live rows `table_id` holds at
 // `snapshot` under `schema_version`: the count behind DuckLake's

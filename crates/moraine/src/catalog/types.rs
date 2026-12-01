@@ -189,6 +189,29 @@ pub struct DataFile {
     pub column_stats: Vec<FileColumnStats>,
 }
 
+/// Statistics of one shredded field of a `VARIANT` column in a data file.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FileVariantStats {
+    /// The field's path within the variant.
+    pub variant_path: String,
+    /// The type the field was shredded as.
+    pub shredded_type: String,
+    /// Bytes the field occupies in the file.
+    pub column_size_bytes: u64,
+    /// Non-null values, if known.
+    pub value_count: Option<u64>,
+    /// Null values, if known.
+    pub null_count: Option<u64>,
+    /// Lower bound, if known.
+    pub min_value: Option<String>,
+    /// Upper bound, if known.
+    pub max_value: Option<String>,
+    /// Whether the field holds a NaN, if known.
+    pub contains_nan: Option<bool>,
+    /// Further statistics, verbatim.
+    pub extra_stats: Option<String>,
+}
+
 /// Per-column statistics of one data file. Min/max are opaque strings,
 /// stored verbatim — moraine never interprets or merges them.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -210,6 +233,8 @@ pub struct FileColumnStats {
     pub contains_nan: Option<bool>,
     /// Extra statistics, verbatim.
     pub extra_stats: Option<String>,
+    /// Statistics of the shredded fields of a `VARIANT` column.
+    pub variant_stats: Vec<FileVariantStats>,
 }
 
 /// A delete file to register, targeting one data file's rows.
