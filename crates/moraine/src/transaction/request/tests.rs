@@ -1097,7 +1097,7 @@ async fn a_merge_schedules_sources_and_keeps_counts() {
 
 /// A delete rewrite ends the source and its delete file with history,
 /// registers the output at the commit under the preserved row ids, and
-/// moves the row count to the output.
+/// keeps the gross row count.
 #[tokio::test]
 async fn a_rewrite_ends_its_source_with_history() {
     let catalog = open().await;
@@ -1186,7 +1186,10 @@ async fn a_rewrite_ends_its_source_with_history() {
     catalog
         .commit(async |tx| {
             let stats = tx.table_stats(table).await?.expect("stats");
-            assert_eq!(stats.record_count, 9);
+            assert_eq!(
+                stats.record_count, 10,
+                "the gross count keeps bounds inexact"
+            );
             assert_eq!(stats.file_size_bytes, 1_000);
             Ok(())
         })

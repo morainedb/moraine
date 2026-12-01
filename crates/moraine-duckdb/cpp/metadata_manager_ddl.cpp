@@ -373,11 +373,16 @@ void MoraineMetadataManager::CompleteCapturedChange(CapturedChange &change, cons
 	}
 }
 
-void MoraineMetadataManager::OnDropFile(duckdb::TableIndex, duckdb::DataFileIndex, const duckdb::string &,
-                                        duckdb::idx_t, duckdb::idx_t) {
-	// A dropped file belongs to a compaction or rewrite, which the typed
-	// route does not publish yet.
-	unsupported_ddl = true;
+void MoraineMetadataManager::OnDropFile(duckdb::TableIndex table_id, duckdb::DataFileIndex data_file_id,
+                                        const duckdb::string &, duckdb::idx_t, duckdb::idx_t) {
+	// A delete that covers a whole committed file drops it instead of
+	// writing a delete file; the request expires it with history.
+	if (duckdb::DuckLakeTransaction::IsTransactionLocal(table_id.index) ||
+	    duckdb::DuckLakeTransaction::IsTransactionLocal(data_file_id.index)) {
+		unsupported_ddl = true;
+		return;
+	}
+	dropped_files.emplace_back(table_id.index, data_file_id.index);
 }
 
 } // namespace moraine_duckdb

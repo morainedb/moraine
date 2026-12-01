@@ -133,6 +133,7 @@ struct ArrowBytes {
 };
 
 constexpr int32_t kRegisterDataFile = 19;
+constexpr int32_t kExpireDataFile = 20;
 constexpr int32_t kRegisterDeleteFile = 21;
 constexpr int32_t kInlineDelete = 29;
 constexpr int32_t kInlineFileDelete = 32;
@@ -698,7 +699,7 @@ bool MoraineMetadataManager::TypedRouteSupports(duckdb::DuckLakeTransaction &flu
 			return false;
 		}
 	}
-	bool publishes = !captured_changes.empty();
+	bool publishes = !captured_changes.empty() || !dropped_files.empty();
 	for (auto &entry : flush_transaction.GetLocalChanges().Changes()) {
 		auto &table_changes = entry.second;
 		bool created_here = created_tables.count(entry.first.index) > 0;
@@ -774,6 +775,12 @@ void MoraineMetadataManager::FlushChangesTyped(duckdb::DuckLakeTransaction &flus
 		request.Add(kSetCommitInfo, record);
 	}
 
+	for (auto &dropped : dropped_files) {
+		CellRecord record;
+		record.U64(dropped.first);
+		record.U64(dropped.second);
+		request.Add(kExpireDataFile, record);
+	}
 	uint64_t placeholder = 1;
 	for (auto &entry : flush_transaction.GetLocalChanges().Changes()) {
 		auto table_id = entry.first;
@@ -987,7 +994,16 @@ void MoraineMetadataManager::FlushChangesTyped(duckdb::DuckLakeTransaction &flus
 			record.U64(before_info.table_size_bytes);
 			request.Add(kUpdateTableStats, record);
 		}
+		// The core drops a table's column bounds with a dropped file; DuckLake's
+		// merged bounds would put the dropped rows' bounds back.
+		bool dropped_from = false;
+		for (auto &dropped : dropped_files) {
+			dropped_from |= dropped.first == table_id.index;
+		}
 		for (auto &column : after_info.column_stats) {
+			if (dropped_from) {
+				break;
+			}
 			CellRecord record;
 			table_ref(record);
 			if (created_here) {

@@ -279,7 +279,8 @@ rollback.
 With `moraine_typed_commits` on, `FlushChangesServerSide` publishes a commit as
 one `CommitRequest` when the route expresses every change in it: new data files
 and inline rows with their statistics; delete files, including one replacing a
-data file's earlier delete file, inline deletions, and tombstones; inlined-data
+data file's earlier delete file, inline deletions, tombstones, and data files a
+delete emptied, which end with history; inlined-data
 flushes of one inline table per table, bounded at the snapshot the flush read;
 adjacent-file merges, whose sources go outright with their files scheduled for
 removal while the output keeps their row ids and snapshots; delete rewrites,

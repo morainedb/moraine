@@ -290,6 +290,8 @@ private:
 	bool options_changed = false;
 
 	duckdb::vector<CapturedChange> captured_changes;
+	//! Committed data files this transaction dropped whole, as (table, file).
+	duckdb::vector<std::pair<uint64_t, uint64_t>> dropped_files;
 	//! Tables this transaction created, by transaction-local id, as their
 	//! latest local version.
 	duckdb::unordered_map<uint64_t, duckdb::optional_ptr<const duckdb::DuckLakeTableEntry>> local_tables;

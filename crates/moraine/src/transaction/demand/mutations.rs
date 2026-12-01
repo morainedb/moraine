@@ -38,7 +38,8 @@ impl Transaction {
     }
     /// Rewrites live data files without their deleted rows: sources and
     /// their delete files end here with history, outputs begin here under
-    /// preserved row ids, and the row count and bytes move with them.
+    /// preserved row ids, bytes move with them, and the row count keeps the
+    /// gross count so bounds stay inexact.
     ///
     /// # Errors
     ///
@@ -557,6 +558,8 @@ impl Transaction {
         })
         .await?;
         self.range(Kind::DeleteFile, Some(table.get())).await?;
+        self.range(Kind::TableColumnStats, Some(table.get()))
+            .await?;
         self.inner.expire_data_file(table, file)
     }
     /// Registers a delete file targeting a live data file's rows, removing

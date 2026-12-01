@@ -1313,6 +1313,53 @@ fn typed_commits_route_deletes_without_metadata_sql() {
     );
 }
 
+/// A delete that empties a committed file drops the file on the typed
+/// route: it ends with history, its rows leave the count, and time travel
+/// still reads it.
+#[test]
+#[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
+fn typed_commits_route_whole_file_drops_without_metadata_sql() {
+    let store = TempDir::new("typed-commit-drop");
+    let data = TempDir::new("typed-commit-drop-data");
+    run_ducklake_sql(
+        store.path(),
+        data.path(),
+        "CALL lake.set_option('data_inlining_row_limit', 0);
+         CREATE TABLE lake.main.items(id BIGINT);
+         INSERT INTO lake.main.items SELECT range FROM range(50);
+         INSERT INTO lake.main.items SELECT range FROM range(50, 100);",
+    );
+    let queries = query_log(
+        store.path(),
+        data.path(),
+        "lake",
+        &[
+            "SET moraine_typed_commits = true;",
+            "DELETE FROM lake.main.items WHERE id < 50;",
+        ],
+    );
+    assert_no_metadata_writes(&queries);
+    assert_eq!(
+        csv_rows(&run_ducklake_sql(
+            store.path(),
+            data.path(),
+            "SELECT count(*), min(id), (SELECT count(*) FROM lake.main.items AT (VERSION => 3))
+             FROM lake.main.items;"
+        )),
+        vec![vec!["50", "50", "100"]]
+    );
+    assert_eq!(
+        csv_rows(&run_ducklake_sql(
+            store.path(),
+            data.path(),
+            "SELECT (SELECT count(*) FROM __ducklake_metadata_lake.ducklake_data_file WHERE end_snapshot IS NOT NULL),
+                    (SELECT count(*) FROM __ducklake_metadata_lake.ducklake_delete_file),
+                    (SELECT record_count FROM __ducklake_metadata_lake.ducklake_table_stats);"
+        )),
+        vec![vec!["1", "0", "50"]]
+    );
+}
+
 /// With typed commits enabled, catalog changes publish without metadata SQL
 /// writes, keeping DuckLake's identities, defaults, and time travel.
 #[test]
@@ -1759,7 +1806,8 @@ fn typed_commits_route_delete_rewrites_without_metadata_sql() {
                     (SELECT count(*) FROM __ducklake_metadata_lake.ducklake_delete_file WHERE end_snapshot IS NULL),
                     (SELECT record_count FROM __ducklake_metadata_lake.ducklake_table_stats);"
         )),
-        vec![vec!["1", "1", "1", "0", "90"]]
+        // The gross count stays so DuckLake treats the bounds as inexact.
+        vec![vec!["1", "1", "1", "0", "100"]]
     );
     assert_eq!(
         csv_rows(&run_ducklake_sql(

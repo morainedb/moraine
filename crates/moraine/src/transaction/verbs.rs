@@ -1717,7 +1717,10 @@ impl Transaction {
     }
 
     /// Expires a data file, removing it and subtracting its contribution
-    /// from the table's statistics.
+    /// from the table's row count and bytes. The table's column bounds go
+    /// with it: DuckLake serves bounds as exact whenever the row count
+    /// matches the live rows, and bounds that still cover the expired rows
+    /// would then answer queries wrongly.
     ///
     /// # Errors
     ///
@@ -1750,6 +1753,7 @@ impl Transaction {
                 .saturating_sub(data_file.file_size_bytes),
             ..tstat
         });
+        self.state.delete_table_column_stats_of(table.get());
 
         self.ops.push(Operation::ExpireDataFile {
             table_id: table.get(),
@@ -2899,8 +2903,10 @@ impl Transaction {
     /// Rewrites live data files without their deleted rows: each source and
     /// the delete files targeting it end at this commit, with history, and
     /// the outputs begin here under the row ids the rewrite preserved. The
-    /// table's row count and bytes move from the sources to the outputs;
-    /// column bounds are left as they were, which stays conservative.
+    /// table's bytes move from the sources to the outputs. Its row count
+    /// keeps the sources' gross count: DuckLake serves column bounds as
+    /// exact whenever the row count matches the live rows, and the bounds
+    /// still cover the rewritten-away rows.
     ///
     /// # Errors
     ///
@@ -2922,7 +2928,6 @@ impl Transaction {
             )));
         }
         let mut removed_bytes = 0u64;
-        let mut removed_rows = 0u64;
         for source in sources {
             let value = self
                 .state
@@ -2932,7 +2937,6 @@ impl Transaction {
                 .map(|value| (**value).clone())
                 .ok_or_else(|| Error::NotFound(format!("data file {source} of table {table}")))?;
             removed_bytes = removed_bytes.saturating_add(value.file_size_bytes);
-            removed_rows = removed_rows.saturating_add(value.record_count);
             let cascaded: Vec<u64> = self
                 .state
                 .delete_files_targeting(table.get(), source.get())
@@ -2945,7 +2949,6 @@ impl Transaction {
         }
         let tstat = self.live_table_stats(table)?;
         self.state.put_table_stats(TableStatsValue {
-            record_count: tstat.record_count.saturating_sub(removed_rows),
             file_size_bytes: tstat.file_size_bytes.saturating_sub(removed_bytes),
             ..tstat
         });
@@ -2988,7 +2991,7 @@ impl Transaction {
     }
 
     /// Registers one rewritten file at this commit's snapshot: row ids
-    /// preserved when given, its rows and bytes folded into the table's
+    /// preserved when given, only its bytes folded into the table's
     /// statistics.
     fn register_rewritten_file(
         &mut self,
@@ -3018,7 +3021,6 @@ impl Transaction {
         let data_file_id = self.alloc_file_id();
         let tstat = self.live_table_stats(table)?;
         self.state.put_table_stats(TableStatsValue {
-            record_count: tstat.record_count.saturating_add(output.file.record_count),
             file_size_bytes: tstat
                 .file_size_bytes
                 .saturating_add(output.file.file_size_bytes),
