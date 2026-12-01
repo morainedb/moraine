@@ -8595,6 +8595,27 @@ async fn planned_expiry_prunes_history_and_schedules_files_without_advancing_hea
     catalog.close().await.unwrap();
 }
 
+/// A file taken off the schedule leaves no row behind.
+#[tokio::test]
+async fn removing_scheduled_files_clears_their_rows() {
+    let catalog = open().await;
+    seed_expired_file(&catalog).await;
+    let db_tx = catalog.begin_write_tx().unwrap();
+    let mut tx = StagedTransaction::begin_detached(&catalog, db_tx);
+    tx.expire_snapshots(&[1]).await.unwrap();
+    tx.commit().await.unwrap();
+
+    let db_tx = catalog.begin_write_tx().unwrap();
+    let mut tx = StagedTransaction::begin_detached(&catalog, db_tx);
+    tx.remove_scheduled_files(&[9]).unwrap();
+    let id = tx.commit().await.unwrap();
+    assert_eq!(id.get(), 2, "maintenance must not advance head");
+
+    let head = catalog.materialized().await.unwrap();
+    assert!(head.scheduled_deletions().is_empty());
+    catalog.close().await.unwrap();
+}
+
 /// A dropped table no surviving snapshot sees goes whole: its versions,
 /// columns, statistics, and files, with the files scheduled.
 #[tokio::test]

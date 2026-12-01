@@ -80,10 +80,11 @@ void MoraineMetadataManager::DeleteSnapshots(const duckdb::vector<duckdb::DuckLa
 	                                moraine_shim_is_interrupted, &context, &error) != MORAINE_OK) {
 		ThrowMoraineError(error);
 	}
-	for (size_t index = 0; index < mapping_count; index++) {
-		transaction.DeferNameMapCacheInvalidation(duckdb::MappingIndex(mappings[index]));
-	}
+	std::vector<uint64_t> reclaimed(mappings, mappings + mapping_count);
 	moraine_u64_list_free(mappings, mapping_count);
+	for (auto mapping : reclaimed) {
+		transaction.DeferNameMapCacheInvalidation(duckdb::MappingIndex(mapping));
+	}
 	transaction.GetCatalog().InvalidateTableStatsCaches(expired_next_file_ids);
 	ClearCache();
 }
@@ -93,24 +94,23 @@ void MoraineMetadataManager::RemoveFilesScheduledForCleanup(
 	auto &context = *transaction.GetConnection().context;
 	auto &catalog = ResolveMoraineCatalog(context, transaction.GetCatalog().MetadataDatabaseName());
 	auto &moraine_transaction = catalog.GetCatalogTransaction(context).transaction->Cast<MoraineTransaction>();
+	std::vector<uint64_t> ids;
 	for (auto &file : files) {
-		MoraineCell cell {};
-		cell.kind = 1;
-		cell.u64_value = file.id.index;
-		MoraineError error {};
-		if (moraine_tx_stage(moraine_transaction.StagedTx(), /* files scheduled for deletion */ 19, /* delete */ 1,
-		                     &cell, 1, &error) != MORAINE_OK) {
-			ThrowMoraineError(error);
-		}
+		ids.push_back(file.id.index);
+	}
+	MoraineError error {};
+	if (moraine_tx_remove_scheduled_files(moraine_transaction.StagedTx(), ids.data(), ids.size(), &error) !=
+	    MORAINE_OK) {
+		ThrowMoraineError(error);
 	}
 }
 
 void MoraineMetadataManager::FlushChangesServerSide(duckdb::DuckLakeTransaction &flush_transaction,
                                                     duckdb::DuckLakeSnapshot transaction_snapshot,
                                                     const duckdb::TransactionChangeInformation &transaction_changes,
-                                                    const duckdb::DuckLakeRetryConfig &retry_config) {
+                                                    const duckdb::DuckLakeRetryConfig &) {
 	// A commit with nothing to publish stages nothing.
-	if (TypedRouteSupports(flush_transaction, transaction_changes)) {
+	if (RequestPublishes(flush_transaction, transaction_changes)) {
 		FlushChangesTyped(flush_transaction, transaction_snapshot, transaction_changes);
 	}
 }

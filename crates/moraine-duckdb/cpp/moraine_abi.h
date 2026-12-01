@@ -3973,6 +3973,20 @@ int32_t moraine_tx_expire_snapshots(struct MoraineTxHandle *tx,
                                     void *probe_ctx,
                                     struct MoraineError *err);
 
+// Stages the removal of `file_ids` (`file_ids_len` of them) from the
+// deletion schedule onto `tx`.
+//
+// # Safety
+//
+// `tx` must be a pointer previously returned by [`moraine_tx_begin`] and
+// not yet committed or rolled back; `file_ids` must point to
+// `file_ids_len` readable `u64`s; `err`, if non-null, must be a valid,
+// writable [`MoraineError`]. All for the duration of this call.
+int32_t moraine_tx_remove_scheduled_files(struct MoraineTxHandle *tx,
+                                          const uint64_t *file_ids,
+                                          size_t file_ids_len,
+                                          struct MoraineError *err);
+
 // Frees a list [`moraine_tx_expire_snapshots`] returned.
 //
 // # Safety

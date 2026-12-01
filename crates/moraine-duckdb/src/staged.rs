@@ -420,6 +420,47 @@ pub unsafe extern "C" fn moraine_tx_expire_snapshots(
     }
 }
 
+/// Stages the removal of `file_ids` (`file_ids_len` of them) from the
+/// deletion schedule onto `tx`.
+///
+/// # Safety
+///
+/// `tx` must be a pointer previously returned by [`moraine_tx_begin`] and
+/// not yet committed or rolled back; `file_ids` must point to
+/// `file_ids_len` readable `u64`s; `err`, if non-null, must be a valid,
+/// writable [`MoraineError`]. All for the duration of this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn moraine_tx_remove_scheduled_files(
+    tx: *mut MoraineTxHandle,
+    file_ids: *const u64,
+    file_ids_len: usize,
+    err: *mut MoraineError,
+) -> i32 {
+    let attempt = || -> Result<(), AbiError> {
+        if tx.is_null() {
+            return Err(AbiError::invalid_argument("`tx` is null"));
+        }
+        if file_ids.is_null() && file_ids_len != 0 {
+            return Err(AbiError::invalid_argument("`file_ids` is null"));
+        }
+        let ids: &[u64] = if file_ids_len == 0 {
+            &[]
+        } else {
+            // SAFETY: caller contract for `file_ids`.
+            unsafe { std::slice::from_raw_parts(file_ids, file_ids_len) }
+        };
+        // SAFETY: caller supplies a live transaction.
+        let tx = unsafe { &*tx };
+        tx.lock()?.remove_scheduled_files(ids)?;
+        Ok(())
+    };
+    // SAFETY: caller supplies a writable error pointer if non-null.
+    match unsafe { guard(err, attempt) } {
+        Ok(()) => codes::OK,
+        Err(code) => code,
+    }
+}
+
 /// Frees a list [`moraine_tx_expire_snapshots`] returned.
 ///
 /// # Safety

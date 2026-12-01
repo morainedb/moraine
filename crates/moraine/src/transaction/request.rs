@@ -307,9 +307,9 @@ pub enum RequestOperation {
         table: ObjectRef<TableId>,
     },
     /// [`Transaction::create_name_mapping`].
-    /// `targets` name each entry's target field in order, so a mapping onto
-    /// a table the request creates can name its columns by position; each
-    /// entry's own `target_field_id` is then ignored.
+    /// `targets` names each entry's target field in order, one per entry,
+    /// and may name a column of a table the request creates; each entry's
+    /// own `target_field_id` is ignored.
     CreateNameMapping {
         placeholder: Placeholder,
         table: ObjectRef<TableId>,
@@ -349,8 +349,8 @@ pub enum RequestOperation {
     },
     /// `flush_snapshot` is the snapshot the flushed rows were read at; chunks
     /// inlined above it are left in place.
-    /// `placeholders`, when given, name the flushed files in order, so a
-    /// delete file in the same request can target one.
+    /// `placeholders` names the flushed files in order, one per file or
+    /// none, so a delete file in the same request can target one.
     FlushInlinedData {
         table: TableId,
         schema_version: u64,
@@ -955,7 +955,6 @@ async fn replay_data(
     Ok(())
 }
 
-/// Tags, options, name mappings, and delete attempts.
 /// The mapping's entries with their targets resolved.
 fn mapping_entries(
     entries: &[NameMappingDef],
@@ -981,6 +980,7 @@ fn mapping_entries(
         .collect()
 }
 
+/// Tags, options, name mappings, and delete attempts.
 async fn replay_annotations(
     operation: &RequestOperation,
     tx: &mut Transaction,
@@ -1193,13 +1193,13 @@ pub(crate) struct RequestMember<'a> {
 impl<'a> RequestMember<'a> {
     pub(crate) fn new(
         request: &'a CommitRequest,
-        memory: Arc<crate::store::cache::CacheCounters>,
+        counters: Arc<crate::store::cache::CacheCounters>,
     ) -> Self {
         Self {
             request,
             receipt: Mutex::new(None),
             context: commit::RequestContext {
-                memory,
+                counters,
                 derive: None,
             },
         }

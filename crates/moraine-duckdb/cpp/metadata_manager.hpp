@@ -117,6 +117,9 @@ struct PendingOption {
 	bool reset = false;
 };
 
+//! Each root column's field id to its position among the table's columns.
+duckdb::unordered_map<uint64_t, uint64_t> RootPositions(const duckdb::DuckLakeTableEntry &table);
+
 //! The metadata manager DuckLake creates for a lake whose metadata path
 //! carries the `moraine:` prefix.
 class MoraineMetadataManager : public duckdb::DuckLakeMetadataManager {
@@ -157,23 +160,21 @@ public:
 	duckdb::string GetLatestSnapshotQuery() const override;
 
 	//! DuckLake's server-side commit route, which the constructor opts into:
-	//! a typed request where the route supports the commit, else the SQL
-	//! loop. The snapshot id the catalog landed is reported back, since the
-	//! batch may have moved it above the id DuckLake stamped.
+	//! the commit goes as one typed request.
 	void FlushChangesServerSide(duckdb::DuckLakeTransaction &flush_transaction,
 	                            duckdb::DuckLakeSnapshot transaction_snapshot,
 	                            const duckdb::TransactionChangeInformation &transaction_changes,
 	                            const duckdb::DuckLakeRetryConfig &retry_config) override;
 
-	//! False while typed commits are enabled: the typed route needs the
-	//! transaction's snapshot as its conflict baseline.
+	//! Always false: the request needs the transaction's snapshot as its
+	//! conflict baseline.
 	bool CanSkipSnapshotFetch(const duckdb::TransactionChangeInformation &changes) const override;
-	//! Note option changes, which the typed route leaves to the SQL loop.
+	//! Notes an option change for the request.
 	duckdb::idx_t SetConfigOption(const duckdb::DuckLakeConfigOption &option) override;
 	bool ResetConfigOption(const duckdb::DuckLakeConfigOption &option) override;
 
-	//! Capture catalog changes in statement order for the typed route; a
-	//! shape the route does not publish marks the transaction for the SQL loop.
+	//! Capture catalog changes in statement order; a shape the request
+	//! cannot express throws.
 	void OnCreateSchema(duckdb::DuckLakeSchemaEntry &schema) override;
 	void OnCreateTable(duckdb::DuckLakeSchemaEntry &schema, const duckdb::CreateTableInfo &info,
 	                   const duckdb::DuckLakeTableEntry &table) override;
@@ -300,8 +301,8 @@ private:
 	//! ids the commit allocated.
 	void ReconcileCreatedEntries(const MoraineCommitReceipt &receipt);
 	//! Adds the transaction's inlined-data flushes: one per flushed inline
-	//! table, carrying the files written for it. `request` is the request
-	//! handle under construction.
+	//! table, carrying the files written for it under placeholders from
+	//! `placeholder` on.
 	void AddFlushes(duckdb::DuckLakeTransaction &flush_transaction, duckdb::DuckLakeSnapshot transaction_snapshot,
 	                void *request_handle, uint64_t &placeholder);
 	//! Adds the transaction's adjacent-file merges: each compaction as one
@@ -312,16 +313,14 @@ private:
 	//! of its sources into its outputs.
 	void AddRewrites(duckdb::DuckLakeTransaction &flush_transaction, duckdb::DuckLakeSnapshot transaction_snapshot,
 	                 void *request);
-	//! Captures one ALTER TABLE as a change, or marks it unsupported.
+	//! Captures one ALTER TABLE as a change.
 	void CaptureTableAlteration(const duckdb::DuckLakeTableEntry &table, const duckdb::AlterTableInfo &alter);
 	//! Captures a table or view comment as a tag change.
 	void CaptureComment(duckdb::CatalogEntry &entry, const duckdb::SetCommentInfo &info);
 	//! Captures a column comment as a column tag change.
 	void CaptureColumnComment(duckdb::CatalogEntry &entry, const duckdb::SetColumnCommentInfo &info);
-	//! Completes a captured change with the altered table version that
-	//! carries its column, partitioning, or sorting.
-	//! Drops the captured changes of a created schema, table, or view the
-	//! transaction then dropped.
+	//! Drops the captured changes and options of a created schema, table,
+	//! or view the transaction then dropped.
 	void ForgetCreatedEntry(uint64_t id);
 	//! Drops the captured creation of a macro the transaction then dropped.
 	void ForgetCreatedMacro(duckdb::CatalogType type, uint64_t schema_id, const duckdb::string &name);
@@ -329,19 +328,18 @@ private:
 	void RenameCreatedEntry(CapturedChange::Kind kind, uint64_t id, const duckdb::string &name);
 	//! Publishes the attach's `DATA_PATH` as the lake's option in its own commit.
 	void RecordDataPath(const duckdb::string &stored_path);
+	//! Completes a captured change with the altered table version that
+	//! carries its column, partitioning, or sorting.
 	void CompleteCapturedChange(CapturedChange &change, const duckdb::DuckLakeTableEntry &table);
 	//! Tables this transaction created, by their transaction-local id.
 	duckdb::unordered_set<uint64_t> created_tables;
-	//! Schemas this transaction created, by their transaction-local id.
-	duckdb::unordered_set<uint64_t> created_schemas;
 
-	//! Whether the transaction's changes are data changes the typed route
-	//! publishes: new data files, inline rows, delete files, and inline
-	//! deletions, with no catalog or maintenance change.
-	bool TypedRouteSupports(duckdb::DuckLakeTransaction &flush_transaction,
-	                        const duckdb::TransactionChangeInformation &transaction_changes) const;
-	//! Publishes an append-only commit as one typed request against the
-	//! transaction's snapshot, then reconciles DuckLake's local state.
+	//! Throws on a commit shape the request cannot express; returns whether
+	//! the commit has anything to publish.
+	bool RequestPublishes(duckdb::DuckLakeTransaction &flush_transaction,
+	                      const duckdb::TransactionChangeInformation &transaction_changes) const;
+	//! Publishes the commit as one typed request against the transaction's
+	//! snapshot, then reconciles DuckLake's local state.
 	void FlushChangesTyped(duckdb::DuckLakeTransaction &flush_transaction,
 	                       duckdb::DuckLakeSnapshot transaction_snapshot,
 	                       const duckdb::TransactionChangeInformation &transaction_changes);

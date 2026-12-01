@@ -534,8 +534,8 @@ void AddChangedFields(const CapturedChange &change, RequestHandle &request, uint
 	}
 }
 
-// One flushed data file as a detail of the flush added last.
-// Each root column's field id to its position among the table's columns.
+} // namespace
+
 duckdb::unordered_map<uint64_t, uint64_t> RootPositions(const duckdb::DuckLakeTableEntry &table) {
 	duckdb::unordered_map<uint64_t, uint64_t> positions;
 	uint64_t position = 0;
@@ -545,8 +545,12 @@ duckdb::unordered_map<uint64_t, uint64_t> RootPositions(const duckdb::DuckLakeTa
 	return positions;
 }
 
-// The cells of a delete file's record after its target: the file, its dating
-// when a flush wrote it, and the delete file it replaces. Returns the kind.
+namespace {
+
+// The cells of a delete file's record after its target: the file, its own
+// dating, and the delete file it replaces. A DELETE that replaces a file
+// carries the replaced file's start instead, which the core dates it from.
+// Returns the kind.
 int32_t DeleteFileCells(CellRecord &record, const duckdb::DuckLakeDeleteFile &file, duckdb::DuckLakeCatalog &lake,
                         const duckdb::DuckLakePath &path) {
 	record.Str(path.path);
@@ -556,14 +560,8 @@ int32_t DeleteFileCells(CellRecord &record, const duckdb::DuckLakeDeleteFile &fi
 	record.U64(file.file_size_bytes);
 	record.U64(file.footer_size);
 	record.OptStr(!file.encryption_key.empty(), Base64Key(file.encryption_key));
-	// DuckLake dates a file at its own begin snapshot when it carries one
-	// and at the commit otherwise; the replaced file's start dates a
-	// replacing file instead.
 	bool replacing = file.overwritten_delete_file.delete_file_id.IsValid();
 	bool dated = file.begin_snapshot.IsValid() && (!replacing || file.source == duckdb::DeleteFileSource::FLUSH);
-	if (!dated && !replacing && file.max_snapshot.IsValid()) {
-		throw duckdb::InternalException("moraine: delete file %s is partial without a begin snapshot", path.path);
-	}
 	if (dated) {
 		record.U64(file.begin_snapshot.GetIndex());
 		record.OptU64(file.max_snapshot.IsValid(), file.max_snapshot.IsValid() ? file.max_snapshot.GetIndex() : 0);
@@ -577,7 +575,6 @@ int32_t DeleteFileCells(CellRecord &record, const duckdb::DuckLakeDeleteFile &fi
 		record.Str(removed.path);
 		record.Bool(removed.path_is_relative);
 		if (!dated) {
-			// Without dated deletions the new file begins at the commit.
 			record.OptU64(file.begin_snapshot.IsValid(),
 			              file.begin_snapshot.IsValid() ? file.begin_snapshot.GetIndex() : 0);
 		}
@@ -610,6 +607,7 @@ void AddAttachedDeletes(RequestHandle &request, const duckdb::vector<AttachedDel
 	}
 }
 
+// One flushed data file as a detail of the flush added last.
 void AddFlushedFile(RequestHandle &request, const duckdb::DuckLakeDataFile &file, const duckdb::DuckLakeFileInfo &info,
                     const duckdb::DuckLakePath &path, uint64_t placeholder) {
 	CellRecord record;
@@ -1041,15 +1039,14 @@ bool MoraineMetadataManager::ResetConfigOption(const duckdb::DuckLakeConfigOptio
 }
 
 duckdb::string MoraineMetadataManager::ConfigOptionLockSql() const {
-	// The request carries its options. DuckLake flushes an options-only
-	// transaction when this is non-empty and never executes it here, so a
-	// marker stands in.
+	// DuckLake only tests this for emptiness, to flush an options-only
+	// transaction; the request carries the options.
 	return pending_options.empty() ? duckdb::string() : duckdb::string("-- options travel with the typed request");
 }
 
-bool MoraineMetadataManager::TypedRouteSupports(duckdb::DuckLakeTransaction &flush_transaction,
-                                                const duckdb::TransactionChangeInformation &changes) const {
-	if (changes.HasRefChanges() || !changes.expired_snapshots.empty() || flush_transaction.ExpiresSnapshotsOnCommit()) {
+bool MoraineMetadataManager::RequestPublishes(duckdb::DuckLakeTransaction &flush_transaction,
+                                              const duckdb::TransactionChangeInformation &changes) const {
+	if (changes.HasRefChanges() || flush_transaction.ExpiresSnapshotsOnCommit()) {
 		throw duckdb::NotImplementedException("moraine: snapshot tags need a DuckLake 2.0 catalog");
 	}
 	for (auto &change : captured_changes) {
@@ -1216,8 +1213,9 @@ void MoraineMetadataManager::FlushChangesTyped(duckdb::DuckLakeTransaction &flus
 			request.AddDetail(kNameMappingDetail, detail);
 		}
 	}
-	// Data files take their ids before delete files, then compaction outputs,
-	// as DuckLake allocates them.
+	// Files take their ids in emission order: flushed files, each table's
+	// data files with the delete files attached to them, standalone delete
+	// files, then compaction outputs.
 	AddFlushes(flush_transaction, transaction_snapshot, &request, placeholder);
 	for (auto &entry : flush_transaction.GetLocalChanges().Changes()) {
 		auto table_id = entry.first;

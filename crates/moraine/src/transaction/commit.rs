@@ -1315,10 +1315,11 @@ where
     finish_and_stage(db_tx, projections, tx.into_parts(), base, None).await
 }
 
-/// What a request commit records and may read beyond its rows.
+/// The counters a request commit reports to, and what it reads to derive
+/// its index entries.
 pub(crate) struct RequestContext {
-    /// The counters the landed commit's size is reported to.
-    pub(crate) memory: Arc<crate::store::cache::CacheCounters>,
+    /// Receives the landed commit's size.
+    pub(crate) counters: Arc<crate::store::cache::CacheCounters>,
     /// Set when the commit derives the index entries the request omits.
     pub(crate) derive: Option<DeriveContext>,
 }
@@ -1544,7 +1545,7 @@ async fn finish_and_stage(
     staged_bytes.0 = staged_bytes.0.saturating_add(entries.bytes);
     if let Some(context) = context {
         context
-            .memory
+            .counters
             .record_commit(index_entry_count as u64, staged_bytes.0);
     }
     tracing::debug!(

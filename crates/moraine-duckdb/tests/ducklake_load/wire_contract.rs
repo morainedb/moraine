@@ -2206,7 +2206,8 @@ fn typed_commits_route_drops_of_created_entries_without_metadata_sql() {
         data.path(),
         "lake",
         &[
-            "BEGIN; CREATE TABLE lake.main.gone(a INTEGER); INSERT INTO lake.main.gone VALUES (1), (2); \
+            "BEGIN; CREATE TABLE lake.main.gone(a INTEGER) WITH (parquet_compression = 'gzip'); \
+             INSERT INTO lake.main.gone VALUES (1), (2); \
              COMMENT ON TABLE lake.main.gone IS 'brief'; \
              CREATE VIEW lake.main.gv AS SELECT 1 AS one; \
              CREATE TABLE lake.main.kept(b INTEGER); INSERT INTO lake.main.kept VALUES (3); \
@@ -2226,9 +2227,10 @@ fn typed_commits_route_drops_of_created_entries_without_metadata_sql() {
                     (SELECT count(*) FROM __ducklake_metadata_lake.ducklake_data_file),
                     (SELECT count(*) FROM __ducklake_metadata_lake.ducklake_schema),
                     (SELECT count(*) FROM __ducklake_metadata_lake.ducklake_macro),
+                    (SELECT count(*) FROM __ducklake_metadata_lake.ducklake_metadata WHERE key = 'parquet_compression'),
                     (SELECT sum(b) FROM lake.main.kept);"
         )),
-        vec![vec!["kept", "0", "0", "0", "1", "0", "3"]]
+        vec![vec!["kept", "0", "0", "0", "1", "0", "0", "3"]]
     );
 }
 

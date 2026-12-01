@@ -1815,6 +1815,66 @@ async fn view_column_tags_land_on_the_view_record() {
     );
 }
 
+/// Dropping a view ends its column tags with it.
+#[tokio::test]
+async fn dropping_a_view_ends_its_column_tags() {
+    let catalog = open().await;
+    let (_, baseline) = seed_table(&catalog, "orders").await;
+    let found = std::sync::Mutex::new(None);
+    catalog
+        .commit(async |tx| {
+            let schema = tx.schema_by_name("main").await?.expect("main").id;
+            *found.lock().unwrap() = Some(schema);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let main = ObjectRef::Existing(found.into_inner().unwrap().unwrap());
+    let view = Placeholder::new(1);
+    let created = catalog
+        .commit_request(&CommitRequest {
+            baseline,
+            operations: vec![
+                RequestOperation::CreateView {
+                    placeholder: view,
+                    schema: main,
+                    name: "recent".into(),
+                    dialect: "duckdb".into(),
+                    sql: "SELECT a FROM orders".into(),
+                    uuid: None,
+                    column_aliases: None,
+                },
+                RequestOperation::SetViewColumnTag {
+                    view: ObjectRef::Created(view),
+                    column_name: "a".into(),
+                    key: "comment".into(),
+                    value: "first".into(),
+                },
+            ],
+        })
+        .await
+        .unwrap();
+    let CreatedId::View(view_id) = created.created[0].1 else {
+        panic!("view placeholder resolved to {:?}", created.created[0].1);
+    };
+
+    let dropped = catalog
+        .commit_request(&CommitRequest {
+            baseline: created.snapshot.unwrap(),
+            operations: vec![RequestOperation::DropView { view: view_id }],
+        })
+        .await
+        .unwrap();
+
+    let ends: Vec<Option<u64>> = crate::ffi_support::dump_view_column_tags(&catalog)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|tag| tag.end_snapshot)
+        .collect();
+    assert_eq!(ends, vec![dropped.snapshot.map(SnapshotId::get)]);
+}
+
 /// Parquet bytes for `batch`, written to `store` at `path`: the file's
 /// size and footer length.
 async fn write_parquet(

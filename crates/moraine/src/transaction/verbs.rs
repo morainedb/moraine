@@ -270,8 +270,8 @@ impl Transaction {
     ///
     /// # Errors
     ///
-    /// As [`Self::create_schema`]; also [`Error::NotFound`] if the parent
-    /// does not exist.
+    /// As [`Self::create_schema_identified`]; also [`Error::NotFound`] if
+    /// the parent does not exist.
     pub fn create_nested_schema(
         &mut self,
         name: &str,
@@ -291,11 +291,6 @@ impl Transaction {
         name: &str,
         identity: &PathIdentity,
     ) -> Result<SchemaId> {
-        if identity.uuid.is_empty() || identity.path.is_empty() {
-            return Err(Error::Constraint(format!(
-                "schema {name} identity needs a uuid and a path"
-            )));
-        }
         self.create_schema_rows(name, Some(identity), None)
     }
 
@@ -306,6 +301,11 @@ impl Transaction {
         parent: Option<SchemaId>,
     ) -> Result<SchemaId> {
         path_safe_name("schema", name)?;
+        if identity.is_some_and(|identity| identity.uuid.is_empty() || identity.path.is_empty()) {
+            return Err(Error::Constraint(format!(
+                "schema {name} identity needs a uuid and a path"
+            )));
+        }
         if self.state.schema_names.contains_key(name) {
             return Err(Error::AlreadyExists(format!("schema {name}")));
         }
@@ -2625,14 +2625,8 @@ impl Transaction {
     ///
     /// Returns [`Error::NotFound`] if the view does not exist.
     pub fn drop_view(&mut self, view: ViewId) -> Result<()> {
-        let mut record = self.live_view(view)?;
+        self.live_view(view)?;
         self.end_object_tags(view.get());
-        for tag in &mut record.column_tags {
-            if tag.end_snapshot.is_none() {
-                tag.end_snapshot = Some(self.new_snapshot_id);
-            }
-        }
-        self.state.put_view(record);
         self.state.delete_view(view.get());
         self.ops.push(Operation::DropView {
             view_id: view.get(),
@@ -3564,8 +3558,8 @@ impl Transaction {
     /// Returns [`Error::NotFound`] if the table is not live or a file's
     /// column statistics name a column that is not.
     /// Returns [`Error::Constraint`] if a file's backdated snapshot is not
-    /// below this commit's, or if a file's row-id range runs past the ids
-    /// the table had allocated when this commit began.
+    /// below this commit's, or if a file starts at a row id the table had
+    /// not allocated when this commit began.
     pub fn flush_inlined_data(
         &mut self,
         table: TableId,
@@ -3644,8 +3638,8 @@ impl Transaction {
                 flush.file.path, flush.begin_snapshot, self.new_snapshot_id
             )));
         }
-        // The file's rows are the drained chunks', every version of a row
-        // included, so its count is no id span: only its start is checked.
+        // Only the start is checked: a flushed file holds every version of
+        // its rows, so its count exceeds its id span.
         if flush.row_id_start >= inherited_row_ids {
             return Err(Error::Constraint(format!(
                 "flush_inlined_data: file {} starts at row id {}, past the {inherited_row_ids} \

@@ -1,5 +1,5 @@
-//! Snapshot expiry planned by moraine: the dead set DuckLake's cleanup
-//! computes with SQL, staged as the row deletes that cascade issues.
+//! Snapshot expiry planned by moraine, staged as the row deletes DuckLake's
+//! cleanup would issue.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -19,7 +19,9 @@ struct Survivors(BTreeSet<u64>);
 
 impl Survivors {
     fn dead(&self, begin_snapshot: u64, end_snapshot: Option<u64>) -> bool {
-        end_snapshot.is_some_and(|end| self.0.range(begin_snapshot..end).next().is_none())
+        end_snapshot.is_some_and(|end| {
+            begin_snapshot >= end || self.0.range(begin_snapshot..end).next().is_none()
+        })
     }
 }
 
@@ -31,9 +33,7 @@ fn end_cell(end_snapshot: Option<u64>) -> Cell {
 impl StagedTransaction {
     /// Expires `snapshots`: deletes their records and every entity version,
     /// file, inlined row, and dependent record no surviving snapshot can
-    /// see, scheduling the files for removal, as DuckLake's cleanup does.
-    /// Staged as row deletes onto this transaction, which lands them
-    /// head-preserving.
+    /// see, and schedules the files for removal.
     ///
     /// # Errors
     ///
@@ -66,6 +66,22 @@ impl StagedTransaction {
         self.expire_catalog_versions(&survivors).await?;
         self.expire_inline_rows(&dead_tables, &survivors).await?;
         Ok(report)
+    }
+
+    /// Takes `file_ids` off the deletion schedule once their files are gone.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the staged rows exceed the transaction's memory
+    /// allowance.
+    pub fn remove_scheduled_files(&mut self, file_ids: &[u64]) -> Result<()> {
+        for file_id in file_ids {
+            self.try_stage(RowOperation::Delete {
+                table: TableKind::FilesScheduledForDeletion,
+                cells: vec![Cell::U64(*file_id)],
+            })?;
+        }
+        Ok(())
     }
 
     /// Every record of a table no surviving snapshot sees any version of.
@@ -506,4 +522,19 @@ fn table_paths(
         .into_iter()
         .map(|(table_id, (_, path))| (table_id, path))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Survivors;
+
+    /// A version whose end is not past its begin is dead, not a panic.
+    #[test]
+    fn an_inverted_version_is_dead() {
+        let survivors = Survivors([3, 7].into_iter().collect());
+        assert!(survivors.dead(7, Some(2)));
+        assert!(survivors.dead(5, Some(5)));
+        assert!(!survivors.dead(5, Some(8)));
+        assert!(!survivors.dead(5, None));
+    }
 }

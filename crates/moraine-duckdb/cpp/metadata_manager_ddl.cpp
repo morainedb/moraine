@@ -58,7 +58,6 @@ void MoraineMetadataManager::OnCreateSchema(duckdb::DuckLakeSchemaEntry &schema)
 	change.uuid = schema.GetSchemaUUID();
 	change.path =
 	    duckdb::DuckLakeMetadataManager::GetRelativePath(schema.DataPath(), lake.DataPath(), lake.Separator());
-	created_schemas.insert(change.id);
 	captured_changes.push_back(std::move(change));
 }
 
@@ -95,10 +94,9 @@ void MoraineMetadataManager::OnCreateTable(duckdb::DuckLakeSchemaEntry &schema, 
 		comment.value = table.comment.ToString();
 		captured_changes.push_back(std::move(comment));
 	}
+	auto root_positions = RootPositions(table);
 	uint64_t position = 0;
-	duckdb::unordered_map<uint64_t, uint64_t> root_positions;
 	for (auto &column : table.GetColumns().Logical()) {
-		root_positions[table.GetFieldData().GetByRootIndex(column.Physical()).GetFieldIndex().index] = position;
 		if (!column.Comment().IsNull()) {
 			CapturedChange comment;
 			comment.kind = Kind::SetColumnTag;
@@ -488,6 +486,12 @@ void MoraineMetadataManager::ForgetCreatedEntry(uint64_t id) {
 	auto kept = std::remove_if(captured_changes.begin(), captured_changes.end(),
 	                           [id](const CapturedChange &change) { return change.id == id; });
 	captured_changes.erase(kept, captured_changes.end());
+	auto kept_option =
+	    std::remove_if(pending_options.begin(), pending_options.end(), [id](const PendingOption &pending) {
+		    return (pending.option.table_id.IsValid() && pending.option.table_id.index == id) ||
+		           (pending.option.schema_id.IsValid() && pending.option.schema_id.index == id);
+	    });
+	pending_options.erase(kept_option, pending_options.end());
 	created_tables.erase(id);
 	local_tables.erase(id);
 }

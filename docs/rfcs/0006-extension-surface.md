@@ -229,46 +229,16 @@ counter and schema version. A scoped response caches only the requested table,
 including an absent result; other tables remain uncached. Conflict-resolution
 statistics retain DuckLake's existing query.
 
-Append-only commits without schema, deletion, or maintenance changes queue
-DuckLake's calculated statistics for direct staging after the SQL batch. The
-shim uses the existing metadata cell conversion and `moraine_tx_stage`,
-preserving UPDATE's treatment of absent rows, nullable fields, exactness, and
-serialized extra statistics. Schema changes, deletes, and maintenance retain
-their SQL ordering. Rollback clears the queue, and retries calculate fresh
-statistics. Snapshot change records use the same direct row contract while
-DuckLake retains ownership of their grammar and commit information. An empty SQL
-batch still flushes pending rows and commits the metadata transaction.
-
-The metadata manager stages the finalized snapshot through `moraine_tx_stage`
-instead of binding an INSERT. DuckLake calls `TryWriteSnapshot` after generating
-changes, when the schema version and next-id counters are final. The timestamp
-is the metadata transaction's start time, matching SQL `NOW()`. Other metadata
-backends retain the snapshot INSERT through the default hook.
-
-Inline writes queue references to the transaction-owned data and their resolved
-table names. `FlushInlinedAppends` runs after the commit SQL successfully
-creates the inline tables, but before committing the metadata connection. Every
-chunk then goes through the Appender, including tables created by this commit.
-The queue is consumed before appending and cleared on rollback; a retry
-constructs it afresh. An append failure rolls back the snapshot, table
-definitions, and all preceding appends together. The shim only translates rows;
-validation, conflict detection, and publication remain in the core.
-
-`moraine_tx_commit` returns the snapshot id the commit landed. After the loop
-the shim reads the catalog's last committed snapshot and, if it exceeds the id
-DuckLake recorded, calls `SetCommittedSnapshotId` so DuckLake adopts the
-catalog's id.
-
 DuckLake decides retryability by substring match on the lowercased error text.
 Its retry substrings are `conflict`, `concurrent`, `unique`, and `primary key`.
 The `COMMIT_CONFLICT` message always contains `conflict`.
 Every terminal error, including `RETRY_EXHAUSTED`, `FENCED`, `CONSTRAINT`,
 `COMMIT_OUTCOME_UNKNOWN`, the equality-index uniqueness rejection, and the
 standalone data-scan redirect, contains none of the four. The
-`COMMIT_OUTCOME_UNKNOWN` message is a fixed string for this reason, and the shim
-adds the structured DuckDB error field `commit_outcome=unknown`, which the
-bundled DuckLake patch reads to keep the commit's data and delete files through
-rollback.
+`COMMIT_OUTCOME_UNKNOWN` message is a fixed string for this reason. On it the
+shim hands the transaction's files to the client (`SetFilesOwnedByClient`) and
+fails the statement without a retry, so rollback keeps the data and delete
+files an unacknowledged commit may reference.
 
 ### Typed route
 
@@ -297,11 +267,12 @@ table created in the same transaction is a placeholder its files and rows
 reference, and the receipt points DuckLake's local entries at the allocated
 ids. The request is submitted
 with the lake's data store, so a write to an indexed table has its index
-entries derived from the files and rows it publishes, as the SQL loop's
+entries derived from the files and rows it publishes, as the staged route's
 maintenance derives them. Snapshot expiry and file cleanup, which DuckLake
 runs as direct metadata statements rather than through this hook, stage their
-rows through `moraine_tx_expire_snapshots` and the staged-row ABI, with the
-cascade planned as [maintenance](0010-maintenance.md) describes. A delete
+rows through `moraine_tx_expire_snapshots` and
+`moraine_tx_remove_scheduled_files`, with the cascade planned as
+[maintenance](0010-maintenance.md) describes. A delete
 file written against a file the same transaction registers or flushes targets
 it by placeholder; flushed files carry one for that. A table defined with
 partitioning, sorting, or options carries them on its placeholder, as a name
