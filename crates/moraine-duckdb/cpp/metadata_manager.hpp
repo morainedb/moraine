@@ -67,8 +67,9 @@ struct CapturedChange {
 	uint64_t id = 0;
 	//! The created entry's oid, for reconciling DuckLake's local entry after commit.
 	uint64_t oid = 0;
-	//! The owning schema of a created table.
+	//! The owning schema of a created table, or a created schema's parent.
 	uint64_t schema_id = 0;
+	bool has_parent = false;
 	duckdb::string name;
 	duckdb::string uuid;
 	duckdb::DuckLakePath path;
@@ -341,7 +342,7 @@ private:
 	//! table, carrying the files written for it. `request` is the request
 	//! handle under construction.
 	void AddFlushes(duckdb::DuckLakeTransaction &flush_transaction, duckdb::DuckLakeSnapshot transaction_snapshot,
-	                void *request);
+	                void *request_handle, uint64_t &placeholder);
 	//! Adds the transaction's adjacent-file merges: each compaction as one
 	//! merge of its sources into its outputs.
 	void AddMerges(duckdb::DuckLakeTransaction &flush_transaction, duckdb::DuckLakeSnapshot transaction_snapshot,
@@ -350,8 +351,6 @@ private:
 	//! of its sources into its outputs.
 	void AddRewrites(duckdb::DuckLakeTransaction &flush_transaction, duckdb::DuckLakeSnapshot transaction_snapshot,
 	                 void *request);
-	//! A catalog change the typed route cannot express was made.
-	bool unsupported_ddl = false;
 	//! Captures one ALTER TABLE as a change, or marks it unsupported.
 	void CaptureTableAlteration(const duckdb::DuckLakeTableEntry &table, const duckdb::AlterTableInfo &alter);
 	//! Captures a table or view comment as a tag change.
@@ -365,6 +364,10 @@ private:
 	void ForgetCreatedEntry(uint64_t id);
 	//! Drops the captured creation of a macro the transaction then dropped.
 	void ForgetCreatedMacro(duckdb::CatalogType type, uint64_t schema_id, const duckdb::string &name);
+	//! Renames the captured creation of an entry the transaction then renamed.
+	void RenameCreatedEntry(CapturedChange::Kind kind, uint64_t id, const duckdb::string &name);
+	//! Publishes the attach's `DATA_PATH` as the lake's option in its own commit.
+	void RecordDataPath(const duckdb::string &stored_path);
 	void CompleteCapturedChange(CapturedChange &change, const duckdb::DuckLakeTableEntry &table);
 	//! Tables this transaction created, by their transaction-local id.
 	duckdb::unordered_set<uint64_t> created_tables;

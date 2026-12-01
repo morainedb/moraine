@@ -81,6 +81,7 @@ async fn request_resolves_placeholders_and_reports_created_ids() {
                     placeholder: schema,
                     name: "sales".to_string(),
                     identity: None,
+                    parent: None,
                 },
                 RequestOperation::CreateTable {
                     placeholder: table,
@@ -226,7 +227,7 @@ async fn options_only_request_mints_no_snapshot() {
         .commit_request(&CommitRequest {
             baseline,
             operations: vec![RequestOperation::SetOption {
-                scope: OptionScope::Global,
+                scope: OptionRef::Existing(OptionScope::Global),
                 key: "data_inlining_row_limit".to_string(),
                 value: "10".to_string(),
             }],
@@ -311,6 +312,7 @@ async fn commit_info_lands_on_the_snapshot_record() {
                     placeholder: Placeholder::new(1),
                     name: "sales".to_string(),
                     identity: None,
+                    parent: None,
                 },
             ],
         })
@@ -707,6 +709,7 @@ async fn created_schemas_keep_their_identity() {
                     path: "cold/archive/".to_string(),
                     path_is_relative: false,
                 }),
+                parent: None,
             }],
         })
         .await
@@ -813,7 +816,7 @@ async fn a_replacing_delete_file_removes_the_old_record_outright() {
         id,
         path: "main/orders/orders-1-del-1.parquet".to_string(),
         path_is_relative: true,
-        deletes_since: first.snapshot.unwrap(),
+        deletes_since: first.snapshot,
     };
 
     let wrong = register_delete(
@@ -908,6 +911,7 @@ async fn a_bounded_flush_leaves_later_inline_chunks() {
                 table,
                 schema_version: 0,
                 flush_snapshot: read_at,
+                placeholders: Vec::new(),
                 flushed: vec![crate::catalog::FlushedDataFile {
                     file,
                     row_id_start: 0,
@@ -1550,10 +1554,11 @@ async fn name_mappings_and_created_entry_tags_resolve() {
                     entries: vec![crate::catalog::NameMappingDef {
                         column_id: 1,
                         source_name: "alpha".into(),
-                        target_field_id: a.get(),
+                        target_field_id: 0,
                         parent_column: None,
                         is_partition: false,
                     }],
+                    targets: vec![ColumnRef::Existing(a)],
                 },
                 RequestOperation::RegisterDataFile {
                     placeholder: Placeholder::new(2),

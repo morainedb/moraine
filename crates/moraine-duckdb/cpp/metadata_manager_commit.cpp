@@ -277,6 +277,9 @@ void AddCapturedChanges(duckdb::vector<CapturedChange> &changes, RequestHandle &
 			record.Str(change.uuid);
 			record.Str(change.path.path);
 			record.Bool(change.path.path_is_relative);
+			if (change.has_parent) {
+				ObjectRef(record, change.schema_id);
+			}
 			request.Add(kCreateSchema, record);
 			break;
 		case Kind::DropSchema:
@@ -344,7 +347,13 @@ void AddCapturedChanges(duckdb::vector<CapturedChange> &changes, RequestHandle &
 			request.Add(kSetPartitioning, record);
 			for (auto &field : change.partition_fields) {
 				CellRecord detail;
-				detail.ExistingColumn(field.first);
+				if (change.column_by_position) {
+					detail.U64(2);
+					detail.U64(change.id);
+					detail.U64(field.first);
+				} else {
+					detail.ExistingColumn(field.first);
+				}
 				detail.Str(field.second);
 				request.AddDetail(kPartitionColumnDetail, detail);
 			}
@@ -526,8 +535,83 @@ void AddChangedFields(const CapturedChange &change, RequestHandle &request, uint
 }
 
 // One flushed data file as a detail of the flush added last.
+// Each root column's field id to its position among the table's columns.
+duckdb::unordered_map<uint64_t, uint64_t> RootPositions(const duckdb::DuckLakeTableEntry &table) {
+	duckdb::unordered_map<uint64_t, uint64_t> positions;
+	uint64_t position = 0;
+	for (auto &column : table.GetColumns().Logical()) {
+		positions[table.GetFieldData().GetByRootIndex(column.Physical()).GetFieldIndex().index] = position++;
+	}
+	return positions;
+}
+
+// The cells of a delete file's record after its target: the file, its dating
+// when a flush wrote it, and the delete file it replaces. Returns the kind.
+int32_t DeleteFileCells(CellRecord &record, const duckdb::DuckLakeDeleteFile &file, duckdb::DuckLakeCatalog &lake,
+                        const duckdb::DuckLakePath &path) {
+	record.Str(path.path);
+	record.Bool(path.path_is_relative);
+	record.Str(duckdb::DeleteFileFormatToString(file.format));
+	record.U64(file.delete_count);
+	record.U64(file.file_size_bytes);
+	record.U64(file.footer_size);
+	record.OptStr(!file.encryption_key.empty(), Base64Key(file.encryption_key));
+	// DuckLake dates a file at its own begin snapshot when it carries one
+	// and at the commit otherwise; the replaced file's start dates a
+	// replacing file instead.
+	bool replacing = file.overwritten_delete_file.delete_file_id.IsValid();
+	bool dated = file.begin_snapshot.IsValid() && (!replacing || file.source == duckdb::DeleteFileSource::FLUSH);
+	if (!dated && !replacing && file.max_snapshot.IsValid()) {
+		throw duckdb::InternalException("moraine: delete file %s is partial without a begin snapshot", path.path);
+	}
+	if (dated) {
+		record.U64(file.begin_snapshot.GetIndex());
+		record.OptU64(file.max_snapshot.IsValid(), file.max_snapshot.IsValid() ? file.max_snapshot.GetIndex() : 0);
+	}
+	if (replacing) {
+		// The superseded delete file's record goes, and its file is
+		// scheduled for removal by its data-path-relative path.
+		auto removed = duckdb::DuckLakeMetadataManager::GetRelativePath(file.overwritten_delete_file.path,
+		                                                                lake.DataPath(), lake.Separator());
+		record.U64(file.overwritten_delete_file.delete_file_id.index);
+		record.Str(removed.path);
+		record.Bool(removed.path_is_relative);
+		if (!dated) {
+			// Without dated deletions the new file begins at the commit.
+			record.OptU64(file.begin_snapshot.IsValid(),
+			              file.begin_snapshot.IsValid() ? file.begin_snapshot.GetIndex() : 0);
+		}
+	}
+	return dated ? kRegisterDeleteFileDated : kRegisterDeleteFile;
+}
+
+// A data file this request registers, with the delete files written against
+// it in the same transaction.
+struct AttachedDeletes {
+	uint64_t data_file_placeholder;
+	const duckdb::DuckLakeDataFile *file;
+};
+
+// Registers the delete files attached to the request's own data files; they
+// follow every data file, as DuckLake allocates their ids.
+void AddAttachedDeletes(RequestHandle &request, const duckdb::vector<AttachedDeletes> &attached, uint64_t table_id,
+                        const duckdb::DuckLakeTableEntry &table, duckdb::DuckLakeCatalog &lake, uint64_t &placeholder) {
+	for (auto &entry : attached) {
+		for (auto &delete_file : entry.file->delete_files) {
+			auto path = duckdb::DuckLakeMetadataManager::GetRelativePath(delete_file.file_name, table.DataPath(),
+			                                                             lake.Separator());
+			CellRecord record;
+			record.U64(placeholder++);
+			ObjectRef(record, table_id);
+			record.Created(entry.data_file_placeholder);
+			auto kind = DeleteFileCells(record, delete_file, lake, path);
+			request.Add(kind, record);
+		}
+	}
+}
+
 void AddFlushedFile(RequestHandle &request, const duckdb::DuckLakeDataFile &file, const duckdb::DuckLakeFileInfo &info,
-                    const duckdb::DuckLakePath &path) {
+                    const duckdb::DuckLakePath &path, uint64_t placeholder) {
 	CellRecord record;
 	record.U64(file.flush_row_id_start.GetIndex());
 	record.U64(file.begin_snapshot.GetIndex());
@@ -540,6 +624,7 @@ void AddFlushedFile(RequestHandle &request, const duckdb::DuckLakeDataFile &file
 	record.U64(info.file_size_bytes);
 	record.U64(info.footer_size.IsValid() ? info.footer_size.GetIndex() : 0);
 	record.OptStr(!info.encryption_key.empty(), Base64Key(info.encryption_key));
+	record.U64(placeholder);
 	request.AddDetail(kFlushedFileDetail, record);
 }
 
@@ -616,8 +701,29 @@ std::optional<uint64_t> RegisteredInlineVersion(const duckdb::DuckLakeTableEntry
 
 } // namespace
 
+void MoraineMetadataManager::RecordDataPath(const duckdb::string &stored_path) {
+	auto &context = *transaction.GetConnection().context;
+	auto &catalog = ResolveMoraineCatalog(context, transaction.GetCatalog().MetadataDatabaseName());
+	RequestHandle request;
+	CellRecord record;
+	record.U64(0);
+	record.U64(0);
+	record.Str("data_path");
+	record.Str(stored_path);
+	request.Add(kSetOption, record);
+	// An options-only request conflicts with nothing, so any baseline serves.
+	MoraineCommitReceipt receipt {};
+	MoraineError error {};
+	if (moraine_commit_request_submit(catalog.Handle(), request.request, 0, &receipt, moraine_shim_is_interrupted,
+	                                  &context, &error) != MORAINE_OK) {
+		ThrowMoraineError(error);
+	}
+	moraine_commit_receipt_free(&receipt);
+}
+
 void MoraineMetadataManager::AddFlushes(duckdb::DuckLakeTransaction &flush_transaction,
-                                        duckdb::DuckLakeSnapshot transaction_snapshot, void *request_handle) {
+                                        duckdb::DuckLakeSnapshot transaction_snapshot, void *request_handle,
+                                        uint64_t &placeholder) {
 	auto &request = *static_cast<RequestHandle *>(request_handle);
 	auto &lake = transaction.GetCatalog();
 	duckdb::unordered_set<uint64_t> files_placed;
@@ -656,6 +762,7 @@ void MoraineMetadataManager::AddFlushes(duckdb::DuckLakeTransaction &flush_trans
 		for (auto &column : table.GetTableColumns()) {
 			collect(column);
 		}
+		duckdb::vector<AttachedDeletes> attached;
 		for (auto &entry : flush_transaction.GetLocalChanges().Changes()) {
 			if (entry.first != table_id) {
 				continue;
@@ -672,10 +779,15 @@ void MoraineMetadataManager::AddFlushes(duckdb::DuckLakeTransaction &flush_trans
 				}
 				auto path = duckdb::DuckLakeMetadataManager::GetRelativePath(info.file_name, table.DataPath(),
 				                                                             lake.Separator());
-				AddFlushedFile(request, file, info, path);
+				auto file_placeholder = placeholder++;
+				AddFlushedFile(request, file, info, path, file_placeholder);
 				AddFileColumnStats(request, info);
+				if (!file.delete_files.empty()) {
+					attached.push_back(AttachedDeletes {file_placeholder, &file});
+				}
 			}
 		}
+		AddAttachedDeletes(request, attached, table_id.index, table, lake, placeholder);
 	}
 }
 
@@ -953,85 +1065,72 @@ duckdb::string MoraineMetadataManager::ConfigOptionLockSql() const {
 
 bool MoraineMetadataManager::TypedRouteSupports(duckdb::DuckLakeTransaction &flush_transaction,
                                                 const duckdb::TransactionChangeInformation &changes) const {
-	if (unsupported_ddl || changes.HasRefChanges() || !changes.expired_snapshots.empty()) {
-		return false;
+	if (changes.HasRefChanges() || !changes.expired_snapshots.empty() || flush_transaction.ExpiresSnapshotsOnCommit()) {
+		throw duckdb::NotImplementedException("moraine: snapshot tags need a DuckLake 2.0 catalog");
 	}
 	for (auto &change : captured_changes) {
 		if (change.awaiting_column) {
-			return false;
-		}
-	}
-	if (flush_transaction.ExpiresSnapshotsOnCommit()) {
-		return false;
-	}
-	// A name mapping of a table created here would name fields the commit
-	// has not allocated.
-	for (auto &entry : flush_transaction.GetNewNameMaps().name_maps) {
-		if (duckdb::DuckLakeTransaction::IsTransactionLocal(entry.second->table_id.index)) {
-			return false;
+			throw duckdb::InternalException("moraine: a captured table change never received its table version");
 		}
 	}
 	duckdb::unordered_set<uint64_t> flushed_tables;
 	for (auto &flushed : flush_transaction.GetFlushedInlinedTables()) {
 		auto parsed = ParseInlinedDataTableName(flushed.inlined_table.table_name.GetIdentifierName());
 		if (!parsed) {
-			return false;
+			throw duckdb::InternalException("moraine: typed commit cannot place flushed table %s",
+			                                flushed.inlined_table.table_name.GetIdentifierName());
 		}
 		flushed_tables.insert(parsed->table_id);
 	}
-	bool publishes = !captured_changes.empty() || !dropped_files.empty() || !pending_options.empty();
+	bool publishes = !captured_changes.empty() || !dropped_files.empty() || !pending_options.empty() ||
+	                 !changes.tables_delete_attempted.empty() ||
+	                 !flush_transaction.GetNewNameMaps().name_maps.empty() ||
+	                 !flush_transaction.GetFlushedInlinedFileDeletions().empty();
 	for (auto &entry : flush_transaction.GetLocalChanges().Changes()) {
 		auto &table_changes = entry.second;
 		bool created_here = created_tables.count(entry.first.index) > 0;
 		if (duckdb::DuckLakeTransaction::IsTransactionLocal(entry.first.index) && !created_here) {
-			return false;
+			throw duckdb::InternalException("moraine: table %llu was created outside the manager's hooks",
+			                                entry.first.index);
 		}
 		for (auto &compaction : table_changes.compactions) {
 			bool compacts = compaction.type == duckdb::CompactionType::MERGE_ADJACENT_TABLES ||
 			                compaction.type == duckdb::CompactionType::REWRITE_DELETES;
 			if (!compacts || compaction.source_files.empty()) {
-				return false;
+				throw duckdb::InternalException("moraine: unknown compaction shape on table %llu", entry.first.index);
 			}
 		}
-		if (!table_changes.compactions.empty()) {
-			publishes = true;
-		}
+		publishes |= !table_changes.compactions.empty();
 		for (auto &file_entry : table_changes.new_delete_files) {
 			for (auto &file : file_entry.second) {
-				// A flushed file is dated to the inline deletions it carries; a
-				// replacing file dates them from the superseded file's start.
-				bool flushed = file.source == duckdb::DeleteFileSource::FLUSH;
+				// A replacing file carries the superseded file's start; a file
+				// partial at its end names its own start too.
 				bool replacing = file.overwritten_delete_file.delete_file_id.IsValid();
-				if ((flushed && !file.begin_snapshot.IsValid()) ||
-				    (!flushed && !replacing && (file.begin_snapshot.IsValid() || file.max_snapshot.IsValid())) ||
-				    (!flushed && replacing && !file.begin_snapshot.IsValid()) ||
-				    file.format != duckdb::DeleteFileFormat::PARQUET ||
-				    duckdb::DuckLakeTransaction::IsTransactionLocal(file.data_file_id.index)) {
-					return false;
+				if (!replacing && file.max_snapshot.IsValid() && !file.begin_snapshot.IsValid()) {
+					throw duckdb::InternalException("moraine: delete file %s is dated without a begin snapshot",
+					                                file.file_name);
+				}
+				if (duckdb::DuckLakeTransaction::IsTransactionLocal(file.data_file_id.index)) {
+					throw duckdb::InternalException("moraine: delete file %s targets an uncommitted data file",
+					                                file.file_name);
 				}
 			}
 		}
-		if (!table_changes.new_delete_files.empty() || !table_changes.new_inlined_data_deletes.empty() ||
-		    (table_changes.new_inlined_file_deletes && !table_changes.new_inlined_file_deletes->file_deletes.empty())) {
-			publishes = true;
-		}
+		publishes |=
+		    !table_changes.new_delete_files.empty() || !table_changes.new_inlined_data_deletes.empty() ||
+		    (table_changes.new_inlined_file_deletes && !table_changes.new_inlined_file_deletes->file_deletes.empty());
 		for (auto &file : table_changes.new_data_files) {
 			bool flushed = file.flush_row_id_start.IsValid();
-			if (!file.delete_files.empty() || (flushed && !flushed_tables.count(entry.first.index)) ||
-			    (!flushed && file.max_partial_file_snapshot.IsValid())) {
-				return false;
+			if (flushed && !flushed_tables.count(entry.first.index)) {
+				throw duckdb::InternalException("moraine: file %s carries flushed row ids outside a flush",
+				                                file.file_name);
+			}
+			if (!flushed && file.max_partial_file_snapshot.IsValid()) {
+				throw duckdb::InternalException("moraine: appended file %s is partial", file.file_name);
 			}
 		}
-		if (!table_changes.new_data_files.empty() ||
-		    (table_changes.new_inlined_data && table_changes.new_inlined_data->data)) {
-			if (!created_here) {
-				auto current = flush_transaction.GetCatalog().GetTableStats(flush_transaction, entry.first);
-				if (!current || current->record_count_unknown) {
-					return false;
-				}
-			}
-			publishes = true;
-		}
+		publishes |= !table_changes.new_data_files.empty() ||
+		             (table_changes.new_inlined_data && table_changes.new_inlined_data->data);
 	}
 	return publishes;
 }
@@ -1054,13 +1153,22 @@ void MoraineMetadataManager::FlushChangesTyped(duckdb::DuckLakeTransaction &flus
 		request.Add(kSetCommitInfo, record);
 	}
 
+	for (auto &dropped : dropped_files) {
+		CellRecord record;
+		record.U64(dropped.first);
+		record.U64(dropped.second);
+		request.Add(kDropDataFile, record);
+	}
+	uint64_t placeholder = 1;
+	AddCapturedChanges(captured_changes, request);
+	// Options follow the catalog changes: one may scope to a created entry.
 	for (auto &pending : pending_options) {
 		CellRecord record;
 		if (pending.option.table_id.IsValid()) {
-			record.U64(2);
+			record.U64(duckdb::DuckLakeTransaction::IsTransactionLocal(pending.option.table_id.index) ? 4 : 2);
 			record.U64(pending.option.table_id.index);
 		} else if (pending.option.schema_id.IsValid()) {
-			record.U64(1);
+			record.U64(duckdb::DuckLakeTransaction::IsTransactionLocal(pending.option.schema_id.index) ? 3 : 1);
 			record.U64(pending.option.schema_id.index);
 		} else {
 			record.U64(0);
@@ -1074,14 +1182,6 @@ void MoraineMetadataManager::FlushChangesTyped(duckdb::DuckLakeTransaction &flus
 			request.Add(kSetOption, record);
 		}
 	}
-	for (auto &dropped : dropped_files) {
-		CellRecord record;
-		record.U64(dropped.first);
-		record.U64(dropped.second);
-		request.Add(kDropDataFile, record);
-	}
-	uint64_t placeholder = 1;
-	AddCapturedChanges(captured_changes, request);
 	bool schema_changed = flush_transaction.SchemaChangesMade();
 	AddInlineTableRegistrations(flush_transaction, transaction_snapshot, transaction_changes, &request);
 	AddAddedColumnStats(flush_transaction, &request);
@@ -1100,11 +1200,32 @@ void MoraineMetadataManager::FlushChangesTyped(duckdb::DuckLakeTransaction &flus
 		record.U64(entry.first.index);
 		ObjectRef(record, mapping.table_id.index);
 		request.Add(kCreateNameMapping, record);
+		std::optional<duckdb::unordered_map<uint64_t, uint64_t>> created_positions;
+		if (duckdb::DuckLakeTransaction::IsTransactionLocal(mapping.table_id.index)) {
+			auto local = local_tables.find(mapping.table_id.index);
+			if (local == local_tables.end() || !local->second) {
+				throw duckdb::InternalException(
+				    "moraine: name mapping names table %llu, which the manager did not capture",
+				    mapping.table_id.index);
+			}
+			created_positions = RootPositions(*local->second);
+		}
 		for (auto &column : mapping.FlattenColumns()) {
 			CellRecord detail;
 			detail.U64(column.column_id);
 			detail.Str(column.source_name);
-			detail.U64(column.target_field_id.index);
+			if (created_positions) {
+				// A created table's columns are named by position.
+				auto root = created_positions->find(column.target_field_id.index);
+				if (root == created_positions->end()) {
+					throw duckdb::NotImplementedException("moraine: name mapping onto a nested field of a new table");
+				}
+				detail.U64(2);
+				detail.U64(mapping.table_id.index);
+				detail.U64(root->second);
+			} else {
+				detail.ExistingColumn(column.target_field_id.index);
+			}
 			detail.OptU64(column.parent_column.IsValid(),
 			              column.parent_column.IsValid() ? column.parent_column.GetIndex() : 0);
 			detail.Bool(column.hive_partition);
@@ -1113,7 +1234,7 @@ void MoraineMetadataManager::FlushChangesTyped(duckdb::DuckLakeTransaction &flus
 	}
 	// Data files take their ids before delete files, then compaction outputs,
 	// as DuckLake allocates them.
-	AddFlushes(flush_transaction, transaction_snapshot, &request);
+	AddFlushes(flush_transaction, transaction_snapshot, &request, placeholder);
 	for (auto &entry : flush_transaction.GetLocalChanges().Changes()) {
 		auto table_id = entry.first;
 		auto &table_changes = entry.second;
@@ -1130,14 +1251,19 @@ void MoraineMetadataManager::FlushChangesTyped(duckdb::DuckLakeTransaction &flus
 			}
 		};
 		duckdb::DuckLakeNewGlobalStats before;
+		// A table without a statistics row starts from nothing, as a created
+		// table does; the request then carries no baseline for it.
+		bool has_baseline = false;
 		if (!created_here) {
 			auto current = lake.GetTableStats(flush_transaction, table_id);
-			if (!current) {
-				throw duckdb::InternalException("moraine: typed commit lost the statistics of table %llu",
-				                                table_id.index);
+			if (current) {
+				if (current->record_count_unknown) {
+					throw duckdb::InternalException("moraine: table %llu has no row count", table_id.index);
+				}
+				before.stats = *current;
+				before.initialized = true;
+				has_baseline = true;
 			}
-			before.stats = *current;
-			before.initialized = true;
 		}
 		auto after = before;
 
@@ -1172,6 +1298,7 @@ void MoraineMetadataManager::FlushChangesTyped(duckdb::DuckLakeTransaction &flus
 			}
 		}
 
+		duckdb::vector<AttachedDeletes> attached;
 		for (auto &file : table_changes.new_data_files) {
 			auto snapshot = transaction_snapshot;
 			auto info =
@@ -1185,7 +1312,11 @@ void MoraineMetadataManager::FlushChangesTyped(duckdb::DuckLakeTransaction &flus
 			    duckdb::DuckLakeMetadataManager::GetRelativePath(info.file_name, table.DataPath(), lake.Separator());
 
 			CellRecord record;
-			record.U64(placeholder++);
+			auto file_placeholder = placeholder++;
+			if (!file.delete_files.empty()) {
+				attached.push_back(AttachedDeletes {file_placeholder, &file});
+			}
+			record.U64(file_placeholder);
 			table_ref(record);
 			record.Str(path.path);
 			record.Bool(path.path_is_relative);
@@ -1235,6 +1366,7 @@ void MoraineMetadataManager::FlushChangesTyped(duckdb::DuckLakeTransaction &flus
 				request.AddDetail(kColumnStatsDetail, detail);
 			}
 		}
+		AddAttachedDeletes(request, attached, table_id.index, table, lake, placeholder);
 
 		if (has_inline) {
 			auto &inlined = *table_changes.new_inlined_data;
@@ -1329,8 +1461,10 @@ void MoraineMetadataManager::FlushChangesTyped(duckdb::DuckLakeTransaction &flus
 			record.Existing(table_id.index);
 			record.U64(after_info.record_count);
 			record.U64(after_info.table_size_bytes);
-			record.U64(before_info.record_count);
-			record.U64(before_info.table_size_bytes);
+			if (has_baseline) {
+				record.U64(before_info.record_count);
+				record.U64(before_info.table_size_bytes);
+			}
 			request.Add(kUpdateTableStats, record);
 		}
 		// The core drops a table's column bounds with a dropped file; DuckLake's
@@ -1411,31 +1545,8 @@ void MoraineMetadataManager::FlushChangesTyped(duckdb::DuckLakeTransaction &flus
 				record.U64(placeholder++);
 				record.Existing(table_id.index);
 				record.Existing(file.data_file_id.index);
-				record.Str(path.path);
-				record.Bool(path.path_is_relative);
-				record.Str(duckdb::DeleteFileFormatToString(file.format));
-				record.U64(file.delete_count);
-				record.U64(file.file_size_bytes);
-				record.U64(file.footer_size);
-				record.OptStr(!file.encryption_key.empty(), Base64Key(file.encryption_key));
-				bool flushed = file.source == duckdb::DeleteFileSource::FLUSH;
-				if (flushed) {
-					record.U64(file.begin_snapshot.GetIndex());
-					record.OptU64(file.max_snapshot.IsValid(), file.max_snapshot.GetIndex());
-				}
-				if (file.overwritten_delete_file.delete_file_id.IsValid()) {
-					// The superseded delete file's record goes, and its file is
-					// scheduled for removal by its data-path-relative path.
-					auto removed = duckdb::DuckLakeMetadataManager::GetRelativePath(file.overwritten_delete_file.path,
-					                                                                lake.DataPath(), lake.Separator());
-					record.U64(file.overwritten_delete_file.delete_file_id.index);
-					record.Str(removed.path);
-					record.Bool(removed.path_is_relative);
-					if (!flushed) {
-						record.U64(file.begin_snapshot.GetIndex());
-					}
-				}
-				request.Add(flushed ? kRegisterDeleteFileDated : kRegisterDeleteFile, record);
+				auto kind = DeleteFileCells(record, file, lake, path);
+				request.Add(kind, record);
 			}
 		}
 	}

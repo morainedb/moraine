@@ -292,7 +292,7 @@ impl Batch {
         observed: crate::store::proto::HeadValue,
         result: Result<()>,
         projections: &std::sync::RwLock<ProjectionCache>,
-        derive: Option<&super::DeriveContext>,
+        context: Option<&super::RequestContext>,
     ) -> Result<Staging> {
         if super::read_head_value(self.db_tx.handle()).await? != observed {
             return Err(Error::CommitConflict(
@@ -305,7 +305,7 @@ impl Batch {
             projections,
             transaction.inner.into_parts(),
             &transaction.base,
-            derive,
+            context,
         )
         .await?;
         let (id, ours) = match prepared {

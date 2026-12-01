@@ -142,9 +142,13 @@ point. A `CommitRequest` carries the client's `baseline` snapshot and its
 `RequestOperation`s in statement order; each operation mirrors one
 `Transaction` verb, naming objects the request itself creates through
 `Placeholder`s (`ObjectRef::Created`, `ColumnRef::Added`,
-`ColumnRef::Defined`). The request is replayed onto each attempt's premise,
-and a commit between the baseline and that premise that conflicts with the
-replayed change set fails the request with `CommitConflict` before anything is
+`ColumnRef::Defined`, `TagRef`, and `OptionRef` for a tag or option on a
+created entry). A flush names its output files by placeholder so a delete file
+in the same request can target one, and a name mapping names its target
+columns through `ColumnRef`s. The request is replayed onto each attempt's
+premise, and a commit between the baseline and that premise that conflicts
+with the replayed change set fails the request with `CommitConflict` before
+anything is
 staged; benign races replay it. The `CommitReceipt` reports the minted
 snapshot, `None` for an options-only request, the id every placeholder
 resolved to, and the deferred-maintenance indexes the commit left for

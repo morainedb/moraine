@@ -185,10 +185,9 @@ fn ducklakes_catalog_access_set_is_pinned() {
         })
         .collect();
 
-    // Pinned against DuckLake ac7595b0 with typed commits on, so catalog,
-    // data, expiry, and cleanup writes reach no table through SQL. Every
-    // entry is a table moraine serves; the two dynamic inline families
-    // carry the ids this workload happens to allocate.
+    // Pinned against DuckLake ac7595b0: no write reaches any table through
+    // SQL. Every entry is a table moraine serves; the two dynamic inline
+    // families carry the ids this workload happens to allocate.
     let expected = [
         "ducklake_data_file R",
         "ducklake_delete_file R",
@@ -197,9 +196,7 @@ fn ducklakes_catalog_access_set_is_pinned() {
         "ducklake_inlined_data_1_1 R",
         "ducklake_inlined_data_1_2 R",
         "ducklake_inlined_delete_1 R",
-        // Written once: the bundled DuckLake records DATA_PATH on the first
-        // attach of a catalog that serves none.
-        "ducklake_metadata RW",
+        "ducklake_metadata R",
         "ducklake_schema_versions R",
         "ducklake_snapshot R",
         // Change records are staged directly; only their reads execute SQL.
@@ -2373,5 +2370,207 @@ fn typed_commits_route_snapshot_expiry_and_cleanup_without_metadata_sql() {
     assert_eq!(
         parquet_files_under(typed_data.path()).len(),
         parquet_files_under(sql_data.path()).len()
+    );
+}
+
+/// A flush whose inline table holds a tombstoned row writes the flushed
+/// file with a delete file attached; the request names the flushed file by
+/// placeholder so the delete file can target it.
+#[test]
+#[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
+fn typed_commits_route_flushes_with_tombstoned_rows_without_metadata_sql() {
+    let store = TempDir::new("typed-commit-tombstone-flush");
+    let data = TempDir::new("typed-commit-tombstone-flush-data");
+    run_ducklake_sql(
+        store.path(),
+        data.path(),
+        "CREATE TABLE lake.main.t(a BIGINT);
+         INSERT INTO lake.main.t VALUES (1), (2), (3);
+         DELETE FROM lake.main.t WHERE a = 2;",
+    );
+    let queries = query_log(
+        store.path(),
+        data.path(),
+        "lake",
+        &["CALL ducklake_flush_inlined_data('lake');"],
+    );
+    assert_no_metadata_writes(&queries);
+    assert_eq!(
+        csv_rows(&run_ducklake_sql(
+            store.path(),
+            data.path(),
+            "SELECT (SELECT count(*) FROM __ducklake_metadata_lake.ducklake_data_file WHERE end_snapshot IS NULL),
+                    (SELECT count(*) FROM __ducklake_metadata_lake.ducklake_delete_file WHERE end_snapshot IS NULL),
+                    (SELECT d.data_file_id = f.data_file_id FROM __ducklake_metadata_lake.ducklake_delete_file d,
+                         __ducklake_metadata_lake.ducklake_data_file f),
+                    (SELECT string_agg(a, '|' ORDER BY a) FROM lake.main.t),
+                    (SELECT count(*) FROM lake.main.t AT (VERSION => 2));"
+        )),
+        vec![vec!["1", "1", "true", "1|3", "3"]]
+    );
+}
+
+/// A delete of rows a transaction wrote to a file earlier in the same
+/// transaction attaches a delete file to that file; both land in one
+/// request.
+#[test]
+#[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
+fn typed_commits_route_deletes_of_same_transaction_files_without_metadata_sql() {
+    let store = TempDir::new("typed-commit-local-delete");
+    let data = TempDir::new("typed-commit-local-delete-data");
+    run_ducklake_sql(
+        store.path(),
+        data.path(),
+        "CREATE TABLE lake.main.t(a BIGINT);",
+    );
+    let queries = query_log(
+        store.path(),
+        data.path(),
+        "lake",
+        &[
+            "BEGIN; INSERT INTO lake.main.t SELECT range FROM range(100); \
+             DELETE FROM lake.main.t WHERE a < 10; COMMIT;",
+        ],
+    );
+    assert_no_metadata_writes(&queries);
+    assert_eq!(
+        csv_rows(&run_ducklake_sql(
+            store.path(),
+            data.path(),
+            "SELECT (SELECT count(*) FROM __ducklake_metadata_lake.ducklake_data_file),
+                    (SELECT count(*) FROM __ducklake_metadata_lake.ducklake_delete_file),
+                    (SELECT delete_count FROM __ducklake_metadata_lake.ducklake_delete_file),
+                    (SELECT count(*) FROM lake.main.t),
+                    (SELECT min(a) FROM lake.main.t);"
+        )),
+        vec![vec!["1", "1", "10", "90", "10"]]
+    );
+}
+
+/// Table options set or reset with `ALTER TABLE` reach the request through
+/// the option hooks, as `set_option` calls do.
+#[test]
+#[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
+fn typed_commits_route_table_option_alters_without_metadata_sql() {
+    let store = TempDir::new("typed-commit-table-options");
+    let data = TempDir::new("typed-commit-table-options-data");
+    run_ducklake_sql(
+        store.path(),
+        data.path(),
+        "CREATE TABLE lake.main.t(a BIGINT); CREATE TABLE lake.main.u(b BIGINT);",
+    );
+    let queries = query_log(
+        store.path(),
+        data.path(),
+        "lake",
+        &[
+            "ALTER TABLE lake.main.t SET (parquet_compression = 'gzip', data_inlining_row_limit = 50);",
+            "ALTER TABLE lake.main.u SET (parquet_compression = 'zstd');",
+            "ALTER TABLE lake.main.t RESET (parquet_compression);",
+        ],
+    );
+    assert_no_metadata_writes(&queries);
+    assert_eq!(
+        csv_rows(&run_ducklake_sql(
+            store.path(),
+            data.path(),
+            "SELECT scope_id, key, value FROM __ducklake_metadata_lake.ducklake_metadata
+             WHERE scope = 'table' ORDER BY scope_id, key;"
+        )),
+        vec![
+            vec!["1", "data_inlining_row_limit", "50"],
+            vec!["2", "parquet_compression", "zstd"],
+        ]
+    );
+}
+
+/// Partitioning, sorting, and options given with a table's definition
+/// apply to the created table's placeholder.
+#[test]
+#[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
+fn typed_commits_route_table_definitions_with_layout_and_options_without_metadata_sql() {
+    let store = TempDir::new("typed-commit-defined-layout");
+    let data = TempDir::new("typed-commit-defined-layout-data");
+    run_ducklake_sql(store.path(), data.path(), "SELECT 1;");
+    let queries = query_log(
+        store.path(),
+        data.path(),
+        "lake",
+        &[
+            "CREATE TABLE lake.main.t(a BIGINT, b BIGINT, c VARCHAR) PARTITIONED BY (b) SORTED BY (a) \
+             WITH (parquet_compression = 'gzip');",
+            "INSERT INTO lake.main.t SELECT i, i % 3, 'x' FROM range(30) r(i);",
+        ],
+    );
+    assert_no_metadata_writes(&queries);
+    assert_eq!(
+        csv_rows(&run_ducklake_sql(
+            store.path(),
+            data.path(),
+            "SELECT (SELECT c.column_name FROM __ducklake_metadata_lake.ducklake_partition_column p
+                     JOIN __ducklake_metadata_lake.ducklake_column c USING (table_id, column_id)),
+                    (SELECT expression || ' ' || sort_direction FROM __ducklake_metadata_lake.ducklake_sort_expression),
+                    (SELECT value FROM __ducklake_metadata_lake.ducklake_metadata WHERE key = 'parquet_compression'),
+                    (SELECT count(*) FROM __ducklake_metadata_lake.ducklake_data_file),
+                    (SELECT count(*) FROM lake.main.t WHERE b = 1);"
+        )),
+        vec![vec!["b", "a ASC", "gzip", "3", "10"]]
+    );
+}
+
+/// A name mapping onto a table created in the same transaction names the
+/// table's columns by position.
+#[test]
+#[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
+fn typed_commits_route_name_mappings_onto_created_tables_without_metadata_sql() {
+    let store = TempDir::new("typed-commit-created-name-map");
+    let data = TempDir::new("typed-commit-created-name-map-data");
+    let foreign = data.path().join("region=west");
+    std::fs::create_dir_all(&foreign).unwrap();
+    let file = foreign.join("foreign.parquet");
+    run_ducklake_sql(
+        store.path(),
+        data.path(),
+        &format!(
+            "COPY (SELECT 20::BIGINT b, 10::BIGINT a) TO '{}' (FORMAT parquet);",
+            file.display()
+        ),
+    );
+    let queries = query_log(
+        store.path(),
+        data.path(),
+        "lake",
+        &[&format!(
+            "BEGIN; CREATE TABLE lake.main.t(a BIGINT, b BIGINT, region VARCHAR); \
+             CALL ducklake_add_data_files('lake', 't', '{}', hive_partitioning := true); COMMIT;",
+            file.display()
+        )],
+    );
+    assert_no_metadata_writes(&queries);
+    assert_eq!(
+        csv_rows(&run_ducklake_sql(
+            store.path(),
+            data.path(),
+            "SELECT a, b, region FROM lake.main.t;"
+        )),
+        vec![vec!["10", "20", "west"]]
+    );
+}
+
+/// The first attach of a fresh lake records its data path through a request.
+#[test]
+#[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
+fn a_fresh_attach_records_the_data_path_without_metadata_sql() {
+    let store = TempDir::new("typed-attach-data-path");
+    let data = TempDir::new("typed-attach-data-path-data");
+    let queries = query_log(store.path(), data.path(), "lake", &["SELECT 1;"]);
+    assert_no_metadata_writes(&queries);
+    assert_eq!(
+        csv_rows(&run_ducklake_sql(
+            store.path(),
+            data.path(),
+            "SELECT key, scope IS NULL FROM __ducklake_metadata_lake.ducklake_metadata WHERE key = 'data_path';"
+        )),
+        vec![vec!["data_path", "true"]]
     );
 }

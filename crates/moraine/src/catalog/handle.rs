@@ -2266,7 +2266,8 @@ impl Catalog {
         &self,
         request: &crate::transaction::CommitRequest,
     ) -> Result<crate::transaction::CommitReceipt> {
-        let member = crate::transaction::request::RequestMember::new(request);
+        let member =
+            crate::transaction::request::RequestMember::new(request, self.cache_counters());
         commit::commit_cycle(&self.store, &member, &self.commits).await?;
         member.into_receipt()
     }
@@ -2286,14 +2287,14 @@ impl Catalog {
         data_store: Option<crate::data_file::DataStore>,
         data_prefix: &str,
     ) -> Result<crate::transaction::CommitReceipt> {
-        let member = crate::transaction::request::RequestMember::new(request).deriving(
-            commit::DeriveContext {
-                store: data_store,
-                prefix: data_prefix.to_owned(),
-                reads: self.data_reads(),
-                deferred: std::sync::Mutex::new(Vec::new()),
-            },
-        );
+        let member =
+            crate::transaction::request::RequestMember::new(request, self.cache_counters())
+                .deriving(commit::DeriveContext {
+                    store: data_store,
+                    prefix: data_prefix.to_owned(),
+                    reads: self.data_reads(),
+                    deferred: std::sync::Mutex::new(Vec::new()),
+                });
         commit::commit_cycle(&self.store, &member, &self.commits).await?;
         member.into_receipt()
     }

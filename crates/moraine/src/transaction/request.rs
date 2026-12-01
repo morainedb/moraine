@@ -2,7 +2,10 @@
 //! transaction, replayed through the verb path against the batch premise
 //! and refused when a commit after the caller's baseline conflicts with it.
 
-use std::{collections::HashMap, sync::Mutex};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 
 use crate::{
     Error, Result,
@@ -79,6 +82,18 @@ pub enum TagRef {
     CreatedView(Placeholder),
 }
 
+/// The scope an option operation names: committed, or a schema or table the
+/// request itself creates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OptionRef {
+    /// The catalog, or a committed schema or table.
+    Existing(OptionScope),
+    /// The schema a [`RequestOperation::CreateSchema`] creates.
+    CreatedSchema(Placeholder),
+    /// The table a [`RequestOperation::CreateTable`] creates.
+    CreatedTable(Placeholder),
+}
+
 /// One operation of a [`CommitRequest`], mirroring a [`Transaction`] verb.
 /// Variants carry the verb's arguments, with placeholders where the verb
 /// takes an id the request itself creates.
@@ -86,10 +101,12 @@ pub enum TagRef {
 #[allow(missing_docs)]
 pub enum RequestOperation {
     /// `identity`, when given, is the UUID and path the client assigned.
+    /// `parent`, when given, nests the schema beneath another.
     CreateSchema {
         placeholder: Placeholder,
         name: String,
         identity: Option<PathIdentity>,
+        parent: Option<ObjectRef<SchemaId>>,
     },
     DropSchema {
         schema: SchemaId,
@@ -290,10 +307,14 @@ pub enum RequestOperation {
         table: ObjectRef<TableId>,
     },
     /// [`Transaction::create_name_mapping`].
+    /// `targets` name each entry's target field in order, so a mapping onto
+    /// a table the request creates can name its columns by position; each
+    /// entry's own `target_field_id` is then ignored.
     CreateNameMapping {
         placeholder: Placeholder,
         table: ObjectRef<TableId>,
         entries: Vec<NameMappingDef>,
+        targets: Vec<ColumnRef>,
     },
     /// [`Transaction::register_inline_table`].
     RegisterInlineTable {
@@ -302,12 +323,12 @@ pub enum RequestOperation {
         arrow_schema: Vec<u8>,
     },
     SetOption {
-        scope: OptionScope,
+        scope: OptionRef,
         key: String,
         value: String,
     },
     UnsetOption {
-        scope: OptionScope,
+        scope: OptionRef,
         key: String,
     },
     /// `row_id_start` keeps the rows' ids as [`Transaction::inline_insert_at`]
@@ -328,11 +349,14 @@ pub enum RequestOperation {
     },
     /// `flush_snapshot` is the snapshot the flushed rows were read at; chunks
     /// inlined above it are left in place.
+    /// `placeholders`, when given, name the flushed files in order, so a
+    /// delete file in the same request can target one.
     FlushInlinedData {
         table: TableId,
         schema_version: u64,
         flush_snapshot: SnapshotId,
         flushed: Vec<FlushedDataFile>,
+        placeholders: Vec<Placeholder>,
     },
     SetCommitInfo {
         author: Option<String>,
@@ -491,6 +515,20 @@ impl Resolved {
         }
     }
 
+    fn option_scope(&self, scope: OptionRef) -> Result<OptionScope> {
+        Ok(match scope {
+            OptionRef::Existing(scope) => scope,
+            OptionRef::CreatedSchema(placeholder) => match self.lookup(placeholder)? {
+                CreatedId::Schema(id) => OptionScope::Schema(*id),
+                _ => return Err(Self::mismatch(placeholder, "schema")),
+            },
+            OptionRef::CreatedTable(placeholder) => match self.lookup(placeholder)? {
+                CreatedId::Table { id, .. } => OptionScope::Table(*id),
+                _ => return Err(Self::mismatch(placeholder, "table")),
+            },
+        })
+    }
+
     fn tag_target(&self, target: TagRef) -> Result<TagTarget> {
         Ok(match target {
             TagRef::Existing(target) => target,
@@ -576,10 +614,15 @@ async fn replay_definition(
             placeholder,
             name,
             identity,
+            parent,
         } => {
-            let id = match identity {
-                Some(identity) => tx.create_schema_identified(name, identity).await?,
-                None => tx.create_schema(name).await?,
+            let id = match (identity, parent) {
+                (identity, Some(parent)) => {
+                    tx.create_nested_schema(name, identity.as_ref(), resolved.schema(*parent)?)
+                        .await?
+                }
+                (Some(identity), None) => tx.create_schema_identified(name, identity).await?,
+                (None, None) => tx.create_schema(name).await?,
             };
             resolved.record(*placeholder, CreatedId::Schema(id))?;
         }
@@ -787,9 +830,21 @@ async fn replay_inline(
             schema_version,
             flush_snapshot,
             flushed,
+            placeholders,
         } => {
-            tx.flush_inlined_data_at(*table, *schema_version, *flush_snapshot, flushed)
+            if !placeholders.is_empty() && placeholders.len() != flushed.len() {
+                return Err(Error::Constraint(format!(
+                    "flush of table {table} names {} placeholders for {} files",
+                    placeholders.len(),
+                    flushed.len()
+                )));
+            }
+            let ids = tx
+                .flush_inlined_data_at(*table, *schema_version, *flush_snapshot, flushed)
                 .await?;
+            for (placeholder, id) in placeholders.iter().zip(ids) {
+                resolved.record(*placeholder, CreatedId::DataFile(id))?;
+            }
         }
         Op::MergeDataFiles {
             table,
@@ -901,6 +956,31 @@ async fn replay_data(
 }
 
 /// Tags, options, name mappings, and delete attempts.
+/// The mapping's entries with their targets resolved.
+fn mapping_entries(
+    entries: &[NameMappingDef],
+    targets: &[ColumnRef],
+    resolved: &Resolved,
+) -> Result<Vec<NameMappingDef>> {
+    if targets.len() != entries.len() {
+        return Err(Error::Constraint(format!(
+            "name mapping names {} targets for {} entries",
+            targets.len(),
+            entries.len()
+        )));
+    }
+    entries
+        .iter()
+        .zip(targets)
+        .map(|(entry, target)| {
+            Ok(NameMappingDef {
+                target_field_id: resolved.column(*target)?.get(),
+                ..entry.clone()
+            })
+        })
+        .collect()
+}
+
 async fn replay_annotations(
     operation: &RequestOperation,
     tx: &mut Transaction,
@@ -967,9 +1047,11 @@ async fn replay_annotations(
             placeholder,
             table,
             entries,
+            targets,
         } => {
+            let entries = mapping_entries(entries, targets, resolved)?;
             let id = tx
-                .create_name_mapping(resolved.table(*table)?, entries)
+                .create_name_mapping(resolved.table(*table)?, &entries)
                 .await?;
             resolved.record(*placeholder, CreatedId::Mapping(id))?;
         }
@@ -991,8 +1073,13 @@ async fn replay_annotations(
             tx.remove_column_tag(resolved.table(*table)?, resolved.column(*column)?, key)
                 .await?;
         }
-        Op::SetOption { scope, key, value } => tx.set_option(*scope, key, value).await?,
-        Op::UnsetOption { scope, key } => tx.unset_option(*scope, key).await?,
+        Op::SetOption { scope, key, value } => {
+            tx.set_option(resolved.option_scope(*scope)?, key, value)
+                .await?;
+        }
+        Op::UnsetOption { scope, key } => {
+            tx.unset_option(resolved.option_scope(*scope)?, key).await?;
+        }
         _ => return Ok(false),
     }
     Ok(true)
@@ -1100,23 +1187,28 @@ async fn rebased_column_stats(
 pub(crate) struct RequestMember<'a> {
     request: &'a CommitRequest,
     receipt: Mutex<Option<CommitReceipt>>,
-    /// Set when the commit derives the index entries the request omits.
-    derive: Option<commit::DeriveContext>,
+    context: commit::RequestContext,
 }
 
 impl<'a> RequestMember<'a> {
-    pub(crate) fn new(request: &'a CommitRequest) -> Self {
+    pub(crate) fn new(
+        request: &'a CommitRequest,
+        memory: Arc<crate::store::cache::CacheCounters>,
+    ) -> Self {
         Self {
             request,
             receipt: Mutex::new(None),
-            derive: None,
+            context: commit::RequestContext {
+                memory,
+                derive: None,
+            },
         }
     }
 
     /// Derives index entries for the request's writes by reading the files
     /// and rows they name through `derive`.
     pub(crate) fn deriving(mut self, derive: commit::DeriveContext) -> Self {
-        self.derive = Some(derive);
+        self.context.derive = Some(derive);
         self
     }
 
@@ -1145,7 +1237,7 @@ impl StageOnto for RequestMember<'_> {
         }
 
         let (mut transaction, observed) = batch.begin_demand().await?;
-        if self.derive.is_some() {
+        if self.context.derive.is_some() {
             transaction.inner.derive_index_entries();
         }
         let mut resolved = Resolved::default();
@@ -1168,12 +1260,13 @@ impl StageOnto for RequestMember<'_> {
                 observed,
                 result,
                 projections,
-                self.derive.as_ref(),
+                Some(&self.context),
             )
             .await?;
         if let Staging::Staged { ids, .. } = &staging {
             let snapshot = ids.first().copied().filter(|id| id.get() > head_before);
             let deferred_indexes = self
+                .context
                 .derive
                 .as_ref()
                 .map(|derive| {

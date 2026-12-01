@@ -305,10 +305,17 @@ entries derived from the files and rows it publishes, as the SQL loop's
 maintenance derives them. Snapshot expiry and file cleanup, which DuckLake
 runs as direct metadata statements rather than through this hook, stage their
 rows through `moraine_tx_expire_snapshots` and the staged-row ABI, with the
-cascade planned as [maintenance](0010-maintenance.md) describes. Dropping a
-created schema that still holds created entries, snapshot tags, a table
-without committed statistics, and a flush whose inline table holds tombstoned
-rows keep the SQL loop above for that commit. The request's
+cascade planned as [maintenance](0010-maintenance.md) describes. A delete
+file written against a file the same transaction registers or flushes targets
+it by placeholder; flushed files carry one for that. A table defined with
+partitioning, sorting, or options carries them on its placeholder, as a name
+mapping onto it names its columns by position and an option on it names its
+scope by placeholder. A table without a statistics row starts from nothing,
+as a created table does. The first attach of a lake records its data path
+through an options-only request. Nothing falls back to the SQL loop: a shape
+the route cannot express is an error, which is also what snapshot tags and
+nested schemas are, since neither exists below a DuckLake 2.0 catalog or a
+1.1 catalog. The request's
 baseline is the transaction's snapshot, which the manager always fetches while
 the setting is on, and the core's baseline check stands in for DuckLake's
 conflict check. DuckLake computes the statistics: the shim starts from

@@ -12,6 +12,8 @@
 #include "storage/ducklake_sort_data.hpp"
 #include "storage/ducklake_transaction_state.hpp"
 #include "common/ducklake_util.hpp"
+
+#include "duckdb/common/enum_util.hpp"
 #include "duckdb/catalog/catalog_entry/macro_catalog_entry.hpp"
 #include "duckdb/parser/parsed_data/alter_table_info.hpp"
 #include "duckdb/parser/parsed_data/comment_on_column_info.hpp"
@@ -43,14 +45,14 @@ duckdb::string TransformName(const duckdb::DuckLakeTransform &transform) {
 } // namespace
 
 void MoraineMetadataManager::OnCreateSchema(duckdb::DuckLakeSchemaEntry &schema) {
-	if (schema.ParentDuckLakeSchema()) {
-		unsupported_ddl = true;
-		return;
-	}
 	auto &lake = transaction.GetCatalog();
 	CapturedChange change;
 	change.kind = Kind::CreateSchema;
 	change.id = schema.GetSchemaId().index;
+	if (auto parent = schema.ParentDuckLakeSchema()) {
+		change.has_parent = true;
+		change.schema_id = parent->GetSchemaId().index;
+	}
 	change.oid = schema.oid;
 	change.name = schema.name.GetIdentifierName();
 	change.uuid = schema.GetSchemaUUID();
@@ -62,10 +64,6 @@ void MoraineMetadataManager::OnCreateSchema(duckdb::DuckLakeSchemaEntry &schema)
 
 void MoraineMetadataManager::OnCreateTable(duckdb::DuckLakeSchemaEntry &schema, const duckdb::CreateTableInfo &info,
                                            const duckdb::DuckLakeTableEntry &table) {
-	if (!info.partition_keys.empty() || !info.sort_keys.empty() || !info.options.empty()) {
-		unsupported_ddl = true;
-		return;
-	}
 	auto &lake = transaction.GetCatalog();
 	CapturedChange change;
 	change.kind = Kind::CreateTable;
@@ -98,7 +96,9 @@ void MoraineMetadataManager::OnCreateTable(duckdb::DuckLakeSchemaEntry &schema, 
 		captured_changes.push_back(std::move(comment));
 	}
 	uint64_t position = 0;
+	duckdb::unordered_map<uint64_t, uint64_t> root_positions;
 	for (auto &column : table.GetColumns().Logical()) {
+		root_positions[table.GetFieldData().GetByRootIndex(column.Physical()).GetFieldIndex().index] = position;
 		if (!column.Comment().IsNull()) {
 			CapturedChange comment;
 			comment.kind = Kind::SetColumnTag;
@@ -110,6 +110,37 @@ void MoraineMetadataManager::OnCreateTable(duckdb::DuckLakeSchemaEntry &schema, 
 			captured_changes.push_back(std::move(comment));
 		}
 		position++;
+	}
+	// Partitioning, sorting, and options given with the definition apply
+	// to the placeholder; partition columns are named by position.
+	if (auto partition = table.GetPartitionData()) {
+		CapturedChange partitioning;
+		partitioning.kind = Kind::SetPartitioning;
+		partitioning.id = table_id;
+		partitioning.column_by_position = true;
+		for (auto &field : partition->fields) {
+			auto root = root_positions.find(field.field_id.index);
+			if (root == root_positions.end()) {
+				throw duckdb::NotImplementedException("moraine: partitioning a new table by a nested field");
+			}
+			partitioning.partition_fields.emplace_back(root->second, TransformName(field.transform));
+		}
+		captured_changes.push_back(std::move(partitioning));
+	}
+	if (table.GetSortData() && !table.GetSortData()->fields.empty()) {
+		CapturedChange sorting;
+		sorting.kind = Kind::SetSorting;
+		sorting.id = table_id;
+		sorting.awaiting_column = true;
+		CompleteCapturedChange(sorting, table);
+		captured_changes.push_back(std::move(sorting));
+	}
+	for (auto &option : table.GetTableOptions()) {
+		duckdb::DuckLakeConfigOption config_option;
+		config_option.option.key = option.first;
+		config_option.option.value = option.second;
+		config_option.table_id = duckdb::TableIndex(table_id);
+		pending_options.push_back({config_option, false});
 	}
 }
 
@@ -172,8 +203,8 @@ void MoraineMetadataManager::OnAlterEntry(duckdb::CatalogEntry &entry, const duc
 	switch (info.type) {
 	case duckdb::AlterType::ALTER_TABLE:
 		if (entry.type != duckdb::CatalogType::TABLE_ENTRY) {
-			unsupported_ddl = true;
-			return;
+			throw duckdb::NotImplementedException("moraine: ALTER TABLE on a %s",
+			                                      duckdb::EnumUtil::ToString(entry.type));
 		}
 		CaptureTableAlteration(entry.Cast<duckdb::DuckLakeTableEntry>(), info.Cast<duckdb::AlterTableInfo>());
 		return;
@@ -186,23 +217,37 @@ void MoraineMetadataManager::OnAlterEntry(duckdb::CatalogEntry &entry, const duc
 	case duckdb::AlterType::ALTER_VIEW: {
 		auto &alter = info.Cast<duckdb::AlterViewInfo>();
 		if (entry.type != duckdb::CatalogType::VIEW_ENTRY ||
-		    alter.alter_view_type != duckdb::AlterViewType::RENAME_VIEW ||
-		    duckdb::DuckLakeTransaction::IsTransactionLocal(
-		        entry.Cast<duckdb::DuckLakeViewEntry>().GetViewId().index)) {
-			unsupported_ddl = true;
+		    alter.alter_view_type != duckdb::AlterViewType::RENAME_VIEW) {
+			throw duckdb::NotImplementedException("moraine: ALTER VIEW %s",
+			                                      duckdb::EnumUtil::ToString(alter.alter_view_type));
+		}
+		auto view_id = entry.Cast<duckdb::DuckLakeViewEntry>().GetViewId().index;
+		auto new_name = alter.Cast<duckdb::RenameViewInfo>().new_view_name.GetIdentifierName();
+		if (duckdb::DuckLakeTransaction::IsTransactionLocal(view_id)) {
+			// A created view is published under its final name.
+			RenameCreatedEntry(Kind::CreateView, view_id, new_name);
 			return;
 		}
 		CapturedChange change;
 		change.kind = Kind::RenameView;
-		change.id = entry.Cast<duckdb::DuckLakeViewEntry>().GetViewId().index;
-		change.name = alter.Cast<duckdb::RenameViewInfo>().new_view_name.GetIdentifierName();
+		change.id = view_id;
+		change.name = new_name;
 		captured_changes.push_back(std::move(change));
 		return;
 	}
 	default:
-		unsupported_ddl = true;
-		return;
+		throw duckdb::NotImplementedException("moraine: ALTER %s", duckdb::EnumUtil::ToString(info.type));
 	}
+}
+
+void MoraineMetadataManager::RenameCreatedEntry(Kind kind, uint64_t id, const duckdb::string &name) {
+	for (auto &captured : captured_changes) {
+		if (captured.kind == kind && captured.id == id) {
+			captured.name = name;
+			return;
+		}
+	}
+	throw duckdb::InternalException("moraine: renamed entry %llu was created outside the manager's hooks", id);
 }
 
 void MoraineMetadataManager::CaptureComment(duckdb::CatalogEntry &entry, const duckdb::SetCommentInfo &info) {
@@ -216,9 +261,12 @@ void MoraineMetadataManager::CaptureComment(duckdb::CatalogEntry &entry, const d
 		change.tag_kind = 2;
 		change.id = entry.Cast<duckdb::DuckLakeViewEntry>().GetViewId().index;
 		break;
+	case duckdb::CatalogType::SCHEMA_ENTRY:
+		change.tag_kind = 0;
+		change.id = entry.Cast<duckdb::DuckLakeSchemaEntry>().GetSchemaId().index;
+		break;
 	default:
-		unsupported_ddl = true;
-		return;
+		throw duckdb::NotImplementedException("moraine: COMMENT ON a %s", duckdb::EnumUtil::ToString(entry.type));
 	}
 	// A created entry is tagged through its placeholder.
 	if (duckdb::DuckLakeTransaction::IsTransactionLocal(change.id)) {
@@ -251,8 +299,8 @@ void MoraineMetadataManager::CaptureColumnComment(duckdb::CatalogEntry &entry,
 		return;
 	}
 	if (entry.type != duckdb::CatalogType::TABLE_ENTRY) {
-		unsupported_ddl = true;
-		return;
+		throw duckdb::NotImplementedException("moraine: COMMENT ON COLUMN of a %s",
+		                                      duckdb::EnumUtil::ToString(entry.type));
 	}
 	auto &table = entry.Cast<duckdb::DuckLakeTableEntry>();
 	CapturedChange change;
@@ -260,16 +308,16 @@ void MoraineMetadataManager::CaptureColumnComment(duckdb::CatalogEntry &entry,
 	if (duckdb::DuckLakeTransaction::IsTransactionLocal(change.id)) {
 		// A created table's columns are named by position.
 		if (!table.GetColumns().ColumnExists(info.column_name)) {
-			unsupported_ddl = true;
-			return;
+			throw duckdb::InternalException("moraine: commented column %s is not on the table",
+			                                info.column_name.GetIdentifierName());
 		}
 		change.column_id = table.GetColumns().GetColumn(info.column_name).Logical().index;
 		change.column_by_position = true;
 	} else {
 		auto field = RootFieldId(table, info.column_name);
 		if (!field.IsValid()) {
-			unsupported_ddl = true;
-			return;
+			throw duckdb::InternalException("moraine: commented column %s is not a root column",
+			                                info.column_name.GetIdentifierName());
 		}
 		change.column_id = field.GetIndex();
 	}
@@ -288,16 +336,23 @@ void MoraineMetadataManager::CaptureTableAlteration(const duckdb::DuckLakeTableE
 	CapturedChange change;
 	change.id = table.GetTableId().index;
 	switch (alter.alter_table_type) {
-	case duckdb::AlterTableType::RENAME_TABLE:
+	case duckdb::AlterTableType::RENAME_TABLE: {
+		auto new_name = alter.Cast<duckdb::RenameTableInfo>().new_table_name.GetIdentifierName();
+		if (duckdb::DuckLakeTransaction::IsTransactionLocal(change.id)) {
+			// A created table is published under its final name.
+			RenameCreatedEntry(Kind::CreateTable, change.id, new_name);
+			return;
+		}
 		change.kind = Kind::RenameTable;
-		change.name = alter.Cast<duckdb::RenameTableInfo>().new_table_name.GetIdentifierName();
+		change.name = new_name;
 		break;
+	}
 	case duckdb::AlterTableType::RENAME_COLUMN: {
 		auto &rename = alter.Cast<duckdb::RenameColumnInfo>();
 		auto field = RootFieldId(table, rename.old_name);
 		if (!field.IsValid()) {
-			unsupported_ddl = true;
-			return;
+			throw duckdb::InternalException("moraine: renamed column %s is not a root column",
+			                                rename.old_name.GetIdentifierName());
 		}
 		change.kind = Kind::RenameColumn;
 		change.column_id = field.GetIndex();
@@ -322,8 +377,8 @@ void MoraineMetadataManager::CaptureTableAlteration(const duckdb::DuckLakeTableE
 			if (remove.if_column_exists) {
 				return;
 			}
-			unsupported_ddl = true;
-			return;
+			throw duckdb::InternalException("moraine: dropped column %s is not a root column",
+			                                remove.removed_column.GetIdentifierName());
 		}
 		change.kind = Kind::DropColumn;
 		change.column_id = field.GetIndex();
@@ -353,10 +408,13 @@ void MoraineMetadataManager::CaptureTableAlteration(const duckdb::DuckLakeTableE
 		change.renames_field = alter.alter_table_type == duckdb::AlterTableType::RENAME_FIELD;
 		change.awaiting_column = true;
 		break;
-	default:
-		// Table options go through the option hooks.
-		unsupported_ddl = true;
+	case duckdb::AlterTableType::SET_TABLE_OPTIONS:
+	case duckdb::AlterTableType::RESET_TABLE_OPTIONS:
+		// The options arrive through the option hooks.
 		return;
+	default:
+		throw duckdb::NotImplementedException("moraine: ALTER TABLE %s",
+		                                      duckdb::EnumUtil::ToString(alter.alter_table_type));
 	}
 	captured_changes.push_back(std::move(change));
 }
@@ -391,21 +449,20 @@ void MoraineMetadataManager::OnDropEntry(duckdb::CatalogEntry &entry) {
 		break;
 	}
 	default:
-		unsupported_ddl = true;
-		return;
+		throw duckdb::NotImplementedException("moraine: DROP of a %s", duckdb::EnumUtil::ToString(entry.type));
 	}
 	// Dropping what this transaction created leaves nothing to publish:
 	// the entry's captured changes go with it, and DuckLake forgets the
-	// files a dropped local table was given. A created schema still
-	// holding created entries keeps the SQL loop.
+	// files a dropped local table was given. DuckLake drops a schema's
+	// entries before the schema, so none can still name it.
 	if (duckdb::DuckLakeTransaction::IsTransactionLocal(change.id)) {
 		if (change.kind == Kind::DropSchema) {
 			for (auto &captured : captured_changes) {
 				bool creates = captured.kind == Kind::CreateTable || captured.kind == Kind::CreateView ||
 				               captured.kind == Kind::CreateMacro;
 				if (creates && captured.schema_id == change.id) {
-					unsupported_ddl = true;
-					return;
+					throw duckdb::InternalException("moraine: dropped schema %llu still holds created entries",
+					                                change.id);
 				}
 			}
 		}
@@ -422,9 +479,7 @@ void MoraineMetadataManager::ForgetCreatedMacro(duckdb::CatalogType type, uint64
 		       change.name == name;
 	});
 	if (kept == captured_changes.end()) {
-		// Created on a route this manager did not capture.
-		unsupported_ddl = true;
-		return;
+		throw duckdb::InternalException("moraine: dropped macro %s was created outside the manager's hooks", name);
 	}
 	captured_changes.erase(kept, captured_changes.end());
 }
@@ -522,8 +577,8 @@ void MoraineMetadataManager::OnDropFile(duckdb::TableIndex table_id, duckdb::Dat
 	// writing a delete file; the request expires it with history.
 	if (duckdb::DuckLakeTransaction::IsTransactionLocal(table_id.index) ||
 	    duckdb::DuckLakeTransaction::IsTransactionLocal(data_file_id.index)) {
-		unsupported_ddl = true;
-		return;
+		throw duckdb::InternalException("moraine: dropped file %llu of table %llu is not committed", data_file_id.index,
+		                                table_id.index);
 	}
 	dropped_files.emplace_back(table_id.index, data_file_id.index);
 }

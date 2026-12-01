@@ -36,6 +36,26 @@ impl Transaction {
         self.namespace(Kind::Schema, 0, Some(name)).await?;
         self.inner.create_schema_identified(name, identity)
     }
+
+    /// Creates a schema beneath `parent`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::create_schema`]; also [`crate::Error::NotFound`] if the
+    /// parent does not exist.
+    pub async fn create_nested_schema(
+        &mut self,
+        name: &str,
+        identity: Option<&PathIdentity>,
+        parent: SchemaId,
+    ) -> Result<SchemaId> {
+        self.namespace(Kind::Schema, 0, Some(name)).await?;
+        self.point(EntityKey::Schema {
+            schema_id: parent.get(),
+        })
+        .await?;
+        self.inner.create_nested_schema(name, identity, parent)
+    }
     /// Rewrites live data files without their deleted rows: sources and
     /// their delete files end here with history, outputs begin here under
     /// preserved row ids, bytes move with them, and the row count keeps the

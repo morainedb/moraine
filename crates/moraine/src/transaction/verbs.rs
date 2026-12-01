@@ -262,7 +262,26 @@ impl Transaction {
     /// exists, or [`Error::Constraint`] if the name is empty or unsafe in
     /// the storage path derived from it.
     pub fn create_schema(&mut self, name: &str) -> Result<SchemaId> {
-        self.create_schema_rows(name, None)
+        self.create_schema_rows(name, None, None)
+    }
+
+    /// [`Self::create_schema`] beneath `parent`, under a caller-chosen
+    /// `identity` when given.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::create_schema`]; also [`Error::NotFound`] if the parent
+    /// does not exist.
+    pub fn create_nested_schema(
+        &mut self,
+        name: &str,
+        identity: Option<&PathIdentity>,
+        parent: SchemaId,
+    ) -> Result<SchemaId> {
+        if !self.state.schemas.contains_key(&parent.get()) {
+            return Err(Error::NotFound(format!("schema {parent}")));
+        }
+        self.create_schema_rows(name, identity, Some(parent))
     }
 
     /// [`Self::create_schema`] under a caller-chosen `identity`: the UUID
@@ -277,13 +296,14 @@ impl Transaction {
                 "schema {name} identity needs a uuid and a path"
             )));
         }
-        self.create_schema_rows(name, Some(identity))
+        self.create_schema_rows(name, Some(identity), None)
     }
 
     fn create_schema_rows(
         &mut self,
         name: &str,
         identity: Option<&PathIdentity>,
+        parent: Option<SchemaId>,
     ) -> Result<SchemaId> {
         path_safe_name("schema", name)?;
         if self.state.schema_names.contains_key(name) {
@@ -306,7 +326,7 @@ impl Transaction {
             schema_name: name.to_owned(),
             path,
             path_is_relative,
-            parent_schema_id: None,
+            parent_schema_id: parent.map(SchemaId::get),
         });
         self.ops.push(Operation::CreateSchema {
             schema_id,
@@ -2174,7 +2194,12 @@ impl Transaction {
         // commit.
         let (begin_snapshot, partial_max) = match (dated, replacing) {
             (Some((begin, partial_max)), _) => (begin, partial_max),
-            (None, Some(replaced)) => (replaced.deletes_since.get(), Some(self.new_snapshot_id)),
+            (None, Some(replaced)) => (
+                replaced
+                    .deletes_since
+                    .map_or(self.new_snapshot_id, SnapshotId::get),
+                Some(self.new_snapshot_id),
+            ),
             (None, None) => (self.new_snapshot_id, None),
         };
         self.state.put_delete_file(DeleteFileValue {
@@ -3596,7 +3621,7 @@ impl Transaction {
 
     /// Registers one flushed file: row ids preserved, record backdated, and
     /// only the file's bytes folded into the table's statistics.
-    /// `inherited_row_ids` is the ceiling its rows must stay under.
+    /// `inherited_row_ids` is the ceiling its first row id must stay under.
     fn register_flushed_file(
         &mut self,
         table: TableId,
@@ -3619,20 +3644,13 @@ impl Transaction {
                 flush.file.path, flush.begin_snapshot, self.new_snapshot_id
             )));
         }
-        let end = flush
-            .row_id_start
-            .checked_add(flush.file.record_count)
-            .ok_or_else(|| {
-                Error::Constraint(format!(
-                    "flush_inlined_data: file {}'s row-id range overflows u64",
-                    flush.file.path
-                ))
-            })?;
-        if end > inherited_row_ids {
+        // The file's rows are the drained chunks', every version of a row
+        // included, so its count is no id span: only its start is checked.
+        if flush.row_id_start >= inherited_row_ids {
             return Err(Error::Constraint(format!(
-                "flush_inlined_data: file {} covers row ids up to {end}, past the \
-                 {inherited_row_ids} table {table} had allocated when this commit began",
-                flush.file.path
+                "flush_inlined_data: file {} starts at row id {}, past the {inherited_row_ids} \
+                 table {table} had allocated when this commit began",
+                flush.file.path, flush.row_id_start
             )));
         }
         for entry in &flush.file.column_stats {

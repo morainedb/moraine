@@ -22,8 +22,8 @@ pub(crate) mod wal_move;
 pub use demand::Transaction;
 pub use migration::MigrationReport;
 pub use request::{
-    ColumnRef, CommitReceipt, CommitRequest, CreatedId, ObjectRef, Placeholder, RequestOperation,
-    TableCounts, TagRef,
+    ColumnRef, CommitReceipt, CommitRequest, CreatedId, ObjectRef, OptionRef, Placeholder,
+    RequestOperation, TableCounts, TagRef,
 };
 pub(crate) use verbs::EncodedIndexEntry;
 pub(crate) mod demand;

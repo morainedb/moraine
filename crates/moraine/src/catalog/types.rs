@@ -458,8 +458,10 @@ pub struct ReplacedDeleteFile {
     /// The superseded delete file.
     pub id: DeleteFileId,
     /// The earliest snapshot whose deletions the new file carries forward;
-    /// the new record begins there and dates its own deletions to the commit.
-    pub deletes_since: SnapshotId,
+    /// the new record begins there and dates its own deletions to the
+    /// commit. `None` when the file carries no dated deletions, which
+    /// begins it at the commit.
+    pub deletes_since: Option<SnapshotId>,
     /// Its path for the removal schedule, relative to the data path when
     /// `path_is_relative`.
     pub path: String,

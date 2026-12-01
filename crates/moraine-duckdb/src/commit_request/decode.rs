@@ -11,7 +11,7 @@ use moraine::{
     ColumnAlteration, ColumnDef, ColumnId, ColumnRef, ColumnStats, DataFile, DataFileId,
     DeleteFile, FileColumnStats, FileVariantStats, FlushedDataFile, MacroId,
     MacroImplementationDef, MacroParameterDef, MappingId, MergedSource, NameMappingDef, ObjectRef,
-    OptionScope, PathIdentity, Placeholder, ReplacedDeleteFile, RequestOperation as Op,
+    OptionRef, OptionScope, PathIdentity, Placeholder, ReplacedDeleteFile, RequestOperation as Op,
     RewrittenFile, SchemaId, SnapshotId, SortKeyDef, TableCounts, TableId, TagRef, TagTarget,
     ViewId, ffi_support::staged::Cell,
 };
@@ -160,6 +160,10 @@ impl<'a> Cursor<'a> {
         self.next < self.cells.len()
     }
 
+    fn remaining_len(&self) -> usize {
+        self.cells.len().saturating_sub(self.next)
+    }
+
     fn table_counts(&mut self) -> Result<TableCounts, AbiError> {
         Ok(TableCounts {
             record_count: self.u64()?,
@@ -225,13 +229,15 @@ impl<'a> Cursor<'a> {
         }
     }
 
-    fn option_scope(&mut self) -> Result<OptionScope, AbiError> {
+    fn option_scope(&mut self) -> Result<OptionRef, AbiError> {
         let kind = self.u64()?;
         let id = self.u64()?;
         match kind {
-            0 => Ok(OptionScope::Global),
-            1 => Ok(OptionScope::Schema(SchemaId::new(id))),
-            2 => Ok(OptionScope::Table(TableId::new(id))),
+            0 => Ok(OptionRef::Existing(OptionScope::Global)),
+            1 => Ok(OptionRef::Existing(OptionScope::Schema(SchemaId::new(id)))),
+            2 => Ok(OptionRef::Existing(OptionScope::Table(TableId::new(id)))),
+            3 => Ok(OptionRef::CreatedSchema(Placeholder::new(id))),
+            4 => Ok(OptionRef::CreatedTable(Placeholder::new(id))),
             _ => Err(self.malformed("is not an option scope kind")),
         }
     }
@@ -256,17 +262,30 @@ pub(super) fn operation(kind: i32, cells: &[Cell]) -> Result<Op, AbiError> {
     Ok(operation)
 }
 
+/// Kind 0: a schema, with its identity (three cells) and its parent (two)
+/// each optional after the name, the identity first.
+fn create_schema_operation(cursor: &mut Cursor<'_>) -> Result<Op, AbiError> {
+    let placeholder = cursor.placeholder()?;
+    let name = cursor.str()?;
+    let identity = (cursor.remaining_len() >= 3)
+        .then(|| cursor.table_identity())
+        .transpose()?;
+    let parent = cursor
+        .remaining()
+        .then(|| cursor.object(SchemaId::new))
+        .transpose()?;
+    Ok(Op::CreateSchema {
+        placeholder,
+        name,
+        identity,
+        parent,
+    })
+}
+
 /// Kinds 0 through 13: schema, table, column, and layout operations.
 fn definition_operation(kind: i32, cursor: &mut Cursor<'_>) -> Result<Op, AbiError> {
     Ok(match kind {
-        0 => Op::CreateSchema {
-            placeholder: cursor.placeholder()?,
-            name: cursor.str()?,
-            identity: cursor
-                .remaining()
-                .then(|| cursor.table_identity())
-                .transpose()?,
-        },
+        0 => create_schema_operation(cursor)?,
         1 => Op::DropSchema {
             schema: SchemaId::new(cursor.u64()?),
         },
@@ -438,7 +457,7 @@ fn data_operation(kind: i32, cursor: &mut Cursor<'_>) -> Result<Op, AbiError> {
                         id: moraine::DeleteFileId::new(cursor.u64()?),
                         path: cursor.str()?,
                         path_is_relative: cursor.bool()?,
-                        deletes_since: SnapshotId::new(cursor.u64()?),
+                        deletes_since: cursor.opt_u64()?.map(SnapshotId::new),
                     })
                 })
                 .transpose()?,
@@ -499,6 +518,7 @@ fn inline_operation(kind: i32, cursor: &mut Cursor<'_>) -> Result<Op, AbiError> 
             schema_version: cursor.u64()?,
             flush_snapshot: SnapshotId::new(cursor.u64()?),
             flushed: Vec::new(),
+            placeholders: Vec::new(),
         },
         31 => Op::SetCommitInfo {
             author: cursor.opt_str()?,
@@ -552,6 +572,7 @@ fn inline_operation(kind: i32, cursor: &mut Cursor<'_>) -> Result<Op, AbiError> 
             placeholder: cursor.placeholder()?,
             table: cursor.object(TableId::new)?,
             entries: Vec::new(),
+            targets: Vec::new(),
         },
         _ => return Err(AbiError::invalid_argument("unreachable operation kind")),
     })
@@ -577,7 +598,7 @@ fn late_operation(kind: i32, cursor: &mut Cursor<'_>) -> Result<Op, AbiError> {
                         id: moraine::DeleteFileId::new(cursor.u64()?),
                         path: cursor.str()?,
                         path_is_relative: cursor.bool()?,
-                        deletes_since: begin_snapshot,
+                        deletes_since: Some(begin_snapshot),
                     })
                 })
                 .transpose()?;
@@ -676,17 +697,23 @@ pub(super) fn detail(kind: i32, cells: &[Cell], last: &mut Op) -> Result<(), Abi
         9..=11 => compaction_detail(kind, cells, last),
         12 => {
             let mut cursor = Cursor::new("name_mapping", cells);
+            let column_id = cursor.u64()?;
+            let source_name = cursor.str()?;
+            let target = cursor.column()?;
             let entry = NameMappingDef {
-                column_id: cursor.u64()?,
-                source_name: cursor.str()?,
-                target_field_id: cursor.u64()?,
+                column_id,
+                source_name,
+                target_field_id: 0,
                 parent_column: cursor.opt_u64()?,
                 is_partition: cursor.bool()?,
             };
             cursor.finish()?;
             match last {
-                Op::CreateNameMapping { entries, .. } => {
+                Op::CreateNameMapping {
+                    entries, targets, ..
+                } => {
                     entries.push(entry);
+                    targets.push(target);
                     Ok(())
                 }
                 _ => Err(mismatch("name mapping")),
@@ -855,6 +882,12 @@ fn file_detail(kind: i32, cells: &[Cell], last: &mut Op) -> Result<(), AbiError>
             let begin_snapshot = SnapshotId::new(cursor.u64()?);
             let partial_max = cursor.opt_u64()?.map(SnapshotId::new);
             let file = cursor.data_file()?;
+            // A trailing placeholder names the file for a delete file in
+            // the same request.
+            let placeholder = cursor
+                .remaining()
+                .then(|| cursor.placeholder())
+                .transpose()?;
             cursor.finish()?;
             let flushed_file = FlushedDataFile {
                 file,
@@ -862,12 +895,22 @@ fn file_detail(kind: i32, cells: &[Cell], last: &mut Op) -> Result<(), AbiError>
                 begin_snapshot,
                 partial_max,
             };
-            match last {
-                Op::FlushInlinedData { flushed, .. } => {
+            match (last, placeholder) {
+                (
+                    Op::FlushInlinedData {
+                        flushed,
+                        placeholders,
+                        ..
+                    },
+                    placeholder,
+                ) => {
+                    if let Some(placeholder) = placeholder {
+                        placeholders.push(placeholder);
+                    }
                     flushed.push(flushed_file);
                     Ok(())
                 }
-                Op::MergeDataFiles { outputs, .. } => {
+                (Op::MergeDataFiles { outputs, .. }, None) => {
                     outputs.push(flushed_file);
                     Ok(())
                 }

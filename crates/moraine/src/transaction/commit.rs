@@ -1315,6 +1315,14 @@ where
     finish_and_stage(db_tx, projections, tx.into_parts(), base, None).await
 }
 
+/// What a request commit records and may read beyond its rows.
+pub(crate) struct RequestContext {
+    /// The counters the landed commit's size is reported to.
+    pub(crate) memory: Arc<crate::store::cache::CacheCounters>,
+    /// Set when the commit derives the index entries the request omits.
+    pub(crate) derive: Option<DeriveContext>,
+}
+
 /// Where a commit that derives index entries reads the files it registers.
 pub(crate) struct DeriveContext {
     pub(crate) store: Option<crate::data_file::DataStore>,
@@ -1416,15 +1424,60 @@ async fn stage_options_only(
     })
 }
 
+/// Appends the schema-version records, the changelog, the snapshot record,
+/// and the head stamp a commit mints; returns its change set.
+fn seal_snapshot(
+    writes: &mut Vec<StagedWrite>,
+    operations: &[Operation],
+    commit_info: super::verbs::CommitInfo,
+    counters: (u64, u64),
+    base: &CatalogSnapshot,
+    new_id: u64,
+) -> ChangeSet {
+    let schema_changed = operations.iter().any(Operation::is_schema_changing);
+    let schema_changed_table_ids: Vec<u64> = operations
+        .iter()
+        .filter_map(Operation::schema_changed_table_id)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let schema_version = base.snapshot.schema_version + u64::from(schema_changed);
+    for table_id in &schema_changed_table_ids {
+        writes.push(schema_version_write(*table_id, new_id, schema_version));
+    }
+    let ours = ChangeSet::from_operations(operations);
+    let changelog = changelog_writes(new_id, writes);
+
+    let snapshot = snapshot_record(
+        new_id,
+        schema_version,
+        counters,
+        schema_changed_table_ids,
+        &ours,
+        commit_info,
+    );
+    writes.extend(changelog);
+    writes.push((
+        Key::Snapshot {
+            snapshot_id: new_id,
+        }
+        .encode(),
+        Some(value::encode_value(&snapshot)),
+    ));
+    writes.push(head_stamp(new_id, base.batch_seq));
+    ours
+}
+
 async fn finish_and_stage(
     db_tx: &Arc<CommitSession>,
     projections: &std::sync::RwLock<ProjectionCache>,
     parts: TransactionParts,
     base: &CatalogSnapshot,
-    derive: Option<&DeriveContext>,
+    context: Option<&RequestContext>,
 ) -> Result<Prepared> {
     let head = base.snapshot.snapshot_id;
     let new_id = head + 1;
+    let derive = context.and_then(|context| context.derive.as_ref());
     let derived = match derive {
         Some(derive) if parts.derives_index_entries => {
             derive_index_entries(db_tx, projections, &parts, base, derive).await?
@@ -1479,39 +1532,21 @@ async fn finish_and_stage(
     }
     writes.extend(inline_writes);
     writes.extend(raw_writes);
-    let schema_changed = operations.iter().any(Operation::is_schema_changing);
-    let schema_changed_table_ids: Vec<u64> = operations
-        .iter()
-        .filter_map(Operation::schema_changed_table_id)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    let schema_version = base.snapshot.schema_version + u64::from(schema_changed);
-    for table_id in &schema_changed_table_ids {
-        writes.push(schema_version_write(*table_id, new_id, schema_version));
-    }
-    let ours = ChangeSet::from_operations(&operations);
-    let changelog = changelog_writes(new_id, &writes);
-
-    let snapshot = snapshot_record(
-        new_id,
-        schema_version,
-        (next_catalog_id, next_file_id),
-        schema_changed_table_ids,
-        &ours,
+    let ours = seal_snapshot(
+        &mut writes,
+        &operations,
         commit_info,
+        (next_catalog_id, next_file_id),
+        base,
+        new_id,
     );
-    writes.extend(changelog);
-    writes.push((
-        Key::Snapshot {
-            snapshot_id: new_id,
-        }
-        .encode(),
-        Some(value::encode_value(&snapshot)),
-    ));
-    writes.push(head_stamp(new_id, base.batch_seq));
     let mut staged_bytes = stage_writes_on(db_tx, &writes).await?;
     staged_bytes.0 = staged_bytes.0.saturating_add(entries.bytes);
+    if let Some(context) = context {
+        context
+            .memory
+            .record_commit(index_entry_count as u64, staged_bytes.0);
+    }
     tracing::debug!(
         snapshot = new_id,
         index_entries = index_entry_count,

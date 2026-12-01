@@ -1600,6 +1600,12 @@ async fn read_delete_file_positions(
         ))
     })?;
 
+    if delete_file.format != "parquet" {
+        return Err(Error::Unsupported(format!(
+            "delete file {} is a {} file; equality indexes read Parquet delete files only",
+            delete_file.delete_file_id, delete_file.format
+        )));
+    }
     let path = delete_file_object_path(base, delete_file, context.prefix)?;
     let positions = data_file::delete_file_positions(
         data_file::ParquetFile::new(

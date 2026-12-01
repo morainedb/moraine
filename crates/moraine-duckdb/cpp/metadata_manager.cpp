@@ -259,13 +259,7 @@ duckdb::DuckLakeMetadata MoraineMetadataManager::LoadDuckLake() {
 	if (recorded || lake.DataPath().empty() || lake.GetAttached().IsReadOnly()) {
 		return metadata;
 	}
-	duckdb::string insert = duckdb::StringUtil::Format(
-	    "INSERT INTO {METADATA_CATALOG}.ducklake_metadata (key, value) VALUES ('data_path', %s);",
-	    duckdb::SQLString(StorePath(lake.DataPath())));
-	auto result = Execute(insert);
-	if (result->HasError()) {
-		result->ThrowError("moraine: recording the attach's DATA_PATH: ");
-	}
+	RecordDataPath(StorePath(lake.DataPath()));
 	return metadata;
 }
 
