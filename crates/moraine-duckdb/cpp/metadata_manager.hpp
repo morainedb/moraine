@@ -211,8 +211,9 @@ private:
 
 	//! Whether `moraine_typed_commits` is on for the driving connection.
 	bool TypedCommitsEnabled() const;
-	//! Whether the transaction's changes are an append the typed route
-	//! publishes: new data files and inline rows only.
+	//! Whether the transaction's changes are data changes the typed route
+	//! publishes: new data files, inline rows, delete files, and inline
+	//! deletions, with no catalog or maintenance change.
 	bool TypedRouteSupports(duckdb::DuckLakeTransaction &flush_transaction,
 	                        const duckdb::TransactionChangeInformation &transaction_changes) const;
 	//! Publishes an append-only commit as one typed request against the

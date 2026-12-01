@@ -127,6 +127,9 @@ struct ArrowBytes {
 };
 
 constexpr int32_t kRegisterDataFile = 19;
+constexpr int32_t kRegisterDeleteFile = 21;
+constexpr int32_t kInlineDelete = 29;
+constexpr int32_t kInlineFileDelete = 32;
 constexpr int32_t kUpdateTableStats = 23;
 constexpr int32_t kUpdateColumnStats = 24;
 constexpr int32_t kSetCommitInfo = 31;
@@ -203,25 +206,44 @@ bool MoraineMetadataManager::TypedRouteSupports(duckdb::DuckLakeTransaction &flu
 	                       !changes.altered_views.empty() || !changes.dropped_tables.empty() ||
 	                       !changes.dropped_views.empty() || !changes.dropped_scalar_macros.empty() ||
 	                       !changes.dropped_table_macros.empty();
-	bool data_removals = !changes.tables_deleted_from.empty() || !changes.tables_delete_attempted.empty() ||
-	                     !changes.tables_deleted_inlined.empty() || !changes.tables_flushed_inlined.empty() ||
-	                     !changes.tables_compacted.empty() || !changes.tables_merge_adjacent.empty() ||
-	                     !changes.tables_rewrite_delete.empty();
-	if (catalog_changes || data_removals || changes.HasRefChanges() || !changes.expired_snapshots.empty()) {
+	bool maintenance = !changes.tables_flushed_inlined.empty() || !changes.tables_compacted.empty() ||
+	                   !changes.tables_merge_adjacent.empty() || !changes.tables_rewrite_delete.empty();
+	if (catalog_changes || maintenance || changes.HasRefChanges() || !changes.expired_snapshots.empty()) {
 		return false;
+	}
+	// A delete that matched no rows still conflicts with a concurrent insert,
+	// which only DuckLake's own check expresses.
+	for (auto &table_id : changes.tables_delete_attempted) {
+		if (!changes.tables_deleted_from.count(table_id) && !changes.tables_deleted_inlined.count(table_id)) {
+			return false;
+		}
 	}
 	if (flush_transaction.ExpiresSnapshotsOnCommit() || !flush_transaction.GetNewNameMaps().name_maps.empty() ||
 	    options_changed) {
 		return false;
 	}
-	bool appends = false;
+	bool publishes = false;
 	for (auto &entry : flush_transaction.GetLocalChanges().Changes()) {
 		auto &table_changes = entry.second;
-		if (duckdb::DuckLakeTransaction::IsTransactionLocal(entry.first.index) ||
-		    !table_changes.new_delete_files.empty() || !table_changes.new_inlined_data_deletes.empty() ||
-		    table_changes.new_inlined_file_deletes || !table_changes.compactions.empty() ||
+		if (duckdb::DuckLakeTransaction::IsTransactionLocal(entry.first.index) || !table_changes.compactions.empty() ||
 		    !table_changes.compacted_files.empty()) {
 			return false;
+		}
+		for (auto &file_entry : table_changes.new_delete_files) {
+			for (auto &file : file_entry.second) {
+				// A second delete file on one data file replaces the first and
+				// schedules it for removal, which the request cannot express yet.
+				if (file.overwrites_existing_delete || file.overwritten_delete_file.delete_file_id.IsValid() ||
+				    file.source != duckdb::DeleteFileSource::REGULAR || file.begin_snapshot.IsValid() ||
+				    file.max_snapshot.IsValid() || file.format != duckdb::DeleteFileFormat::PARQUET ||
+				    duckdb::DuckLakeTransaction::IsTransactionLocal(file.data_file_id.index)) {
+					return false;
+				}
+			}
+		}
+		if (!table_changes.new_delete_files.empty() || !table_changes.new_inlined_data_deletes.empty() ||
+		    (table_changes.new_inlined_file_deletes && !table_changes.new_inlined_file_deletes->file_deletes.empty())) {
+			publishes = true;
 		}
 		if (table_changes.new_inlined_data && table_changes.new_inlined_data->HasPreservedRowIds()) {
 			return false;
@@ -238,10 +260,10 @@ bool MoraineMetadataManager::TypedRouteSupports(duckdb::DuckLakeTransaction &flu
 			if (!current || current->record_count_unknown) {
 				return false;
 			}
-			appends = true;
+			publishes = true;
 		}
 	}
-	return appends;
+	return publishes;
 }
 
 void MoraineMetadataManager::FlushChangesTyped(duckdb::DuckLakeTransaction &flush_transaction,
@@ -263,6 +285,58 @@ void MoraineMetadataManager::FlushChangesTyped(duckdb::DuckLakeTransaction &flus
 	}
 
 	uint64_t placeholder = 1;
+	for (auto &entry : flush_transaction.GetLocalChanges().Changes()) {
+		auto table_id = entry.first;
+		auto &table_changes = entry.second;
+		for (auto &delete_entry : table_changes.new_inlined_data_deletes) {
+			for (auto row_id : delete_entry.second->rows) {
+				CellRecord record;
+				record.Existing(table_id.index);
+				record.U64(row_id);
+				request.Add(kInlineDelete, record);
+			}
+		}
+		if (table_changes.new_inlined_file_deletes) {
+			for (auto &file_entry : table_changes.new_inlined_file_deletes->file_deletes) {
+				if (file_entry.second.empty()) {
+					continue;
+				}
+				CellRecord record;
+				record.Existing(table_id.index);
+				record.Existing(file_entry.first);
+				for (auto row_id : file_entry.second) {
+					record.U64(row_id);
+				}
+				request.Add(kInlineFileDelete, record);
+			}
+		}
+		if (table_changes.new_delete_files.empty()) {
+			continue;
+		}
+		auto table_entry = lake.GetEntryById(flush_transaction, transaction_snapshot, table_id);
+		if (!table_entry) {
+			throw duckdb::InternalException("moraine: typed commit lost table %llu", table_id.index);
+		}
+		auto &table = table_entry->Cast<duckdb::DuckLakeTableEntry>();
+		for (auto &file_entry : table_changes.new_delete_files) {
+			for (auto &file : file_entry.second) {
+				auto path = duckdb::DuckLakeMetadataManager::GetRelativePath(file.file_name, table.DataPath(),
+				                                                             lake.Separator());
+				CellRecord record;
+				record.U64(placeholder++);
+				record.Existing(table_id.index);
+				record.Existing(file.data_file_id.index);
+				record.Str(path.path);
+				record.Bool(path.path_is_relative);
+				record.Str(duckdb::DeleteFileFormatToString(file.format));
+				record.U64(file.delete_count);
+				record.U64(file.file_size_bytes);
+				record.U64(file.footer_size);
+				record.OptStr(!file.encryption_key.empty(), file.encryption_key);
+				request.Add(kRegisterDeleteFile, record);
+			}
+		}
+	}
 	for (auto &entry : flush_transaction.GetLocalChanges().Changes()) {
 		auto table_id = entry.first;
 		auto &table_changes = entry.second;

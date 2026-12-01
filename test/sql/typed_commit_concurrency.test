@@ -113,6 +113,80 @@ SELECT (SELECT count(*) FROM lake.main.t), (SELECT count(*) FROM lake.main.u);
 ----
 54	1
 
+# Deletes of different data files are benign at file grain: both land.
+statement ok
+INSERT INTO lake.main.t SELECT i + 5000 FROM range(50) t(i);
+
+statement ok con1
+BEGIN;
+
+statement ok con1
+DELETE FROM lake.main.t WHERE a = 1;
+
+statement ok con2
+BEGIN;
+
+statement ok con2
+DELETE FROM lake.main.t WHERE a = 5001;
+
+statement ok con2
+COMMIT;
+
+statement ok con1
+COMMIT;
+
+query I
+SELECT count(*) FROM lake.main.t WHERE a IN (1, 5001);
+----
+0
+
+# Deletes from one data file conflict, as do a delete and an insert into
+# the same table.
+statement ok con1
+BEGIN;
+
+statement ok con1
+DELETE FROM lake.main.t WHERE a = 2;
+
+statement ok con2
+BEGIN;
+
+statement ok con2
+DELETE FROM lake.main.t WHERE a = 3;
+
+statement ok con2
+COMMIT;
+
+statement error con1
+COMMIT;
+----
+<REGEX>:.*(Conflict|conflict|TransactionContext Error).*
+
+statement ok con1
+BEGIN;
+
+statement ok con1
+DELETE FROM lake.main.t WHERE a = 4;
+
+statement ok con2
+BEGIN;
+
+statement ok con2
+INSERT INTO lake.main.t VALUES (6000);
+
+statement ok con2
+COMMIT;
+
+statement error con1
+COMMIT;
+----
+<REGEX>:.*(Conflict|conflict|TransactionContext Error).*
+
+query I
+SELECT count(*) FROM lake.main.t WHERE a IN (2, 3, 4, 6000);
+----
+3
+
 # A true conflict: a typed append against a concurrent drop of the same
 # table. The core's baseline check refuses the request before it stages.
 statement ok con1
@@ -142,7 +216,7 @@ INSERT INTO lake.main.t VALUES (4000);
 query I
 SELECT count(*) FROM lake.main.t;
 ----
-55
+103
 
 query I
 SELECT count(*) FROM (SHOW ALL TABLES) WHERE name = 'u';
