@@ -11,6 +11,7 @@ pub(crate) mod names;
 pub(crate) mod operations;
 pub(crate) mod orphan_cleanup;
 pub(crate) mod read_scope;
+pub(crate) mod request;
 pub(crate) mod row_id_bounds;
 pub(crate) mod scoped;
 pub(crate) mod session;
@@ -20,6 +21,9 @@ pub(crate) mod wal_move;
 
 pub use demand::Transaction;
 pub use migration::MigrationReport;
+pub use request::{
+    ColumnRef, CommitReceipt, CommitRequest, CreatedId, ObjectRef, Placeholder, RequestOperation,
+};
 pub(crate) use verbs::EncodedIndexEntry;
 pub(crate) mod demand;
 pub use wal_move::WalStoreMove;

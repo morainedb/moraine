@@ -2251,4 +2251,21 @@ impl Catalog {
     pub async fn commit_group(&self, members: &[CommitMember<'_>]) -> Result<Vec<SnapshotId>> {
         commit::commit_cycle(&self.store, &commit::DemandGroup(members), &self.commits).await
     }
+
+    /// Commits an owned, replayable request validated against the
+    /// snapshot its client read. A commit above that baseline conflicting
+    /// with the request fails it with [`Error::CommitConflict`]; benign
+    /// races replay the request.
+    ///
+    /// # Errors
+    /// Returns a constraint error for a malformed request, a commit
+    /// conflict, or a store error.
+    pub async fn commit_request(
+        &self,
+        request: &crate::transaction::CommitRequest,
+    ) -> Result<crate::transaction::CommitReceipt> {
+        let member = crate::transaction::request::RequestMember::new(request);
+        commit::commit_cycle(&self.store, &member, &self.commits).await?;
+        member.into_receipt()
+    }
 }

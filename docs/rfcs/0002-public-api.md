@@ -137,6 +137,19 @@ staged path's conflict validation when replacing it. Successful publication
 returns that transaction's snapshot and final created-object identities;
 a concurrently advanced catalog head is not a substitute for its result.
 
+`Catalog::commit_request(&CommitRequest) -> CommitReceipt` is that entry
+point. A `CommitRequest` carries the client's `baseline` snapshot and its
+`RequestOperation`s in statement order; each operation mirrors one
+`Transaction` verb, naming objects the request itself creates through
+`Placeholder`s (`ObjectRef::Created`, `ColumnRef::Added`,
+`ColumnRef::Defined`). The request is replayed onto each attempt's premise,
+and a commit between the baseline and that premise that conflicts with the
+replayed change set fails the request with `CommitConflict` before anything is
+staged; benign races replay it. The `CommitReceipt` reports the minted
+snapshot, `None` for an options-only request, and the id every placeholder
+resolved to. Index entries for files a request registers are derived by the
+core, never supplied by the request.
+
 ## Errors
 
 `Error` is `#[non_exhaustive]`. Only `CommitConflict` renders a message

@@ -2021,7 +2021,32 @@ async fn classify_intervening_changes(
     ours: &[ChangeSet],
 ) -> Result<InterveningClassification> {
     let head = read_head_snapshot_id(db).await?;
-    if head_before >= head {
+    classify_changes_between(db, head_before, head, ours).await
+}
+
+/// The first snapshot in `(after, through]` whose changes conflict with
+/// `ours`, for a request whose client validated against `after` while the
+/// batch premise already stands at `through`.
+pub(crate) async fn conflicting_change_between(
+    db: &Store,
+    after: u64,
+    through: u64,
+    ours: &ChangeSet,
+) -> Result<Option<u64>> {
+    Ok(
+        classify_changes_between(db, after, through, std::slice::from_ref(ours))
+            .await?
+            .conflict,
+    )
+}
+
+async fn classify_changes_between(
+    db: &Store,
+    after: u64,
+    through: u64,
+    ours: &[ChangeSet],
+) -> Result<InterveningClassification> {
+    if after >= through {
         return Ok(InterveningClassification {
             conflict: None,
             snapshot_ids: Vec::new(),
@@ -2029,8 +2054,8 @@ async fn classify_intervening_changes(
     }
     let mut changes = std::pin::pin!(intervening_change_stream(
         db,
-        head_before.saturating_add(1),
-        head,
+        after.saturating_add(1),
+        through,
     ));
     let mut snapshot_ids = Vec::new();
     while let Some((snapshot_id, theirs)) = changes.try_next().await? {

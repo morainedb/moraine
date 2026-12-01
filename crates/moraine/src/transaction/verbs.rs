@@ -169,6 +169,11 @@ impl Transaction {
         }
     }
 
+    /// The operations recorded so far, in order.
+    pub(crate) fn operations(&self) -> &[Operation] {
+        &self.ops
+    }
+
     pub(crate) fn into_parts(self) -> TransactionParts {
         TransactionParts {
             operations: self.ops,
