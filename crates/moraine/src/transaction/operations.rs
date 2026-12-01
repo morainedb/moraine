@@ -64,6 +64,12 @@ pub(crate) enum Operation {
         /// The dropped table's id.
         table_id: u64,
     },
+    /// A delete matched no rows; it still conflicts with a concurrent insert
+    /// into the table, as DuckLake's check does, and records nothing.
+    DeleteAttempt {
+        /// The table the delete scanned.
+        table_id: u64,
+    },
     /// A new inlined-data table version was registered without another
     /// schema change, which advances the schema version as DuckLake does.
     RegisterInlineTable {
@@ -182,6 +188,7 @@ impl Operation {
             | Operation::UpdateStats { .. }
             | Operation::InlineInsert { .. }
             | Operation::InlineDelete { .. }
+            | Operation::DeleteAttempt { .. }
             | Operation::FlushInlinedData { .. } => false,
         }
     }
@@ -214,6 +221,7 @@ impl Operation {
             | Operation::InlineInsert { .. }
             | Operation::InlineDelete { .. }
             | Operation::FlushInlinedData { .. }
+            | Operation::DeleteAttempt { .. }
             | Operation::RegisterInlineTable { .. } => None,
         }
     }
@@ -396,7 +404,8 @@ impl ChangeSet {
                 | Operation::InlineDelete { .. }
                 | Operation::ExpireDataFile { .. }
                 | Operation::FlushInlinedData { .. }
-                | Operation::ExpireDeleteFile { .. } => set.record_data_change(op),
+                | Operation::ExpireDeleteFile { .. }
+                | Operation::DeleteAttempt { .. } => set.record_data_change(op),
                 // None has a change-set kind; each exists so its commit
                 // mints a snapshot, or advances the schema version.
                 Operation::UpdateStats { .. }
@@ -530,6 +539,11 @@ impl ChangeSet {
             Operation::InlineDelete { table_id } => {
                 self.deleted_from_tables.insert(*table_id);
                 self.inlined_delete_tables.insert(*table_id);
+                self.deletes_untargeted_files = true;
+            }
+            // Conflicts like a delete; the stored change names nothing.
+            Operation::DeleteAttempt { table_id } => {
+                self.deleted_from_tables.insert(*table_id);
                 self.deletes_untargeted_files = true;
             }
             Operation::ExpireDataFile { table_id } | Operation::FlushInlinedData { table_id } => {

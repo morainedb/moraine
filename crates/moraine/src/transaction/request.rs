@@ -8,9 +8,10 @@ use crate::{
     Error, Result,
     catalog::{
         ColumnAlteration, ColumnDef, ColumnId, ColumnStats, DataFile, DataFileId, DeleteFile,
-        DeleteFileId, FlushedDataFile, InlineChunk, MacroId, MacroImplementationDef, MergedSource,
-        OptionScope, PartitionColumnDef, PathIdentity, ReplacedDeleteFile, RewrittenFile, SchemaId,
-        SnapshotId, SortKeyDef, Store, TableId, TagTarget, ViewId, projection::ProjectionCache,
+        DeleteFileId, FlushedDataFile, InlineChunk, MacroId, MacroImplementationDef, MappingId,
+        MergedSource, NameMappingDef, OptionScope, PartitionColumnDef, PathIdentity,
+        ReplacedDeleteFile, RewrittenFile, SchemaId, SnapshotId, SortKeyDef, Store, TableId,
+        TagTarget, ViewId, projection::ProjectionCache,
     },
     transaction::{
         commit::{self, Batch, StageOnto, Staging},
@@ -63,6 +64,19 @@ pub enum ColumnRef {
         /// Position among the table's columns as `columns_of` lists them.
         index: u64,
     },
+}
+
+/// A tag's target: a committed object, or one the request creates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TagRef {
+    /// A committed schema, table, or view.
+    Existing(TagTarget),
+    /// The schema a [`RequestOperation::CreateSchema`] creates.
+    CreatedSchema(Placeholder),
+    /// The table a [`RequestOperation::CreateTable`] creates.
+    CreatedTable(Placeholder),
+    /// The view a [`RequestOperation::CreateView`] creates.
+    CreatedView(Placeholder),
 }
 
 /// One operation of a [`CommitRequest`], mirroring a [`Transaction`] verb.
@@ -168,6 +182,8 @@ pub enum RequestOperation {
         placeholder: Placeholder,
         table: ObjectRef<TableId>,
         file: DataFile,
+        /// The name mapping the file's columns are read through, if any.
+        mapping: Option<ObjectRef<MappingId>>,
         column_refs: Vec<(ColumnId, ColumnRef)>,
     },
     ExpireDataFile {
@@ -207,12 +223,12 @@ pub enum RequestOperation {
         baseline: Option<ColumnStats>,
     },
     SetTag {
-        target: TagTarget,
+        target: TagRef,
         key: String,
         value: String,
     },
     RemoveTag {
-        target: TagTarget,
+        target: TagRef,
         key: String,
     },
     /// [`Transaction::set_column_tag`].
@@ -239,6 +255,16 @@ pub enum RequestOperation {
         table: ObjectRef<TableId>,
         parent: ColumnRef,
         def: ColumnDef,
+    },
+    /// [`Transaction::note_delete_attempt`].
+    NoteDeleteAttempt {
+        table: ObjectRef<TableId>,
+    },
+    /// [`Transaction::create_name_mapping`].
+    CreateNameMapping {
+        placeholder: Placeholder,
+        table: ObjectRef<TableId>,
+        entries: Vec<NameMappingDef>,
     },
     /// [`Transaction::register_inline_table`].
     RegisterInlineTable {
@@ -336,6 +362,8 @@ pub enum CreatedId {
     View(ViewId),
     /// A created macro.
     Macro(MacroId),
+    /// A name mapping of a table.
+    Mapping(MappingId),
     /// A registered data file.
     DataFile(DataFileId),
     /// A registered delete file.
@@ -410,6 +438,34 @@ impl Resolved {
         }
     }
 
+    fn mapping(&self, mapping: ObjectRef<MappingId>) -> Result<MappingId> {
+        match mapping {
+            ObjectRef::Existing(id) => Ok(id),
+            ObjectRef::Created(placeholder) => match self.lookup(placeholder)? {
+                CreatedId::Mapping(id) => Ok(*id),
+                _ => Err(Self::mismatch(placeholder, "name mapping")),
+            },
+        }
+    }
+
+    fn tag_target(&self, target: TagRef) -> Result<TagTarget> {
+        Ok(match target {
+            TagRef::Existing(target) => target,
+            TagRef::CreatedSchema(placeholder) => match self.lookup(placeholder)? {
+                CreatedId::Schema(id) => TagTarget::Schema(*id),
+                _ => return Err(Self::mismatch(placeholder, "schema")),
+            },
+            TagRef::CreatedTable(placeholder) => match self.lookup(placeholder)? {
+                CreatedId::Table { id, .. } => TagTarget::Table(*id),
+                _ => return Err(Self::mismatch(placeholder, "table")),
+            },
+            TagRef::CreatedView(placeholder) => match self.lookup(placeholder)? {
+                CreatedId::View(id) => TagTarget::View(*id),
+                _ => return Err(Self::mismatch(placeholder, "view")),
+            },
+        })
+    }
+
     fn data_file(&self, file: ObjectRef<DataFileId>) -> Result<DataFileId> {
         match file {
             ObjectRef::Existing(id) => Ok(id),
@@ -456,6 +512,7 @@ async fn replay(
         if !replay_definition(operation, tx, resolved).await?
             && !replay_table_shape(operation, tx, resolved).await?
             && !replay_inline(operation, tx, resolved).await?
+            && !replay_annotations(operation, tx, resolved).await?
         {
             replay_data(operation, tx, resolved).await?;
         }
@@ -730,6 +787,7 @@ async fn replay_data(
             placeholder,
             table,
             file,
+            mapping,
             column_refs,
         } => {
             let mut file = file.clone();
@@ -739,8 +797,12 @@ async fn replay_data(
                     stats.column_id = resolved.column(*column)?;
                 }
             }
+            let mapping = match mapping {
+                Some(mapping) => Some(resolved.mapping(*mapping)?),
+                None => None,
+            };
             let id = tx
-                .register_data_file(resolved.table(*table)?, file, &[])
+                .register_data_file_mapped(resolved.table(*table)?, file, mapping, &[])
                 .await?;
             resolved.record(*placeholder, CreatedId::DataFile(id))?;
         }
@@ -786,8 +848,41 @@ async fn replay_data(
             let stats = rebased_column_stats(tx, table, column, stats, baseline.as_ref()).await?;
             tx.update_column_stats(table, column, stats).await?;
         }
-        Op::SetTag { target, key, value } => tx.set_tag(*target, key, value).await?,
-        Op::RemoveTag { target, key } => tx.remove_tag(*target, key).await?,
+        _ => {
+            return Err(Error::Constraint(
+                "commit request operation is not a data operation".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Tags, options, name mappings, and delete attempts.
+async fn replay_annotations(
+    operation: &RequestOperation,
+    tx: &mut Transaction,
+    resolved: &mut Resolved,
+) -> Result<bool> {
+    use RequestOperation as Op;
+    match operation {
+        Op::SetTag { target, key, value } => {
+            tx.set_tag(resolved.tag_target(*target)?, key, value)
+                .await?;
+        }
+        Op::RemoveTag { target, key } => {
+            tx.remove_tag(resolved.tag_target(*target)?, key).await?;
+        }
+        Op::NoteDeleteAttempt { table } => tx.note_delete_attempt(resolved.table(*table)?).await?,
+        Op::CreateNameMapping {
+            placeholder,
+            table,
+            entries,
+        } => {
+            let id = tx
+                .create_name_mapping(resolved.table(*table)?, entries)
+                .await?;
+            resolved.record(*placeholder, CreatedId::Mapping(id))?;
+        }
         Op::SetColumnTag {
             table,
             column,
@@ -808,13 +903,9 @@ async fn replay_data(
         }
         Op::SetOption { scope, key, value } => tx.set_option(*scope, key, value).await?,
         Op::UnsetOption { scope, key } => tx.unset_option(*scope, key).await?,
-        _ => {
-            return Err(Error::Constraint(
-                "commit request operation is not a data operation".into(),
-            ));
-        }
+        _ => return Ok(false),
     }
-    Ok(())
+    Ok(true)
 }
 
 /// The client's counts carried onto the premise: verbatim when the premise

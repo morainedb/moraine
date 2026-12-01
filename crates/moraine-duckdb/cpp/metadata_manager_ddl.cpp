@@ -60,7 +60,7 @@ void MoraineMetadataManager::OnCreateSchema(duckdb::DuckLakeSchemaEntry &schema)
 
 void MoraineMetadataManager::OnCreateTable(duckdb::DuckLakeSchemaEntry &schema, const duckdb::CreateTableInfo &info,
                                            const duckdb::DuckLakeTableEntry &table) {
-	if (!info.partition_keys.empty() || !info.sort_keys.empty() || !info.options.empty() || !table.comment.IsNull()) {
+	if (!info.partition_keys.empty() || !info.sort_keys.empty() || !info.options.empty()) {
 		unsupported_ddl = true;
 		return;
 	}
@@ -83,21 +83,43 @@ void MoraineMetadataManager::OnCreateTable(duckdb::DuckLakeSchemaEntry &schema, 
 	}
 	created_tables.insert(change.id);
 	local_tables[change.id] = &table;
+	auto table_id = change.id;
 	captured_changes.push_back(std::move(change));
+	// Comments given with the definition tag the placeholder.
+	if (!table.comment.IsNull()) {
+		CapturedChange comment;
+		comment.kind = Kind::SetTag;
+		comment.tag_kind = 4;
+		comment.id = table_id;
+		comment.key = "comment";
+		comment.value = table.comment.ToString();
+		captured_changes.push_back(std::move(comment));
+	}
+	uint64_t position = 0;
+	for (auto &column : table.GetColumns().Logical()) {
+		if (!column.Comment().IsNull()) {
+			CapturedChange comment;
+			comment.kind = Kind::SetColumnTag;
+			comment.id = table_id;
+			comment.column_id = position;
+			comment.column_by_position = true;
+			comment.key = "comment";
+			comment.value = column.Comment().ToString();
+			captured_changes.push_back(std::move(comment));
+		}
+		position++;
+	}
 }
 
 void MoraineMetadataManager::OnCreateView(duckdb::DuckLakeViewEntry &view) {
-	// A comment on the created view would need a tag target the request
-	// cannot name before the commit allocates the id.
+	// View column tags have no verb yet; a view comment tags the placeholder.
 	auto info = view.GetInfo();
 	auto &view_info = info->Cast<duckdb::CreateViewInfo>();
-	bool column_comments = false;
 	for (auto &entry : view_info.column_comments_map) {
-		column_comments |= !entry.second.IsNull();
-	}
-	if (!view.comment.IsNull() || column_comments) {
-		unsupported_ddl = true;
-		return;
+		if (!entry.second.IsNull()) {
+			unsupported_ddl = true;
+			return;
+		}
 	}
 	CapturedChange change;
 	change.kind = Kind::CreateView;
@@ -111,7 +133,17 @@ void MoraineMetadataManager::OnCreateView(duckdb::DuckLakeViewEntry &view) {
 	if (change.has_aliases) {
 		change.aliases = duckdb::DuckLakeUtil::ToQuotedList(view.aliases);
 	}
+	auto view_id = change.id;
 	captured_changes.push_back(std::move(change));
+	if (!view.comment.IsNull()) {
+		CapturedChange comment;
+		comment.kind = Kind::SetTag;
+		comment.tag_kind = 5;
+		comment.id = view_id;
+		comment.key = "comment";
+		comment.value = view.comment.ToString();
+		captured_changes.push_back(std::move(comment));
+	}
 }
 
 void MoraineMetadataManager::OnCreateMacro(duckdb::MacroCatalogEntry &macro) {
@@ -180,10 +212,9 @@ void MoraineMetadataManager::CaptureComment(duckdb::CatalogEntry &entry, const d
 		unsupported_ddl = true;
 		return;
 	}
-	// A tag target is a committed id; the request cannot name a created one.
+	// A created entry is tagged through its placeholder.
 	if (duckdb::DuckLakeTransaction::IsTransactionLocal(change.id)) {
-		unsupported_ddl = true;
-		return;
+		change.tag_kind += 3;
 	}
 	change.key = "comment";
 	if (info.comment_value.IsNull()) {
@@ -202,14 +233,24 @@ void MoraineMetadataManager::CaptureColumnComment(duckdb::CatalogEntry &entry,
 		return;
 	}
 	auto &table = entry.Cast<duckdb::DuckLakeTableEntry>();
-	auto field = RootFieldId(table, info.column_name);
-	if (!field.IsValid()) {
-		unsupported_ddl = true;
-		return;
-	}
 	CapturedChange change;
 	change.id = table.GetTableId().index;
-	change.column_id = field.GetIndex();
+	if (duckdb::DuckLakeTransaction::IsTransactionLocal(change.id)) {
+		// A created table's columns are named by position.
+		if (!table.GetColumns().ColumnExists(info.column_name)) {
+			unsupported_ddl = true;
+			return;
+		}
+		change.column_id = table.GetColumns().GetColumn(info.column_name).Logical().index;
+		change.column_by_position = true;
+	} else {
+		auto field = RootFieldId(table, info.column_name);
+		if (!field.IsValid()) {
+			unsupported_ddl = true;
+			return;
+		}
+		change.column_id = field.GetIndex();
+	}
 	change.key = "comment";
 	if (info.comment_value.IsNull()) {
 		change.kind = Kind::RemoveColumnTag;

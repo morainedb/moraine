@@ -5,6 +5,7 @@
 #include "settings.hpp"
 #include "transaction_manager.hpp"
 
+#include "common/ducklake_name_map.hpp"
 #include "common/ducklake_util.hpp"
 #include "storage/ducklake_catalog.hpp"
 #include "storage/ducklake_catalog_set.hpp"
@@ -18,6 +19,7 @@
 #include "fault.hpp"
 #include "duckdb/common/types/column/column_data_collection.hpp"
 
+#include <functional>
 #include <memory>
 
 namespace moraine_duckdb {
@@ -167,6 +169,9 @@ constexpr int32_t kSetColumnTag = 35;
 constexpr int32_t kRemoveColumnTag = 36;
 constexpr int32_t kRenameView = 37;
 constexpr int32_t kAddField = 38;
+constexpr int32_t kNoteDeleteAttempt = 39;
+constexpr int32_t kCreateNameMapping = 40;
+constexpr int32_t kNameMappingDetail = 12;
 constexpr int32_t kSetOption = 27;
 constexpr int32_t kUnsetOption = 28;
 constexpr int32_t kPartitionColumnDetail = 1;
@@ -244,6 +249,17 @@ void ObjectRef(CellRecord &record, uint64_t id) {
 
 // The captured catalog changes, in statement order.
 void AddChangedFields(const CapturedChange &change, RequestHandle &request, uint64_t &column_placeholder);
+
+// The tagged column: a created table's column by position, else by field id.
+void TaggedColumn(CellRecord &record, const CapturedChange &change) {
+	if (change.column_by_position) {
+		record.U64(2);
+		record.U64(change.id);
+		record.U64(change.column_id);
+	} else {
+		record.ExistingColumn(change.column_id);
+	}
+}
 
 void AddCapturedChanges(duckdb::vector<CapturedChange> &changes, RequestHandle &request) {
 	using Kind = CapturedChange::Kind;
@@ -403,14 +419,14 @@ void AddCapturedChanges(duckdb::vector<CapturedChange> &changes, RequestHandle &
 			break;
 		case Kind::SetColumnTag:
 			ObjectRef(record, change.id);
-			record.ExistingColumn(change.column_id);
+			TaggedColumn(record, change);
 			record.Str(change.key);
 			record.Str(change.value);
 			request.Add(kSetColumnTag, record);
 			break;
 		case Kind::RemoveColumnTag:
 			ObjectRef(record, change.id);
-			record.ExistingColumn(change.column_id);
+			TaggedColumn(record, change);
 			record.Str(change.key);
 			request.Add(kRemoveColumnTag, record);
 			break;
@@ -587,6 +603,7 @@ void MoraineMetadataManager::AddFlushes(duckdb::DuckLakeTransaction &flush_trans
                                         duckdb::DuckLakeSnapshot transaction_snapshot, void *request_handle) {
 	auto &request = *static_cast<RequestHandle *>(request_handle);
 	auto &lake = transaction.GetCatalog();
+	duckdb::unordered_set<uint64_t> files_placed;
 	for (auto &flushed : flush_transaction.GetFlushedInlinedTables()) {
 		auto parsed = ParseInlinedDataTableName(flushed.inlined_table.table_name.GetIdentifierName());
 		if (!parsed) {
@@ -599,7 +616,9 @@ void MoraineMetadataManager::AddFlushes(duckdb::DuckLakeTransaction &flush_trans
 		record.U64(parsed->schema_version);
 		record.U64(flushed.flush_snapshot_id);
 		request.Add(kFlushInlinedData, record);
-		if (!flushed.wrote_files) {
+		// The files of a table flushed at several versions all go with the
+		// first; every version drains its own chunks.
+		if (!flushed.wrote_files || !files_placed.insert(table_id.index).second) {
 			continue;
 		}
 		auto table_entry = lake.GetEntryById(flush_transaction, transaction_snapshot, table_id);
@@ -607,6 +626,19 @@ void MoraineMetadataManager::AddFlushes(duckdb::DuckLakeTransaction &flush_trans
 			throw duckdb::InternalException("moraine: typed commit lost table %llu", table_id.index);
 		}
 		auto &table = table_entry->Cast<duckdb::DuckLakeTableEntry>();
+		// A file flushed from an older version can carry statistics of a
+		// column since dropped, which the table no longer has.
+		duckdb::unordered_set<uint64_t> live_fields;
+		std::function<void(const duckdb::DuckLakeColumnInfo &)> collect =
+		    [&](const duckdb::DuckLakeColumnInfo &column) {
+			    live_fields.insert(column.id.index);
+			    for (auto &child : column.children) {
+				    collect(child);
+			    }
+		    };
+		for (auto &column : table.GetTableColumns()) {
+			collect(column);
+		}
 		for (auto &entry : flush_transaction.GetLocalChanges().Changes()) {
 			if (entry.first != table_id) {
 				continue;
@@ -618,6 +650,9 @@ void MoraineMetadataManager::AddFlushes(duckdb::DuckLakeTransaction &flush_trans
 				auto snapshot = transaction_snapshot;
 				auto info =
 				    duckdb::DuckLakeTransaction::BuildDataFileInfo(file, snapshot, table_id, duckdb::optional_idx());
+				for (auto it = info.column_stats.begin(); it != info.column_stats.end();) {
+					it = live_fields.count(it->first.index) ? std::next(it) : info.column_stats.erase(it);
+				}
 				auto path = duckdb::DuckLakeMetadataManager::GetRelativePath(info.file_name, table.DataPath(),
 				                                                             lake.Separator());
 				AddFlushedFile(request, file, info, path);
@@ -909,25 +944,23 @@ bool MoraineMetadataManager::TypedRouteSupports(duckdb::DuckLakeTransaction &flu
 			return false;
 		}
 	}
-	// A delete that matched no rows still conflicts with a concurrent insert,
-	// which only DuckLake's own check expresses.
-	for (auto &table_id : changes.tables_delete_attempted) {
-		if (!changes.tables_deleted_from.count(table_id) && !changes.tables_deleted_inlined.count(table_id)) {
+	if (flush_transaction.ExpiresSnapshotsOnCommit() || !flush_transaction.GetFlushedInlinedFileDeletions().empty()) {
+		return false;
+	}
+	// A name mapping of a table created here would name fields the commit
+	// has not allocated.
+	for (auto &entry : flush_transaction.GetNewNameMaps().name_maps) {
+		if (duckdb::DuckLakeTransaction::IsTransactionLocal(entry.second->table_id.index)) {
 			return false;
 		}
 	}
-	if (flush_transaction.ExpiresSnapshotsOnCommit() || !flush_transaction.GetNewNameMaps().name_maps.empty() ||
-	    !flush_transaction.GetFlushedInlinedFileDeletions().empty()) {
-		return false;
-	}
-	// One flushed inline table per table: the flushed files of a table all
-	// belong to it, and the request cannot split them further.
 	duckdb::unordered_set<uint64_t> flushed_tables;
 	for (auto &flushed : flush_transaction.GetFlushedInlinedTables()) {
 		auto parsed = ParseInlinedDataTableName(flushed.inlined_table.table_name.GetIdentifierName());
-		if (!parsed || !flushed_tables.insert(parsed->table_id).second) {
+		if (!parsed) {
 			return false;
 		}
+		flushed_tables.insert(parsed->table_id);
 	}
 	bool publishes = !captured_changes.empty() || !dropped_files.empty() || !pending_options.empty();
 	// Index entries come from the staged route's maintenance, so a table
@@ -990,13 +1023,9 @@ bool MoraineMetadataManager::TypedRouteSupports(duckdb::DuckLakeTransaction &flu
 		    (table_changes.new_inlined_file_deletes && !table_changes.new_inlined_file_deletes->file_deletes.empty())) {
 			publishes = true;
 		}
-		if (table_changes.new_inlined_data && table_changes.new_inlined_data->HasPreservedRowIds()) {
-			return false;
-		}
 		for (auto &file : table_changes.new_data_files) {
 			bool flushed = file.flush_row_id_start.IsValid();
-			if (!file.delete_files.empty() || file.mapping_id.IsValid() || !file.created_by_ducklake ||
-			    (flushed && !flushed_tables.count(entry.first.index)) ||
+			if (!file.delete_files.empty() || (flushed && !flushed_tables.count(entry.first.index)) ||
 			    (!flushed && file.max_partial_file_snapshot.IsValid())) {
 				return false;
 			}
@@ -1064,6 +1093,32 @@ void MoraineMetadataManager::FlushChangesTyped(duckdb::DuckLakeTransaction &flus
 	bool schema_changed = flush_transaction.SchemaChangesMade();
 	AddInlineTableRegistrations(flush_transaction, transaction_snapshot, transaction_changes, &request);
 	AddAddedColumnStats(flush_transaction, &request);
+	for (auto &table_id : transaction_changes.tables_delete_attempted) {
+		if (transaction_changes.tables_deleted_from.count(table_id) ||
+		    transaction_changes.tables_deleted_inlined.count(table_id)) {
+			continue;
+		}
+		CellRecord record;
+		ObjectRef(record, table_id.index);
+		request.Add(kNoteDeleteAttempt, record);
+	}
+	for (auto &entry : flush_transaction.GetNewNameMaps().name_maps) {
+		auto &mapping = *entry.second;
+		CellRecord record;
+		record.U64(entry.first.index);
+		ObjectRef(record, mapping.table_id.index);
+		request.Add(kCreateNameMapping, record);
+		for (auto &column : mapping.FlattenColumns()) {
+			CellRecord detail;
+			detail.U64(column.column_id);
+			detail.Str(column.source_name);
+			detail.U64(column.target_field_id.index);
+			detail.OptU64(column.parent_column.IsValid(),
+			              column.parent_column.IsValid() ? column.parent_column.GetIndex() : 0);
+			detail.Bool(column.hive_partition);
+			request.AddDetail(kNameMappingDetail, detail);
+		}
+	}
 	// Data files take their ids before delete files, then compaction outputs,
 	// as DuckLake allocates them.
 	AddFlushes(flush_transaction, transaction_snapshot, &request);
@@ -1147,6 +1202,10 @@ void MoraineMetadataManager::FlushChangesTyped(duckdb::DuckLakeTransaction &flus
 			record.U64(info.file_size_bytes);
 			record.U64(info.footer_size.IsValid() ? info.footer_size.GetIndex() : 0);
 			record.OptStr(!info.encryption_key.empty(), Base64Key(info.encryption_key));
+			if (file.mapping_id.IsValid()) {
+				record.U64(1);
+				record.U64(file.mapping_id.index);
+			}
 			request.Add(kRegisterDataFile, record);
 			if (created_here) {
 				// The file names the table's columns by DuckLake's pre-order field
@@ -1235,15 +1294,38 @@ void MoraineMetadataManager::FlushChangesTyped(duckdb::DuckLakeTransaction &flus
 					ThrowMoraineError(error);
 				}
 			}
-			for (auto &chunk : inlined.data->Chunks()) {
-				ArrowBytes body(EncodeInlineChunkRows(context, chunk, 0, 0, chunk.size()));
+			auto insert_rows = [&](duckdb::DataChunk &chunk, duckdb::idx_t offset, duckdb::idx_t rows, bool preserved,
+			                       uint64_t row_id_start) {
+				ArrowBytes body(EncodeInlineChunkRows(context, chunk, 0, offset, rows));
 				MoraineError error {};
 				if (moraine_commit_request_inline_insert(request.request, created_here ? 1 : 0, table_id.index,
 				                                         schema_version, schema.bytes.data, schema.bytes.len,
-				                                         body.bytes.data, body.bytes.len, chunk.size(), false, 0,
+				                                         body.bytes.data, body.bytes.len, rows, preserved, row_id_start,
 				                                         &error) != MORAINE_OK) {
 					ThrowMoraineError(error);
 				}
+			};
+			// Rows that keep their ids go in runs of consecutive ids, as the
+			// request takes a start per chunk.
+			bool preserved = inlined.HasPreservedRowIds();
+			duckdb::idx_t position = 0;
+			for (auto &chunk : inlined.data->Chunks()) {
+				if (!preserved) {
+					insert_rows(chunk, 0, chunk.size(), false, 0);
+					continue;
+				}
+				duckdb::idx_t run_start = 0;
+				while (run_start < chunk.size()) {
+					auto first = static_cast<uint64_t>(inlined.row_ids[position + run_start]);
+					duckdb::idx_t run_end = run_start + 1;
+					while (run_end < chunk.size() && static_cast<uint64_t>(inlined.row_ids[position + run_end]) ==
+					                                     first + (run_end - run_start)) {
+						run_end++;
+					}
+					insert_rows(chunk, run_start, run_end - run_start, true, first);
+					run_start = run_end;
+				}
+				position += chunk.size();
 			}
 		}
 

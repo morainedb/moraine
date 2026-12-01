@@ -93,6 +93,7 @@ async fn request_resolves_placeholders_and_reports_created_ids() {
                     placeholder: file,
                     table: ObjectRef::Created(table),
                     file: parquet("orders-1.parquet"),
+                    mapping: None,
                     column_refs: Vec::new(),
                 },
                 RequestOperation::UpdateTableStats {
@@ -161,6 +162,7 @@ async fn request_conflicts_with_an_alteration_after_its_baseline() {
                 placeholder: Placeholder::new(1),
                 table: ObjectRef::Existing(table),
                 file: parquet("orders-1.parquet"),
+                mapping: None,
                 column_refs: Vec::new(),
             }],
         })
@@ -202,6 +204,7 @@ async fn request_tolerates_benign_commits_after_its_baseline() {
                 placeholder: Placeholder::new(1),
                 table: ObjectRef::Existing(orders),
                 file: parquet("orders-1.parquet"),
+                mapping: None,
                 column_refs: Vec::new(),
             }],
         })
@@ -262,6 +265,7 @@ async fn malformed_requests_are_refused() {
                 placeholder: Placeholder::new(1),
                 table: ObjectRef::Created(Placeholder::new(9)),
                 file: parquet("orders-1.parquet"),
+                mapping: None,
                 column_refs: Vec::new(),
             }],
         })
@@ -359,6 +363,7 @@ async fn inline_file_deletes_record_positions() {
                 placeholder: file,
                 table: ObjectRef::Existing(table),
                 file: parquet("orders-1.parquet"),
+                mapping: None,
                 column_refs: Vec::new(),
             }],
         })
@@ -514,6 +519,7 @@ async fn request_statistics_rebase_over_a_concurrent_append() {
                     placeholder: Placeholder::new(1),
                     table: ObjectRef::Existing(table),
                     file: parquet("orders-1.parquet"),
+                    mapping: None,
                     column_refs: Vec::new(),
                 },
                 RequestOperation::UpdateTableStats {
@@ -661,6 +667,7 @@ async fn file_statistics_resolve_created_columns() {
                     placeholder: Placeholder::new(2),
                     table: ObjectRef::Created(table),
                     file,
+                    mapping: None,
                     column_refs: vec![(ColumnId::new(900), ColumnRef::Defined { table, index: 1 })],
                 },
             ],
@@ -777,6 +784,7 @@ async fn a_replacing_delete_file_removes_the_old_record_outright() {
                 placeholder: Placeholder::new(1),
                 table: ObjectRef::Existing(table),
                 file: parquet("orders-1.parquet"),
+                mapping: None,
                 column_refs: Vec::new(),
             }],
         })
@@ -970,6 +978,7 @@ async fn merge_two_files(catalog: &Catalog) -> Merged {
                 placeholder: Placeholder::new(1),
                 table: ObjectRef::Existing(table),
                 file,
+                mapping: None,
                 column_refs: Vec::new(),
             }],
         }
@@ -1111,6 +1120,7 @@ async fn a_rewrite_ends_its_source_with_history() {
                 placeholder: Placeholder::new(1),
                 table: ObjectRef::Existing(table),
                 file: parquet("orders-1.parquet"),
+                mapping: None,
                 column_refs: Vec::new(),
             }],
         })
@@ -1335,6 +1345,7 @@ async fn statistics_merge_when_the_baseline_row_did_not_exist() {
                 placeholder: Placeholder::new(1),
                 table: ObjectRef::Existing(table),
                 file: parquet(path),
+                mapping: None,
                 column_refs: Vec::new(),
             },
             RequestOperation::UpdateColumnStats {
@@ -1462,4 +1473,142 @@ async fn renames_fields_and_type_changes_replay() {
         })
         .await
         .unwrap();
+}
+
+/// A delete that matched no rows conflicts with an insert committed after
+/// its baseline, as DuckLake's check has it.
+#[tokio::test]
+async fn a_delete_that_matched_nothing_conflicts_with_a_later_insert() {
+    let catalog = open().await;
+    let (table, baseline) = seed_table(&catalog, "orders").await;
+    catalog
+        .commit_request(&CommitRequest {
+            baseline,
+            operations: vec![RequestOperation::RegisterDataFile {
+                placeholder: Placeholder::new(1),
+                table: ObjectRef::Existing(table),
+                file: parquet("orders-1.parquet"),
+                mapping: None,
+                column_refs: Vec::new(),
+            }],
+        })
+        .await
+        .unwrap();
+    let refused = catalog
+        .commit_request(&CommitRequest {
+            baseline,
+            operations: vec![
+                RequestOperation::NoteDeleteAttempt {
+                    table: ObjectRef::Existing(table),
+                },
+                RequestOperation::RegisterDataFile {
+                    placeholder: Placeholder::new(1),
+                    table: ObjectRef::Existing(table),
+                    file: parquet("orders-2.parquet"),
+                    mapping: None,
+                    column_refs: Vec::new(),
+                },
+            ],
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(refused, crate::Error::CommitConflict(_)),
+        "{refused}"
+    );
+}
+
+/// A name mapping lands with the file that reads through it, and a comment
+/// tags a table the same request creates.
+#[tokio::test]
+async fn name_mappings_and_created_entry_tags_resolve() {
+    let catalog = open().await;
+    let (table, baseline) = seed_table(&catalog, "orders").await;
+    let found = std::sync::Mutex::new(None);
+    catalog
+        .commit(async |tx| {
+            let schema = tx.schema_by_name("main").await?.expect("main").id;
+            let columns = tx.columns_of(table).await?;
+            let a = columns
+                .iter()
+                .find(|column| column.name == "a")
+                .expect("a")
+                .id;
+            *found.lock().unwrap() = Some((schema, a));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (schema, a) = found.into_inner().unwrap().unwrap();
+    let receipt = catalog
+        .commit_request(&CommitRequest {
+            baseline,
+            operations: vec![
+                RequestOperation::CreateNameMapping {
+                    placeholder: Placeholder::new(1),
+                    table: ObjectRef::Existing(table),
+                    entries: vec![crate::catalog::NameMappingDef {
+                        column_id: 1,
+                        source_name: "alpha".into(),
+                        target_field_id: a.get(),
+                        parent_column: None,
+                        is_partition: false,
+                    }],
+                },
+                RequestOperation::RegisterDataFile {
+                    placeholder: Placeholder::new(2),
+                    table: ObjectRef::Existing(table),
+                    file: parquet("mapped.parquet"),
+                    mapping: Some(ObjectRef::Created(Placeholder::new(1))),
+                    column_refs: Vec::new(),
+                },
+                RequestOperation::CreateTable {
+                    placeholder: Placeholder::new(3),
+                    schema: ObjectRef::Existing(schema),
+                    name: "events".into(),
+                    columns: vec![column("id")],
+                    identity: None,
+                },
+                RequestOperation::SetTag {
+                    target: TagRef::CreatedTable(Placeholder::new(3)),
+                    key: "comment".into(),
+                    value: "new".into(),
+                },
+            ],
+        })
+        .await
+        .unwrap();
+    assert!(matches!(receipt.created[0].1, CreatedId::Mapping(_)));
+    let CreatedId::Table { id: events, .. } = receipt.created[2].1 else {
+        panic!("table placeholder resolved to {:?}", receipt.created[2].1);
+    };
+    let files = crate::ffi_support::metadata_cursor::MetadataCursor::open(
+        &catalog,
+        crate::ffi_support::staged::TableKind::DataFile,
+        Some(table.get()),
+        None,
+    )
+    .await
+    .unwrap()
+    .data_files()
+    .await
+    .unwrap()
+    .records;
+    assert!(files[0].mapping_id.is_some());
+    let tags = crate::ffi_support::metadata_cursor::MetadataCursor::open(
+        &catalog,
+        crate::ffi_support::staged::TableKind::Tag,
+        None,
+        None,
+    )
+    .await
+    .unwrap()
+    .tags()
+    .await
+    .unwrap()
+    .records;
+    assert!(
+        tags.iter()
+            .any(|tag| tag.object_id == events.get() && tag.value == "new")
+    );
 }

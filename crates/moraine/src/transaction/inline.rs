@@ -127,6 +127,14 @@ async fn translated_flushes(
             .await?
             .into_iter()
             .collect();
+            deregister_emptied_version(
+                db_tx,
+                table_id,
+                schema_version,
+                flush_snapshot,
+                &mut writes,
+            )
+            .await?;
 
             Ok::<_, Error>((writes, drained))
         })
@@ -155,6 +163,44 @@ fn schema_write_if_new(
             arrow_schema,
         ))),
     }
+}
+
+/// Deregisters a flushed version that a later version superseded once the
+/// flush leaves it no chunk, as DuckLake drops the emptied inlined table
+/// after such a commit.
+async fn deregister_emptied_version(
+    db_tx: &CommitSession,
+    table_id: u64,
+    schema_version: u64,
+    flush_snapshot: u64,
+    writes: &mut Vec<StagedWrite>,
+) -> Result<()> {
+    let (registered, dropped, headers) = futures::try_join!(
+        store_inline::scan_inline_schemas(db_tx.handle(), table_id),
+        store_inline::scan_inline_dropped_schemas(db_tx.handle(), table_id),
+        store_inline::scan_inline_chunk_headers(db_tx.handle(), table_id),
+    )?;
+    let dropped: HashSet<u64> = dropped.into_iter().collect();
+    let superseded = registered
+        .iter()
+        .any(|(version, _)| *version > schema_version && !dropped.contains(version));
+    if !superseded || dropped.contains(&schema_version) {
+        return Ok(());
+    }
+    let remaining = headers.iter().any(|locator| {
+        matches!(locator.operation(), crate::store::key::InlineOperation::Insert { schema_version: version, begin_snapshot, .. }
+            if version == schema_version && begin_snapshot > flush_snapshot)
+    });
+    if remaining {
+        return Ok(());
+    }
+    crate::transaction::staged::inline::translate_inline_schema_drop(
+        db_tx,
+        table_id,
+        schema_version,
+        writes,
+    )
+    .await
 }
 
 /// The `(table, version)` pairs whose schema records `ops` register.

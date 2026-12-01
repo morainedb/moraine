@@ -10,9 +10,10 @@
 use moraine::{
     ColumnAlteration, ColumnDef, ColumnId, ColumnRef, ColumnStats, DataFile, DataFileId,
     DeleteFile, FileColumnStats, FileVariantStats, FlushedDataFile, MacroId,
-    MacroImplementationDef, MacroParameterDef, MergedSource, ObjectRef, OptionScope, PathIdentity,
-    Placeholder, ReplacedDeleteFile, RequestOperation as Op, RewrittenFile, SchemaId, SnapshotId,
-    SortKeyDef, TableCounts, TableId, TagTarget, ViewId, ffi_support::staged::Cell,
+    MacroImplementationDef, MacroParameterDef, MappingId, MergedSource, NameMappingDef, ObjectRef,
+    OptionScope, PathIdentity, Placeholder, ReplacedDeleteFile, RequestOperation as Op,
+    RewrittenFile, SchemaId, SnapshotId, SortKeyDef, TableCounts, TableId, TagRef, TagTarget,
+    ViewId, ffi_support::staged::Cell,
 };
 
 use crate::error::AbiError;
@@ -197,13 +198,16 @@ impl<'a> Cursor<'a> {
         })
     }
 
-    fn tag_target(&mut self) -> Result<TagTarget, AbiError> {
+    fn tag_target(&mut self) -> Result<TagRef, AbiError> {
         let kind = self.u64()?;
         let id = self.u64()?;
         match kind {
-            0 => Ok(TagTarget::Schema(SchemaId::new(id))),
-            1 => Ok(TagTarget::Table(TableId::new(id))),
-            2 => Ok(TagTarget::View(ViewId::new(id))),
+            0 => Ok(TagRef::Existing(TagTarget::Schema(SchemaId::new(id)))),
+            1 => Ok(TagRef::Existing(TagTarget::Table(TableId::new(id)))),
+            2 => Ok(TagRef::Existing(TagTarget::View(ViewId::new(id)))),
+            3 => Ok(TagRef::CreatedSchema(Placeholder::new(id))),
+            4 => Ok(TagRef::CreatedTable(Placeholder::new(id))),
+            5 => Ok(TagRef::CreatedView(Placeholder::new(id))),
             _ => Err(self.malformed("is not a tag target kind")),
         }
     }
@@ -385,12 +389,24 @@ fn view_macro_operation(kind: i32, cursor: &mut Cursor<'_>) -> Result<Op, AbiErr
 /// Kinds 19 through 28: file, statistics, tag, and option operations.
 fn data_operation(kind: i32, cursor: &mut Cursor<'_>) -> Result<Op, AbiError> {
     Ok(match kind {
-        19 => Op::RegisterDataFile {
-            placeholder: cursor.placeholder()?,
-            table: cursor.object(TableId::new)?,
-            file: cursor.data_file()?,
-            column_refs: Vec::new(),
-        },
+        19 => {
+            let placeholder = cursor.placeholder()?;
+            let table = cursor.object(TableId::new)?;
+            let file = cursor.data_file()?;
+            // Optional: the name mapping the file is read through.
+            let mapping = if cursor.remaining() {
+                Some(cursor.object(MappingId::new)?)
+            } else {
+                None
+            };
+            Op::RegisterDataFile {
+                placeholder,
+                table,
+                file,
+                mapping,
+                column_refs: Vec::new(),
+            }
+        }
         20 => Op::ExpireDataFile {
             table: TableId::new(cursor.u64()?),
             file: DataFileId::new(cursor.u64()?),
@@ -464,7 +480,7 @@ fn data_operation(kind: i32, cursor: &mut Cursor<'_>) -> Result<Op, AbiError> {
     })
 }
 
-/// Kinds 29 through 38: inlined-data, commit-record, maintenance, tag, and
+/// Kinds 29 through 40: inlined-data, commit-record, maintenance, tag, and
 /// late catalog operations.
 fn inline_operation(kind: i32, cursor: &mut Cursor<'_>) -> Result<Op, AbiError> {
     Ok(match kind {
@@ -523,12 +539,20 @@ fn inline_operation(kind: i32, cursor: &mut Cursor<'_>) -> Result<Op, AbiError> 
             parent: cursor.column()?,
             def: ColumnDef::default(),
         },
+        39 => Op::NoteDeleteAttempt {
+            table: cursor.object(TableId::new)?,
+        },
+        40 => Op::CreateNameMapping {
+            placeholder: cursor.placeholder()?,
+            table: cursor.object(TableId::new)?,
+            entries: Vec::new(),
+        },
         _ => return Err(AbiError::invalid_argument("unreachable operation kind")),
     })
 }
 
 fn operation_name(kind: i32) -> Result<&'static str, AbiError> {
-    const NAMES: [&str; 39] = [
+    const NAMES: [&str; 41] = [
         "create_schema",
         "drop_schema",
         "create_table",
@@ -568,6 +592,8 @@ fn operation_name(kind: i32) -> Result<&'static str, AbiError> {
         "remove_column_tag",
         "rename_view",
         "add_field",
+        "note_delete_attempt",
+        "create_name_mapping",
     ];
     usize::try_from(kind)
         .ok()
@@ -585,6 +611,24 @@ pub(super) fn detail(kind: i32, cells: &[Cell], last: &mut Op) -> Result<(), Abi
         3 | 4 => macro_detail(kind, cells, last),
         5..=8 => file_detail(kind, cells, last),
         9..=11 => compaction_detail(kind, cells, last),
+        12 => {
+            let mut cursor = Cursor::new("name_mapping", cells);
+            let entry = NameMappingDef {
+                column_id: cursor.u64()?,
+                source_name: cursor.str()?,
+                target_field_id: cursor.u64()?,
+                parent_column: cursor.opt_u64()?,
+                is_partition: cursor.bool()?,
+            };
+            cursor.finish()?;
+            match last {
+                Op::CreateNameMapping { entries, .. } => {
+                    entries.push(entry);
+                    Ok(())
+                }
+                _ => Err(mismatch("name mapping")),
+            }
+        }
         _ => Err(AbiError::invalid_argument(format!(
             "commit request: unknown detail kind {kind}"
         ))),

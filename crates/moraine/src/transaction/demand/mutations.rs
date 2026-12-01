@@ -4,9 +4,9 @@ use super::{
     ColumnAlteration, ColumnDef, ColumnId, ColumnOrder, ColumnStats, DataFile, DataFileId,
     DeleteFile, DeleteFileId, EntityKey, FileIndexEntry, FileIndexRemoval, FlushedDataFile,
     IndexDef, IndexEntry, IndexId, IndexMaintenance, IndexState, InlineChunk, Kind, MacroId,
-    MacroImplementationDef, MergedSource, OptionScope, PartitionColumnDef, PartitionId,
-    PathIdentity, ReplacedDeleteFile, Result, RewrittenFile, SchemaId, SnapshotId, SortId,
-    SortKeyDef, TableId, TagTarget, Transaction, ViewId,
+    MacroImplementationDef, MappingId, MergedSource, NameMappingDef, OptionScope,
+    PartitionColumnDef, PartitionId, PathIdentity, ReplacedDeleteFile, Result, RewrittenFile,
+    SchemaId, SnapshotId, SortId, SortKeyDef, TableId, TagTarget, Transaction, ViewId,
 };
 
 impl Transaction {
@@ -565,6 +565,54 @@ impl Transaction {
         self.definition(table).await?;
         self.inner.register_data_file(table, file, index_entries)
     }
+    /// Records a delete that matched no rows, which conflicts with a
+    /// concurrent insert into the table.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::NotFound`] if the table is not live.
+    pub async fn note_delete_attempt(&mut self, table: TableId) -> Result<()> {
+        self.definition(table).await?;
+        self.inner.note_delete_attempt(table)
+    }
+
+    /// Creates a name mapping of a table.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::NotFound`] if the table or a target column
+    /// is not live, or [`crate::Error::Constraint`] if `entries` is empty.
+    pub async fn create_name_mapping(
+        &mut self,
+        table: TableId,
+        entries: &[NameMappingDef],
+    ) -> Result<MappingId> {
+        self.definition(table).await?;
+        self.range(Kind::Mapping, Some(table.get())).await?;
+        self.inner.create_name_mapping(table, entries)
+    }
+
+    /// Registers a data file read through one of the table's name mappings.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::register_data_file`]; also [`crate::Error::NotFound`] if
+    /// the mapping is not the table's.
+    pub async fn register_data_file_mapped(
+        &mut self,
+        table: TableId,
+        file: DataFile,
+        mapping: Option<MappingId>,
+        index_entries: &[FileIndexEntry],
+    ) -> Result<DataFileId> {
+        self.definition(table).await?;
+        if mapping.is_some() {
+            self.range(Kind::Mapping, Some(table.get())).await?;
+        }
+        self.inner
+            .register_data_file_mapped(table, file, mapping, index_entries)
+    }
+
     /// Expires a data file, removing it and subtracting its contribution
     /// from the table's statistics.
     ///

@@ -439,6 +439,7 @@ fn export_receipt(receipt: moraine::CommitReceipt) -> Result<MoraineCommitReceip
                 CreatedId::Macro(id) => (4, id.get(), Vec::new()),
                 CreatedId::DataFile(id) => (5, id.get(), Vec::new()),
                 CreatedId::DeleteFile(id) => (6, id.get(), Vec::new()),
+                CreatedId::Mapping(id) => (7, id.get(), Vec::new()),
             };
             payload = payload.saturating_add((columns.len() * size_of::<u64>()) as u64);
             let mut columns = columns.into_boxed_slice();

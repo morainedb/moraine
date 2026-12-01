@@ -72,8 +72,10 @@ struct CapturedChange {
 	duckdb::DuckLakePath path;
 	//! Created-table columns, or the one added column once its entry arrives.
 	duckdb::vector<duckdb::DuckLakeColumnInfo> columns;
-	//! The renamed, altered, dropped, or tagged column's field id.
+	//! The renamed, altered, dropped, or tagged column's field id, or its
+	//! position when the table is one this transaction created.
 	uint64_t column_id = 0;
+	bool column_by_position = false;
 	//! An added, altered, or renamed column, partitioning, or sorting
 	//! awaiting the table version that carries it.
 	bool awaiting_column = false;

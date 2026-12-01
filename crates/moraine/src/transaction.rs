@@ -23,7 +23,7 @@ pub use demand::Transaction;
 pub use migration::MigrationReport;
 pub use request::{
     ColumnRef, CommitReceipt, CommitRequest, CreatedId, ObjectRef, Placeholder, RequestOperation,
-    TableCounts,
+    TableCounts, TagRef,
 };
 pub(crate) use verbs::EncodedIndexEntry;
 pub(crate) mod demand;

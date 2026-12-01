@@ -14,9 +14,9 @@ use crate::{
         CatalogSnapshot, ColumnAlteration, ColumnDef, ColumnId, ColumnOrder, ColumnStats, DataFile,
         DataFileId, DeleteFile, DeleteFileId, FileIndexEntry, FileIndexRemoval, FlushedDataFile,
         IndexDef, IndexEntry, IndexId, IndexMaintenance, IndexState, InlineChunk, MacroId,
-        MacroImplementationDef, MergedSource, OptionScope, PartitionColumnDef, PartitionId,
-        PathIdentity, ReplacedDeleteFile, RewrittenFile, SchemaId, SnapshotId, SortId, SortKeyDef,
-        TableId, TagTarget, ViewId,
+        MacroImplementationDef, MappingId, MergedSource, NameMappingDef, OptionScope,
+        PartitionColumnDef, PartitionId, PathIdentity, ReplacedDeleteFile, RewrittenFile, SchemaId,
+        SnapshotId, SortId, SortKeyDef, TableId, TagTarget, ViewId,
     },
     error::{Error, Result},
     store::{
@@ -25,9 +25,9 @@ use crate::{
         proto::{
             ColumnTag, ColumnValue, DataFileValue, DeleteFileValue, FileColumnStatsValue,
             FilePartitionValue, FileVariantStats, GcFileValue, IndexValue, MacroImplementation,
-            MacroParameter, MacroValue, PartitionColumn, PartitionValue, SchemaValue,
-            SortExpression, SortValue, TableColumnStatsValue, TableStatsValue, TableValue,
-            TagEntry, TagValue, ViewValue,
+            MacroParameter, MacroValue, MappingValue, NameMapping, PartitionColumn, PartitionValue,
+            SchemaValue, SortExpression, SortValue, TableColumnStatsValue, TableStatsValue,
+            TableValue, TagEntry, TagValue, ViewValue,
         },
     },
     transaction::{
@@ -1651,7 +1651,35 @@ impl Transaction {
         file: DataFile,
         index_entries: &[FileIndexEntry],
     ) -> Result<DataFileId> {
+        self.register_data_file_mapped(table, file, None, index_entries)
+    }
+
+    /// As [`Self::register_data_file`], with the file's columns read through
+    /// a name mapping of the table.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::register_data_file`]; also [`Error::NotFound`] if the
+    /// mapping is not one of the table's.
+    pub fn register_data_file_mapped(
+        &mut self,
+        table: TableId,
+        file: DataFile,
+        mapping: Option<MappingId>,
+        index_entries: &[FileIndexEntry],
+    ) -> Result<DataFileId> {
         self.live_table(table)?;
+        if let Some(mapping) = mapping
+            && !self
+                .state
+                .mappings
+                .get(&table.get())
+                .is_some_and(|mappings| mappings.contains_key(&mapping.get()))
+        {
+            return Err(Error::NotFound(format!(
+                "name mapping {mapping} of table {table}"
+            )));
+        }
         for entry in &file.column_stats {
             self.live_column(table, entry.column_id)?;
         }
@@ -1701,7 +1729,7 @@ impl Transaction {
             row_id_start: Some(row_id_start),
             partition_id,
             encryption_key: file.encryption_key,
-            mapping_id: None,
+            mapping_id: mapping.map(MappingId::get),
             partial_max: None,
             partition_values: file_partition_values(&file.partition_values),
             row_group_count: None,
@@ -1785,6 +1813,61 @@ impl Transaction {
             )?;
         }
         Ok(())
+    }
+
+    /// Records a delete that matched no rows: it conflicts with a concurrent
+    /// insert into the table, as DuckLake's check does, and stores nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotFound`] if the table is not live.
+    pub fn note_delete_attempt(&mut self, table: TableId) -> Result<()> {
+        self.live_table(table)?;
+        self.ops.push(Operation::DeleteAttempt {
+            table_id: table.get(),
+        });
+        Ok(())
+    }
+
+    /// Creates a name mapping of a table, by which a data file's columns are
+    /// read by name; the id comes from the data-file counter, as DuckLake
+    /// allocates it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotFound`] if the table or a target column is not
+    /// live, or [`Error::Constraint`] if `entries` is empty.
+    pub fn create_name_mapping(
+        &mut self,
+        table: TableId,
+        entries: &[NameMappingDef],
+    ) -> Result<MappingId> {
+        self.live_table(table)?;
+        if entries.is_empty() {
+            return Err(Error::Constraint(format!(
+                "name mapping of table {table} names no columns"
+            )));
+        }
+        for entry in entries {
+            self.live_column(table, ColumnId::new(entry.target_field_id))?;
+        }
+        let mapping_id = self.alloc_file_id();
+        self.state.put_mapping(MappingValue {
+            mapping_id,
+            table_id: table.get(),
+            map_type: "map_by_name".to_owned(),
+            name_mappings: entries
+                .iter()
+                .map(|entry| NameMapping {
+                    column_id: entry.column_id,
+                    source_name: entry.source_name.clone(),
+                    target_field_id: entry.target_field_id,
+                    parent_column: entry.parent_column,
+                    is_partition: entry.is_partition,
+                })
+                .collect(),
+        });
+        Ok(MappingId::new(mapping_id))
     }
 
     /// Expires a data file, removing it and subtracting its contribution
