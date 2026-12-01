@@ -1439,6 +1439,50 @@ fn typed_commits_route_ddl_without_metadata_sql() {
     );
 }
 
+/// A column added with a default in the transaction that also appends gets
+/// bounds covering the default and the appended values.
+#[test]
+#[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
+fn typed_commits_merge_added_column_defaults_with_appends() {
+    let store = TempDir::new("typed-commit-added-default");
+    let data = TempDir::new("typed-commit-added-default-data");
+    run_ducklake_sql(
+        store.path(),
+        data.path(),
+        "CALL lake.set_option('data_inlining_row_limit', 0);
+         CREATE TABLE lake.main.t(id BIGINT);
+         INSERT INTO lake.main.t SELECT range FROM range(10);",
+    );
+    let queries = query_log(
+        store.path(),
+        data.path(),
+        "lake",
+        &[
+            "BEGIN; ALTER TABLE lake.main.t ADD COLUMN bonus INTEGER DEFAULT 42; \
+             INSERT INTO lake.main.t VALUES (10, 43), (11, 41); COMMIT;",
+        ],
+    );
+    assert_no_metadata_writes(&queries);
+    assert_eq!(
+        csv_rows(&run_ducklake_sql(
+            store.path(),
+            data.path(),
+            "SELECT min(bonus), max(bonus), count(*) FROM lake.main.t;"
+        )),
+        vec![vec!["41", "43", "12"]]
+    );
+    assert_eq!(
+        csv_rows(&run_ducklake_sql(
+            store.path(),
+            data.path(),
+            "SELECT min_value, max_value FROM __ducklake_metadata_lake.ducklake_table_column_stats
+             WHERE column_id = (SELECT column_id FROM __ducklake_metadata_lake.ducklake_column
+                                WHERE column_name = 'bonus' AND end_snapshot IS NULL);"
+        )),
+        vec![vec!["41", "43"]]
+    );
+}
+
 /// Fails if any logged query writes a metadata table through SQL.
 fn assert_no_metadata_writes(queries: &[String]) {
     let writes: Vec<&String> = queries

@@ -716,10 +716,18 @@ void MoraineMetadataManager::AddAddedColumnStats(duckdb::DuckLakeTransaction &fl
 	auto &request = *static_cast<RequestHandle *>(request_handle);
 	auto &lake = transaction.GetCatalog();
 	// A column added to a table with rows carries the statistics of its
-	// default for those rows, as DuckLake writes them with the alteration.
+	// default for those rows, as DuckLake writes them with the alteration. A
+	// table the commit also appends to seeds them into its append instead.
+	duckdb::unordered_set<uint64_t> appended;
+	for (auto &entry : flush_transaction.GetLocalChanges().Changes()) {
+		if (!entry.second.new_data_files.empty() ||
+		    (entry.second.new_inlined_data && entry.second.new_inlined_data->data)) {
+			appended.insert(entry.first.index);
+		}
+	}
 	for (auto &change : captured_changes) {
 		if (change.kind != CapturedChange::Kind::AddColumn || change.columns.empty() ||
-		    created_tables.count(change.id)) {
+		    created_tables.count(change.id) || appended.count(change.id)) {
 			continue;
 		}
 		auto local = local_tables.find(change.id);
@@ -980,6 +988,25 @@ void MoraineMetadataManager::FlushChangesTyped(duckdb::DuckLakeTransaction &flus
 		}
 		auto &table = *table_entry;
 
+		// A column this transaction added starts from its default's statistics
+		// for the rows the table had, as DuckLake seeds it before merging.
+		duckdb::unordered_map<uint64_t, uint64_t> added_columns;
+		if (!created_here && !before.stats.record_count_unknown && before.stats.record_count > 0) {
+			for (auto &change : captured_changes) {
+				if (change.kind != CapturedChange::Kind::AddColumn || change.id != table_id.index ||
+				    change.columns.empty()) {
+					continue;
+				}
+				duckdb::set<duckdb::FieldIndex> fields;
+				fields.insert(change.columns[0].id);
+				for (auto &seeded : table.GetAddedFieldStats(fields, before.stats.record_count)) {
+					before.stats.column_stats.insert(seeded);
+					after.stats.column_stats.insert(seeded);
+					added_columns[seeded.first.index] = change.column_placeholder;
+				}
+			}
+		}
+
 		for (auto &file : table_changes.new_data_files) {
 			auto snapshot = transaction_snapshot;
 			auto info =
@@ -1131,10 +1158,15 @@ void MoraineMetadataManager::FlushChangesTyped(duckdb::DuckLakeTransaction &flus
 			}
 			CellRecord record;
 			table_ref(record);
+			auto added = added_columns.find(column.column_id.index);
 			if (created_here) {
 				record.U64(2);
 				record.U64(table_id.index);
 				record.U64(column.column_id.index - 1);
+			} else if (added != added_columns.end()) {
+				record.U64(1);
+				record.U64(added->second);
+				record.U64(0);
 			} else {
 				record.ExistingColumn(column.column_id.index);
 			}
