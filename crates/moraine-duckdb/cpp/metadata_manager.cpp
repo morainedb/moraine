@@ -71,6 +71,10 @@ void MoraineMetadataManager::FlushChangesServerSide(duckdb::DuckLakeTransaction 
 	// the loop commits it, and a catalog lookup needs one.
 	auto &lake = transaction.GetCatalog();
 	auto &catalog = ResolveMoraineCatalog(*transaction.GetConnection().context, lake.MetadataDatabaseName());
+	if (TypedCommitsEnabled() && TypedRouteSupports(flush_transaction, transaction_changes)) {
+		FlushChangesTyped(flush_transaction, transaction_snapshot, transaction_changes);
+		return;
+	}
 	flush_transaction.RunCommitLoop(transaction_snapshot, transaction_changes, retry_config);
 	// The loop recorded the id it stamped; the catalog's is authoritative.
 	// Monotone: the value is the catalog's last commit, which another
