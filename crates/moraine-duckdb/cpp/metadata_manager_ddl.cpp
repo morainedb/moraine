@@ -377,31 +377,56 @@ void MoraineMetadataManager::OnDropEntry(duckdb::CatalogEntry &entry) {
 		change.id = entry.Cast<duckdb::DuckLakeViewEntry>().GetViewId().index;
 		break;
 	case duckdb::CatalogType::MACRO_ENTRY:
+	case duckdb::CatalogType::TABLE_MACRO_ENTRY: {
+		// DuckLake knows a created macro by name, not by a local id.
+		auto schema_id = entry.ParentSchema().Cast<duckdb::DuckLakeSchemaEntry>().GetSchemaId();
+		if (transaction.GetTransactionLocalEntry(entry.type, schema_id, entry.name)) {
+			ForgetCreatedMacro(entry.type, schema_id.index, entry.name.GetIdentifierName());
+			return;
+		}
 		change.kind = Kind::DropMacro;
-		change.id = entry.Cast<duckdb::DuckLakeScalarMacroEntry>().GetIndex().index;
+		change.id = entry.type == duckdb::CatalogType::MACRO_ENTRY
+		                ? entry.Cast<duckdb::DuckLakeScalarMacroEntry>().GetIndex().index
+		                : entry.Cast<duckdb::DuckLakeTableMacroEntry>().GetIndex().index;
 		break;
-	case duckdb::CatalogType::TABLE_MACRO_ENTRY:
-		change.kind = Kind::DropMacro;
-		change.id = entry.Cast<duckdb::DuckLakeTableMacroEntry>().GetIndex().index;
-		break;
+	}
 	default:
 		unsupported_ddl = true;
 		return;
 	}
 	// Dropping what this transaction created leaves nothing to publish:
 	// the entry's captured changes go with it, and DuckLake forgets the
-	// files a dropped local table was given. A created schema or macro
-	// keeps the SQL loop, which knows the entries beneath it and the
-	// macro's local id.
+	// files a dropped local table was given. A created schema still
+	// holding created entries keeps the SQL loop.
 	if (duckdb::DuckLakeTransaction::IsTransactionLocal(change.id)) {
-		if (change.kind != Kind::DropTable && change.kind != Kind::DropView) {
-			unsupported_ddl = true;
-			return;
+		if (change.kind == Kind::DropSchema) {
+			for (auto &captured : captured_changes) {
+				bool creates = captured.kind == Kind::CreateTable || captured.kind == Kind::CreateView ||
+				               captured.kind == Kind::CreateMacro;
+				if (creates && captured.schema_id == change.id) {
+					unsupported_ddl = true;
+					return;
+				}
+			}
 		}
 		ForgetCreatedEntry(change.id);
 		return;
 	}
 	captured_changes.push_back(std::move(change));
+}
+
+void MoraineMetadataManager::ForgetCreatedMacro(duckdb::CatalogType type, uint64_t schema_id,
+                                                const duckdb::string &name) {
+	auto kept = std::remove_if(captured_changes.begin(), captured_changes.end(), [&](const CapturedChange &change) {
+		return change.kind == Kind::CreateMacro && change.entry_type == type && change.schema_id == schema_id &&
+		       change.name == name;
+	});
+	if (kept == captured_changes.end()) {
+		// Created on a route this manager did not capture.
+		unsupported_ddl = true;
+		return;
+	}
+	captured_changes.erase(kept, captured_changes.end());
 }
 
 void MoraineMetadataManager::ForgetCreatedEntry(uint64_t id) {

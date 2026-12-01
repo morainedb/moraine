@@ -293,21 +293,22 @@ identities DuckLake assigned, table, column, and view renames, added and dropped
 columns, nullability, default, and type changes, nested field additions,
 removals, and renames, partitioning and sorting, table, view, column, and view
 column comments, option changes, and drops of committed schemas, tables, views,
-and macros; dropping a table or view the transaction created discards what was
-captured for it. The request orders dropped files, then the captured catalog
-changes, then appends, then delete files and inline deletions, then compaction
-outputs, so ids land as DuckLake allocates them; a table created in the same
-transaction is a placeholder its files and rows reference, and the receipt
-points DuckLake's local entries at the allocated ids. The request is submitted
+and macros; dropping a schema, table, view, or macro the transaction created
+discards what was captured for it. The request orders dropped files, then the
+captured catalog changes, then appends, then delete files and inline
+deletions, then compaction outputs, so ids land as DuckLake allocates them; a
+table created in the same transaction is a placeholder its files and rows
+reference, and the receipt points DuckLake's local entries at the allocated
+ids. The request is submitted
 with the lake's data store, so a write to an indexed table has its index
 entries derived from the files and rows it publishes, as the SQL loop's
 maintenance derives them. Snapshot expiry and file cleanup, which DuckLake
 runs as direct metadata statements rather than through this hook, stage their
 rows through `moraine_tx_expire_snapshots` and the staged-row ABI, with the
 cascade planned as [maintenance](0010-maintenance.md) describes. Dropping a
-schema or macro the transaction created, snapshot tags, a table without
-committed statistics, and a flush whose inline table holds tombstoned rows
-keep the SQL loop above for that commit. The request's
+created schema that still holds created entries, snapshot tags, a table
+without committed statistics, and a flush whose inline table holds tombstoned
+rows keep the SQL loop above for that commit. The request's
 baseline is the transaction's snapshot, which the manager always fetches while
 the setting is on, and the core's baseline check stands in for DuckLake's
 conflict check. DuckLake computes the statistics: the shim starts from

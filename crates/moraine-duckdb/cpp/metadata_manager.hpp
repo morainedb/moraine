@@ -363,9 +363,11 @@ private:
 	void CaptureColumnComment(duckdb::CatalogEntry &entry, const duckdb::SetColumnCommentInfo &info);
 	//! Completes a captured change with the altered table version that
 	//! carries its column, partitioning, or sorting.
-	//! Drops the captured changes of a created table or view the transaction
-	//! then dropped.
+	//! Drops the captured changes of a created schema, table, or view the
+	//! transaction then dropped.
 	void ForgetCreatedEntry(uint64_t id);
+	//! Drops the captured creation of a macro the transaction then dropped.
+	void ForgetCreatedMacro(duckdb::CatalogType type, uint64_t schema_id, const duckdb::string &name);
 	void CompleteCapturedChange(CapturedChange &change, const duckdb::DuckLakeTableEntry &table);
 	//! Tables this transaction created, by their transaction-local id.
 	duckdb::unordered_set<uint64_t> created_tables;

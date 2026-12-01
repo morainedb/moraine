@@ -2214,8 +2214,8 @@ fn typed_commits_route_view_column_comments_without_metadata_sql() {
     );
 }
 
-/// Dropping a table or view the transaction created publishes nothing for
-/// it, and the rest of the transaction routes.
+/// Dropping a schema, table, view, or macro the transaction created
+/// publishes nothing for it, and the rest of the transaction routes.
 #[test]
 #[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
 fn typed_commits_route_drops_of_created_entries_without_metadata_sql() {
@@ -2231,7 +2231,9 @@ fn typed_commits_route_drops_of_created_entries_without_metadata_sql() {
              COMMENT ON TABLE lake.main.gone IS 'brief'; \
              CREATE VIEW lake.main.gv AS SELECT 1 AS one; \
              CREATE TABLE lake.main.kept(b INTEGER); INSERT INTO lake.main.kept VALUES (3); \
-             DROP TABLE lake.main.gone; DROP VIEW lake.main.gv; COMMIT;",
+             CREATE SCHEMA lake.scratch; CREATE MACRO lake.main.twice(x) AS x * 2; \
+             DROP TABLE lake.main.gone; DROP VIEW lake.main.gv; \
+             DROP MACRO lake.main.twice; DROP SCHEMA lake.scratch; COMMIT;",
         ],
     );
     assert_no_metadata_writes(&queries);
@@ -2243,9 +2245,11 @@ fn typed_commits_route_drops_of_created_entries_without_metadata_sql() {
                     (SELECT count(*) FROM __ducklake_metadata_lake.ducklake_view),
                     (SELECT count(*) FROM __ducklake_metadata_lake.ducklake_tag WHERE key = 'comment'),
                     (SELECT count(*) FROM __ducklake_metadata_lake.ducklake_data_file),
+                    (SELECT count(*) FROM __ducklake_metadata_lake.ducklake_schema),
+                    (SELECT count(*) FROM __ducklake_metadata_lake.ducklake_macro),
                     (SELECT sum(b) FROM lake.main.kept);"
         )),
-        vec![vec!["kept", "0", "0", "0", "3"]]
+        vec![vec!["kept", "0", "0", "0", "1", "0", "3"]]
     );
 }
 
