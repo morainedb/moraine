@@ -1,5 +1,7 @@
 #include "metadata_manager.hpp"
 
+#include <algorithm>
+
 #include "storage/ducklake_catalog.hpp"
 #include "storage/ducklake_schema_entry.hpp"
 #include "storage/ducklake_table_entry.hpp"
@@ -112,15 +114,8 @@ void MoraineMetadataManager::OnCreateTable(duckdb::DuckLakeSchemaEntry &schema, 
 }
 
 void MoraineMetadataManager::OnCreateView(duckdb::DuckLakeViewEntry &view) {
-	// View column tags have no verb yet; a view comment tags the placeholder.
 	auto info = view.GetInfo();
 	auto &view_info = info->Cast<duckdb::CreateViewInfo>();
-	for (auto &entry : view_info.column_comments_map) {
-		if (!entry.second.IsNull()) {
-			unsupported_ddl = true;
-			return;
-		}
-	}
 	CapturedChange change;
 	change.kind = Kind::CreateView;
 	change.id = view.GetViewId().index;
@@ -142,6 +137,19 @@ void MoraineMetadataManager::OnCreateView(duckdb::DuckLakeViewEntry &view) {
 		comment.id = view_id;
 		comment.key = "comment";
 		comment.value = view.comment.ToString();
+		captured_changes.push_back(std::move(comment));
+	}
+	// Comments given with the definition tag the placeholder's columns.
+	for (auto &entry : view_info.column_comments_map) {
+		if (entry.second.IsNull()) {
+			continue;
+		}
+		CapturedChange comment;
+		comment.kind = Kind::SetViewColumnTag;
+		comment.id = view_id;
+		comment.column_name = entry.first.GetIdentifierName();
+		comment.key = "comment";
+		comment.value = entry.second.ToString();
 		captured_changes.push_back(std::move(comment));
 	}
 }
@@ -228,6 +236,20 @@ void MoraineMetadataManager::CaptureComment(duckdb::CatalogEntry &entry, const d
 
 void MoraineMetadataManager::CaptureColumnComment(duckdb::CatalogEntry &entry,
                                                   const duckdb::SetColumnCommentInfo &info) {
+	if (entry.type == duckdb::CatalogType::VIEW_ENTRY) {
+		CapturedChange change;
+		change.id = entry.Cast<duckdb::DuckLakeViewEntry>().GetViewId().index;
+		change.column_name = info.column_name.GetIdentifierName();
+		change.key = "comment";
+		if (info.comment_value.IsNull()) {
+			change.kind = Kind::RemoveViewColumnTag;
+		} else {
+			change.kind = Kind::SetViewColumnTag;
+			change.value = info.comment_value.ToString();
+		}
+		captured_changes.push_back(std::move(change));
+		return;
+	}
 	if (entry.type != duckdb::CatalogType::TABLE_ENTRY) {
 		unsupported_ddl = true;
 		return;
@@ -366,13 +388,28 @@ void MoraineMetadataManager::OnDropEntry(duckdb::CatalogEntry &entry) {
 		unsupported_ddl = true;
 		return;
 	}
-	// Dropping what this transaction created leaves nothing to publish; the
-	// request has no operation for it.
+	// Dropping what this transaction created leaves nothing to publish:
+	// the entry's captured changes go with it, and DuckLake forgets the
+	// files a dropped local table was given. A created schema or macro
+	// keeps the SQL loop, which knows the entries beneath it and the
+	// macro's local id.
 	if (duckdb::DuckLakeTransaction::IsTransactionLocal(change.id)) {
-		unsupported_ddl = true;
+		if (change.kind != Kind::DropTable && change.kind != Kind::DropView) {
+			unsupported_ddl = true;
+			return;
+		}
+		ForgetCreatedEntry(change.id);
 		return;
 	}
 	captured_changes.push_back(std::move(change));
+}
+
+void MoraineMetadataManager::ForgetCreatedEntry(uint64_t id) {
+	auto kept = std::remove_if(captured_changes.begin(), captured_changes.end(),
+	                           [id](const CapturedChange &change) { return change.id == id; });
+	captured_changes.erase(kept, captured_changes.end());
+	created_tables.erase(id);
+	local_tables.erase(id);
 }
 
 void MoraineMetadataManager::OnEntryChanged(duckdb::CatalogEntry &entry) {

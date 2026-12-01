@@ -27,7 +27,7 @@ use crate::{
             FilePartitionValue, FileVariantStats, GcFileValue, IndexValue, MacroImplementation,
             MacroParameter, MacroValue, MappingValue, NameMapping, PartitionColumn, PartitionValue,
             SchemaValue, SortExpression, SortValue, TableColumnStatsValue, TableStatsValue,
-            TableValue, TagEntry, TagValue, ViewValue,
+            TableValue, TagEntry, TagValue, ViewColumnTag, ViewValue,
         },
     },
     transaction::{
@@ -1938,7 +1938,7 @@ impl Transaction {
         file: DeleteFile,
         index_entries: &[FileIndexRemoval],
     ) -> Result<DeleteFileId> {
-        self.register_delete_file_rows(table, file, index_entries, None)
+        self.register_delete_file_rows(table, file, index_entries, None, None)
     }
 
     /// [`Self::register_delete_file`] for a data file that already has a
@@ -1957,7 +1957,7 @@ impl Transaction {
         replacing: &ReplacedDeleteFile,
         index_entries: &[FileIndexRemoval],
     ) -> Result<DeleteFileId> {
-        self.register_delete_file_rows(table, file, index_entries, Some(replacing))
+        self.register_delete_file_rows(table, file, index_entries, Some(replacing), None)
     }
 
     /// Removes the superseded delete file's record outright and schedules its
@@ -1994,12 +1994,58 @@ impl Transaction {
         Ok(())
     }
 
+    /// Registers a delete file whose deletions were made earlier, as a flush
+    /// of inline file deletions writes them: it begins at the earliest
+    /// deletion's snapshot and is partial up to `partial_max`. With
+    /// `replacing`, the data file's superseded delete file goes as in
+    /// [`Self::register_delete_file_replacing`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::register_delete_file_replacing`]; also
+    /// [`Error::Constraint`] if `begin_snapshot` is not below this commit's
+    /// snapshot or `partial_max` lies outside the span.
+    pub fn register_delete_file_dated(
+        &mut self,
+        table: TableId,
+        file: DeleteFile,
+        begin_snapshot: SnapshotId,
+        partial_max: Option<SnapshotId>,
+        replacing: Option<&ReplacedDeleteFile>,
+        index_entries: &[FileIndexRemoval],
+    ) -> Result<DeleteFileId> {
+        if begin_snapshot.get() >= self.new_snapshot_id {
+            return Err(Error::Constraint(format!(
+                "register_delete_file_dated: file {} begins at snapshot {begin_snapshot}, which is \
+                 not below this commit's {}",
+                file.path, self.new_snapshot_id
+            )));
+        }
+        if let Some(partial_max) = partial_max
+            && !(begin_snapshot.get()..=self.new_snapshot_id).contains(&partial_max.get())
+        {
+            return Err(Error::Constraint(format!(
+                "register_delete_file_dated: file {}'s partial_max {partial_max} is outside \
+                 {begin_snapshot} to {}",
+                file.path, self.new_snapshot_id
+            )));
+        }
+        self.register_delete_file_rows(
+            table,
+            file,
+            index_entries,
+            replacing,
+            Some((begin_snapshot.get(), partial_max.map(SnapshotId::get))),
+        )
+    }
+
     fn register_delete_file_rows(
         &mut self,
         table: TableId,
         file: DeleteFile,
         index_entries: &[FileIndexRemoval],
         replacing: Option<&ReplacedDeleteFile>,
+        dated: Option<(u64, Option<u64>)>,
     ) -> Result<DeleteFileId> {
         self.live_table(table)?;
         if let Some(replaced) = replacing {
@@ -2063,9 +2109,10 @@ impl Transaction {
         // A replacing file carries the superseded deletions with their own
         // snapshots, so it begins where they did and dates the rest to this
         // commit.
-        let (begin_snapshot, partial_max) = match replacing {
-            Some(replaced) => (replaced.deletes_since.get(), Some(self.new_snapshot_id)),
-            None => (self.new_snapshot_id, None),
+        let (begin_snapshot, partial_max) = match (dated, replacing) {
+            (Some((begin, partial_max)), _) => (begin, partial_max),
+            (None, Some(replaced)) => (replaced.deletes_since.get(), Some(self.new_snapshot_id)),
+            (None, None) => (self.new_snapshot_id, None),
         };
         self.state.put_delete_file(DeleteFileValue {
             delete_file_id,
@@ -2336,6 +2383,101 @@ impl Transaction {
         });
 
         Ok(ViewId::new(view_id))
+    }
+
+    /// Removes the inline file deletions of `table` dated at or below
+    /// `flush_snapshot`, which a delete file the flush wrote now carries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotFound`] if the table is not live, or
+    /// [`Error::Constraint`] if `flush_snapshot` is not below this commit's.
+    pub fn flush_inline_file_deletes_at(
+        &mut self,
+        table: TableId,
+        flush_snapshot: SnapshotId,
+    ) -> Result<()> {
+        self.live_table(table)?;
+        if flush_snapshot.get() >= self.new_snapshot_id {
+            return Err(Error::Constraint(format!(
+                "flush_inline_file_deletes: flush snapshot {flush_snapshot} is not below this \
+                 commit's snapshot {}",
+                self.new_snapshot_id
+            )));
+        }
+        self.inline_ops.push(InlineStage::FileDeleteFlush {
+            table_id: table.get(),
+            flush_snapshot: flush_snapshot.get(),
+        });
+        self.ops.push(Operation::FlushInlinedData {
+            table_id: table.get(),
+        });
+        Ok(())
+    }
+
+    /// Sets a tag on a view's column, ending the key's live value into the
+    /// view's tag history.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotFound`] if the view does not exist, or
+    /// [`Error::Constraint`] if the key is empty.
+    pub fn set_view_column_tag(
+        &mut self,
+        view: ViewId,
+        column_name: &str,
+        key: &str,
+        value: &str,
+    ) -> Result<()> {
+        nonempty_name("tag key", key)?;
+        let mut record = self.live_view(view)?;
+        end_live_view_column_tag(&mut record, column_name, key, self.new_snapshot_id);
+        record.column_tags.push(ViewColumnTag {
+            column_name: column_name.to_owned(),
+            begin_snapshot: self.new_snapshot_id,
+            end_snapshot: None,
+            key: key.to_owned(),
+            value: value.to_owned(),
+        });
+        self.put_tagged_view(record);
+        Ok(())
+    }
+
+    /// Removes a view column's tag, ending its live value into history.
+    /// Removing an absent key is a no-op.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotFound`] if the view does not exist, or
+    /// [`Error::Constraint`] if the key is empty.
+    pub fn remove_view_column_tag(
+        &mut self,
+        view: ViewId,
+        column_name: &str,
+        key: &str,
+    ) -> Result<()> {
+        nonempty_name("tag key", key)?;
+        let mut record = self.live_view(view)?;
+        if end_live_view_column_tag(&mut record, column_name, key, self.new_snapshot_id) {
+            self.put_tagged_view(record);
+        }
+        Ok(())
+    }
+
+    fn live_view(&self, view: ViewId) -> Result<ViewValue> {
+        self.state
+            .views
+            .get(&view.get())
+            .map(|value| (**value).clone())
+            .ok_or_else(|| Error::NotFound(format!("view {view}")))
+    }
+
+    /// Rewrites a view record whose column tags changed; the view's own
+    /// version stands.
+    fn put_tagged_view(&mut self, record: ViewValue) {
+        let view_id = record.view_id;
+        self.state.put_view(record);
+        self.ops.push(Operation::AlterView { view_id });
     }
 
     /// Renames a view within its schema as a new version.
@@ -3522,6 +3664,27 @@ fn variant_stats_values(stats: &[crate::catalog::FileVariantStats]) -> Vec<FileV
             extra_stats: field.extra_stats.clone(),
         })
         .collect()
+}
+
+/// Ends the live entry for `key` on `column_name` among a view's column
+/// tags; false if none was live.
+fn end_live_view_column_tag(
+    view: &mut ViewValue,
+    column_name: &str,
+    key: &str,
+    new_snapshot_id: u64,
+) -> bool {
+    match view
+        .column_tags
+        .iter_mut()
+        .find(|tag| tag.column_name == column_name && tag.key == key && tag.end_snapshot.is_none())
+    {
+        Some(live) => {
+            live.end_snapshot = Some(new_snapshot_id);
+            true
+        }
+        None => false,
+    }
 }
 
 /// Ends the live entry for `key` among a column's tags; false if none was live.

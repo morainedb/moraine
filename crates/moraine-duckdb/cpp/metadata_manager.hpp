@@ -58,7 +58,9 @@ struct CapturedChange {
 		SetColumnTag,
 		RemoveColumnTag,
 		RenameView,
-		ChangedFields
+		ChangedFields,
+		SetViewColumnTag,
+		RemoveViewColumnTag
 	};
 	Kind kind;
 	//! The schema or table the change targets: transaction-local for a created one.
@@ -93,6 +95,8 @@ struct CapturedChange {
 	uint64_t tag_kind = 0;
 	duckdb::string key;
 	duckdb::string value;
+	//! A tagged view column, which a view names rather than numbers.
+	duckdb::string column_name;
 	//! A new partitioning: field ids with their transforms.
 	duckdb::vector<std::pair<uint64_t, duckdb::string>> partition_fields;
 	//! A new sorting.
@@ -352,6 +356,9 @@ private:
 	void CaptureColumnComment(duckdb::CatalogEntry &entry, const duckdb::SetColumnCommentInfo &info);
 	//! Completes a captured change with the altered table version that
 	//! carries its column, partitioning, or sorting.
+	//! Drops the captured changes of a created table or view the transaction
+	//! then dropped.
+	void ForgetCreatedEntry(uint64_t id);
 	void CompleteCapturedChange(CapturedChange &change, const duckdb::DuckLakeTableEntry &table);
 	//! Tables this transaction created, by their transaction-local id.
 	duckdb::unordered_set<uint64_t> created_tables;

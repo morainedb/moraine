@@ -186,20 +186,20 @@ fn ducklakes_catalog_access_set_is_pinned() {
         .collect();
 
     // Pinned against DuckLake ac7595b0 with typed commits on, so catalog
-    // and data writes reach no table through SQL. Every entry is a table
-    // moraine serves; the two dynamic inline families carry the ids this
-    // workload happens to allocate.
+    // and data writes reach no table through SQL; the writes that remain
+    // are the snapshot expiry's and the cleanup's, which keep the SQL loop.
+    // Every entry is a table moraine serves; the two dynamic inline
+    // families carry the ids this workload happens to allocate.
     let expected = [
         "ducklake_column_mapping RW",
-        "ducklake_data_file RW",
-        "ducklake_delete_file RW",
-        "ducklake_file_column_stats W",
+        "ducklake_data_file R",
+        "ducklake_delete_file R",
         "ducklake_file_partition_value R",
         "ducklake_files_scheduled_for_deletion R",
-        "ducklake_inlined_data_1_1 RW",
+        "ducklake_inlined_data_1_1 R",
         "ducklake_inlined_data_1_2 RW",
-        "ducklake_inlined_data_tables RW",
-        "ducklake_inlined_delete_1 RW",
+        "ducklake_inlined_data_tables R",
+        "ducklake_inlined_delete_1 R",
         "ducklake_macro W",
         "ducklake_macro_impl W",
         "ducklake_macro_parameters W",
@@ -207,15 +207,12 @@ fn ducklakes_catalog_access_set_is_pinned() {
         // attach of a catalog that serves none.
         "ducklake_metadata RW",
         "ducklake_name_mapping RW",
-        "ducklake_schema RW",
+        "ducklake_schema W",
         "ducklake_schema_versions R",
         "ducklake_snapshot RW",
         // Change records are staged directly; only their reads execute SQL.
         "ducklake_snapshot_changes R",
         "ducklake_table R",
-        // Table-statistics reads use scoped cursors; non-append writes retain SQL.
-        "ducklake_table_column_stats W",
-        "ducklake_table_stats W",
         "ducklake_tag W",
         "ducklake_view W",
     ];
@@ -2109,5 +2106,156 @@ fn typed_commits_route_delete_rewrites_without_metadata_sql() {
                     (SELECT count(*) FROM lake.main.items AT (VERSION => 3));"
         )),
         vec![vec!["100", "90"]]
+    );
+}
+
+/// A flush of inline file deletions registers a delete file dated to the
+/// deletions it carries, clears those it moved, and leaves history reading
+/// as it did; a second flush replaces that file with the later deletions.
+#[test]
+#[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
+fn typed_commits_route_flushes_of_inline_file_deletions_without_metadata_sql() {
+    let store = TempDir::new("typed-commit-file-delete-flush");
+    let data = TempDir::new("typed-commit-file-delete-flush-data");
+    run_ducklake_sql(
+        store.path(),
+        data.path(),
+        "CREATE TABLE lake.main.t(i BIGINT);
+         INSERT INTO lake.main.t SELECT range FROM range(100);
+         DELETE FROM lake.main.t WHERE i IN (5, 7);
+         DELETE FROM lake.main.t WHERE i = 9;",
+    );
+    let queries = query_log(
+        store.path(),
+        data.path(),
+        "lake",
+        &["CALL ducklake_flush_inlined_data('lake');"],
+    );
+    assert_no_metadata_writes(&queries);
+    // Snapshots: 1 create, 2 insert, 3 first delete, 4 second delete, 5 flush.
+    assert_eq!(
+        csv_rows(&run_ducklake_sql(
+            store.path(),
+            data.path(),
+            "SELECT (SELECT count(*) FROM __ducklake_metadata_lake.ducklake_inlined_delete_1),
+                    (SELECT begin_snapshot || ':' || partial_max FROM __ducklake_metadata_lake.ducklake_delete_file
+                     WHERE end_snapshot IS NULL),
+                    (SELECT count(*) FROM lake.main.t),
+                    (SELECT count(*) FROM lake.main.t AT (VERSION => 3)),
+                    (SELECT count(*) FROM lake.main.t AT (VERSION => 2));"
+        )),
+        vec![vec!["0", "3:4", "97", "98", "100"]]
+    );
+
+    let queries = query_log(
+        store.path(),
+        data.path(),
+        "lake",
+        &[
+            "DELETE FROM lake.main.t WHERE i = 11;",
+            "CALL ducklake_flush_inlined_data('lake');",
+        ],
+    );
+    assert_no_metadata_writes(&queries);
+    assert_eq!(
+        csv_rows(&run_ducklake_sql(
+            store.path(),
+            data.path(),
+            "SELECT (SELECT count(*) FROM __ducklake_metadata_lake.ducklake_delete_file),
+                    (SELECT begin_snapshot || ':' || partial_max FROM __ducklake_metadata_lake.ducklake_delete_file),
+                    (SELECT count(*) FROM __ducklake_metadata_lake.ducklake_files_scheduled_for_deletion),
+                    (SELECT count(*) FROM lake.main.t),
+                    (SELECT count(*) FROM lake.main.t AT (VERSION => 5)),
+                    (SELECT count(*) FROM lake.main.t AT (VERSION => 3));"
+        )),
+        vec![vec!["1", "3:6", "1", "96", "97", "98"]]
+    );
+}
+
+/// View column comments, given in the creating transaction or later, tag
+/// the view's columns through the typed route.
+#[test]
+#[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
+fn typed_commits_route_view_column_comments_without_metadata_sql() {
+    let store = TempDir::new("typed-commit-view-column-comments");
+    let data = TempDir::new("typed-commit-view-column-comments-data");
+    run_ducklake_sql(
+        store.path(),
+        data.path(),
+        "CREATE TABLE lake.main.t(a INTEGER, b INTEGER);",
+    );
+    // View column tags are a 1.1 table.
+    run_standalone_sql(
+        store.path(),
+        "SELECT to_version FROM moraine_raise_catalog_version('m', confirm => true);",
+    );
+    let queries = query_log(
+        store.path(),
+        data.path(),
+        "lake",
+        &[
+            "BEGIN; CREATE VIEW lake.main.v AS SELECT a, b FROM lake.main.t; \
+             COMMENT ON COLUMN lake.main.v.a IS 'first'; COMMIT;",
+            "COMMENT ON COLUMN lake.main.v.b IS 'second';",
+            "COMMENT ON COLUMN lake.main.v.a IS 'changed';",
+        ],
+    );
+    assert_no_metadata_writes(&queries);
+    assert_eq!(
+        csv_rows(&run_ducklake_sql(
+            store.path(),
+            data.path(),
+            "SELECT column_name, value, end_snapshot IS NULL
+             FROM __ducklake_metadata_lake.ducklake_view_column_tag
+             ORDER BY begin_snapshot, column_name;"
+        )),
+        vec![
+            vec!["a", "first", "false"],
+            vec!["b", "second", "true"],
+            vec!["a", "changed", "true"],
+        ]
+    );
+    assert_eq!(
+        csv_rows(&run_ducklake_sql(
+            store.path(),
+            data.path(),
+            "SELECT column_name, comment FROM duckdb_columns() WHERE table_name = 'v' ORDER BY column_name;"
+        )),
+        vec![vec!["a", "changed"], vec!["b", "second"]]
+    );
+}
+
+/// Dropping a table or view the transaction created publishes nothing for
+/// it, and the rest of the transaction routes.
+#[test]
+#[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
+fn typed_commits_route_drops_of_created_entries_without_metadata_sql() {
+    let store = TempDir::new("typed-commit-drop-created");
+    let data = TempDir::new("typed-commit-drop-created-data");
+    run_ducklake_sql(store.path(), data.path(), "SELECT 1;");
+    let queries = query_log(
+        store.path(),
+        data.path(),
+        "lake",
+        &[
+            "BEGIN; CREATE TABLE lake.main.gone(a INTEGER); INSERT INTO lake.main.gone VALUES (1), (2); \
+             COMMENT ON TABLE lake.main.gone IS 'brief'; \
+             CREATE VIEW lake.main.gv AS SELECT 1 AS one; \
+             CREATE TABLE lake.main.kept(b INTEGER); INSERT INTO lake.main.kept VALUES (3); \
+             DROP TABLE lake.main.gone; DROP VIEW lake.main.gv; COMMIT;",
+        ],
+    );
+    assert_no_metadata_writes(&queries);
+    assert_eq!(
+        csv_rows(&run_ducklake_sql(
+            store.path(),
+            data.path(),
+            "SELECT (SELECT string_agg(table_name, ',') FROM __ducklake_metadata_lake.ducklake_table),
+                    (SELECT count(*) FROM __ducklake_metadata_lake.ducklake_view),
+                    (SELECT count(*) FROM __ducklake_metadata_lake.ducklake_tag WHERE key = 'comment'),
+                    (SELECT count(*) FROM __ducklake_metadata_lake.ducklake_data_file),
+                    (SELECT sum(b) FROM lake.main.kept);"
+        )),
+        vec![vec!["kept", "0", "0", "0", "3"]]
     );
 }

@@ -198,6 +198,19 @@ impl<'a> Cursor<'a> {
         })
     }
 
+    fn delete_file(&mut self) -> Result<DeleteFile, AbiError> {
+        Ok(DeleteFile {
+            data_file_id: DataFileId::new(0),
+            path: self.str()?,
+            path_is_relative: self.bool()?,
+            format: self.str()?,
+            delete_count: self.u64()?,
+            file_size_bytes: self.u64()?,
+            footer_size: self.u64()?,
+            encryption_key: self.opt_str()?,
+        })
+    }
+
     fn tag_target(&mut self) -> Result<TagRef, AbiError> {
         let kind = self.u64()?;
         let id = self.u64()?;
@@ -234,8 +247,10 @@ pub(super) fn operation(kind: i32, cells: &[Cell]) -> Result<Op, AbiError> {
         view_macro_operation(kind, &mut cursor)?
     } else if kind < 29 {
         data_operation(kind, &mut cursor)?
-    } else {
+    } else if kind < 41 {
         inline_operation(kind, &mut cursor)?
+    } else {
+        late_operation(kind, &mut cursor)?
     };
     cursor.finish()?;
     Ok(operation)
@@ -415,16 +430,7 @@ fn data_operation(kind: i32, cursor: &mut Cursor<'_>) -> Result<Op, AbiError> {
             placeholder: cursor.placeholder()?,
             table: cursor.object(TableId::new)?,
             data_file: cursor.object(DataFileId::new)?,
-            file: DeleteFile {
-                data_file_id: DataFileId::new(0),
-                path: cursor.str()?,
-                path_is_relative: cursor.bool()?,
-                format: cursor.str()?,
-                delete_count: cursor.u64()?,
-                file_size_bytes: cursor.u64()?,
-                footer_size: cursor.u64()?,
-                encryption_key: cursor.opt_str()?,
-            },
+            file: cursor.delete_file()?,
             replacing: cursor
                 .remaining()
                 .then(|| -> Result<ReplacedDeleteFile, AbiError> {
@@ -551,8 +557,61 @@ fn inline_operation(kind: i32, cursor: &mut Cursor<'_>) -> Result<Op, AbiError> 
     })
 }
 
+/// Kinds 41 through 44: dated delete files, file-delete flushes, and view
+/// column tags.
+fn late_operation(kind: i32, cursor: &mut Cursor<'_>) -> Result<Op, AbiError> {
+    Ok(match kind {
+        41 => {
+            let placeholder = cursor.placeholder()?;
+            let table = cursor.object(TableId::new)?;
+            let data_file = cursor.object(DataFileId::new)?;
+            let file = cursor.delete_file()?;
+            let begin_snapshot = SnapshotId::new(cursor.u64()?);
+            let partial_max = cursor.opt_u64()?.map(SnapshotId::new);
+            // The replaced file's deletions are carried forward from the
+            // snapshot the new file begins at.
+            let replacing = cursor
+                .remaining()
+                .then(|| -> Result<ReplacedDeleteFile, AbiError> {
+                    Ok(ReplacedDeleteFile {
+                        id: moraine::DeleteFileId::new(cursor.u64()?),
+                        path: cursor.str()?,
+                        path_is_relative: cursor.bool()?,
+                        deletes_since: begin_snapshot,
+                    })
+                })
+                .transpose()?;
+            Op::RegisterDeleteFileDated {
+                placeholder,
+                table,
+                data_file,
+                file,
+                begin_snapshot,
+                partial_max,
+                replacing,
+            }
+        }
+        42 => Op::FlushInlineFileDeletes {
+            table: TableId::new(cursor.u64()?),
+            flush_snapshot: SnapshotId::new(cursor.u64()?),
+        },
+        43 => Op::SetViewColumnTag {
+            view: cursor.object(ViewId::new)?,
+            column_name: cursor.str()?,
+            key: cursor.str()?,
+            value: cursor.str()?,
+        },
+        44 => Op::RemoveViewColumnTag {
+            view: cursor.object(ViewId::new)?,
+            column_name: cursor.str()?,
+            key: cursor.str()?,
+        },
+        _ => return Err(AbiError::invalid_argument("unreachable operation kind")),
+    })
+}
+
 fn operation_name(kind: i32) -> Result<&'static str, AbiError> {
-    const NAMES: [&str; 41] = [
+    const NAMES: [&str; 45] = [
         "create_schema",
         "drop_schema",
         "create_table",
@@ -594,6 +653,10 @@ fn operation_name(kind: i32) -> Result<&'static str, AbiError> {
         "add_field",
         "note_delete_attempt",
         "create_name_mapping",
+        "register_delete_file_dated",
+        "flush_inline_file_deletes",
+        "set_view_column_tag",
+        "remove_view_column_tag",
     ];
     usize::try_from(kind)
         .ok()

@@ -1612,3 +1612,200 @@ async fn name_mappings_and_created_entry_tags_resolve() {
             .any(|tag| tag.object_id == events.get() && tag.value == "new")
     );
 }
+
+/// A flush of inline file deletions registers a delete file dated to the
+/// deletions it carries and removes those at or below its snapshot, leaving
+/// later ones inlined.
+#[tokio::test]
+async fn a_dated_delete_file_drains_the_inline_file_deletes_it_carries() {
+    let catalog = open().await;
+    let (table, baseline) = seed_table(&catalog, "orders").await;
+    let registered = catalog
+        .commit_request(&CommitRequest {
+            baseline,
+            operations: vec![RequestOperation::RegisterDataFile {
+                placeholder: Placeholder::new(1),
+                table: ObjectRef::Existing(table),
+                file: parquet("orders-1.parquet"),
+                mapping: None,
+                column_refs: Vec::new(),
+            }],
+        })
+        .await
+        .unwrap();
+    let CreatedId::DataFile(file_id) = registered.created[0].1 else {
+        panic!("file placeholder resolved to {:?}", registered.created[0].1);
+    };
+    let inline_delete = |baseline: SnapshotId, row_ids: Vec<u64>| {
+        let catalog = &catalog;
+        async move {
+            catalog
+                .commit_request(&CommitRequest {
+                    baseline,
+                    operations: vec![RequestOperation::InlineFileDelete {
+                        table: ObjectRef::Existing(table),
+                        data_file: ObjectRef::Existing(file_id),
+                        row_ids,
+                    }],
+                })
+                .await
+                .unwrap()
+                .snapshot
+                .unwrap()
+        }
+    };
+    let first = inline_delete(registered.snapshot.unwrap(), vec![2, 5]).await;
+    let second = inline_delete(first, vec![7]).await;
+
+    let dated =
+        |begin: SnapshotId, partial_max: Option<SnapshotId>, flush: SnapshotId| CommitRequest {
+            baseline: second,
+            operations: vec![
+                RequestOperation::RegisterDeleteFileDated {
+                    placeholder: Placeholder::new(1),
+                    table: ObjectRef::Existing(table),
+                    data_file: ObjectRef::Existing(file_id),
+                    file: DeleteFile {
+                        data_file_id: file_id,
+                        path: "orders-1-del-1.parquet".into(),
+                        path_is_relative: true,
+                        format: "parquet".into(),
+                        delete_count: 2,
+                        file_size_bytes: 10,
+                        footer_size: 1,
+                        encryption_key: None,
+                    },
+                    begin_snapshot: begin,
+                    partial_max,
+                    replacing: None,
+                },
+                RequestOperation::FlushInlineFileDeletes {
+                    table,
+                    flush_snapshot: flush,
+                },
+            ],
+        };
+    let undated = catalog
+        .commit_request(&dated(SnapshotId::new(second.get() + 1), None, first))
+        .await
+        .unwrap_err();
+    assert!(matches!(undated, Error::Constraint(_)), "{undated}");
+    let flushed = catalog
+        .commit_request(&dated(first, Some(first), first))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        crate::ffi_support::inline::inline_file_deletes(&catalog, table.get())
+            .await
+            .unwrap(),
+        vec![(file_id.get(), 7, second.get())],
+        "the deletion above the flush snapshot stays inlined"
+    );
+    let mut deletes = crate::ffi_support::metadata_cursor::MetadataCursor::open(
+        &catalog,
+        crate::ffi_support::staged::TableKind::DeleteFile,
+        Some(table.get()),
+        None,
+    )
+    .await
+    .unwrap();
+    let records = deletes.delete_files().await.unwrap().records;
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].begin_snapshot, first.get());
+    assert_eq!(records[0].partial_max, Some(first.get()));
+    assert!(flushed.snapshot.is_some());
+}
+
+/// View column tags travel on the view's record without versioning it; a
+/// replaced value ends into history and a removal ends the live one.
+#[tokio::test]
+async fn view_column_tags_land_on_the_view_record() {
+    let catalog = open().await;
+    let (_, baseline) = seed_table(&catalog, "orders").await;
+    let found = std::sync::Mutex::new(None);
+    catalog
+        .commit(async |tx| {
+            let schema = tx.schema_by_name("main").await?.expect("main").id;
+            *found.lock().unwrap() = Some(schema);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let main = ObjectRef::Existing(found.into_inner().unwrap().unwrap());
+    let view = Placeholder::new(1);
+    let created = catalog
+        .commit_request(&CommitRequest {
+            baseline,
+            operations: vec![
+                RequestOperation::CreateView {
+                    placeholder: view,
+                    schema: main,
+                    name: "recent".into(),
+                    dialect: "duckdb".into(),
+                    sql: "SELECT a FROM orders".into(),
+                    uuid: None,
+                    column_aliases: None,
+                },
+                RequestOperation::SetViewColumnTag {
+                    view: ObjectRef::Created(view),
+                    column_name: "a".into(),
+                    key: "comment".into(),
+                    value: "first".into(),
+                },
+            ],
+        })
+        .await
+        .unwrap();
+    let CreatedId::View(view_id) = created.created[0].1 else {
+        panic!("view placeholder resolved to {:?}", created.created[0].1);
+    };
+    let created_at = created.snapshot.unwrap();
+
+    let retagged = catalog
+        .commit_request(&CommitRequest {
+            baseline: created_at,
+            operations: vec![
+                RequestOperation::SetViewColumnTag {
+                    view: ObjectRef::Existing(view_id),
+                    column_name: "a".into(),
+                    key: "comment".into(),
+                    value: "second".into(),
+                },
+                RequestOperation::RemoveViewColumnTag {
+                    view: ObjectRef::Existing(view_id),
+                    column_name: "b".into(),
+                    key: "comment".into(),
+                },
+            ],
+        })
+        .await
+        .unwrap();
+    let retagged_at = retagged.snapshot.unwrap().get();
+
+    let mut views = crate::ffi_support::metadata_cursor::MetadataCursor::open(
+        &catalog,
+        crate::ffi_support::staged::TableKind::View,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let records = views.views().await.unwrap().records;
+    assert_eq!(records.len(), 1, "tags leave the view unversioned");
+    assert_eq!(records[0].begin_snapshot, created_at.get());
+    let tags: Vec<(String, Option<u64>, String)> =
+        crate::ffi_support::dump_view_column_tags(&catalog)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|tag| (tag.column_name, tag.end_snapshot, tag.value))
+            .collect();
+    assert_eq!(
+        tags,
+        vec![
+            ("a".into(), Some(retagged_at), "first".into()),
+            ("a".into(), None, "second".into()),
+        ]
+    );
+}

@@ -172,6 +172,10 @@ constexpr int32_t kAddField = 38;
 constexpr int32_t kNoteDeleteAttempt = 39;
 constexpr int32_t kCreateNameMapping = 40;
 constexpr int32_t kNameMappingDetail = 12;
+constexpr int32_t kRegisterDeleteFileDated = 41;
+constexpr int32_t kFlushInlineFileDeletes = 42;
+constexpr int32_t kSetViewColumnTag = 43;
+constexpr int32_t kRemoveViewColumnTag = 44;
 constexpr int32_t kSetOption = 27;
 constexpr int32_t kUnsetOption = 28;
 constexpr int32_t kPartitionColumnDetail = 1;
@@ -434,6 +438,19 @@ void AddCapturedChanges(duckdb::vector<CapturedChange> &changes, RequestHandle &
 			record.U64(change.id);
 			record.Str(change.name);
 			request.Add(kRenameView, record);
+			break;
+		case Kind::SetViewColumnTag:
+			ObjectRef(record, change.id);
+			record.Str(change.column_name);
+			record.Str(change.key);
+			record.Str(change.value);
+			request.Add(kSetViewColumnTag, record);
+			break;
+		case Kind::RemoveViewColumnTag:
+			ObjectRef(record, change.id);
+			record.Str(change.column_name);
+			record.Str(change.key);
+			request.Add(kRemoveViewColumnTag, record);
 			break;
 		case Kind::ChangedFields:
 			AddChangedFields(change, request, column_placeholder);
@@ -944,7 +961,7 @@ bool MoraineMetadataManager::TypedRouteSupports(duckdb::DuckLakeTransaction &flu
 			return false;
 		}
 	}
-	if (flush_transaction.ExpiresSnapshotsOnCommit() || !flush_transaction.GetFlushedInlinedFileDeletions().empty()) {
+	if (flush_transaction.ExpiresSnapshotsOnCommit()) {
 		return false;
 	}
 	// A name mapping of a table created here would name fields the commit
@@ -1009,11 +1026,14 @@ bool MoraineMetadataManager::TypedRouteSupports(duckdb::DuckLakeTransaction &flu
 		}
 		for (auto &file_entry : table_changes.new_delete_files) {
 			for (auto &file : file_entry.second) {
-				// A replacing file dates its deletions; any other dated file is a flush.
+				// A flushed file is dated to the inline deletions it carries; a
+				// replacing file dates them from the superseded file's start.
+				bool flushed = file.source == duckdb::DeleteFileSource::FLUSH;
 				bool replacing = file.overwritten_delete_file.delete_file_id.IsValid();
-				if (file.source != duckdb::DeleteFileSource::REGULAR ||
-				    (!replacing && (file.begin_snapshot.IsValid() || file.max_snapshot.IsValid())) ||
-				    (replacing && !file.begin_snapshot.IsValid()) || file.format != duckdb::DeleteFileFormat::PARQUET ||
+				if ((flushed && !file.begin_snapshot.IsValid()) ||
+				    (!flushed && !replacing && (file.begin_snapshot.IsValid() || file.max_snapshot.IsValid())) ||
+				    (!flushed && replacing && !file.begin_snapshot.IsValid()) ||
+				    file.format != duckdb::DeleteFileFormat::PARQUET ||
 				    duckdb::DuckLakeTransaction::IsTransactionLocal(file.data_file_id.index)) {
 					return false;
 				}
@@ -1426,6 +1446,11 @@ void MoraineMetadataManager::FlushChangesTyped(duckdb::DuckLakeTransaction &flus
 				record.U64(file.file_size_bytes);
 				record.U64(file.footer_size);
 				record.OptStr(!file.encryption_key.empty(), Base64Key(file.encryption_key));
+				bool flushed = file.source == duckdb::DeleteFileSource::FLUSH;
+				if (flushed) {
+					record.U64(file.begin_snapshot.GetIndex());
+					record.OptU64(file.max_snapshot.IsValid(), file.max_snapshot.GetIndex());
+				}
 				if (file.overwritten_delete_file.delete_file_id.IsValid()) {
 					// The superseded delete file's record goes, and its file is
 					// scheduled for removal by its data-path-relative path.
@@ -1434,11 +1459,21 @@ void MoraineMetadataManager::FlushChangesTyped(duckdb::DuckLakeTransaction &flus
 					record.U64(file.overwritten_delete_file.delete_file_id.index);
 					record.Str(removed.path);
 					record.Bool(removed.path_is_relative);
-					record.U64(file.begin_snapshot.GetIndex());
+					if (!flushed) {
+						record.U64(file.begin_snapshot.GetIndex());
+					}
 				}
-				request.Add(kRegisterDeleteFile, record);
+				request.Add(flushed ? kRegisterDeleteFileDated : kRegisterDeleteFile, record);
 			}
 		}
+	}
+	// A flush of inline file deletions moved those dated at or below its
+	// snapshot into the delete files above.
+	for (auto &flushed : flush_transaction.GetFlushedInlinedFileDeletions()) {
+		CellRecord record;
+		record.U64(flushed.first.index);
+		record.U64(flushed.second);
+		request.Add(kFlushInlineFileDeletes, record);
 	}
 	AddMerges(flush_transaction, transaction_snapshot, &request);
 	AddRewrites(flush_transaction, transaction_snapshot, &request);

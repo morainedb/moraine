@@ -800,6 +800,99 @@ impl Transaction {
         self.inner.remove_column_tag(table, column, key)
     }
 
+    /// Registers a delete file dated to the earlier deletions it carries.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::register_delete_file_replacing`]; also
+    /// [`crate::Error::Constraint`] if the dates lie outside the span the
+    /// commit allows.
+    pub async fn register_delete_file_dated(
+        &mut self,
+        table: TableId,
+        file: DeleteFile,
+        begin_snapshot: SnapshotId,
+        partial_max: Option<SnapshotId>,
+        replacing: Option<&ReplacedDeleteFile>,
+        index_entries: &[FileIndexRemoval],
+    ) -> Result<DeleteFileId> {
+        self.definition(table).await?;
+        if replacing.is_some() {
+            self.data_files_of(table).await?;
+        } else {
+            self.point(EntityKey::File {
+                table_id: table.get(),
+                data_file_id: file.data_file_id.get(),
+            })
+            .await?;
+        }
+        self.delete_files_of(table).await?;
+        self.inner.register_delete_file_dated(
+            table,
+            file,
+            begin_snapshot,
+            partial_max,
+            replacing,
+            index_entries,
+        )
+    }
+
+    /// Removes the inline file deletions dated at or below `flush_snapshot`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::NotFound`] if the table is not live, or
+    /// [`crate::Error::Constraint`] if the snapshot is not below the commit's.
+    pub async fn flush_inline_file_deletes_at(
+        &mut self,
+        table: TableId,
+        flush_snapshot: SnapshotId,
+    ) -> Result<()> {
+        self.definition(table).await?;
+        self.inner
+            .flush_inline_file_deletes_at(table, flush_snapshot)
+    }
+
+    /// Sets a tag on a view's column.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::NotFound`] if the view does not exist, or
+    /// [`crate::Error::Constraint`] if the key is empty.
+    pub async fn set_view_column_tag(
+        &mut self,
+        view: ViewId,
+        column_name: &str,
+        key: &str,
+        value: &str,
+    ) -> Result<()> {
+        self.point(EntityKey::View {
+            view_id: view.get(),
+        })
+        .await?;
+        self.inner
+            .set_view_column_tag(view, column_name, key, value)
+    }
+
+    /// Removes a view column's tag.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::NotFound`] if the view does not exist, or
+    /// [`crate::Error::Constraint`] if the key is empty.
+    pub async fn remove_view_column_tag(
+        &mut self,
+        view: ViewId,
+        column_name: &str,
+        key: &str,
+    ) -> Result<()> {
+        self.point(EntityKey::View {
+            view_id: view.get(),
+        })
+        .await?;
+        self.inner.remove_view_column_tag(view, column_name, key)
+    }
+
     /// Renames a view within its schema.
     ///
     /// # Errors

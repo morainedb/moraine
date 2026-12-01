@@ -10,7 +10,10 @@ use futures::{StreamExt, TryStreamExt, stream};
 use crate::{
     catalog::projection::ProjectionCache,
     error::{Error, Result},
-    store::inline as store_inline,
+    store::{
+        inline as store_inline,
+        key::{InlineKey, InlineOperation, Key},
+    },
     transaction::{
         commit::StagedWrite,
         session::CommitSession,
@@ -30,6 +33,9 @@ pub(crate) enum InlineStage {
         schema_version: u64,
         arrow_schema: Vec<u8>,
     },
+    /// Removes the inline file deletions dated at or below `flush_snapshot`,
+    /// which a delete file written by the flush now carries.
+    FileDeleteFlush { table_id: u64, flush_snapshot: u64 },
     /// One chunk of inlined rows.
     Insert {
         table_id: u64,
@@ -203,6 +209,82 @@ async fn deregister_emptied_version(
     .await
 }
 
+/// Stages an inserted chunk's body and its row-id range.
+fn insert_writes(op: &InlineStage, writes: &mut Vec<StagedWrite>) -> Result<()> {
+    if let InlineStage::Insert {
+        table_id,
+        schema_version,
+        begin_snapshot,
+        chunk_seq,
+        row_id_start,
+        row_count,
+        arrow_body,
+    } = op
+    {
+        writes.push(inline_insert_write(
+            *table_id,
+            *schema_version,
+            *begin_snapshot,
+            *chunk_seq,
+            *row_id_start,
+            *row_count,
+            Bytes::copy_from_slice(arrow_body),
+        ));
+        writes.push(inline_chunk_range_write(
+            *table_id,
+            *schema_version,
+            *begin_snapshot,
+            *chunk_seq,
+            *row_id_start,
+            *row_count,
+        )?);
+    }
+    Ok(())
+}
+
+/// Translates each file-delete flush into the removal of the table's inline
+/// file deletions dated at or below its snapshot.
+async fn translated_file_delete_flushes(
+    db_tx: &CommitSession,
+    ops: &[InlineStage],
+) -> Result<Vec<Vec<StagedWrite>>> {
+    let flushes: Vec<(u64, u64)> = ops
+        .iter()
+        .filter_map(|op| match op {
+            InlineStage::FileDeleteFlush {
+                table_id,
+                flush_snapshot,
+            } => Some((*table_id, *flush_snapshot)),
+            _ => None,
+        })
+        .collect();
+    stream::iter(flushes)
+        .map(|(table_id, flush_snapshot)| async move {
+            let deletions =
+                store_inline::scan_inline_file_deletes(db_tx.handle(), table_id).await?;
+            Ok::<_, Error>(
+                deletions
+                    .into_iter()
+                    .filter(|(_, _, value)| value.begin_snapshot <= flush_snapshot)
+                    .map(|(data_file_id, row_id, _)| {
+                        (
+                            Key::Inline(InlineKey::Live(InlineOperation::FileDelete {
+                                table_id,
+                                data_file_id,
+                                row_id,
+                            }))
+                            .encode(),
+                            None,
+                        )
+                    })
+                    .collect(),
+            )
+        })
+        .buffered(FLUSH_SCAN_CONCURRENCY)
+        .try_collect()
+        .await
+}
+
 /// The `(table, version)` pairs whose schema records `ops` register.
 fn registering_versions(ops: &[InlineStage]) -> HashSet<(u64, u64)> {
     ops.iter()
@@ -287,11 +369,13 @@ pub(crate) async fn stage_inline_writes(
             _ => None,
         })
         .collect();
-    let (recorded, flushes) = futures::try_join!(
+    let (recorded, flushes, file_delete_flushes) = futures::try_join!(
         recorded_schemas(db_tx, ops),
-        translated_flushes(db_tx, projections, ops)
+        translated_flushes(db_tx, projections, ops),
+        translated_file_delete_flushes(db_tx, ops),
     )?;
     let mut flushes = flushes.into_iter();
+    let mut file_delete_flushes = file_delete_flushes.into_iter();
     // Versions whose schema record this batch has already settled.
     let mut settled: HashSet<(u64, u64)> = HashSet::new();
     let registering = registering_versions(ops);
@@ -321,33 +405,7 @@ pub(crate) async fn stage_inline_writes(
                     writes.extend(write);
                 }
             }
-            InlineStage::Insert {
-                table_id,
-                schema_version,
-                begin_snapshot,
-                chunk_seq,
-                row_id_start,
-                row_count,
-                arrow_body,
-            } => {
-                writes.push(inline_insert_write(
-                    *table_id,
-                    *schema_version,
-                    *begin_snapshot,
-                    *chunk_seq,
-                    *row_id_start,
-                    *row_count,
-                    Bytes::copy_from_slice(arrow_body),
-                ));
-                writes.push(inline_chunk_range_write(
-                    *table_id,
-                    *schema_version,
-                    *begin_snapshot,
-                    *chunk_seq,
-                    *row_id_start,
-                    *row_count,
-                )?);
-            }
+            InlineStage::Insert { .. } => insert_writes(op, &mut writes)?,
             InlineStage::Tombstone {
                 table_id,
                 row_id,
@@ -365,6 +423,13 @@ pub(crate) async fn stage_inline_writes(
                 })?;
                 writes.extend(flush_writes);
                 refuse_tombstones_of_drained_rows(*table_id, &drained, &tombstoned)?;
+            }
+            InlineStage::FileDeleteFlush { table_id, .. } => {
+                writes.extend(file_delete_flushes.next().ok_or_else(|| {
+                    Error::Corruption(format!(
+                        "inline file-delete flush of table {table_id} was staged but never translated"
+                    ))
+                })?);
             }
         }
     }

@@ -256,6 +256,34 @@ pub enum RequestOperation {
         parent: ColumnRef,
         def: ColumnDef,
     },
+    /// [`Transaction::register_delete_file_dated`].
+    RegisterDeleteFileDated {
+        placeholder: Placeholder,
+        table: ObjectRef<TableId>,
+        data_file: ObjectRef<DataFileId>,
+        file: DeleteFile,
+        begin_snapshot: SnapshotId,
+        partial_max: Option<SnapshotId>,
+        replacing: Option<ReplacedDeleteFile>,
+    },
+    /// [`Transaction::flush_inline_file_deletes_at`].
+    FlushInlineFileDeletes {
+        table: TableId,
+        flush_snapshot: SnapshotId,
+    },
+    /// [`Transaction::set_view_column_tag`].
+    SetViewColumnTag {
+        view: ObjectRef<ViewId>,
+        column_name: String,
+        key: String,
+        value: String,
+    },
+    /// [`Transaction::remove_view_column_tag`].
+    RemoveViewColumnTag {
+        view: ObjectRef<ViewId>,
+        column_name: String,
+        key: String,
+    },
     /// [`Transaction::note_delete_attempt`].
     NoteDeleteAttempt {
         table: ObjectRef<TableId>,
@@ -434,6 +462,16 @@ impl Resolved {
             ObjectRef::Created(placeholder) => match self.lookup(placeholder)? {
                 CreatedId::Table { id, .. } => Ok(*id),
                 _ => Err(Self::mismatch(placeholder, "table")),
+            },
+        }
+    }
+
+    fn view(&self, view: ObjectRef<ViewId>) -> Result<ViewId> {
+        match view {
+            ObjectRef::Existing(id) => Ok(id),
+            ObjectRef::Created(placeholder) => match self.lookup(placeholder)? {
+                CreatedId::View(id) => Ok(*id),
+                _ => Err(Self::mismatch(placeholder, "view")),
             },
         }
     }
@@ -873,6 +911,53 @@ async fn replay_annotations(
             tx.remove_tag(resolved.tag_target(*target)?, key).await?;
         }
         Op::NoteDeleteAttempt { table } => tx.note_delete_attempt(resolved.table(*table)?).await?,
+        Op::RegisterDeleteFileDated {
+            placeholder,
+            table,
+            data_file,
+            file,
+            begin_snapshot,
+            partial_max,
+            replacing,
+        } => {
+            let mut file = file.clone();
+            file.data_file_id = resolved.data_file(*data_file)?;
+            let id = tx
+                .register_delete_file_dated(
+                    resolved.table(*table)?,
+                    file,
+                    *begin_snapshot,
+                    *partial_max,
+                    replacing.as_ref(),
+                    &[],
+                )
+                .await?;
+            resolved.record(*placeholder, CreatedId::DeleteFile(id))?;
+        }
+        Op::FlushInlineFileDeletes {
+            table,
+            flush_snapshot,
+        } => {
+            tx.flush_inline_file_deletes_at(*table, *flush_snapshot)
+                .await?;
+        }
+        Op::SetViewColumnTag {
+            view,
+            column_name,
+            key,
+            value,
+        } => {
+            tx.set_view_column_tag(resolved.view(*view)?, column_name, key, value)
+                .await?;
+        }
+        Op::RemoveViewColumnTag {
+            view,
+            column_name,
+            key,
+        } => {
+            tx.remove_view_column_tag(resolved.view(*view)?, column_name, key)
+                .await?;
+        }
         Op::CreateNameMapping {
             placeholder,
             table,
