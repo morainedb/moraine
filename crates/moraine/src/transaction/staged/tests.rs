@@ -8554,3 +8554,102 @@ async fn staged_deletes_refuse_retired_data_files() {
         catalog.close().await.unwrap();
     }
 }
+
+/// Planned expiry stages the cascade DuckLake's cleanup issues: the dead
+/// snapshot's record, the history row it alone saw, and the file's
+/// schedule, landing head-preserving.
+#[tokio::test]
+async fn planned_expiry_prunes_history_and_schedules_files_without_advancing_head() {
+    let catalog = open().await;
+    seed_expired_file(&catalog).await;
+
+    let db_tx = catalog.begin_write_tx().unwrap();
+    let mut tx = StagedTransaction::begin_detached(&catalog, db_tx);
+    let report = tx.expire_snapshots(&[1]).await.unwrap();
+    assert!(report.removed_mappings.is_empty());
+    let id = tx.commit().await.unwrap();
+    assert_eq!(id.get(), 2, "maintenance must not advance head");
+
+    let head = catalog.materialized().await.unwrap();
+    assert_eq!(head.current_snapshot().id.get(), 2);
+    let schedule = head.scheduled_deletions();
+    assert_eq!(schedule.len(), 1);
+    assert_eq!(schedule[0].data_file_id, 9);
+    assert_eq!(schedule[0].path, "main/t/data.parquet");
+    let expired = catalog
+        .materialized_at(crate::catalog::SnapshotId::new(1))
+        .await
+        .unwrap_err();
+    assert!(matches!(expired, Error::SnapshotExpired(_)), "{expired}");
+    let files = crate::ffi_support::dump_data_files(&catalog).await.unwrap();
+    assert!(files.is_empty(), "history row must be pruned: {files:?}");
+    assert_eq!(
+        crate::ffi_support::dump_tables(&catalog)
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "the live table stays"
+    );
+
+    catalog.close().await.unwrap();
+}
+
+/// A dropped table no surviving snapshot sees goes whole: its versions,
+/// columns, statistics, and files, with the files scheduled.
+#[tokio::test]
+async fn planned_expiry_reclaims_a_dead_table() {
+    let catalog = open().await;
+    seed_expired_file(&catalog).await;
+    let db_tx = catalog.begin_write_tx().unwrap();
+    let mut tx = StagedTransaction::begin_detached(&catalog, db_tx);
+    tx.stage(RowOperation::UpdateSetEnd {
+        table: TableKind::Table,
+        cells: vec![Cell::U64(1), Cell::U64(3)],
+    });
+    tx.stage(insert_row(TableKind::Snapshot, snapshot_row(3, 1, 2)));
+    tx.stage(insert_row(
+        TableKind::SnapshotChanges,
+        snapshot_changes_row(3, "dropped_table:1"),
+    ));
+    tx.commit().await.unwrap();
+
+    let db_tx = catalog.begin_write_tx().unwrap();
+    let mut tx = StagedTransaction::begin_detached(&catalog, db_tx);
+    tx.expire_snapshots(&[1, 2]).await.unwrap();
+    let id = tx.commit().await.unwrap();
+    assert_eq!(id.get(), 3);
+
+    assert!(
+        crate::ffi_support::dump_tables(&catalog)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        crate::ffi_support::dump_columns(&catalog)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        crate::ffi_support::dump_data_files(&catalog)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let head = catalog.materialized().await.unwrap();
+    assert_eq!(head.scheduled_deletions().len(), 1);
+    let remaining: Vec<u64> = crate::ffi_support::dump_snapshots(&catalog)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|snapshot| snapshot.snapshot_id)
+        .collect();
+    assert_eq!(
+        remaining,
+        vec![0, 3],
+        "the genesis and the dropping snapshot survive"
+    );
+    catalog.close().await.unwrap();
+}

@@ -222,6 +222,10 @@ impl Transaction {
             self.range(kind, Some(table.get())).await?;
         }
         self.options(OptionScope::Table(table)).await?;
+        self.point(EntityKey::Tag {
+            object_id: table.get(),
+        })
+        .await?;
         self.inner.drop_table(table)
     }
     /// Adds a column. Field ids and positions are never reused.
@@ -953,6 +957,10 @@ impl Transaction {
     pub async fn drop_view(&mut self, view: ViewId) -> Result<()> {
         self.point(EntityKey::View {
             view_id: view.get(),
+        })
+        .await?;
+        self.point(EntityKey::Tag {
+            object_id: view.get(),
         })
         .await?;
         self.inner.drop_view(view)

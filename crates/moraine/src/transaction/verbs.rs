@@ -554,12 +554,25 @@ impl Transaction {
     /// Returns [`Error::NotFound`] if the table does not exist.
     pub fn drop_table(&mut self, table: TableId) -> Result<()> {
         self.live_table(table)?;
+        self.end_object_tags(table.get());
         self.state.delete_table(table.get());
         self.ops.push(Operation::DropTable {
             table_id: table.get(),
         });
 
         Ok(())
+    }
+
+    /// Ends every live tag of a dropped object, as DuckLake does.
+    fn end_object_tags(&mut self, object_id: u64) {
+        let new_snapshot_id = self.new_snapshot_id;
+        if let Some(container) = self.state.tags.get_mut(&object_id) {
+            for entry in &mut Arc::make_mut(container).entries {
+                if entry.end_snapshot.is_none() {
+                    entry.end_snapshot = Some(new_snapshot_id);
+                }
+            }
+        }
     }
 
     /// Adds a column. Field ids and positions are never reused.
@@ -2583,9 +2596,14 @@ impl Transaction {
     ///
     /// Returns [`Error::NotFound`] if the view does not exist.
     pub fn drop_view(&mut self, view: ViewId) -> Result<()> {
-        if !self.state.views.contains_key(&view.get()) {
-            return Err(Error::NotFound(format!("view {view}")));
+        let mut record = self.live_view(view)?;
+        self.end_object_tags(view.get());
+        for tag in &mut record.column_tags {
+            if tag.end_snapshot.is_none() {
+                tag.end_snapshot = Some(self.new_snapshot_id);
+            }
         }
+        self.state.put_view(record);
         self.state.delete_view(view.get());
         self.ops.push(Operation::DropView {
             view_id: view.get(),

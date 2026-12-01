@@ -2032,3 +2032,37 @@ async fn requests_derive_index_entries_from_the_files_and_rows_they_name() {
     );
     assert_eq!(lookup(&catalog, table, index, 30).await, vec![2]);
 }
+
+/// Dropping a table ends its tags at the drop, as DuckLake does, so an
+/// expiry can reclaim them with the table.
+#[tokio::test]
+async fn dropping_a_table_ends_its_tags() {
+    let catalog = open().await;
+    let (table, baseline) = seed_table(&catalog, "orders").await;
+    let tagged = catalog
+        .commit_request(&CommitRequest {
+            baseline,
+            operations: vec![RequestOperation::SetTag {
+                target: TagRef::Existing(TagTarget::Table(table)),
+                key: "comment".into(),
+                value: "brief".into(),
+            }],
+        })
+        .await
+        .unwrap();
+    let dropped = catalog
+        .commit_request(&CommitRequest {
+            baseline: tagged.snapshot.unwrap(),
+            operations: vec![RequestOperation::DropTable { table }],
+        })
+        .await
+        .unwrap();
+
+    let tags = crate::ffi_support::dump_tags(&catalog).await.unwrap();
+    let ends: Vec<Option<u64>> = tags
+        .iter()
+        .filter(|tag| tag.object_id == table.get())
+        .map(|tag| tag.end_snapshot)
+        .collect();
+    assert_eq!(ends, vec![dropped.snapshot.map(SnapshotId::get)]);
+}

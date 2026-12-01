@@ -185,36 +185,25 @@ fn ducklakes_catalog_access_set_is_pinned() {
         })
         .collect();
 
-    // Pinned against DuckLake ac7595b0 with typed commits on, so catalog
-    // and data writes reach no table through SQL; the writes that remain
-    // are the snapshot expiry's and the cleanup's, which keep the SQL loop.
-    // Every entry is a table moraine serves; the two dynamic inline
-    // families carry the ids this workload happens to allocate.
+    // Pinned against DuckLake ac7595b0 with typed commits on, so catalog,
+    // data, expiry, and cleanup writes reach no table through SQL. Every
+    // entry is a table moraine serves; the two dynamic inline families
+    // carry the ids this workload happens to allocate.
     let expected = [
-        "ducklake_column_mapping RW",
         "ducklake_data_file R",
         "ducklake_delete_file R",
         "ducklake_file_partition_value R",
         "ducklake_files_scheduled_for_deletion R",
         "ducklake_inlined_data_1_1 R",
-        "ducklake_inlined_data_1_2 RW",
-        "ducklake_inlined_data_tables R",
+        "ducklake_inlined_data_1_2 R",
         "ducklake_inlined_delete_1 R",
-        "ducklake_macro W",
-        "ducklake_macro_impl W",
-        "ducklake_macro_parameters W",
         // Written once: the bundled DuckLake records DATA_PATH on the first
         // attach of a catalog that serves none.
         "ducklake_metadata RW",
-        "ducklake_name_mapping RW",
-        "ducklake_schema W",
         "ducklake_schema_versions R",
-        "ducklake_snapshot RW",
+        "ducklake_snapshot R",
         // Change records are staged directly; only their reads execute SQL.
         "ducklake_snapshot_changes R",
-        "ducklake_table R",
-        "ducklake_tag W",
-        "ducklake_view W",
     ];
     assert_eq!(
         observed, expected,
@@ -2306,5 +2295,79 @@ fn typed_commits_route_indexed_tables_without_metadata_sql() {
             )
         )),
         vec![vec!["1", "0", "0", "1", "101"]]
+    );
+}
+
+/// Snapshot expiry and file cleanup route typed: moraine plans the cascade
+/// DuckLake's cleanup would issue as SQL, and lands the same rows as the
+/// SQL loop does.
+#[test]
+#[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
+fn typed_commits_route_snapshot_expiry_and_cleanup_without_metadata_sql() {
+    let typed = TempDir::new("typed-commit-expiry");
+    let typed_data = TempDir::new("typed-commit-expiry-data");
+    let sql = TempDir::new("typed-commit-expiry-sql");
+    let sql_data = TempDir::new("typed-commit-expiry-sql-data");
+    let workload = "CREATE TABLE lake.main.t(a BIGINT, b VARCHAR);
+         INSERT INTO lake.main.t SELECT i, 'x' FROM range(100) r(i);
+         INSERT INTO lake.main.t VALUES (1000, 'inline');
+         CREATE TABLE lake.main.gone(c BIGINT);
+         INSERT INTO lake.main.gone SELECT i FROM range(50) r(i);
+         ALTER TABLE lake.main.t RENAME TO renamed;
+         DELETE FROM lake.main.renamed WHERE a < 10;
+         COMMENT ON TABLE lake.main.gone IS 'brief';
+         DROP TABLE lake.main.gone;";
+    run_ducklake_sql(typed.path(), typed_data.path(), workload);
+    run_ducklake_sql(
+        sql.path(),
+        sql_data.path(),
+        &format!("SET moraine_typed_commits = false; {workload}"),
+    );
+
+    let queries = query_log(
+        typed.path(),
+        typed_data.path(),
+        "lake",
+        &[
+            "CALL ducklake_expire_snapshots('lake', older_than => now());",
+            "CALL ducklake_cleanup_old_files('lake', cleanup_all => true);",
+        ],
+    );
+    assert_no_metadata_writes(&queries);
+    run_ducklake_sql(
+        sql.path(),
+        sql_data.path(),
+        "SET moraine_typed_commits = false;
+         CALL ducklake_expire_snapshots('lake', older_than => now());
+         CALL ducklake_cleanup_old_files('lake', cleanup_all => true);",
+    );
+
+    let state = "SELECT 'snapshots', string_agg(snapshot_id, ',' ORDER BY snapshot_id)
+             FROM __ducklake_metadata_lake.ducklake_snapshot
+         UNION ALL SELECT 'tables', string_agg(table_id || ':' || coalesce(end_snapshot, -1), ',' ORDER BY table_id, begin_snapshot)
+             FROM __ducklake_metadata_lake.ducklake_table
+         UNION ALL SELECT 'columns', count(*)::VARCHAR FROM __ducklake_metadata_lake.ducklake_column
+         UNION ALL SELECT 'files', string_agg(data_file_id, ',' ORDER BY data_file_id)
+             FROM __ducklake_metadata_lake.ducklake_data_file
+         UNION ALL SELECT 'delete_files', count(*)::VARCHAR FROM __ducklake_metadata_lake.ducklake_delete_file
+         UNION ALL SELECT 'stats', count(*)::VARCHAR FROM __ducklake_metadata_lake.ducklake_table_stats
+         UNION ALL SELECT 'tags', count(*)::VARCHAR FROM __ducklake_metadata_lake.ducklake_tag
+         UNION ALL SELECT 'scheduled', count(*)::VARCHAR FROM __ducklake_metadata_lake.ducklake_files_scheduled_for_deletion
+         UNION ALL SELECT 'rows', (SELECT count(*) FROM lake.main.renamed)::VARCHAR;";
+    let typed_state = csv_rows(&run_ducklake_sql(typed.path(), typed_data.path(), state));
+    let sql_state = csv_rows(&run_ducklake_sql(sql.path(), sql_data.path(), state));
+    assert_eq!(
+        typed_state, sql_state,
+        "the planned cascade diverges from the SQL cascade"
+    );
+    assert_eq!(
+        typed_state[0],
+        vec!["snapshots", "9"],
+        "only the head survives: {typed_state:?}"
+    );
+    assert_eq!(typed_state[8], vec!["rows", "91"]);
+    assert_eq!(
+        parquet_files_under(typed_data.path()).len(),
+        parquet_files_under(sql_data.path()).len()
     );
 }

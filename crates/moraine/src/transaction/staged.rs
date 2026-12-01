@@ -60,6 +60,8 @@ mod apply;
 mod decode;
 mod delete_targets;
 pub(crate) mod dependencies;
+mod expiry;
+pub use expiry::ExpiryReport;
 pub(crate) mod index_upkeep;
 pub(crate) mod inline;
 mod memory;

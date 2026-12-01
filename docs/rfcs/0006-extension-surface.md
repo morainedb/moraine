@@ -301,9 +301,13 @@ transaction is a placeholder its files and rows reference, and the receipt
 points DuckLake's local entries at the allocated ids. The request is submitted
 with the lake's data store, so a write to an indexed table has its index
 entries derived from the files and rows it publishes, as the SQL loop's
-maintenance derives them. Dropping a schema or macro the transaction created,
-snapshot expiry, snapshot tags, and a table without committed statistics keep
-the SQL loop above for that commit. The request's
+maintenance derives them. Snapshot expiry and file cleanup, which DuckLake
+runs as direct metadata statements rather than through this hook, stage their
+rows through `moraine_tx_expire_snapshots` and the staged-row ABI, with the
+cascade planned as [maintenance](0010-maintenance.md) describes. Dropping a
+schema or macro the transaction created, snapshot tags, a table without
+committed statistics, and a flush whose inline table holds tombstoned rows
+keep the SQL loop above for that commit. The request's
 baseline is the transaction's snapshot, which the manager always fetches while
 the setting is on, and the core's baseline check stands in for DuckLake's
 conflict check. DuckLake computes the statistics: the shim starts from

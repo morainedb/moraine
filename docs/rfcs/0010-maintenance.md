@@ -25,10 +25,22 @@ for unreferenced paths, then deletes the approved files. The cascade is
 specified by
 [DuckLake's metadata manager](https://github.com/duckdb/ducklake/blob/main/src/metadata_manager/ducklake_metadata_manager.cpp).
 
-DuckLake determines which records and files to delete and validates the
-retention parameters. Moraine receives the cascade through the staged-row path
-of [the extension surface](0006-extension-surface.md) and translates into one
-atomic batch by these rules.
+DuckLake selects the snapshots and validates the retention parameters. With
+typed commits on, moraine plans the cascade itself: `StagedTransaction::
+expire_snapshots` reads the catalog as the metadata transaction sees it,
+applies the dead-row rule, and stages the same row deletes and schedule
+inserts DuckLake's SQL would have issued, in the same order, so the two routes
+land the same rows. The dead-table cascade covers the table's versions,
+statistics, partitioning, columns, sorting, schema-version records, column
+mappings, options, and inline tables; files and delete files go with their
+dead versions, dead tables, or removed data files; schema, view, macro, tag,
+and view-column-tag versions go when dead; the options of a schema with no
+version left go; and a tombstoned inlined row goes when no surviving snapshot
+precedes its tombstone. Embedded rows ride their parents and stage nothing.
+The cleanup's schedule-row deletes are staged directly. With typed commits
+off, moraine receives DuckLake's cascade through the staged-row path of
+[the extension surface](0006-extension-surface.md). Either way the rows
+translate into one atomic batch by these rules.
 
 | Staged row | Translation |
 |---|---|

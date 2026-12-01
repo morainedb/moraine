@@ -5,7 +5,7 @@
 
 #[doc(hidden)]
 pub use crate::transaction::staged::{
-    Cell, CommitReport, RowOperation, StagedTransaction, TableKind,
+    Cell, CommitReport, ExpiryReport, RowOperation, StagedTransaction, TableKind,
 };
 use crate::{catalog::Catalog, data_file::DataStore, error::Result};
 

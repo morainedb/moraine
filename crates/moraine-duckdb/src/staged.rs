@@ -350,6 +350,90 @@ pub unsafe extern "C" fn moraine_tx_stage(
     }
 }
 
+/// Stages the expiry of `snapshots` onto `tx`: their records and every
+/// version, file, and inlined row no surviving snapshot sees go, the files
+/// scheduled for removal. Writes the reclaimed name-mapping ids to
+/// `*out_mappings` (`*out_mappings_len` of them), which
+/// [`moraine_u64_list_free`] releases.
+///
+/// # Safety
+///
+/// `tx` must be a pointer previously returned by [`moraine_tx_begin`] and
+/// not yet committed or rolled back; `snapshots` must point to
+/// `snapshots_len` readable `u64`s; `out_mappings` and `out_mappings_len`
+/// must be writable; `probe`, if non-null, must be safe to call with
+/// `probe_ctx` from any thread; `err`, if non-null, must be a valid,
+/// writable [`MoraineError`]. All for the duration of this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn moraine_tx_expire_snapshots(
+    tx: *mut MoraineTxHandle,
+    snapshots: *const u64,
+    snapshots_len: usize,
+    out_mappings: *mut *mut u64,
+    out_mappings_len: *mut usize,
+    probe: MoraineInterruptProbe,
+    probe_ctx: *mut c_void,
+    err: *mut MoraineError,
+) -> i32 {
+    let attempt = || -> Result<Vec<u64>, AbiError> {
+        if tx.is_null() {
+            return Err(AbiError::invalid_argument("`tx` is null"));
+        }
+        if (snapshots.is_null() && snapshots_len != 0)
+            || out_mappings.is_null()
+            || out_mappings_len.is_null()
+        {
+            return Err(AbiError::invalid_argument(
+                "`snapshots` or an output pointer is null",
+            ));
+        }
+        let ids: Vec<u64> = if snapshots_len == 0 {
+            Vec::new()
+        } else {
+            // SAFETY: caller contract for `snapshots`.
+            unsafe { std::slice::from_raw_parts(snapshots, snapshots_len) }.to_vec()
+        };
+        // SAFETY: caller supplies a live transaction whose catalog outlives it.
+        let tx = unsafe { &*tx };
+        // SAFETY: the transaction retains its live catalog pointer.
+        let catalog = unsafe { &*tx.catalog };
+        let mut transaction = tx.lock()?;
+        // SAFETY: callback and context obey the caller's lifetime contract.
+        let report = unsafe {
+            catalog.block_on_cancellable(probe, probe_ctx, transaction.expire_snapshots(&ids))
+        }?;
+        Ok(report.removed_mappings)
+    };
+    // SAFETY: caller supplies a writable error pointer if non-null.
+    match unsafe { guard(err, attempt) } {
+        Ok(mappings) => {
+            let len = mappings.len();
+            let list = Box::into_raw(mappings.into_boxed_slice());
+            // SAFETY: checked non-null outputs are writable by contract.
+            unsafe {
+                *out_mappings = list.cast::<u64>();
+                *out_mappings_len = len;
+            }
+            codes::OK
+        }
+        Err(code) => code,
+    }
+}
+
+/// Frees a list [`moraine_tx_expire_snapshots`] returned.
+///
+/// # Safety
+///
+/// `list` and `len` must be exactly what one call returned, freed once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn moraine_u64_list_free(list: *mut u64, len: usize) {
+    if list.is_null() {
+        return;
+    }
+    // SAFETY: caller contract: the pointer and length of one returned list.
+    drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(list, len)) });
+}
+
 /// Translates every staged row and lands them in one atomic batch,
 /// consuming `tx`. On success, writes the new snapshot id to
 /// `*out_snapshot_id`.

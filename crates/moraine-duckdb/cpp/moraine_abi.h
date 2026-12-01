@@ -3950,6 +3950,36 @@ int32_t moraine_tx_stage(struct MoraineTxHandle *tx,
                          size_t cells_len,
                          struct MoraineError *err);
 
+// Stages the expiry of `snapshots` onto `tx`: their records and every
+// version, file, and inlined row no surviving snapshot sees go, the files
+// scheduled for removal. Writes the reclaimed name-mapping ids to
+// `*out_mappings` (`*out_mappings_len` of them), which
+// [`moraine_u64_list_free`] releases.
+//
+// # Safety
+//
+// `tx` must be a pointer previously returned by [`moraine_tx_begin`] and
+// not yet committed or rolled back; `snapshots` must point to
+// `snapshots_len` readable `u64`s; `out_mappings` and `out_mappings_len`
+// must be writable; `probe`, if non-null, must be safe to call with
+// `probe_ctx` from any thread; `err`, if non-null, must be a valid,
+// writable [`MoraineError`]. All for the duration of this call.
+int32_t moraine_tx_expire_snapshots(struct MoraineTxHandle *tx,
+                                    const uint64_t *snapshots,
+                                    size_t snapshots_len,
+                                    uint64_t **out_mappings,
+                                    size_t *out_mappings_len,
+                                    MoraineInterruptProbe probe,
+                                    void *probe_ctx,
+                                    struct MoraineError *err);
+
+// Frees a list [`moraine_tx_expire_snapshots`] returned.
+//
+// # Safety
+//
+// `list` and `len` must be exactly what one call returned, freed once.
+void moraine_u64_list_free(uint64_t *list, size_t len);
+
 // Translates every staged row and lands them in one atomic batch,
 // consuming `tx`. On success, writes the new snapshot id to
 // `*out_snapshot_id`.

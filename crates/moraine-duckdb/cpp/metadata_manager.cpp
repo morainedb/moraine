@@ -63,6 +63,56 @@ MoraineMetadataManager::PrepareOrphanDeletion(const duckdb::vector<duckdb::DuckL
 	return result;
 }
 
+void MoraineMetadataManager::DeleteSnapshots(const duckdb::vector<duckdb::DuckLakeSnapshotInfo> &snapshots) {
+	if (!TypedCommitsEnabled()) {
+		duckdb::DuckLakeMetadataManager::DeleteSnapshots(snapshots);
+		return;
+	}
+	auto &context = *transaction.GetConnection().context;
+	auto &catalog = ResolveMoraineCatalog(context, transaction.GetCatalog().MetadataDatabaseName());
+	auto &moraine_transaction = catalog.GetCatalogTransaction(context).transaction->Cast<MoraineTransaction>();
+	std::vector<uint64_t> ids;
+	duckdb::unordered_set<duckdb::idx_t> expired_next_file_ids;
+	for (auto &snapshot : snapshots) {
+		ids.push_back(snapshot.id);
+		expired_next_file_ids.insert(snapshot.next_file_id);
+	}
+	uint64_t *mappings = nullptr;
+	size_t mapping_count = 0;
+	MoraineError error {};
+	if (moraine_tx_expire_snapshots(moraine_transaction.StagedTx(), ids.data(), ids.size(), &mappings, &mapping_count,
+	                                moraine_shim_is_interrupted, &context, &error) != MORAINE_OK) {
+		ThrowMoraineError(error);
+	}
+	for (size_t index = 0; index < mapping_count; index++) {
+		transaction.DeferNameMapCacheInvalidation(duckdb::MappingIndex(mappings[index]));
+	}
+	moraine_u64_list_free(mappings, mapping_count);
+	transaction.GetCatalog().InvalidateTableStatsCaches(expired_next_file_ids);
+	ClearCache();
+}
+
+void MoraineMetadataManager::RemoveFilesScheduledForCleanup(
+    const duckdb::vector<duckdb::DuckLakeFileForCleanup> &files) {
+	if (!TypedCommitsEnabled()) {
+		duckdb::DuckLakeMetadataManager::RemoveFilesScheduledForCleanup(files);
+		return;
+	}
+	auto &context = *transaction.GetConnection().context;
+	auto &catalog = ResolveMoraineCatalog(context, transaction.GetCatalog().MetadataDatabaseName());
+	auto &moraine_transaction = catalog.GetCatalogTransaction(context).transaction->Cast<MoraineTransaction>();
+	for (auto &file : files) {
+		MoraineCell cell {};
+		cell.kind = 1;
+		cell.u64_value = file.id.index;
+		MoraineError error {};
+		if (moraine_tx_stage(moraine_transaction.StagedTx(), /* files scheduled for deletion */ 19, /* delete */ 1,
+		                     &cell, 1, &error) != MORAINE_OK) {
+			ThrowMoraineError(error);
+		}
+	}
+}
+
 void MoraineMetadataManager::FlushChangesServerSide(duckdb::DuckLakeTransaction &flush_transaction,
                                                     duckdb::DuckLakeSnapshot transaction_snapshot,
                                                     const duckdb::TransactionChangeInformation &transaction_changes,

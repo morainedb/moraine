@@ -258,6 +258,13 @@ public:
 	duckdb::vector<duckdb::DuckLakeFileForCleanup>
 	PrepareOrphanDeletion(const duckdb::vector<duckdb::DuckLakeFileForCleanup> &files) override;
 
+	//! With typed commits on, moraine plans the expiry cascade from the
+	//! snapshots DuckLake selected and stages its rows on the metadata
+	//! transaction; off, DuckLake's SQL cascade runs.
+	void DeleteSnapshots(const duckdb::vector<duckdb::DuckLakeSnapshotInfo> &snapshots) override;
+	//! With typed commits on, the schedule rows go as staged deletes.
+	void RemoveFilesScheduledForCleanup(const duckdb::vector<duckdb::DuckLakeFileForCleanup> &files) override;
+
 	duckdb::string DataFilePath(const duckdb::DuckLakeTableEntry &table, const duckdb::DuckLakePath &path);
 
 private:
