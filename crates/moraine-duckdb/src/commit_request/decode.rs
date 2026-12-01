@@ -422,7 +422,7 @@ fn data_operation(kind: i32, cursor: &mut Cursor<'_>) -> Result<Op, AbiError> {
                 column_refs: Vec::new(),
             }
         }
-        20 => Op::ExpireDataFile {
+        20 => Op::DropDataFile {
             table: TableId::new(cursor.u64()?),
             file: DataFileId::new(cursor.u64()?),
         },
@@ -632,7 +632,7 @@ fn operation_name(kind: i32) -> Result<&'static str, AbiError> {
         "create_macro",
         "drop_macro",
         "register_data_file",
-        "expire_data_file",
+        "drop_data_file",
         "register_delete_file",
         "expire_delete_file",
         "update_table_stats",

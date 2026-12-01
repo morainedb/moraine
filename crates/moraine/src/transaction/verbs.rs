@@ -133,6 +133,8 @@ pub(crate) struct Transaction {
     /// files the commit's read scope did not load, which the diff would
     /// otherwise drop as unknown.
     raw_writes: Vec<crate::transaction::commit::StagedWrite>,
+    inline_file_deletes: Vec<(u64, u64, u64)>,
+    derives_index_entries: bool,
     next_catalog_id: u64,
     next_file_id: u64,
     new_snapshot_id: u64,
@@ -159,6 +161,11 @@ pub(crate) struct TransactionParts {
     pub(crate) state: CatalogSnapshot,
     pub(crate) next_catalog_id: u64,
     pub(crate) next_file_id: u64,
+    /// Inline file deletions as `(table, data file, position)`.
+    pub(crate) inline_file_deletes: Vec<(u64, u64, u64)>,
+    /// Whether the commit derives the index entries the verbs did not
+    /// receive by reading the files and rows they named.
+    pub(crate) derives_index_entries: bool,
 }
 
 impl Deref for Transaction {
@@ -185,10 +192,18 @@ impl Transaction {
             file_delete_tables: HashSet::new(),
             removed_outright: Vec::new(),
             raw_writes: Vec::new(),
+            inline_file_deletes: Vec::new(),
+            derives_index_entries: false,
             next_catalog_id,
             next_file_id,
             new_snapshot_id,
         }
+    }
+
+    /// Lets writes to indexed tables omit their index entries: the commit
+    /// derives them by reading the files and rows the verbs name.
+    pub(crate) fn derive_index_entries(&mut self) {
+        self.derives_index_entries = true;
     }
 
     /// The operations recorded so far, in order.
@@ -222,6 +237,8 @@ impl Transaction {
             state: self.state,
             next_catalog_id: self.next_catalog_id,
             next_file_id: self.next_file_id,
+            inline_file_deletes: self.inline_file_deletes,
+            derives_index_entries: self.derives_index_entries,
         }
     }
 
@@ -1688,7 +1705,11 @@ impl Transaction {
             .indexes
             .get(&table.get())
             .map_or(0, imbl::OrdMap::len);
-        if live_index_count > 0 && file.record_count > 0 && index_entries.is_empty() {
+        if live_index_count > 0
+            && file.record_count > 0
+            && index_entries.is_empty()
+            && !self.derives_index_entries
+        {
             return Err(Error::Constraint(format!(
                 "register_data_file on indexed table {table} must supply index entries"
             )));
@@ -1752,8 +1773,11 @@ impl Transaction {
             });
         }
         self.stage_file_index_entries(table, row_id_start, index_entries)?;
-        // A file registered here is dense, so its bounds need no read.
+        // A file registered with its entries is dense, so its bounds need
+        // no read; a derived commit reads them from the file, which may
+        // carry its own row ids.
         if live_index_count > 0
+            && !self.derives_index_entries
             && let Some(high) = file.record_count.checked_sub(1)
             && let Some(high) = row_id_start.checked_add(high)
         {
@@ -1911,6 +1935,24 @@ impl Transaction {
 
         self.ops.push(Operation::ExpireDataFile {
             table_id: table.get(),
+        });
+        Ok(())
+    }
+
+    /// Ends a data file a delete emptied, as [`Self::expire_data_file`]
+    /// does, recording a delete of that file rather than a compaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotFound`] if the file is not live on the table.
+    pub fn drop_data_file(&mut self, table: TableId, file: DataFileId) -> Result<()> {
+        self.expire_data_file(table, file)?;
+        if let Some(Operation::ExpireDataFile { .. }) = self.ops.last() {
+            self.ops.pop();
+        }
+        self.ops.push(Operation::DropDataFile {
+            table_id: table.get(),
+            data_file_id: file.get(),
         });
         Ok(())
     }
@@ -2079,7 +2121,11 @@ impl Transaction {
             .indexes
             .get(&table.get())
             .map_or(0, imbl::OrdMap::len);
-        if live_index_count > 0 && file.delete_count > 0 && index_entries.is_empty() {
+        if live_index_count > 0
+            && file.delete_count > 0
+            && index_entries.is_empty()
+            && !self.derives_index_entries
+        {
             return Err(Error::Constraint(format!(
                 "register_delete_file on indexed table {table} must supply index entries"
             )));
@@ -2962,7 +3008,7 @@ impl Transaction {
             .indexes
             .get(&table.get())
             .map_or(0, imbl::OrdMap::len);
-        if live_index_count > 0 && index_entries.is_empty() {
+        if live_index_count > 0 && index_entries.is_empty() && !self.derives_index_entries {
             return Err(Error::Constraint(format!(
                 "inline_insert on indexed table {table} must supply index entries"
             )));
@@ -3085,7 +3131,7 @@ impl Transaction {
             .indexes
             .get(&table.get())
             .map_or(0, imbl::OrdMap::len);
-        if live_index_count > 0 && index_entries.is_empty() {
+        if live_index_count > 0 && index_entries.is_empty() && !self.derives_index_entries {
             return Err(Error::Constraint(format!(
                 "inline_delete on indexed table {table} must supply index entries"
             )));
@@ -3160,7 +3206,7 @@ impl Transaction {
             .indexes
             .get(&table.get())
             .map_or(0, imbl::OrdMap::len);
-        if live_index_count > 0 && index_entries.is_empty() {
+        if live_index_count > 0 && index_entries.is_empty() && !self.derives_index_entries {
             return Err(Error::Constraint(format!(
                 "inline_file_delete on indexed table {table} must supply index entries"
             )));
@@ -3190,6 +3236,8 @@ impl Transaction {
                     *row_id,
                     self.new_snapshot_id,
                 ));
+            self.inline_file_deletes
+                .push((table.get(), data_file.get(), *row_id));
         }
         self.stage_delete_file_index_entries(table, index_entries)?;
         self.ops.push(Operation::RegisterDeleteFile {

@@ -229,7 +229,7 @@ impl StageOnto for DemandGroup<'_> {
             let (mut transaction, observed) = batch.begin_demand().await?;
             let result = member(&mut transaction).await;
             match batch
-                .finish_demand(transaction, observed, result, projections)
+                .finish_demand(transaction, observed, result, projections, None)
                 .await?
             {
                 Staging::Staged {
@@ -257,7 +257,7 @@ impl Batch {
     {
         let (mut transaction, observed) = self.begin_demand().await?;
         let result = callback(&mut transaction).await;
-        self.finish_demand(transaction, observed, result, projections)
+        self.finish_demand(transaction, observed, result, projections, None)
             .await
     }
 
@@ -292,6 +292,7 @@ impl Batch {
         observed: crate::store::proto::HeadValue,
         result: Result<()>,
         projections: &std::sync::RwLock<ProjectionCache>,
+        derive: Option<&super::DeriveContext>,
     ) -> Result<Staging> {
         if super::read_head_value(self.db_tx.handle()).await? != observed {
             return Err(Error::CommitConflict(
@@ -304,6 +305,7 @@ impl Batch {
             projections,
             transaction.inner.into_parts(),
             &transaction.base,
+            derive,
         )
         .await?;
         let (id, ours) = match prepared {

@@ -3321,19 +3321,6 @@ int32_t moraine_inline_table_registered(struct MoraineCatalogHandle *handle,
                                         void *probe_ctx,
                                         struct MoraineError *err);
 
-// Reports whether `table_id` has a live index, into `out_has_indexes`.
-//
-// # Safety
-//
-// `handle` must be a live catalog handle, `out_has_indexes` and `err`
-// writable, and `probe`/`probe_ctx` valid for the call.
-int32_t moraine_table_has_indexes(struct MoraineCatalogHandle *handle,
-                                  uint64_t table_id,
-                                  bool *out_has_indexes,
-                                  MoraineInterruptProbe probe,
-                                  void *probe_ctx,
-                                  struct MoraineError *err);
-
 // Writes to `*out_count` how many live rows `table_id` holds at
 // `snapshot` under `schema_version`: the count behind DuckLake's
 // `SELECT COUNT(*) FROM ducklake_inlined_data_<t>_<v>` at a snapshot.

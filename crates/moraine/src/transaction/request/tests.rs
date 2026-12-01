@@ -1809,3 +1809,226 @@ async fn view_column_tags_land_on_the_view_record() {
         ]
     );
 }
+
+/// Parquet bytes for `batch`, written to `store` at `path`: the file's
+/// size and footer length.
+async fn write_parquet(
+    store: &InMemory,
+    path: &str,
+    batch: &arrow::array::RecordBatch,
+) -> (u64, u64) {
+    use object_store::ObjectStoreExt;
+
+    let mut buffer = Vec::new();
+    {
+        let mut writer =
+            parquet::arrow::ArrowWriter::try_new(&mut buffer, batch.schema(), None).unwrap();
+        writer.write(batch).unwrap();
+        writer.close().unwrap();
+    }
+    let footer_offset = buffer.len() - 8;
+    let footer = u64::from(u32::from_le_bytes(
+        buffer[footer_offset..footer_offset + 4].try_into().unwrap(),
+    ));
+    let size = u64::try_from(buffer.len()).unwrap();
+    store
+        .put(&object_store::path::Path::from(path), buffer.into())
+        .await
+        .unwrap();
+    (size, footer)
+}
+
+/// A two-column `BIGINT` batch of `a` values with `b` zeroed, the seeded
+/// table's shape.
+fn bigint_batch(values: &[i64]) -> arrow::array::RecordBatch {
+    use arrow::{
+        array::{Int64Array, RecordBatch},
+        datatypes::{DataType, Field, Schema},
+    };
+
+    let schema = Schema::new(vec![
+        Field::new("a", DataType::Int64, true),
+        Field::new("b", DataType::Int64, true),
+    ]);
+    RecordBatch::try_new(
+        Arc::new(schema),
+        vec![
+            Arc::new(Int64Array::from(values.to_vec())),
+            Arc::new(Int64Array::from(vec![0; values.len()])),
+        ],
+    )
+    .unwrap()
+}
+
+/// The schema-only IPC stream and one chunk body (message length, message,
+/// buffers) for `batch`.
+fn inline_ipc(batch: &arrow::array::RecordBatch) -> (Vec<u8>, Vec<u8>) {
+    use arrow::ipc::writer::{
+        DictionaryTracker, IpcDataGenerator, IpcWriteContext, IpcWriteOptions, StreamWriter,
+    };
+
+    let mut schema = Vec::new();
+    {
+        let mut writer = StreamWriter::try_new(&mut schema, &batch.schema()).unwrap();
+        writer.finish().unwrap();
+    }
+    let generator = IpcDataGenerator::default();
+    let mut tracker = DictionaryTracker::new(false);
+    let (_, encoded) = generator
+        .encode(
+            batch,
+            &mut tracker,
+            &IpcWriteOptions::default(),
+            &mut IpcWriteContext::default(),
+        )
+        .unwrap();
+    let mut body = Vec::new();
+    body.extend_from_slice(
+        &u32::try_from(encoded.ipc_message.len())
+            .unwrap()
+            .to_le_bytes(),
+    );
+    body.extend_from_slice(&encoded.ipc_message);
+    body.extend_from_slice(&encoded.arrow_data);
+    (schema, body)
+}
+
+/// The seeded `orders` table with a non-unique index on `a`: the table, the
+/// index, and the snapshot that created it.
+async fn seed_indexed_table(catalog: &Catalog) -> (TableId, crate::catalog::IndexId, SnapshotId) {
+    let (table, _) = seed_table(catalog, "orders").await;
+    let found = std::sync::Mutex::new(None);
+    let indexed = catalog
+        .commit(async |tx| {
+            let a = tx
+                .columns_of(table)
+                .await?
+                .into_iter()
+                .find(|column| column.name == "a")
+                .expect("a")
+                .id;
+            let index = tx
+                .create_index(
+                    table,
+                    &crate::catalog::IndexDef {
+                        name: "by_a".into(),
+                        columns: vec![a],
+                        unique: false,
+                    },
+                    &[],
+                )
+                .await?;
+            *found.lock().unwrap() = Some(index);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    (table, found.into_inner().unwrap().unwrap(), indexed)
+}
+
+/// The rows `index` holds `value` under.
+async fn lookup(
+    catalog: &Catalog,
+    table: TableId,
+    index: crate::catalog::IndexId,
+    value: i64,
+) -> Vec<u64> {
+    catalog
+        .index_lookup(
+            table,
+            index,
+            &[crate::IndexKeyValue::Int {
+                value: i128::from(value),
+                width: crate::IntWidth::I64,
+            }],
+        )
+        .await
+        .unwrap()
+}
+
+/// A request that omits index entries has them derived from the file it
+/// registers and the rows it inlines, and removed for the positions it
+/// deletes inline, when the commit is given the data store.
+#[tokio::test]
+async fn requests_derive_index_entries_from_the_files_and_rows_they_name() {
+    let catalog = open().await;
+    let (table, index, indexed) = seed_indexed_table(&catalog).await;
+
+    let store = Arc::new(InMemory::new());
+    let (size, footer) = write_parquet(
+        &store,
+        "main/orders/orders-1.parquet",
+        &bigint_batch(&[10, 20, 30]),
+    )
+    .await;
+    let data_store = crate::DataStore::new(store);
+    let mut file = parquet("orders-1.parquet");
+    file.record_count = 3;
+    file.file_size_bytes = size;
+    file.footer_size = footer;
+    let request = CommitRequest {
+        baseline: indexed,
+        operations: vec![RequestOperation::RegisterDataFile {
+            placeholder: Placeholder::new(1),
+            table: ObjectRef::Existing(table),
+            file,
+            mapping: None,
+            column_refs: Vec::new(),
+        }],
+    };
+    let unsupplied = catalog.commit_request(&request).await.unwrap_err();
+    assert!(matches!(unsupplied, Error::Constraint(_)), "{unsupplied}");
+    let registered = catalog
+        .commit_request_deriving(&request, Some(data_store.clone()), "")
+        .await
+        .unwrap();
+    let CreatedId::DataFile(file_id) = registered.created[0].1 else {
+        panic!("file placeholder resolved to {:?}", registered.created[0].1);
+    };
+    assert_eq!(
+        lookup(&catalog, table, index, 20).await,
+        vec![1],
+        "the file's rows are indexed"
+    );
+
+    let (schema, body) = inline_ipc(&bigint_batch(&[40]));
+    let inlined = catalog
+        .commit_request_deriving(
+            &CommitRequest {
+                baseline: registered.snapshot.unwrap(),
+                operations: vec![
+                    RequestOperation::InlineInsert {
+                        table: ObjectRef::Existing(table),
+                        chunk: crate::catalog::InlineChunk {
+                            schema_version: 0,
+                            arrow_schema: schema,
+                            arrow_body: body,
+                            row_count: 1,
+                        },
+                        row_id_start: None,
+                    },
+                    RequestOperation::InlineFileDelete {
+                        table: ObjectRef::Existing(table),
+                        data_file: ObjectRef::Existing(file_id),
+                        row_ids: vec![1],
+                    },
+                ],
+            },
+            Some(data_store),
+            "",
+        )
+        .await
+        .unwrap();
+    assert!(inlined.snapshot.is_some());
+    assert_eq!(
+        lookup(&catalog, table, index, 40).await,
+        vec![3],
+        "the inlined row is indexed"
+    );
+    assert_eq!(
+        lookup(&catalog, table, index, 20).await,
+        Vec::<u64>::new(),
+        "the deleted row's entry went"
+    );
+    assert_eq!(lookup(&catalog, table, index, 30).await, vec![2]);
+}

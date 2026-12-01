@@ -631,6 +631,24 @@ impl Transaction {
             .await?;
         self.inner.expire_data_file(table, file)
     }
+
+    /// Ends a data file a delete emptied, recording a delete of that file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::NotFound`] if the file is not live on the table.
+    pub async fn drop_data_file(&mut self, table: TableId, file: DataFileId) -> Result<()> {
+        self.definition(table).await?;
+        self.point(EntityKey::File {
+            table_id: table.get(),
+            data_file_id: file.get(),
+        })
+        .await?;
+        self.range(Kind::DeleteFile, Some(table.get())).await?;
+        self.range(Kind::TableColumnStats, Some(table.get()))
+            .await?;
+        self.inner.drop_data_file(table, file)
+    }
     /// Registers a delete file targeting a live data file's rows, removing
     /// the equality-index entries of the rows it kills. Each removal names
     /// the killed row by id, within the recorded bounds of the target's

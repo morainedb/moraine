@@ -91,7 +91,7 @@ unknown and classifies as a true conflict.
 | `create_table` / `drop_table` | `created_table:"s"."t"` / `dropped_table:<id>` |
 | Table alterations, index creation and drop | `altered_table:<id>` |
 | `register_data_file`, `inline_insert`, `build_index_step` | `inserted_into_table:<id>` |
-| `register_delete_file`, `inline_delete` | `deleted_from_table:<id>` |
+| `register_delete_file`, `inline_delete`, `drop_data_file` | `deleted_from_table:<id>` |
 | `expire_data_file`, `flush_inlined_data` | `merge_adjacent:<id>` |
 | `expire_delete_file` | `rewrite_delete:<id>` |
 | `update_table_stats`, `update_column_stats`, schema tags | no entry |

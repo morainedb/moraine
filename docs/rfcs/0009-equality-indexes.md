@@ -115,7 +115,7 @@ for every added row and remove entries for every deleted row:
 |---|---|---|
 | `inline_insert` | Moraine derives entries from the rows and stages them in the same batch. | Same, from the Arrow body DuckLake stages. |
 | Inline flush | Nothing. Entries name row ids, which flush preserves. | Same. |
-| `register_data_file` | Writer-supplied `(ordinal, values)` pairs, mapped to `row_id_start + ordinal` at commit. | Moraine reads the registered file's indexed columns and derives entries. |
+| `register_data_file` | Writer-supplied `(ordinal, values)` pairs, mapped to `row_id_start + ordinal` at commit. | Moraine reads the registered file's indexed columns and derives entries, on the SQL loop and through `commit_request_deriving` alike. |
 | `inline_delete` of a store-resident row | Moraine recomputes the values from the chunk and stages the removal. | Same. |
 | `register_delete_file`, or `inline_delete` against flushed rows | Writer-supplied `FileIndexRemoval` values `(row_id, values)` per killed row. | Moraine reads the killed positions from the target file. |
 

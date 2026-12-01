@@ -298,11 +298,12 @@ captured for it. The request orders dropped files, then the captured catalog
 changes, then appends, then delete files and inline deletions, then compaction
 outputs, so ids land as DuckLake allocates them; a table created in the same
 transaction is a placeholder its files and rows reference, and the receipt
-points DuckLake's local entries at the allocated ids. Dropping a schema or
-macro the transaction created, snapshot expiry, snapshot tags, a table without
-committed statistics, and a table with an index, whose entries the staged
-route's maintenance derives, keep the SQL loop above for that commit. The
-request's
+points DuckLake's local entries at the allocated ids. The request is submitted
+with the lake's data store, so a write to an indexed table has its index
+entries derived from the files and rows it publishes, as the SQL loop's
+maintenance derives them. Dropping a schema or macro the transaction created,
+snapshot expiry, snapshot tags, and a table without committed statistics keep
+the SQL loop above for that commit. The request's
 baseline is the transaction's snapshot, which the manager always fetches while
 the setting is on, and the core's baseline check stands in for DuckLake's
 conflict check. DuckLake computes the statistics: the shim starts from

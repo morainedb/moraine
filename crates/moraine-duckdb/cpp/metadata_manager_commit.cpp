@@ -139,7 +139,7 @@ struct ArrowBytes {
 };
 
 constexpr int32_t kRegisterDataFile = 19;
-constexpr int32_t kExpireDataFile = 20;
+constexpr int32_t kDropDataFile = 20;
 constexpr int32_t kRegisterDeleteFile = 21;
 constexpr int32_t kInlineDelete = 29;
 constexpr int32_t kInlineFileDelete = 32;
@@ -980,34 +980,6 @@ bool MoraineMetadataManager::TypedRouteSupports(duckdb::DuckLakeTransaction &flu
 		flushed_tables.insert(parsed->table_id);
 	}
 	bool publishes = !captured_changes.empty() || !dropped_files.empty() || !pending_options.empty();
-	// Index entries come from the staged route's maintenance, so a table
-	// with an index keeps the SQL loop, whatever this commit does to it.
-	auto &context = *transaction.GetConnection().context;
-	auto &catalog = ResolveMoraineCatalog(context, transaction.GetCatalog().MetadataDatabaseName());
-	duckdb::unordered_set<uint64_t> touched_tables;
-	for (auto &table_id : changes.GetChangedTables()) {
-		touched_tables.insert(table_id.index);
-	}
-	for (auto &dropped : dropped_files) {
-		touched_tables.insert(dropped.first);
-	}
-	for (auto &entry : flush_transaction.GetLocalChanges().Changes()) {
-		touched_tables.insert(entry.first.index);
-	}
-	for (auto table_id : touched_tables) {
-		if (created_tables.count(table_id) || duckdb::DuckLakeTransaction::IsTransactionLocal(table_id)) {
-			continue;
-		}
-		bool has_indexes = false;
-		MoraineError error {};
-		if (moraine_table_has_indexes(catalog.Handle(), table_id, &has_indexes, moraine_shim_is_interrupted, &context,
-		                              &error) != MORAINE_OK) {
-			ThrowMoraineError(error);
-		}
-		if (has_indexes) {
-			return false;
-		}
-	}
 	for (auto &entry : flush_transaction.GetLocalChanges().Changes()) {
 		auto &table_changes = entry.second;
 		bool created_here = created_tables.count(entry.first.index) > 0;
@@ -1106,7 +1078,7 @@ void MoraineMetadataManager::FlushChangesTyped(duckdb::DuckLakeTransaction &flus
 		CellRecord record;
 		record.U64(dropped.first);
 		record.U64(dropped.second);
-		request.Add(kExpireDataFile, record);
+		request.Add(kDropDataFile, record);
 	}
 	uint64_t placeholder = 1;
 	AddCapturedChanges(captured_changes, request);

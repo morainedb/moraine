@@ -93,6 +93,14 @@ pub(crate) enum Operation {
         /// The table whose data files were merged.
         table_id: u64,
     },
+    /// A delete emptied a data file, which ends with history; conflicts as
+    /// a delete of that file.
+    DropDataFile {
+        /// The table the file belonged to.
+        table_id: u64,
+        /// The emptied file.
+        data_file_id: u64,
+    },
     /// Delete marker file(s) became eligible for garbage collection.
     ExpireDeleteFile {
         /// The table whose delete marker files were cleaned up.
@@ -184,6 +192,7 @@ impl Operation {
             | Operation::RegisterDataFile { .. }
             | Operation::RegisterDeleteFile { .. }
             | Operation::ExpireDataFile { .. }
+            | Operation::DropDataFile { .. }
             | Operation::ExpireDeleteFile { .. }
             | Operation::UpdateStats { .. }
             | Operation::InlineInsert { .. }
@@ -216,6 +225,7 @@ impl Operation {
             | Operation::RegisterDataFile { .. }
             | Operation::RegisterDeleteFile { .. }
             | Operation::ExpireDataFile { .. }
+            | Operation::DropDataFile { .. }
             | Operation::ExpireDeleteFile { .. }
             | Operation::UpdateStats { .. }
             | Operation::InlineInsert { .. }
@@ -403,6 +413,7 @@ impl ChangeSet {
                 | Operation::RegisterDeleteFile { .. }
                 | Operation::InlineDelete { .. }
                 | Operation::ExpireDataFile { .. }
+                | Operation::DropDataFile { .. }
                 | Operation::FlushInlinedData { .. }
                 | Operation::ExpireDeleteFile { .. }
                 | Operation::DeleteAttempt { .. } => set.record_data_change(op),
@@ -528,6 +539,10 @@ impl ChangeSet {
                 self.inlined_insert_tables.insert(*table_id);
             }
             Operation::RegisterDeleteFile {
+                table_id,
+                data_file_id,
+            }
+            | Operation::DropDataFile {
                 table_id,
                 data_file_id,
             } => {

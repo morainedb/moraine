@@ -565,52 +565,6 @@ pub unsafe extern "C" fn moraine_inline_table_registered(
     }
 }
 
-/// Reports whether `table_id` has a live index, into `out_has_indexes`.
-///
-/// # Safety
-///
-/// `handle` must be a live catalog handle, `out_has_indexes` and `err`
-/// writable, and `probe`/`probe_ctx` valid for the call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn moraine_table_has_indexes(
-    handle: *mut MoraineCatalogHandle,
-    table_id: u64,
-    out_has_indexes: *mut bool,
-    probe: MoraineInterruptProbe,
-    probe_ctx: *mut c_void,
-    err: *mut MoraineError,
-) -> i32 {
-    let attempt = || -> Result<bool, AbiError> {
-        if handle.is_null() {
-            return Err(AbiError::invalid_argument("`handle` is null"));
-        }
-        if out_has_indexes.is_null() {
-            return Err(AbiError::invalid_argument("`out_has_indexes` is null"));
-        }
-        // SAFETY: caller contract for `handle`.
-        let handle_ref = unsafe { &*handle };
-        // SAFETY: `probe`/`probe_ctx` validity is this function's own
-        // safety contract.
-        let has_indexes = unsafe {
-            handle_ref.block_on_cancellable(
-                probe,
-                probe_ctx,
-                moraine::ffi_support::table_has_indexes(handle_ref.catalog.reads(), table_id),
-            )
-        }?;
-        Ok(has_indexes)
-    };
-    // SAFETY: `err` validity is this function's own safety contract.
-    match unsafe { guard(err, attempt) } {
-        Ok(has_indexes) => {
-            // SAFETY: checked non-null above.
-            unsafe { *out_has_indexes = has_indexes };
-            codes::OK
-        }
-        Err(code) => code,
-    }
-}
-
 /// Writes to `*out_count` how many live rows `table_id` holds at
 /// `snapshot` under `schema_version`: the count behind DuckLake's
 /// `SELECT COUNT(*) FROM ducklake_inlined_data_<t>_<v>` at a snapshot.

@@ -8,8 +8,8 @@ use crate::{
     Error, Result,
     catalog::{
         ColumnAlteration, ColumnDef, ColumnId, ColumnStats, DataFile, DataFileId, DeleteFile,
-        DeleteFileId, FlushedDataFile, InlineChunk, MacroId, MacroImplementationDef, MappingId,
-        MergedSource, NameMappingDef, OptionScope, PartitionColumnDef, PathIdentity,
+        DeleteFileId, FlushedDataFile, IndexId, InlineChunk, MacroId, MacroImplementationDef,
+        MappingId, MergedSource, NameMappingDef, OptionScope, PartitionColumnDef, PathIdentity,
         ReplacedDeleteFile, RewrittenFile, SchemaId, SnapshotId, SortKeyDef, Store, TableId,
         TagTarget, ViewId, projection::ProjectionCache,
     },
@@ -186,7 +186,8 @@ pub enum RequestOperation {
         mapping: Option<ObjectRef<MappingId>>,
         column_refs: Vec<(ColumnId, ColumnRef)>,
     },
-    ExpireDataFile {
+    /// [`Transaction::drop_data_file`].
+    DropDataFile {
         table: TableId,
         file: DataFileId,
     },
@@ -405,6 +406,10 @@ pub struct CommitReceipt {
     pub snapshot: Option<SnapshotId>,
     /// Every placeholder and the id it resolved to.
     pub created: Vec<(Placeholder, CreatedId)>,
+    /// Deferred-maintenance indexes the commit left awaiting repair, which
+    /// [`Catalog::repair_deferred_indexes`](crate::Catalog::repair_deferred_indexes)
+    /// catches up.
+    pub deferred_indexes: Vec<IndexId>,
 }
 
 /// Placeholder resolutions accumulated while replaying one attempt.
@@ -844,7 +849,7 @@ async fn replay_data(
                 .await?;
             resolved.record(*placeholder, CreatedId::DataFile(id))?;
         }
-        Op::ExpireDataFile { table, file } => tx.expire_data_file(*table, *file).await?,
+        Op::DropDataFile { table, file } => tx.drop_data_file(*table, *file).await?,
         Op::RegisterDeleteFile {
             placeholder,
             table,
@@ -1095,6 +1100,8 @@ async fn rebased_column_stats(
 pub(crate) struct RequestMember<'a> {
     request: &'a CommitRequest,
     receipt: Mutex<Option<CommitReceipt>>,
+    /// Set when the commit derives the index entries the request omits.
+    derive: Option<commit::DeriveContext>,
 }
 
 impl<'a> RequestMember<'a> {
@@ -1102,7 +1109,15 @@ impl<'a> RequestMember<'a> {
         Self {
             request,
             receipt: Mutex::new(None),
+            derive: None,
         }
+    }
+
+    /// Derives index entries for the request's writes by reading the files
+    /// and rows they name through `derive`.
+    pub(crate) fn deriving(mut self, derive: commit::DeriveContext) -> Self {
+        self.derive = Some(derive);
+        self
     }
 
     /// The receipt of the attempt that landed.
@@ -1130,6 +1145,9 @@ impl StageOnto for RequestMember<'_> {
         }
 
         let (mut transaction, observed) = batch.begin_demand().await?;
+        if self.derive.is_some() {
+            transaction.inner.derive_index_entries();
+        }
         let mut resolved = Resolved::default();
         let result = replay(self.request, &mut transaction, &mut resolved).await;
         if result.is_ok() && baseline < head_before {
@@ -1145,13 +1163,35 @@ impl StageOnto for RequestMember<'_> {
         }
 
         let staging = batch
-            .finish_demand(transaction, observed, result, projections)
+            .finish_demand(
+                transaction,
+                observed,
+                result,
+                projections,
+                self.derive.as_ref(),
+            )
             .await?;
         if let Staging::Staged { ids, .. } = &staging {
             let snapshot = ids.first().copied().filter(|id| id.get() > head_before);
+            let deferred_indexes = self
+                .derive
+                .as_ref()
+                .map(|derive| {
+                    std::mem::take(
+                        &mut *derive
+                            .deferred
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner),
+                    )
+                })
+                .unwrap_or_default()
+                .into_iter()
+                .map(IndexId::new)
+                .collect();
             let receipt = CommitReceipt {
                 snapshot,
                 created: resolved.created,
+                deferred_indexes,
             };
             *self
                 .receipt

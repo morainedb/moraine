@@ -395,13 +395,36 @@ pub unsafe extern "C" fn moraine_commit_request_submit(
             baseline: SnapshotId::new(baseline),
             operations,
         };
+        // Writes to indexed tables carry no entries: the core derives them
+        // from the registered files and inline rows.
+        let files = handle_ref.data_files()?;
         // SAFETY: `probe`/`probe_ctx` validity is this function's own
         // safety contract.
         let receipt = unsafe {
             handle_ref.block_on_cancellable(probe, probe_ctx, async {
-                handle_ref.catalog.writer()?.commit_request(&request).await
+                handle_ref
+                    .catalog
+                    .writer()?
+                    .commit_request_deriving(&request, files.store, &files.prefix)
+                    .await
             })
         }?;
+        // Repair runs only when this commit deferred entries, after the data
+        // snapshot is durable; its failure is not a commit failure, and a
+        // repair that fails resumes on the next deferring commit or during
+        // maintenance.
+        if !receipt.deferred_indexes.is_empty()
+            && let Ok(writer) = handle_ref.catalog.writer()
+        {
+            let files = handle_ref.data_files()?;
+            let repair = writer.repair_deferred_indexes(files.store, &files.prefix, None);
+            // SAFETY: `probe`/`probe_ctx` validity is this function's own
+            // safety contract.
+            if let Err(error) = unsafe { handle_ref.block_on_cancellable(probe, probe_ctx, repair) }
+            {
+                tracing::warn!(error = ?error, "deferred index repair will resume later");
+            }
+        }
         // An armed fault loses the acknowledgement of a commit that landed.
         if crate::abi::take_dropped_commit_ack() {
             return Err(AbiError::from(moraine::Error::CommitOutcomeUnknown(

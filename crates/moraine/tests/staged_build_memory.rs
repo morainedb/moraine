@@ -52,7 +52,7 @@ async fn measure_staged_build_peak_heap() -> Result<(), Failure> {
          retained_heap_bytes,total_allocated_bytes,total_ms"
     );
     for (chunks, rows, step) in CASES {
-        measure(chunks, rows, step).await?;
+        Box::pin(measure(chunks, rows, step)).await?;
     }
     Ok(())
 }

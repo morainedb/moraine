@@ -7,7 +7,8 @@ use std::{collections::BTreeSet, time::Instant};
 use arrow::datatypes::SchemaRef;
 use bytes::Bytes;
 use futures::{
-    StreamExt, TryStreamExt,
+    FutureExt, StreamExt, TryStreamExt,
+    future::BoxFuture,
     stream::{self, BoxStream},
 };
 use tokio::sync::OnceCell;
@@ -58,6 +59,253 @@ const INLINE_DECODE_CONCURRENCY: usize = 8;
 /// remote object store.
 const INLINE_READ_CONCURRENCY: usize = 16;
 
+/// What a commit changes that its tables' equality indexes must follow,
+/// under the ids the commit lands with.
+#[derive(Default)]
+pub(crate) struct MaintenanceInputs<'a> {
+    /// Tables this commit compacts and otherwise leaves alone.
+    pub(crate) compacted: BTreeSet<u64>,
+    /// Tables this commit kills rows in.
+    pub(crate) deleted_from: BTreeSet<u64>,
+    /// Name mappings the commit publishes, by `(table, mapping)`.
+    pub(crate) mappings: HashMap<(u64, u64), proto::MappingValue>,
+    /// Columns the commit writes, by `(table, column)`.
+    pub(crate) pending_columns: HashMap<(u64, u64), proto::ColumnValue>,
+    /// Inline schemas the commit registers, by `(table, version)`.
+    pub(crate) pending_schemas: HashMap<(u64, u64), &'a [u8]>,
+    /// Data files the commit registers.
+    pub(crate) data_files: Vec<proto::DataFileValue>,
+    /// Delete files the commit registers.
+    pub(crate) delete_files: Vec<proto::DeleteFileValue>,
+    /// Inline file deletions as `(table, data file, position)`.
+    pub(crate) inline_file_deletes: Vec<(u64, u64, u64)>,
+    /// Inline row deletions as `(table, row id)`.
+    pub(crate) inline_deletes: Vec<(u64, u64)>,
+    /// Data files the commit ends or removes, as `(table, data file)`.
+    pub(crate) ended_data_files: Vec<(u64, u64)>,
+    /// Inline chunks the commit inserts, with their tables.
+    pub(crate) inline_chunks: Vec<(u64, InlineChunk<'a>)>,
+}
+
+impl<'a> MaintenanceInputs<'a> {
+    /// The inputs a staged-row commit carries, rebased onto its premise.
+    pub(super) fn from_rows(ops: &'a [RowOperation], rebase: &Rebase) -> Result<Self> {
+        let scope = change_scope(ops)?;
+        let mut inputs = Self {
+            compacted: scope.compacted,
+            deleted_from: scope.deleted_from,
+            mappings: pending_mappings(ops)?,
+            pending_schemas: pending_inline_schemas(ops),
+            ..Self::default()
+        };
+        for op in ops {
+            match op {
+                RowOperation::Insert {
+                    table: TableKind::Column,
+                    cells,
+                } => {
+                    let column = super::decode::decode_column(cells)?;
+                    inputs
+                        .pending_columns
+                        .insert((column.table_id, column.column_id), column);
+                }
+                RowOperation::Insert {
+                    table: TableKind::DataFile,
+                    cells,
+                } => {
+                    let mut file = decode_data_file(cells)?;
+                    rebase.data_file(&mut file);
+                    inputs.data_files.push(file);
+                }
+                RowOperation::Insert {
+                    table: TableKind::DeleteFile,
+                    cells,
+                } => {
+                    let mut file = decode_delete_file(cells)?;
+                    rebase.delete_file(&mut file);
+                    inputs.delete_files.push(file);
+                }
+                RowOperation::InlineFileDelete {
+                    table_id,
+                    data_file_id,
+                    row_id,
+                    ..
+                } => inputs
+                    .inline_file_deletes
+                    .push((*table_id, *data_file_id, *row_id)),
+                RowOperation::InlineInlineDelete {
+                    table_id, row_id, ..
+                } => inputs.inline_deletes.push((*table_id, *row_id)),
+                RowOperation::UpdateSetEnd {
+                    table: TableKind::DataFile,
+                    cells,
+                } => {
+                    let (table_id, data_file_id) = ended_data_file(cells)?;
+                    inputs
+                        .ended_data_files
+                        .push((table_id, rebase.file_id(data_file_id)));
+                }
+                RowOperation::InlineInsert {
+                    table_id,
+                    schema_version,
+                    begin_snapshot,
+                    row_id_start,
+                    row_count,
+                    arrow_body,
+                    ..
+                } => inputs.inline_chunks.push((
+                    *table_id,
+                    InlineChunk {
+                        schema_version: *schema_version,
+                        begin_snapshot: *begin_snapshot,
+                        row_id_start: *row_id_start,
+                        row_count: *row_count,
+                        body: InlineBody::Borrowed(arrow_body),
+                    },
+                )),
+                _ => {}
+            }
+        }
+        Ok(inputs)
+    }
+
+    /// The inputs a typed transaction carries: its records against the
+    /// state it read, under the ids it allocated.
+    pub(crate) fn from_transaction(
+        parts: &'a crate::transaction::verbs::TransactionParts,
+        base: &CatalogSnapshot,
+    ) -> Self {
+        let changes = ChangeSet::from_operations(&parts.operations);
+        let state = &parts.state;
+        let mut inputs = Self {
+            compacted: changes.compaction_only_tables(),
+            deleted_from: changes.deleted_from_tables,
+            inline_file_deletes: parts.inline_file_deletes.clone(),
+            ..Self::default()
+        };
+        for (table_id, mappings) in &state.mappings {
+            for (mapping_id, mapping) in mappings {
+                let known = base
+                    .mappings
+                    .get(table_id)
+                    .is_some_and(|known| known.contains_key(mapping_id));
+                if !known {
+                    inputs
+                        .mappings
+                        .insert((*table_id, *mapping_id), (**mapping).clone());
+                }
+            }
+        }
+        for (table_id, columns) in &state.columns {
+            for (column_id, column) in columns {
+                let unchanged = base
+                    .columns
+                    .get(table_id)
+                    .and_then(|known| known.get(column_id))
+                    .is_some_and(|known| known == column);
+                if !unchanged {
+                    inputs
+                        .pending_columns
+                        .insert((*table_id, *column_id), (**column).clone());
+                }
+            }
+        }
+        inputs.file_changes(state, base);
+        for op in &parts.inline_ops {
+            match op {
+                super::super::inline::InlineStage::Schema {
+                    table_id,
+                    schema_version,
+                    arrow_schema,
+                } => {
+                    inputs
+                        .pending_schemas
+                        .insert((*table_id, *schema_version), arrow_schema.as_slice());
+                }
+                super::super::inline::InlineStage::Insert {
+                    table_id,
+                    schema_version,
+                    begin_snapshot,
+                    row_id_start,
+                    row_count,
+                    arrow_body,
+                    ..
+                } => inputs.inline_chunks.push((
+                    *table_id,
+                    InlineChunk {
+                        schema_version: *schema_version,
+                        begin_snapshot: *begin_snapshot,
+                        row_id_start: *row_id_start,
+                        row_count: *row_count,
+                        body: InlineBody::Slice(arrow_body),
+                    },
+                )),
+                super::super::inline::InlineStage::Tombstone {
+                    table_id, row_id, ..
+                } => inputs.inline_deletes.push((*table_id, *row_id)),
+                _ => {}
+            }
+        }
+        inputs
+    }
+
+    /// The data files `state` registers, ends, or removes against `base`,
+    /// and the delete files it registers.
+    fn file_changes(&mut self, state: &CatalogSnapshot, base: &CatalogSnapshot) {
+        for (table_id, files) in &state.data_files {
+            let known = base.data_files.get(table_id);
+            for (file_id, file) in files {
+                match known.and_then(|known| known.get(file_id)) {
+                    None => self.data_files.push((**file).clone()),
+                    Some(before)
+                        if before.end_snapshot.is_none() && file.end_snapshot.is_some() =>
+                    {
+                        self.ended_data_files.push((*table_id, *file_id));
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        for (table_id, files) in &base.data_files {
+            let remaining = state.data_files.get(table_id);
+            for file_id in files.keys() {
+                if !remaining.is_some_and(|remaining| remaining.contains_key(file_id)) {
+                    self.ended_data_files.push((*table_id, *file_id));
+                }
+            }
+        }
+        for (table_id, files) in &state.delete_files {
+            let known = base.delete_files.get(table_id);
+            for (file_id, file) in files {
+                if !known.is_some_and(|known| known.contains_key(file_id)) {
+                    self.delete_files.push((**file).clone());
+                }
+            }
+        }
+    }
+
+    /// Whether any table the inputs touch has an index in `base`.
+    pub(crate) fn touches_indexed_table(&self, base: &CatalogSnapshot) -> bool {
+        let indexed = |table_id: &u64| {
+            base.indexes
+                .get(table_id)
+                .is_some_and(|set| !set.is_empty())
+        };
+        self.data_files.iter().any(|file| indexed(&file.table_id))
+            || self.delete_files.iter().any(|file| indexed(&file.table_id))
+            || self
+                .inline_file_deletes
+                .iter()
+                .any(|(table, _, _)| indexed(table))
+            || self.inline_deletes.iter().any(|(table, _)| indexed(table))
+            || self
+                .ended_data_files
+                .iter()
+                .any(|(table, _)| indexed(table))
+            || self.inline_chunks.iter().any(|(table, _)| indexed(table))
+    }
+}
+
 /// Decoded inline schemas shared by every chunk in one commit, one cell
 /// per table version.
 struct InlineSchemaCache<'a> {
@@ -84,13 +332,18 @@ impl<'a> InlineSchemaCache<'a> {
         versions: impl IntoIterator<Item = (u64, u64)>,
     ) {
         let distinct: HashSet<(u64, u64)> = versions.into_iter().collect();
-        stream::iter(distinct)
-            .for_each_concurrent(
-                INLINE_READ_CONCURRENCY,
-                |(table_id, schema_version)| async move {
+        let reads: Vec<BoxFuture<'_, ()>> = distinct
+            .into_iter()
+            .map(|(table_id, schema_version)| {
+                async move {
                     let _ = self.get(db_tx, table_id, schema_version).await;
-                },
-            )
+                }
+                .boxed()
+            })
+            .collect();
+        stream::iter(reads)
+            .buffer_unordered(INLINE_READ_CONCURRENCY)
+            .collect::<Vec<()>>()
             .await;
     }
 
@@ -149,8 +402,6 @@ pub(super) struct FileContext<'a> {
     /// The handle's projection cache, for the inline locator scan's width
     /// bound.
     projections: &'a std::sync::RwLock<ProjectionCache>,
-    /// Where the commit's stamped file and snapshot references land.
-    rebase: &'a Rebase,
     /// The row-id bounds of the files read for their entries, handed back
     /// with the locator writes.
     bounds_writes: std::sync::Mutex<Vec<commit::StagedWrite>>,
@@ -249,6 +500,9 @@ impl TableIndexing {
 
 type IndexEntryStream<'a> = BoxStream<'a, Result<StagedIndexEntry>>;
 
+/// One chunk's removals with the row ids it covered.
+type ChunkRemovals = Result<(Vec<StagedIndexEntry>, HashSet<u64>)>;
+
 fn staged_entry_stream(entries: Vec<StagedIndexEntry>) -> IndexEntryStream<'static> {
     stream::iter(entries.into_iter().map(Ok)).boxed()
 }
@@ -257,12 +511,11 @@ fn staged_entry_stream(entries: Vec<StagedIndexEntry>) -> IndexEntryStream<'stat
 /// bounded read batch at a time.
 async fn stream_data_file_index_entries(
     base: &CatalogSnapshot,
-    cells: &[Cell],
+    file: &proto::DataFileValue,
     killed: Option<&TargetDeletes>,
     context: &FileContext<'_>,
 ) -> Result<IndexEntryStream<'static>> {
-    let mut file = decode_data_file(cells)?;
-    context.rebase.data_file(&mut file);
+    let file = file.clone();
     let table = TableId::new(file.table_id);
     let indexes = Arc::clone(&context.indexing(base, table)?.maintained);
     if indexes.indexes.is_empty() {
@@ -404,61 +657,52 @@ pub(super) fn staged_scoped_entry(
 /// any building indexes a duplicate poisoned with the bytes the entries
 /// put on the batch.
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
-pub(super) async fn stage_index_maintenance(
+pub(crate) async fn stage_index_maintenance(
     db_tx: &Arc<CommitSession>,
     base: &CatalogSnapshot,
-    ops: &[RowOperation],
+    inputs: MaintenanceInputs<'_>,
     data_store: Option<&DataStore>,
     data_prefix: &str,
     metrics: Arc<data_file::ScopedReadMetrics>,
     projections: &std::sync::RwLock<ProjectionCache>,
-    rebase: &Rebase,
 ) -> Result<StagedEntries> {
-    let pending_schemas = pending_inline_schemas(ops);
-    let inline_schemas = InlineSchemaCache::new(&pending_schemas);
-    let scope = change_scope(ops)?;
+    let inline_schemas = InlineSchemaCache::new(&inputs.pending_schemas);
     let context = FileContext {
         store: data_store,
         handle: db_tx.handle(),
         prefix: data_prefix,
-        compacted: scope.compacted,
-        deleted_from: scope.deleted_from,
+        compacted: inputs.compacted.clone(),
+        deleted_from: inputs.deleted_from.clone(),
         delete_file_permits: Arc::new(tokio::sync::Semaphore::new(FILE_READ_CONCURRENCY)),
         metrics: Arc::clone(&metrics),
         indexing: std::sync::Mutex::new(HashMap::new()),
-        mappings: pending_mappings(ops)?,
-        pending_columns: ops
-            .iter()
-            .filter_map(|operation| match operation {
-                RowOperation::Insert {
-                    table: TableKind::Column,
-                    cells,
-                } => Some(
-                    super::decode::decode_column(cells)
-                        .map(|column| ((column.table_id, column.column_id), column)),
-                ),
-                _ => None,
-            })
-            .collect::<Result<_>>()?,
+        mappings: inputs.mappings.clone(),
+        pending_columns: inputs.pending_columns.clone(),
         projections,
-        rebase,
         bounds_writes: std::sync::Mutex::new(Vec::new()),
     };
 
     let DeletePlan {
         inline: inline_deletes,
         files: file_deletes,
-    } = plan_deletes(base, ops, &context)?;
+    } = plan_deletes(base, &inputs, &context)?;
+    // Shared between the add that reads around a target's kills and the
+    // removal branch; the streams below own their items so their futures
+    // carry no borrow.
+    let file_deletes: HashMap<(u64, u64), Arc<TargetDeletes>> = file_deletes
+        .into_iter()
+        .map(|(key, deletes)| (key, Arc::new(deletes)))
+        .collect();
 
     let AddPlan {
         registered,
         deferred,
         adds,
-    } = plan_adds(base, ops, &file_deletes, &context)?;
+    } = plan_adds(base, &inputs, &file_deletes, &context)?;
 
     let locator_writes = Arc::new(tokio::sync::Mutex::new(Vec::new()));
     let locator_writes_for_removals = Arc::clone(&locator_writes);
-    let mut staged_chunks = staged_inline_chunks(ops);
+    let mut staged_chunks = staged_inline_chunks(&inputs);
     let mut staged_versions = Vec::new();
     for (table_id, chunks) in &staged_chunks {
         if !context
@@ -471,47 +715,51 @@ pub(super) async fn stage_index_maintenance(
         }
     }
     inline_schemas.prefetch(db_tx, staged_versions).await;
-    let inline_schemas_ref = &inline_schemas;
-    let context_ref = &context;
-    let inline_deletions = stream::iter(inline_deletes)
-        .map(move |(table_id, row_ids)| {
-            let locator_writes = Arc::clone(&locator_writes_for_removals);
-            let staged_chunks = staged_chunks.remove(&table_id).unwrap_or_default();
-            async move {
-                let (entries, writes) = stage_inline_delete_entries(
-                    db_tx,
-                    base,
-                    inline_schemas_ref,
-                    context_ref,
-                    table_id,
-                    &row_ids,
-                    staged_chunks,
-                )
-                .await?;
-                locator_writes.lock().await.extend(writes);
-                Result::Ok(staged_entry_stream(entries))
-            }
-        })
+    // Each phase is a vector of boxed futures rather than a mapped stream:
+    // a closure returning an async block leaves the commit future's `Send`
+    // proof to late-bound lifetimes the compiler cannot discharge.
+    let mut inline_removals: Vec<BoxFuture<'_, Result<IndexEntryStream<'static>>>> = Vec::new();
+    for (table_id, row_ids) in inline_deletes {
+        let locator_writes = Arc::clone(&locator_writes_for_removals);
+        let staged_chunks = staged_chunks.remove(&table_id).unwrap_or_default();
+        inline_removals.push(
+            inline_delete_removals(
+                db_tx,
+                base,
+                &inline_schemas,
+                &context,
+                table_id,
+                row_ids,
+                staged_chunks,
+                locator_writes,
+            )
+            .boxed(),
+        );
+    }
+    let inline_deletions = stream::iter(inline_removals)
         .buffer_unordered(FILE_READ_CONCURRENCY)
         .try_flatten_unordered(None);
 
-    let context_ref = &context;
-    let file_deletions =
-        stream::iter(file_deletes.iter().filter(|((table_id, data_file_id), _)| {
-            !registered.contains(&(*table_id, *data_file_id))
-        }))
-        .map(|((table_id, data_file_id), deletes)| {
-            stream_file_delete_index_entries(base, *table_id, *data_file_id, deletes, context_ref)
-        })
+    let mut file_removals: Vec<BoxFuture<'_, Result<IndexEntryStream<'static>>>> = Vec::new();
+    for ((table_id, data_file_id), deletes) in &file_deletes {
+        if !registered.contains(&(*table_id, *data_file_id)) {
+            file_removals.push(
+                stream_file_delete_index_entries(base, *table_id, *data_file_id, deletes, &context)
+                    .boxed(),
+            );
+        }
+    }
+    let file_deletions = stream::iter(file_removals)
         .buffer_unordered(FILE_READ_CONCURRENCY)
         .try_flatten_unordered(None);
 
     let deletions = stream::select(inline_deletions, file_deletions);
 
-    let inline_schemas_ref = &inline_schemas;
-    let context_ref = &context;
-    let additions = stream::iter(adds)
-        .map(move |add| produce_addition(db_tx, base, inline_schemas_ref, context_ref, add))
+    let mut addition_reads: Vec<BoxFuture<'_, Result<IndexEntryStream<'static>>>> = Vec::new();
+    for add in adds {
+        addition_reads.push(produce_addition(db_tx, base, &inline_schemas, &context, add).boxed());
+    }
+    let additions = stream::iter(addition_reads)
         .buffer_unordered(FILE_READ_CONCURRENCY)
         .try_flatten_unordered(None);
 
@@ -531,16 +779,43 @@ pub(super) async fn stage_index_maintenance(
     Ok(staged)
 }
 
+/// Removals for one table's inline row deletions, handing the directory
+/// repairs they derive to `locator_writes`.
+#[allow(clippy::too_many_arguments)]
+async fn inline_delete_removals(
+    db_tx: &CommitSession,
+    base: &CatalogSnapshot,
+    inline_schemas: &InlineSchemaCache<'_>,
+    context: &FileContext<'_>,
+    table_id: u64,
+    row_ids: Vec<u64>,
+    staged_chunks: Vec<InlineChunk<'static>>,
+    locator_writes: Arc<tokio::sync::Mutex<Vec<commit::StagedWrite>>>,
+) -> Result<IndexEntryStream<'static>> {
+    let (entries, writes) = stage_inline_delete_entries(
+        db_tx,
+        base,
+        inline_schemas,
+        context,
+        table_id,
+        &row_ids,
+        staged_chunks,
+    )
+    .await?;
+    locator_writes.lock().await.extend(writes);
+    Ok(staged_entry_stream(entries))
+}
+
 async fn produce_addition(
     db_tx: &CommitSession,
     base: &CatalogSnapshot,
     inline_schemas: &InlineSchemaCache<'_>,
     context: &FileContext<'_>,
-    add: Add<'_>,
+    add: Add,
 ) -> Result<IndexEntryStream<'static>> {
     match add {
-        Add::File { cells, killed } => {
-            stream_data_file_index_entries(base, cells, killed, context).await
+        Add::File { file, killed } => {
+            stream_data_file_index_entries(base, &file, killed.as_deref(), context).await
         }
         Add::Inline { table_id, chunk } => {
             let entries = inline_chunk_index_entries(
@@ -563,86 +838,57 @@ async fn produce_addition(
 /// target's producer resolves it.
 fn plan_deletes(
     base: &CatalogSnapshot,
-    ops: &[RowOperation],
+    inputs: &MaintenanceInputs<'_>,
     context: &FileContext<'_>,
 ) -> Result<DeletePlan> {
     let mut plan = DeletePlan::default();
-    for op in ops {
-        match op {
-            RowOperation::Insert {
-                table: TableKind::DeleteFile,
-                cells,
-            } => {
-                let mut delete_file = decode_delete_file(cells)?;
-                context.rebase.delete_file(&mut delete_file);
-                let table = TableId::new(delete_file.table_id);
-                if !context.compacted.contains(&delete_file.table_id)
-                    && !context.indexing(base, table)?.all.indexes.is_empty()
-                {
-                    plan.files
-                        .entry((delete_file.table_id, delete_file.data_file_id))
-                        .or_default()
-                        .files
-                        .push(delete_file);
-                }
-            }
-            RowOperation::InlineFileDelete {
-                table_id,
-                data_file_id,
-                row_id: position,
-                ..
-            } if !context.compacted.contains(table_id) => {
-                // An inlined file-delete names a physical position, as a
-                // delete file's `pos` does. Gated on the table's indexes as
-                // the delete-file arm is: an unindexed table derives no
-                // entries, so its target must not be planned at all —
-                // resolving one reads the file's committed delete files.
-                if !context
-                    .indexing(base, TableId::new(*table_id))?
-                    .all
-                    .indexes
-                    .is_empty()
-                {
-                    plan.files
-                        .entry((*table_id, *data_file_id))
-                        .or_default()
-                        .positions
-                        .push(*position);
-                }
-            }
-            RowOperation::InlineInlineDelete {
-                table_id, row_id, ..
-            } if !context.compacted.contains(table_id) => {
-                plan.inline.entry(*table_id).or_default().push(*row_id);
-            }
-            RowOperation::UpdateSetEnd {
-                table: TableKind::DataFile,
-                cells,
-            } => {
-                // A delete covering a file drops it rather than writing a
-                // delete file, so nothing names the dead positions: the
-                // whole live remainder of the file died. Gated on the
-                // commit having killed rows in this table, since ending a
-                // data file also expresses compaction and a rewrite, which
-                // re-home rows under their own ids and must keep every
-                // entry.
-                let (table_id, data_file_id) = ended_data_file(cells)?;
-                let data_file_id = context.rebase.file_id(data_file_id);
-                if context.deleted_from.contains(&table_id)
-                    && !context.compacted.contains(&table_id)
-                    && !context
-                        .indexing(base, TableId::new(table_id))?
-                        .all
-                        .indexes
-                        .is_empty()
-                {
-                    plan.files
-                        .entry((table_id, data_file_id))
-                        .or_default()
-                        .dropped = true;
-                }
-            }
-            _ => {}
+    let indexed = |table_id: u64| -> Result<bool> {
+        Ok(!context.compacted.contains(&table_id)
+            && !context
+                .indexing(base, TableId::new(table_id))?
+                .all
+                .indexes
+                .is_empty())
+    };
+    for delete_file in &inputs.delete_files {
+        if indexed(delete_file.table_id)? {
+            plan.files
+                .entry((delete_file.table_id, delete_file.data_file_id))
+                .or_default()
+                .files
+                .push(delete_file.clone());
+        }
+    }
+    // An inlined file-delete names a physical position, as a delete file's
+    // `pos` does. Gated on the table's indexes as the delete-file arm is:
+    // an unindexed table derives no entries, so its target must not be
+    // planned at all, since resolving one reads the file's committed
+    // delete files.
+    for (table_id, data_file_id, position) in &inputs.inline_file_deletes {
+        if indexed(*table_id)? {
+            plan.files
+                .entry((*table_id, *data_file_id))
+                .or_default()
+                .positions
+                .push(*position);
+        }
+    }
+    for (table_id, row_id) in &inputs.inline_deletes {
+        if !context.compacted.contains(table_id) {
+            plan.inline.entry(*table_id).or_default().push(*row_id);
+        }
+    }
+    // A delete covering a file drops it rather than writing a delete file,
+    // so nothing names the dead positions: the whole live remainder of the
+    // file died. Gated on the commit having killed rows in this table,
+    // since ending a data file also expresses compaction and a rewrite,
+    // which re-home rows under their own ids and must keep every entry.
+    for (table_id, data_file_id) in &inputs.ended_data_files {
+        if context.deleted_from.contains(table_id) && indexed(*table_id)? {
+            plan.files
+                .entry((*table_id, *data_file_id))
+                .or_default()
+                .dropped = true;
         }
     }
 
@@ -659,75 +905,49 @@ pub(super) fn ended_data_file(cells: &[Cell]) -> Result<(u64, u64)> {
 }
 
 /// Plans entry additions without reading their bytes.
-fn plan_adds<'a>(
+fn plan_adds(
     base: &CatalogSnapshot,
-    ops: &'a [RowOperation],
-    file_deletes: &'a HashMap<(u64, u64), TargetDeletes>,
+    inputs: &MaintenanceInputs<'_>,
+    file_deletes: &HashMap<(u64, u64), Arc<TargetDeletes>>,
     context: &FileContext<'_>,
-) -> Result<AddPlan<'a>> {
+) -> Result<AddPlan> {
     let mut registered: HashSet<(u64, u64)> = HashSet::new();
     let mut deferred = BTreeSet::new();
-    let mut adds: Vec<Add<'_>> = Vec::new();
+    let mut adds: Vec<Add> = Vec::new();
 
-    for op in ops {
-        match op {
-            RowOperation::Insert {
-                table: TableKind::DataFile,
-                cells,
-            } => {
-                let mut file = decode_data_file(cells)?;
-                context.rebase.data_file(&mut file);
-                // A compacted file's entries are already stored under the
-                // same keys; it is left out of `registered` too, since the
-                // commit stages no delete against it.
-                if context.compacted.contains(&file.table_id) {
-                    continue;
-                }
-
-                deferred.extend(
-                    context
-                        .indexing(base, TableId::new(file.table_id))?
-                        .deferred
-                        .iter()
-                        .copied(),
-                );
-
-                let key = (file.table_id, file.data_file_id);
-                registered.insert(key);
-                adds.push(Add::File {
-                    cells,
-                    killed: file_deletes.get(&key),
-                });
-            }
-            RowOperation::InlineInsert {
-                table_id,
-                schema_version,
-                begin_snapshot,
-                row_id_start,
-                row_count,
-                arrow_body,
-                ..
-            } => {
-                deferred.extend(
-                    context
-                        .indexing(base, TableId::new(*table_id))?
-                        .deferred
-                        .iter()
-                        .copied(),
-                );
-                adds.push(Add::Inline {
-                    table_id: *table_id,
-                    chunk: InlineChunk {
-                        schema_version: *schema_version,
-                        begin_snapshot: *begin_snapshot,
-                        row_id_start: *row_id_start,
-                        row_count: *row_count,
-                        body: InlineBody::Borrowed(arrow_body),
-                    },
-                });
-            }
-            _ => {}
+    for file in &inputs.data_files {
+        // A compacted file's entries are already stored under the same
+        // keys; it is left out of `registered` too, since the commit
+        // stages no delete against it.
+        if context.compacted.contains(&file.table_id) {
+            continue;
         }
+        deferred.extend(
+            context
+                .indexing(base, TableId::new(file.table_id))?
+                .deferred
+                .iter()
+                .copied(),
+        );
+        let key = (file.table_id, file.data_file_id);
+        registered.insert(key);
+        adds.push(Add::File {
+            file: file.clone(),
+            killed: file_deletes.get(&key).map(Arc::clone),
+        });
+    }
+    for (table_id, chunk) in &inputs.inline_chunks {
+        deferred.extend(
+            context
+                .indexing(base, TableId::new(*table_id))?
+                .deferred
+                .iter()
+                .copied(),
+        );
+        adds.push(Add::Inline {
+            table_id: *table_id,
+            chunk: chunk.clone().into_owned(),
+        });
     }
 
     Ok(AddPlan {
@@ -756,23 +976,24 @@ struct TargetDeletes {
 
 /// Addition reads and the metadata needed to exclude same-commit targets
 /// from the removal branch.
-struct AddPlan<'a> {
+struct AddPlan {
     registered: HashSet<(u64, u64)>,
     deferred: BTreeSet<u64>,
-    adds: Vec<Add<'a>>,
+    adds: Vec<Add>,
 }
 
-/// One add a commit derives entries from.
-enum Add<'a> {
+/// One add a commit derives entries from; owned, so the stream reading it
+/// borrows nothing.
+enum Add {
     /// A registered data file, read from the data store.
     File {
-        cells: &'a [Cell],
-        killed: Option<&'a TargetDeletes>,
+        file: proto::DataFileValue,
+        killed: Option<Arc<TargetDeletes>>,
     },
     /// An inlined chunk the commit itself carries.
     Inline {
         table_id: u64,
-        chunk: InlineChunk<'a>,
+        chunk: InlineChunk<'static>,
     },
 }
 
@@ -808,27 +1029,13 @@ fn change_scope(ops: &[RowOperation]) -> Result<ChangeScope> {
 }
 
 /// The inline chunks this commit stages, grouped by table.
-fn staged_inline_chunks(ops: &[RowOperation]) -> HashMap<u64, Vec<InlineChunk<'_>>> {
-    let mut chunks: HashMap<u64, Vec<InlineChunk<'_>>> = HashMap::new();
-    for op in ops {
-        if let RowOperation::InlineInsert {
-            table_id,
-            schema_version,
-            begin_snapshot,
-            row_id_start,
-            row_count,
-            arrow_body,
-            ..
-        } = op
-        {
-            chunks.entry(*table_id).or_default().push(InlineChunk {
-                schema_version: *schema_version,
-                begin_snapshot: *begin_snapshot,
-                row_id_start: *row_id_start,
-                row_count: *row_count,
-                body: InlineBody::Borrowed(arrow_body),
-            });
-        }
+fn staged_inline_chunks(inputs: &MaintenanceInputs<'_>) -> HashMap<u64, Vec<InlineChunk<'static>>> {
+    let mut chunks: HashMap<u64, Vec<InlineChunk<'static>>> = HashMap::new();
+    for (table_id, chunk) in &inputs.inline_chunks {
+        chunks
+            .entry(*table_id)
+            .or_default()
+            .push(chunk.clone().into_owned());
     }
     chunks
 }
@@ -944,7 +1151,8 @@ impl InlineDecodePlan {
 
 /// One inline chunk this commit can read: already committed, or staged by
 /// the commit itself.
-pub(super) struct InlineChunk<'a> {
+#[derive(Clone)]
+pub(crate) struct InlineChunk<'a> {
     schema_version: u64,
     begin_snapshot: u64,
     row_id_start: u64,
@@ -953,6 +1161,17 @@ pub(super) struct InlineChunk<'a> {
 }
 
 impl InlineChunk<'_> {
+    /// The chunk with its body copied out of the borrow.
+    fn into_owned(self) -> InlineChunk<'static> {
+        InlineChunk {
+            schema_version: self.schema_version,
+            begin_snapshot: self.begin_snapshot,
+            row_id_start: self.row_id_start,
+            row_count: self.row_count,
+            body: InlineBody::Owned(self.body.into_bytes()),
+        }
+    }
+
     /// The ids of `sorted_row_ids` this chunk holds; the input is sorted
     /// ascending, so they form one contiguous run.
     fn held<'r>(&self, sorted_row_ids: &'r [u64]) -> &'r [u64] {
@@ -963,8 +1182,10 @@ impl InlineChunk<'_> {
     }
 }
 
+#[derive(Clone)]
 enum InlineBody<'a> {
     Borrowed(&'a Bytes),
+    Slice(&'a [u8]),
     Owned(Bytes),
 }
 
@@ -972,6 +1193,7 @@ impl InlineBody<'_> {
     fn into_bytes(self) -> Bytes {
         match self {
             Self::Borrowed(body) => body.clone(),
+            Self::Slice(body) => Bytes::copy_from_slice(body),
             Self::Owned(body) => body,
         }
     }
@@ -989,51 +1211,29 @@ async fn derive_located_inline_removals(
     sorted_row_ids: &[u64],
     locators: Vec<store_inline::InlineChunkLocator>,
 ) -> Result<(Vec<StagedIndexEntry>, HashSet<u64>)> {
-    let resolved = stream::iter(locators)
-        .map(|locator| {
-            // Ranges can overlap — an UPDATE re-inlines a row inside another
-            // live chunk's range — so each locator takes the rows its own
-            // bounds hold rather than consuming a shared cursor, which would
-            // give a shared row to whichever locator came first.
-            let low = sorted_row_ids.partition_point(|&row| row < locator.row_id_start());
-            let high = sorted_row_ids.partition_point(|&row| row <= locator.row_id_end());
-            let held: HashSet<u64> = sorted_row_ids[low..high].iter().copied().collect();
-
-            async move {
-                let (operation, value) =
-                    store_inline::read_inline_chunk_locator(db_tx.handle(), table_id, locator)
-                        .await?;
-                let InlineOperation::Insert {
-                    schema_version,
-                    begin_snapshot,
-                    ..
-                } = operation
-                else {
-                    return Err(Error::Corruption(
-                        "inline chunk locator names a non-insert operation".to_owned(),
-                    ));
-                };
-                let chunk = InlineChunk {
-                    schema_version,
-                    begin_snapshot,
-                    row_id_start: value.row_id_start,
-                    row_count: value.row_count,
-                    body: InlineBody::Owned(value.body),
-                };
-                let entries = inline_chunk_index_entries(
-                    db_tx,
-                    base,
-                    inline_schemas,
-                    context,
-                    table_id,
-                    chunk,
-                    Some(&held),
-                )
-                .await?;
-
-                Ok::<_, Error>((entries, held))
-            }
-        })
+    let mut reads: Vec<BoxFuture<'_, ChunkRemovals>> = Vec::new();
+    for locator in locators {
+        // Ranges can overlap: an UPDATE re-inlines a row inside another live
+        // chunk's range, so each locator takes the rows its own bounds hold
+        // rather than consuming a shared cursor, which would give a shared
+        // row to whichever locator came first.
+        let low = sorted_row_ids.partition_point(|&row| row < locator.row_id_start());
+        let high = sorted_row_ids.partition_point(|&row| row <= locator.row_id_end());
+        let held: HashSet<u64> = sorted_row_ids[low..high].iter().copied().collect();
+        reads.push(
+            located_chunk_removals(
+                db_tx,
+                base,
+                inline_schemas,
+                context,
+                table_id,
+                locator,
+                held,
+            )
+            .boxed(),
+        );
+    }
+    let resolved = stream::iter(reads)
         .buffer_unordered(INLINE_DECODE_CONCURRENCY)
         .try_collect::<Vec<_>>()
         .await?;
@@ -1044,6 +1244,61 @@ async fn derive_located_inline_removals(
     Ok((derived, covered))
 }
 
+/// Reads the chunk a locator names and derives removals for `held`.
+async fn located_chunk_removals(
+    db_tx: &CommitSession,
+    base: &CatalogSnapshot,
+    inline_schemas: &InlineSchemaCache<'_>,
+    context: &FileContext<'_>,
+    table_id: u64,
+    locator: store_inline::InlineChunkLocator,
+    held: HashSet<u64>,
+) -> ChunkRemovals {
+    let (operation, value) =
+        store_inline::read_inline_chunk_locator(db_tx.handle(), table_id, locator).await?;
+    let InlineOperation::Insert {
+        schema_version,
+        begin_snapshot,
+        ..
+    } = operation
+    else {
+        return Err(Error::Corruption(
+            "inline chunk locator names a non-insert operation".to_owned(),
+        ));
+    };
+    let chunk = InlineChunk {
+        schema_version,
+        begin_snapshot,
+        row_id_start: value.row_id_start,
+        row_count: value.row_count,
+        body: InlineBody::Owned(value.body),
+    };
+    chunk_removals(db_tx, base, inline_schemas, context, table_id, chunk, held).await
+}
+
+/// Derives removals for `held` from one chunk.
+async fn chunk_removals(
+    db_tx: &CommitSession,
+    base: &CatalogSnapshot,
+    inline_schemas: &InlineSchemaCache<'_>,
+    context: &FileContext<'_>,
+    table_id: u64,
+    chunk: InlineChunk<'static>,
+    held: HashSet<u64>,
+) -> ChunkRemovals {
+    let entries = inline_chunk_index_entries(
+        db_tx,
+        base,
+        inline_schemas,
+        context,
+        table_id,
+        chunk,
+        Some(&held),
+    )
+    .await?;
+    Ok((entries, held))
+}
+
 async fn derive_inline_chunk_removals(
     db_tx: &CommitSession,
     base: &CatalogSnapshot,
@@ -1051,28 +1306,19 @@ async fn derive_inline_chunk_removals(
     context: &FileContext<'_>,
     table_id: u64,
     sorted_row_ids: &[u64],
-    chunks: Vec<InlineChunk<'_>>,
+    chunks: Vec<InlineChunk<'static>>,
 ) -> Result<(Vec<StagedIndexEntry>, HashSet<u64>)> {
-    let resolved = stream::iter(chunks)
-        .filter_map(|chunk| {
-            let held: HashSet<u64> = chunk.held(sorted_row_ids).iter().copied().collect();
-
-            async move { (!held.is_empty()).then_some((chunk, held)) }
-        })
-        .map(|(chunk, held)| async move {
-            let entries = inline_chunk_index_entries(
-                db_tx,
-                base,
-                inline_schemas,
-                context,
-                table_id,
-                chunk,
-                Some(&held),
-            )
-            .await?;
-
-            Ok::<_, Error>((entries, held))
-        })
+    let mut reads: Vec<BoxFuture<'_, ChunkRemovals>> = Vec::new();
+    for chunk in chunks {
+        let held: HashSet<u64> = chunk.held(sorted_row_ids).iter().copied().collect();
+        if held.is_empty() {
+            continue;
+        }
+        reads.push(
+            chunk_removals(db_tx, base, inline_schemas, context, table_id, chunk, held).boxed(),
+        );
+    }
+    let resolved = stream::iter(reads)
         .buffer_unordered(INLINE_DECODE_CONCURRENCY)
         .try_collect::<Vec<_>>()
         .await?;
@@ -1121,7 +1367,7 @@ async fn stage_inline_delete_entries(
     context: &FileContext<'_>,
     table_id: u64,
     row_ids: &[u64],
-    staged_chunks: Vec<InlineChunk<'_>>,
+    staged_chunks: Vec<InlineChunk<'static>>,
 ) -> Result<(Vec<StagedIndexEntry>, Vec<commit::StagedWrite>)> {
     if context
         .indexing(base, TableId::new(table_id))?
@@ -1261,15 +1507,14 @@ async fn committed_dead_positions(
 ) -> Result<Vec<u64>> {
     let committed = base.delete_files_targeting(table_id, data_file_id);
 
-    stream::iter(
-        committed.map(|delete_file| read_delete_file_positions(base, delete_file, context)),
-    )
-    .buffer_unordered(FILE_READ_CONCURRENCY)
-    .try_fold(Vec::new(), |mut positions, discovered| async move {
-        positions.extend(discovered);
-        Ok(positions)
-    })
-    .await
+    let reads: Vec<BoxFuture<'_, Result<Vec<u64>>>> = committed
+        .map(|delete_file| read_delete_file_positions(base, delete_file, context).boxed())
+        .collect();
+    let discovered: Vec<Vec<u64>> = stream::iter(reads)
+        .buffer_unordered(FILE_READ_CONCURRENCY)
+        .try_collect()
+        .await?;
+    Ok(discovered.into_iter().flatten().collect())
 }
 
 /// Resolves every delete source for one data file into one sorted, unique
@@ -1289,21 +1534,18 @@ async fn named_positions(
     context: &FileContext<'_>,
     deletes: &TargetDeletes,
 ) -> Result<Vec<u64>> {
-    stream::iter(
-        deletes
-            .files
-            .iter()
-            .map(|delete_file| read_delete_file_positions(base, delete_file, context)),
-    )
-    .buffer_unordered(FILE_READ_CONCURRENCY)
-    .try_fold(
-        deletes.positions.clone(),
-        |mut positions, discovered| async move {
-            positions.extend(discovered);
-            Ok(positions)
-        },
-    )
-    .await
+    let reads: Vec<BoxFuture<'_, Result<Vec<u64>>>> = deletes
+        .files
+        .iter()
+        .map(|delete_file| read_delete_file_positions(base, delete_file, context).boxed())
+        .collect();
+    let discovered: Vec<Vec<u64>> = stream::iter(reads)
+        .buffer_unordered(FILE_READ_CONCURRENCY)
+        .try_collect()
+        .await?;
+    let mut positions = deletes.positions.clone();
+    positions.extend(discovered.into_iter().flatten());
+    Ok(positions)
 }
 
 /// The positions of one committed data file this commit *newly* kills.
@@ -1563,10 +1805,12 @@ mod tests {
             row_count: 1,
             arrow_body: body.into(),
         }];
-        let mut chunks = staged_inline_chunks(&operations);
+        let inputs = MaintenanceInputs::from_rows(&operations, &Rebase::none()).unwrap();
+        let mut chunks = staged_inline_chunks(&inputs);
         let bytes = chunks.get_mut(&1).unwrap().pop().unwrap().body.into_bytes();
         assert_eq!(bytes.as_ptr(), pointer);
         drop(chunks);
+        drop(inputs);
         drop(operations);
         assert_eq!(bytes.as_ref(), &[1, 2, 3, 4]);
     }

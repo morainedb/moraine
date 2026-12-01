@@ -146,9 +146,13 @@ point. A `CommitRequest` carries the client's `baseline` snapshot and its
 and a commit between the baseline and that premise that conflicts with the
 replayed change set fails the request with `CommitConflict` before anything is
 staged; benign races replay it. The `CommitReceipt` reports the minted
-snapshot, `None` for an options-only request, and the id every placeholder
-resolved to. Index entries for files a request registers are derived by the
-core, never supplied by the request.
+snapshot, `None` for an options-only request, the id every placeholder
+resolved to, and the deferred-maintenance indexes the commit left for
+`repair_deferred_indexes`. A request supplies no index entries:
+`Catalog::commit_request_deriving(&CommitRequest, Option<DataStore>, &str)`
+derives them, reading the files it registers from the given data store under
+its prefix and the rows it inlines from the request, and removing those of the
+positions it deletes; `commit_request` refuses a write to an indexed table.
 
 ## Errors
 
@@ -191,7 +195,7 @@ Mutation methods on `Transaction` are async.
 | Partitioning | `set_partitioning` (an empty spec is a live record of an unpartitioned table, as DuckLake writes a reset), `clear_partitioning` |
 | Sorting | `set_sorting`, `clear_sorting`. A sort change does not advance the schema version. |
 | Indexes | `create_index`, `create_index_ordered`, `create_index_ordered_with_maintenance`, `create_index_staged`, `create_index_staged_ordered`, `create_index_staged_ordered_with_maintenance`, `build_index_step`, `record_index_verification`, `drop_index` |
-| Data files | `register_data_file`, carrying column statistics, partition values, and index entries. `expire_data_file`. `merge_data_files`, which removes the merged sources outright, schedules their files, and registers the outputs backdated under the sources' row ids and snapshots. `rewrite_data_files`, which ends the sources and their delete files with history, registers the outputs at the commit under preserved row ids, moves the bytes, and keeps the gross row count so bounds stay inexact. `expire_data_file` drops the table's column bounds with the file for the same reason. `register_data_file_mapped` reads the file's columns through a name mapping; `create_name_mapping` records one, with its id from the data-file counter as DuckLake allocates it. `note_delete_attempt` records a delete that matched no rows, which conflicts with a concurrent insert and stores nothing. |
+| Data files | `register_data_file`, carrying column statistics, partition values, and index entries. `expire_data_file`. `merge_data_files`, which removes the merged sources outright, schedules their files, and registers the outputs backdated under the sources' row ids and snapshots. `rewrite_data_files`, which ends the sources and their delete files with history, registers the outputs at the commit under preserved row ids, moves the bytes, and keeps the gross row count so bounds stay inexact. `expire_data_file` drops the table's column bounds with the file for the same reason. `drop_data_file` ends a file a delete emptied the same way, recording a delete of that file rather than a compaction, so a concurrent insert conflicts as DuckLake's would. `register_data_file_mapped` reads the file's columns through a name mapping; `create_name_mapping` records one, with its id from the data-file counter as DuckLake allocates it. `note_delete_attempt` records a delete that matched no rows, which conflicts with a concurrent insert and stores nothing. |
 | Delete files | `register_delete_file`, carrying index removals; `register_delete_file_replacing`, which removes the data file's superseded delete file outright, schedules its removal, and records the new file from the earliest deletion it carries forward with its own deletions dated to the commit; `register_delete_file_dated`, which records a file of earlier deletions, as a flush of inline file deletions writes them, from the given snapshot and partial up to a given one, replacing the superseded file the same way when asked. `expire_delete_file` |
 | Statistics | `update_table_stats`, `update_column_stats` |
 | Tags | `set_tag`, `remove_tag` on a schema, table, or view; `set_column_tag`, `remove_column_tag` on a column, whose tags travel on its record; `set_view_column_tag`, `remove_view_column_tag` on a view's column, named rather than numbered, whose tags travel on the view's record without versioning it. A request names a created target through a `TagRef` placeholder. |

@@ -2259,3 +2259,52 @@ fn typed_commits_route_drops_of_created_entries_without_metadata_sql() {
         vec![vec!["kept", "0", "0", "0", "3"]]
     );
 }
+
+/// Writes to an indexed table route typed: the commit derives the index
+/// entries from the files and rows it publishes, and lookups follow.
+#[test]
+#[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
+fn typed_commits_route_indexed_tables_without_metadata_sql() {
+    let store = TempDir::new("typed-commit-indexed");
+    let data = TempDir::new("typed-commit-indexed-data");
+    run_ducklake_sql(
+        store.path(),
+        data.path(),
+        "CREATE TABLE lake.main.t(a BIGINT);
+         CREATE INDEX by_a ON lake.main.t(a);",
+    );
+    let queries = query_log(
+        store.path(),
+        data.path(),
+        "lake",
+        &[
+            "INSERT INTO lake.main.t VALUES (1), (2), (3);",
+            "INSERT INTO lake.main.t SELECT range FROM range(100, 200);",
+            "DELETE FROM lake.main.t WHERE a = 150;",
+            "CALL ducklake_flush_inlined_data('lake');",
+            "DELETE FROM lake.main.t WHERE a = 2;",
+        ],
+    );
+    assert_no_metadata_writes(&queries);
+    let hits = |value: u64| {
+        format!(
+            "(SELECT count(*) FROM lake.main.t data \
+             JOIN moraine_index_lookup('lake', 'main', 't', 'by_a', {value}) hits \
+             ON data.rowid = hits.row_id)"
+        )
+    };
+    assert_eq!(
+        csv_rows(&run_ducklake_sql(
+            store.path(),
+            data.path(),
+            &format!(
+                "SELECT {}, {}, {}, {}, (SELECT count(*) FROM lake.main.t);",
+                hits(1),
+                hits(2),
+                hits(150),
+                hits(199)
+            )
+        )),
+        vec![vec!["1", "0", "0", "1", "101"]]
+    );
+}

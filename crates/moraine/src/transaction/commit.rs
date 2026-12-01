@@ -1312,7 +1312,108 @@ where
     state.admit(0)?;
     let mut tx = Transaction::new(state, new_id);
     f(&mut tx)?;
-    finish_and_stage(db_tx, projections, tx.into_parts(), base).await
+    finish_and_stage(db_tx, projections, tx.into_parts(), base, None).await
+}
+
+/// Where a commit that derives index entries reads the files it registers.
+pub(crate) struct DeriveContext {
+    pub(crate) store: Option<crate::data_file::DataStore>,
+    pub(crate) prefix: String,
+    pub(crate) reads: Arc<crate::data_file::DataStoreCounters>,
+    /// The deferred-maintenance indexes the staged attempt left awaiting
+    /// repair, for the receipt.
+    pub(crate) deferred: std::sync::Mutex<Vec<u64>>,
+}
+
+/// Derives the index entries a transaction's writes to indexed tables
+/// left to the commit, staging them beside any it supplied.
+fn derive_index_entries<'a>(
+    db_tx: &'a Arc<CommitSession>,
+    projections: &'a std::sync::RwLock<ProjectionCache>,
+    parts: &'a TransactionParts,
+    base: &'a CatalogSnapshot,
+    derive: &'a DeriveContext,
+) -> futures::future::BoxFuture<'a, Result<Option<index_maintenance::StagedEntries>>> {
+    use crate::transaction::staged::index_upkeep;
+
+    Box::pin(async move {
+        let inputs = index_upkeep::MaintenanceInputs::from_transaction(parts, base);
+        if !inputs.touches_indexed_table(base) {
+            return Ok(None);
+        }
+        let metrics = Arc::new(crate::data_file::ScopedReadMetrics::reporting_to(
+            Arc::clone(&derive.reads),
+        ));
+        let entries = index_upkeep::stage_index_maintenance(
+            db_tx,
+            base,
+            inputs,
+            derive.store.as_ref(),
+            &derive.prefix,
+            metrics,
+            projections,
+        )
+        .await?;
+        derive
+            .deferred
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone_from(&entries.deferred);
+        Ok(Some(entries))
+    })
+}
+
+/// Stages the supplied and derived index entries beside the inline writes,
+/// before the entity diff so a poisoned or deferred definition rides it.
+/// The two reads touch disjoint subspaces, so they run together.
+#[allow(clippy::too_many_arguments)]
+async fn stage_entries(
+    db_tx: &Arc<CommitSession>,
+    projections: &std::sync::RwLock<ProjectionCache>,
+    index_entries: Vec<index_maintenance::StagedIndexEntry>,
+    derived: Option<index_maintenance::StagedEntries>,
+    inline_ops: &[inline::InlineStage],
+    base: &CatalogSnapshot,
+    state: &mut CatalogSnapshot,
+    new_id: u64,
+) -> Result<(index_maintenance::StagedEntries, Vec<StagedWrite>)> {
+    let probe_scope = ProbeScope::of(&index_entries);
+    let (mut entries, inline_writes) = futures::try_join!(
+        index_maintenance::stage_index_entries(db_tx, index_entries),
+        inline::stage_inline_writes(db_tx, projections, inline_ops),
+    )?;
+    probe_scope.report(state, &entries.metrics);
+    if let Some(derived) = derived {
+        entries.poisoned.extend(derived.poisoned);
+        entries.bytes = entries.bytes.saturating_add(derived.bytes);
+        entries.locator_writes = derived.locator_writes;
+        index_maintenance::apply_deferred_maintenance(base, state, &derived.deferred, new_id);
+    }
+    index_maintenance::apply_poison(state, &entries.poisoned);
+    Ok((entries, inline_writes))
+}
+
+/// Stages a commit that changed options alone: no snapshot, and the
+/// unchanged head re-put as the conflict anchor.
+async fn stage_options_only(
+    db_tx: &Arc<CommitSession>,
+    base: &CatalogSnapshot,
+    state: &CatalogSnapshot,
+) -> Result<Prepared> {
+    let head = base.snapshot.snapshot_id;
+    let mut writes = Vec::new();
+    diff_options(&mut writes, diff::Scope::Changed, base, state);
+    if writes.is_empty() {
+        return Ok(Prepared::Nothing { head });
+    }
+    writes.push(head_stamp(head, base.batch_seq));
+    let staged_bytes = stage_writes_on(db_tx, &writes).await?;
+    Ok(Prepared::Staged {
+        ours: Box::default(),
+        commits: head,
+        writes,
+        staged_bytes,
+    })
 }
 
 async fn finish_and_stage(
@@ -1320,9 +1421,16 @@ async fn finish_and_stage(
     projections: &std::sync::RwLock<ProjectionCache>,
     parts: TransactionParts,
     base: &CatalogSnapshot,
+    derive: Option<&DeriveContext>,
 ) -> Result<Prepared> {
     let head = base.snapshot.snapshot_id;
     let new_id = head + 1;
+    let derived = match derive {
+        Some(derive) if parts.derives_index_entries => {
+            derive_index_entries(db_tx, projections, &parts, base, derive).await?
+        }
+        _ => None,
+    };
     let TransactionParts {
         operations,
         commit_info,
@@ -1333,6 +1441,7 @@ async fn finish_and_stage(
         mut state,
         next_catalog_id,
         next_file_id,
+        ..
     } = parts;
     let growth = state
         .estimated_bytes()
@@ -1340,36 +1449,25 @@ async fn finish_and_stage(
     state.admit(growth.saturating_mul(4))?;
 
     if operations.is_empty() {
-        let mut writes = Vec::new();
-        diff_options(&mut writes, diff::Scope::Changed, base, &state);
-        if writes.is_empty() {
-            return Ok(Prepared::Nothing { head });
-        }
-        // The unchanged head is re-put as the conflict anchor.
-        writes.push(head_stamp(head, base.batch_seq));
-        let staged_bytes = stage_writes_on(db_tx, &writes).await?;
-        return Ok(Prepared::Staged {
-            ours: Box::default(),
-            commits: head,
-            writes,
-            staged_bytes,
-        });
+        return stage_options_only(db_tx, base, &state).await;
     }
 
-    // Entries stage before the entity diff so a poisoned definition rides
-    // that diff. The two reads touch disjoint subspaces, so they run
-    // together.
     let index_entry_count = index_entries.len();
-    let probe_scope = ProbeScope::of(&index_entries);
-    let (entries, inline_writes) = futures::try_join!(
-        index_maintenance::stage_index_entries(db_tx, index_entries),
-        inline::stage_inline_writes(db_tx, projections, &inline_ops),
-    )?;
-    probe_scope.report(&state, &entries.metrics);
+    let (entries, inline_writes) = stage_entries(
+        db_tx,
+        projections,
+        index_entries,
+        derived,
+        &inline_ops,
+        base,
+        &mut state,
+        new_id,
+    )
+    .await?;
     let poisoned = entries.poisoned;
-    index_maintenance::apply_poison(&mut state, &poisoned);
 
     let mut writes = diff_writes(base, &state, new_id);
+    writes.extend(entries.locator_writes);
     // A record removed outright keeps its current-key delete and loses the
     // history mirror the diff minted for it.
     if !removed_outright.is_empty() {
