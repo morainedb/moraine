@@ -4,8 +4,8 @@
 //! DuckLake deletes a transaction's data files when its metadata commit
 //! fails, which is right for a commit that did not happen and wrong for one
 //! that may have: the snapshot it landed references those files. The
-//! bundled DuckLake recognises moraine's unknown-outcome report, stops
-//! retrying, and leaves the files for reconciliation.
+//! extension's commit route hands the files to the client and fails the
+//! statement without retrying, leaving them for reconciliation.
 
 use crate::helpers::{
     TempDir, csv_rows, parquet_files_under, run_ducklake_sql, run_ducklake_sql_expect_err,

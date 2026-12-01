@@ -1,4 +1,4 @@
-# Patched DuckLake commit outcomes, scoped reads, and cleanup
+# Patched DuckLake scoped reads, cleanup, and ordered copies
 
 This directory carries the downstream DuckLake patches bundled with Moraine.
 `source-pins` pairs each supported DuckDB release with an exact DuckLake commit.
@@ -10,37 +10,24 @@ The patches below apply directly to that source in file-name order. DuckDB's
 patches for its stock DuckLake revision are not applied to this different
 revision. The build and wire-contract tests validate the resulting pair.
 
-1. `0004-fix-retain-files-after-unknown-commit-outcomes.patch` recognizes the
-   metadata backend's structured `commit_outcome=unknown` error field, with
-   Moraine's fixed message as a fallback when DuckDB's COMMIT wrapper drops
-   extra fields. It stops retries and releases the transaction's file-cleanup
-   ownership before rollback, so an unacknowledged commit cannot lose files it
-   registered. Unregistered files remain eligible for orphan cleanup. Ordinary
-   SQL deletion and unknown commit outcomes are tested by `cargo xtask e2e`. The
-   positional DELETE the optimizer selects when a certified or derived-only
-   index answers the entire equality predicate is `moraine_delete_positions`,
-   registered by the extension over DuckLake's public transaction API rather
-   than patched in. Ordinary `DELETE ... WHERE` selects this path without a
-   caller naming row positions. UPDATE keeps DuckLake's operator, fed by
-   moraine's located scan, which serves each row's file and position as
-   DuckLake's own scan would.
-
-2. `0012-perf-scope-table-statistics-reads.patch` lets a metadata manager
+1. `0012-perf-scope-table-statistics-reads.patch` lets a metadata manager
    declare that a lookup of one table's statistics loads that table alone, which
    DuckLake then asks for through its table-scoped statistics read. Other
    backends keep loading every table.
 
-3. `0013-feat-authorize-orphan-deletion-before-removing-files.patch` adds an
+2. `0013-feat-authorize-orphan-deletion-before-removing-files.patch` adds an
    optional metadata-manager hook immediately before orphan deletion. Moraine
    commits deletion reservations against a fresh catalog view and returns the
    approved subset. The function deletes and reports only that subset. Dry runs
    create no reservations; other metadata backends retain their existing policy.
 
-4. `0014-fix-ordered-copy-for-duckdb-2.0.patch` ports DuckDB's ordered-copy
-   compatibility fix to the selected source. Sorted writes preserve order
-   through the logical copy operator instead of assuming the physical plan is
-   a `PhysicalCopyToFile`; DuckDB can select its batch writer. The sorting and
-   compaction integration tests cover the resulting plan.
+3. `0014-fix-ordered-copy-for-duckdb-2.0.patch` ports DuckDB's ordered-copy
+   compatibility fix to the selected source. DuckDB carries it in its own
+   patch series for stock DuckLake; DuckLake's history does not have it yet.
+   Sorted writes preserve order through the logical copy operator instead of
+   assuming the physical plan is a `PhysicalCopyToFile`; DuckDB can select its
+   batch writer. The sorting and compaction integration tests cover the
+   resulting plan.
 
 The series is applied in one `git apply` invocation rather than one per file.
 

@@ -20,8 +20,7 @@ const DUCKLAKE_FETCH_DEPTH: &str = "50";
 const SHALLOW: &str = "1";
 const VCPKG_URL: &str = "https://github.com/microsoft/vcpkg.git";
 const VCPKG_REVISION: &str = "ea1a7396b05637a53bf23c078647ecc0edee4b80";
-pub(crate) const PATCH_PATHS: [&str; 4] = [
-    "patches/ducklake/0004-fix-retain-files-after-unknown-commit-outcomes.patch",
+pub(crate) const PATCH_PATHS: [&str; 3] = [
     "patches/ducklake/0012-perf-scope-table-statistics-reads.patch",
     "patches/ducklake/0013-feat-authorize-orphan-deletion-before-removing-files.patch",
     "patches/ducklake/0014-fix-ordered-copy-for-duckdb-2.0.patch",

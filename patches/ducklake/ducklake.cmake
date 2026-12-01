@@ -32,7 +32,6 @@ else()
         GIT_TAG ${DUCKLAKE_SOURCE_COMMIT}
         PATCH_COMMAND
             ${GIT_EXECUTABLE} apply
-            ${CMAKE_CURRENT_LIST_DIR}/0004-fix-retain-files-after-unknown-commit-outcomes.patch
             ${CMAKE_CURRENT_LIST_DIR}/0012-perf-scope-table-statistics-reads.patch
             ${CMAKE_CURRENT_LIST_DIR}/0013-feat-authorize-orphan-deletion-before-removing-files.patch
             ${CMAKE_CURRENT_LIST_DIR}/0014-fix-ordered-copy-for-duckdb-2.0.patch
