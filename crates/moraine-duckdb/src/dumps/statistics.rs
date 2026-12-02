@@ -1,16 +1,12 @@
 //! Dumps for the statistics tables: `ducklake_table_stats`,
 //! `ducklake_table_column_stats`, and `ducklake_file_column_stats`.
 
-use std::ffi::{c_char, c_void};
+use std::ffi::c_char;
 
-use super::{conversion::dump_row, dump_rows, free_rows};
-use crate::{
-    error::MoraineError,
-    runtime::{MoraineCatalogHandle, MoraineInterruptProbe},
-};
+use super::{conversion::dump_row, free_rows};
 
-/// One `ducklake_table_stats` row, as returned by
-/// [`moraine_dump_table_stats`]. Unversioned — no lifecycle columns.
+/// One `ducklake_table_stats` row, as the metadata
+/// cursors page it. Unversioned — no lifecycle columns.
 #[repr(C)]
 pub struct MoraineTableStatsRow {
     /// `table_id`.
@@ -32,45 +28,12 @@ dump_row! {
     }
 }
 
-/// Dumps every `ducklake_table_stats` row into
-/// `*out_items`/`*out_len`.
+/// Frees the array the metadata cursors page.
 ///
 /// # Safety
 ///
-/// The shared dump-entry contract (`dump_rows`): a live `handle` from
-/// [`moraine_attach_with_wal_store`](crate::abi::moraine_attach_with_wal_store), valid writable
-/// `out_items`/`out_len`, a `probe` callable with `probe_ctx` from any
-/// thread, and a null-or-writable `err`, all for the duration of the
-/// call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn moraine_dump_table_stats(
-    handle: *mut MoraineCatalogHandle,
-    out_items: *mut *mut MoraineTableStatsRow,
-    out_len: *mut usize,
-    probe: MoraineInterruptProbe,
-    probe_ctx: *mut c_void,
-    err: *mut MoraineError,
-) -> i32 {
-    // SAFETY: forwarded caller contract.
-    unsafe {
-        dump_rows(
-            handle,
-            out_items,
-            out_len,
-            probe,
-            probe_ctx,
-            err,
-            moraine::ffi_support::dump_table_stats,
-        )
-    }
-}
-
-/// Frees the array returned by [`moraine_dump_table_stats`].
-///
-/// # Safety
-///
-/// `items`/`len` must be exactly the pair a matching
-/// [`moraine_dump_table_stats`] call wrote, not yet freed.
+/// `items`/`len` must be exactly the pair one cursor call wrote, not yet
+/// freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn moraine_dump_table_stats_free(
     items: *mut MoraineTableStatsRow,
@@ -82,8 +45,8 @@ pub unsafe extern "C" fn moraine_dump_table_stats_free(
     }
 }
 
-/// One `ducklake_table_column_stats` row, as returned by
-/// [`moraine_dump_table_column_stats`]. Unversioned.
+/// One `ducklake_table_column_stats` row, as the metadata
+/// cursors page it. Unversioned.
 #[repr(C)]
 pub struct MoraineTableColumnStatsRow {
     /// `table_id`.
@@ -128,45 +91,12 @@ dump_row! {
     }
 }
 
-/// Dumps every `ducklake_table_column_stats` row into
-/// `*out_items`/`*out_len`.
+/// Frees the array the metadata cursors page.
 ///
 /// # Safety
 ///
-/// The shared dump-entry contract (`dump_rows`): a live `handle` from
-/// [`moraine_attach_with_wal_store`](crate::abi::moraine_attach_with_wal_store), valid writable
-/// `out_items`/`out_len`, a `probe` callable with `probe_ctx` from any
-/// thread, and a null-or-writable `err`, all for the duration of the
-/// call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn moraine_dump_table_column_stats(
-    handle: *mut MoraineCatalogHandle,
-    out_items: *mut *mut MoraineTableColumnStatsRow,
-    out_len: *mut usize,
-    probe: MoraineInterruptProbe,
-    probe_ctx: *mut c_void,
-    err: *mut MoraineError,
-) -> i32 {
-    // SAFETY: forwarded caller contract.
-    unsafe {
-        dump_rows(
-            handle,
-            out_items,
-            out_len,
-            probe,
-            probe_ctx,
-            err,
-            moraine::ffi_support::dump_table_column_stats,
-        )
-    }
-}
-
-/// Frees the array returned by [`moraine_dump_table_column_stats`].
-///
-/// # Safety
-///
-/// `items`/`len` must be exactly the pair a matching
-/// [`moraine_dump_table_column_stats`] call wrote, not yet freed.
+/// `items`/`len` must be exactly the pair one cursor call wrote, not yet
+/// freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn moraine_dump_table_column_stats_free(
     items: *mut MoraineTableColumnStatsRow,
@@ -178,8 +108,8 @@ pub unsafe extern "C" fn moraine_dump_table_column_stats_free(
     }
 }
 
-/// One `ducklake_file_column_stats` row, as returned by
-/// [`moraine_dump_file_column_stats`]. Unversioned. Variant stats
+/// One `ducklake_file_column_stats` row, as the metadata
+/// cursors page it. Unversioned. Variant stats
 /// (`ducklake_file_variant_stats`) are a separate table and not carried
 /// here.
 #[repr(C)]
@@ -235,82 +165,12 @@ dump_row! {
     }
 }
 
-/// Dumps every `ducklake_file_column_stats` row into
-/// `*out_items`/`*out_len`.
+/// Frees the array the metadata cursors page.
 ///
 /// # Safety
 ///
-/// The shared dump-entry contract (`dump_rows`): a live `handle` from
-/// [`moraine_attach_with_wal_store`](crate::abi::moraine_attach_with_wal_store), valid writable
-/// `out_items`/`out_len`, a `probe` callable with `probe_ctx` from any
-/// thread, and a null-or-writable `err`, all for the duration of the
-/// call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn moraine_dump_file_column_stats(
-    handle: *mut MoraineCatalogHandle,
-    out_items: *mut *mut MoraineFileColumnStatsRow,
-    out_len: *mut usize,
-    probe: MoraineInterruptProbe,
-    probe_ctx: *mut c_void,
-    err: *mut MoraineError,
-) -> i32 {
-    // SAFETY: forwarded caller contract.
-    unsafe {
-        dump_rows(
-            handle,
-            out_items,
-            out_len,
-            probe,
-            probe_ctx,
-            err,
-            moraine::ffi_support::dump_file_column_stats,
-        )
-    }
-}
-
-/// Dumps one table's `ducklake_file_column_stats` rows into
-/// `*out_items`/`*out_len`, in the order
-/// [`moraine_dump_file_column_stats`] would emit them. Free with
-/// [`moraine_dump_file_column_stats_free`].
-///
-/// # Safety
-///
-/// The shared dump-entry contract (`dump_rows`): a live `handle` from
-/// [`moraine_attach_with_wal_store`](crate::abi::moraine_attach_with_wal_store), valid writable
-/// `out_items`/`out_len`, a `probe` callable with `probe_ctx` from any
-/// thread, and a null-or-writable `err`, all for the duration of the call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn moraine_dump_file_column_stats_of(
-    handle: *mut MoraineCatalogHandle,
-    table_id: u64,
-    out_items: *mut *mut MoraineFileColumnStatsRow,
-    out_len: *mut usize,
-    probe: MoraineInterruptProbe,
-    probe_ctx: *mut c_void,
-    err: *mut MoraineError,
-) -> i32 {
-    // SAFETY: forwarded caller contract.
-    unsafe {
-        dump_rows(
-            handle,
-            out_items,
-            out_len,
-            probe,
-            probe_ctx,
-            err,
-            async |catalog| {
-                moraine::ffi_support::dump_file_column_stats_of(catalog, table_id).await
-            },
-        )
-    }
-}
-
-/// Frees the array returned by [`moraine_dump_file_column_stats`].
-///
-/// # Safety
-///
-/// `items`/`len` must be exactly the pair a matching
-/// [`moraine_dump_file_column_stats`] call wrote, not yet freed.
+/// `items`/`len` must be exactly the pair one cursor call wrote, not yet
+/// freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn moraine_dump_file_column_stats_free(
     items: *mut MoraineFileColumnStatsRow,
@@ -322,8 +182,8 @@ pub unsafe extern "C" fn moraine_dump_file_column_stats_free(
     }
 }
 
-/// One `ducklake_file_variant_stats` row, as returned by
-/// [`moraine_dump_file_variant_stats`] — flattened from the embedded
+/// One `ducklake_file_variant_stats` row, as the metadata
+/// cursors page it — flattened from the embedded
 /// entries of the column's statistics record.
 #[repr(C)]
 pub struct MoraineFileVariantStatsRow {
@@ -372,79 +232,12 @@ dump_row! {
     }
 }
 
-/// Dumps every `ducklake_file_variant_stats` row into
-/// `*out_items`/`*out_len`.
+/// Frees the array the metadata cursors page.
 ///
 /// # Safety
 ///
-/// The shared dump-entry contract (`dump_rows`): a live `handle` from
-/// [`moraine_attach_with_wal_store`](crate::abi::moraine_attach_with_wal_store), valid writable
-/// `out_items`/`out_len`, a `probe` callable with `probe_ctx` from any
-/// thread, and a null-or-writable `err`, all for the duration of the
-/// call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn moraine_dump_file_variant_stats(
-    handle: *mut MoraineCatalogHandle,
-    out_items: *mut *mut MoraineFileVariantStatsRow,
-    out_len: *mut usize,
-    probe: MoraineInterruptProbe,
-    probe_ctx: *mut c_void,
-    err: *mut MoraineError,
-) -> i32 {
-    // SAFETY: forwarded caller contract.
-    unsafe {
-        dump_rows(
-            handle,
-            out_items,
-            out_len,
-            probe,
-            probe_ctx,
-            err,
-            moraine::ffi_support::dump_file_variant_stats_rows,
-        )
-    }
-}
-
-/// Dumps one table's `ducklake_file_variant_stats` rows into
-/// `*out_items`/`*out_len`, in the order
-/// [`moraine_dump_file_variant_stats`] would emit them. Free with
-/// [`moraine_dump_file_variant_stats_free`].
-///
-/// # Safety
-///
-/// As [`moraine_dump_file_variant_stats`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn moraine_dump_file_variant_stats_of(
-    handle: *mut MoraineCatalogHandle,
-    table_id: u64,
-    out_items: *mut *mut MoraineFileVariantStatsRow,
-    out_len: *mut usize,
-    probe: MoraineInterruptProbe,
-    probe_ctx: *mut c_void,
-    err: *mut MoraineError,
-) -> i32 {
-    // SAFETY: forwarded caller contract.
-    unsafe {
-        dump_rows(
-            handle,
-            out_items,
-            out_len,
-            probe,
-            probe_ctx,
-            err,
-            async |catalog| {
-                moraine::ffi_support::dump_file_variant_stats_rows_of(catalog, table_id).await
-            },
-        )
-    }
-}
-
-/// Frees the array returned by [`moraine_dump_file_variant_stats`].
-///
-/// # Safety
-///
-/// `items`/`len` must be exactly the pair a matching
-/// [`moraine_dump_file_variant_stats`] call wrote, not yet freed.
+/// `items`/`len` must be exactly the pair one cursor call wrote, not yet
+/// freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn moraine_dump_file_variant_stats_free(
     items: *mut MoraineFileVariantStatsRow,

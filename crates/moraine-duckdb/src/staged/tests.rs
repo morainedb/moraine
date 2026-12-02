@@ -2,11 +2,18 @@ use std::ptr;
 
 use super::*;
 use crate::{
-    abi::moraine_detach,
+    abi::{moraine_detach, moraine_snapshot_free},
     dumps::MoraineDataFileRow,
+    metadata_cursor::{
+        MoraineMetadataCursor, moraine_metadata_cursor_data_files, moraine_metadata_cursor_free,
+        moraine_metadata_cursor_open, moraine_metadata_cursor_schema_versions,
+        moraine_metadata_cursor_schemas, moraine_metadata_cursor_snapshots,
+        moraine_metadata_cursor_table_stats, moraine_metadata_cursor_tables,
+    },
+    runtime::MoraineCatalogHandle,
     test_support::{
-        StrArena, TempDir, attach_ok, attach_with_data_path, begin, bool_cell, commit, i64_cell,
-        null_cell, stage, u64_cell,
+        StrArena, TempDir, attach_ok, attach_with_data_path, begin, begin_pinned, bool_cell,
+        commit, committed_page, i64_cell, null_cell, stage, u64_cell,
     },
 };
 
@@ -212,7 +219,7 @@ fn stage_snapshot_and_changes(
 /// A DuckLake-shaped snapshot bump plus table create: table `t` (id
 /// 1, schema 0 = bootstrap's `main`) with one column, staged and
 /// committed over the ABI as one batch, then verified through the
-/// dump ABI (the same view the metadata-table scan serves).
+/// cursor ABI (the same view the metadata-table scan serves).
 #[test]
 fn stages_table_create_and_snapshot_bump_over_the_abi() {
     let dir = TempDir::new("create");
@@ -269,21 +276,8 @@ fn stages_table_create_and_snapshot_bump_over_the_abi() {
     });
     assert_eq!(snapshot_id, 1);
 
-    let mut rows: *mut crate::dumps::MoraineTableRow = ptr::null_mut();
-    let mut len: usize = 0;
-    let mut dump_err = MoraineError::default();
-    // SAFETY: `handle` is attached; outputs are valid local slots.
-    let code = unsafe {
-        crate::dumps::moraine_dump_tables(
-            handle,
-            &raw mut rows,
-            &raw mut len,
-            None,
-            ptr::null_mut(),
-            &raw mut dump_err,
-        )
-    };
-    assert_eq!(code, codes::OK);
+    let (rows, len) =
+        committed_page::<crate::dumps::MoraineTableRow>(handle, 3, moraine_metadata_cursor_tables);
     assert_eq!(len, 1);
     // SAFETY: just populated above.
     let name = unsafe { std::ffi::CStr::from_ptr((*rows).table_name) }
@@ -293,21 +287,11 @@ fn stages_table_create_and_snapshot_bump_over_the_abi() {
 
     // The schema-version row folded into the snapshot record and
     // flattens back out of the dump verbatim.
-    let mut versions: *mut crate::dumps::MoraineSchemaVersionRow = ptr::null_mut();
-    let mut versions_len: usize = 0;
-    let mut versions_err = MoraineError::default();
-    // SAFETY: `handle` is attached; outputs are valid local slots.
-    let code = unsafe {
-        crate::dumps::moraine_dump_schema_versions(
-            handle,
-            &raw mut versions,
-            &raw mut versions_len,
-            None,
-            ptr::null_mut(),
-            &raw mut versions_err,
-        )
-    };
-    assert_eq!(code, codes::OK);
+    let (versions, versions_len) = committed_page::<crate::dumps::MoraineSchemaVersionRow>(
+        handle,
+        11,
+        moraine_metadata_cursor_schema_versions,
+    );
     assert_eq!(versions_len, 1);
     // SAFETY: just populated above.
     unsafe {
@@ -377,21 +361,8 @@ fn update_set_end_and_stats_delete_over_the_abi() {
     assert_eq!(id2, 2);
 
     // The dump serves both versions: history `t` ended at 2, current `t2`.
-    let mut rows: *mut crate::dumps::MoraineTableRow = ptr::null_mut();
-    let mut len: usize = 0;
-    let mut dump_err = MoraineError::default();
-    // SAFETY: `handle` is attached; outputs are valid local slots.
-    let code = unsafe {
-        crate::dumps::moraine_dump_tables(
-            handle,
-            &raw mut rows,
-            &raw mut len,
-            None,
-            ptr::null_mut(),
-            &raw mut dump_err,
-        )
-    };
-    assert_eq!(code, codes::OK);
+    let (rows, len) =
+        committed_page::<crate::dumps::MoraineTableRow>(handle, 3, moraine_metadata_cursor_tables);
     assert_eq!(len, 2);
     // SAFETY: just populated above with `len` live elements.
     let table_rows = unsafe { std::slice::from_raw_parts(rows, len) };
@@ -405,21 +376,11 @@ fn update_set_end_and_stats_delete_over_the_abi() {
     assert_eq!(live_name, "t2");
 
     // The stats row is gone (unversioned raw delete, no history mirror).
-    let mut stats: *mut crate::dumps::MoraineTableStatsRow = ptr::null_mut();
-    let mut stats_len: usize = 0;
-    let mut stats_err = MoraineError::default();
-    // SAFETY: `handle` is attached; outputs are valid local slots.
-    let code = unsafe {
-        crate::dumps::moraine_dump_table_stats(
-            handle,
-            &raw mut stats,
-            &raw mut stats_len,
-            None,
-            ptr::null_mut(),
-            &raw mut stats_err,
-        )
-    };
-    assert_eq!(code, codes::OK);
+    let (stats, stats_len) = committed_page::<crate::dumps::MoraineTableStatsRow>(
+        handle,
+        8,
+        moraine_metadata_cursor_table_stats,
+    );
     assert_eq!(stats_len, 0);
 
     // SAFETY: each from its matching allocator; freed exactly once.
@@ -543,21 +504,11 @@ fn rollback_discards_staged_rows() {
     // SAFETY: `tx` is live, not yet committed or rolled back.
     unsafe { moraine_tx_rollback(tx) };
 
-    let mut rows: *mut crate::dumps::MoraineSchemaRow = ptr::null_mut();
-    let mut len: usize = 0;
-    let mut err = MoraineError::default();
-    // SAFETY: `handle` is attached; outputs are valid local slots.
-    let code = unsafe {
-        crate::dumps::moraine_dump_schemas(
-            handle,
-            &raw mut rows,
-            &raw mut len,
-            None,
-            ptr::null_mut(),
-            &raw mut err,
-        )
-    };
-    assert_eq!(code, codes::OK);
+    let (rows, len) = committed_page::<crate::dumps::MoraineSchemaRow>(
+        handle,
+        2,
+        moraine_metadata_cursor_schemas,
+    );
     // Only bootstrap's `main` schema — the rolled-back row never
     // landed.
     assert_eq!(len, 1);
@@ -733,10 +684,10 @@ fn stage_rejects_unknown_table_kind() {
     }
 }
 
-/// The tx-aware snapshot dump observes the transaction's own staged
-/// snapshot deletes; the plain dump keeps serving committed state.
+/// The transaction's snapshot cursor observes its own staged snapshot
+/// deletes; a committed cursor keeps serving committed state.
 #[test]
-fn tx_dump_snapshots_observes_staged_deletes() {
+fn a_staged_cursor_observes_staged_deletes() {
     let dir = TempDir::new("rywr");
     let handle = attach_ok(dir.path());
 
@@ -760,55 +711,109 @@ fn tx_dump_snapshots_observes_staged_deletes() {
     assert_eq!(code, codes::OK);
 
     // Stage (but do not commit) an expiry of snapshot 0.
-    let tx = begin(handle);
+    let (tx, snapshot) = begin_pinned(handle);
     stage(tx, 0, 1, &[u64_cell(0)]);
-
-    let mut rows: *mut crate::dumps::MoraineSnapshotRow = ptr::null_mut();
-    let mut len: usize = 0;
-    let mut dump_err = MoraineError::default();
-    // SAFETY: `tx` is live; outputs are valid local slots.
-    let code =
-        unsafe { moraine_tx_dump_snapshots(tx, &raw mut rows, &raw mut len, &raw mut dump_err) };
-    assert_eq!(code, codes::OK);
-    assert_eq!(len, 1, "the staged delete must hide snapshot 0");
-    // SAFETY: just populated above.
-    assert_eq!(unsafe { (*rows).snapshot_id }, 1);
-    // SAFETY: freed exactly once.
-    unsafe { crate::dumps::moraine_dump_snapshots_free(rows, len) };
-
+    let staged_ids = snapshot_ids_through_tx(tx);
+    assert_eq!(
+        staged_ids,
+        vec![1],
+        "the staged delete must hide snapshot 0"
+    );
     // Outside the transaction, committed state is unchanged.
-    let mut committed: *mut crate::dumps::MoraineSnapshotRow = ptr::null_mut();
-    let mut committed_len: usize = 0;
-    let mut committed_err = MoraineError::default();
-    // SAFETY: `handle` is attached; outputs are valid local slots.
-    let code = unsafe {
-        crate::dumps::moraine_dump_snapshots(
-            handle,
-            &raw mut committed,
-            &raw mut committed_len,
-            None,
-            ptr::null_mut(),
-            &raw mut committed_err,
-        )
-    };
-    assert_eq!(code, codes::OK);
-    assert_eq!(committed_len, 2);
-    // SAFETY: freed exactly once; `tx` rolled back exactly once.
+    assert_eq!(snapshot_ids_committed(handle), vec![0, 1]);
+    // SAFETY: `tx` rolled back exactly once; `handle` detached exactly once.
     unsafe {
-        crate::dumps::moraine_dump_snapshots_free(committed, committed_len);
         moraine_tx_rollback(tx);
+        moraine_snapshot_free(snapshot);
         moraine_detach(handle);
     }
 }
 
-/// A stage and a dump race on one handle without corrupting it: DuckDB
-/// drives concurrent pipelines through one staged tx — a Sink staging
-/// while another scan's init dumps — and the handle serializes them.
+/// Every `ducklake_snapshot` id the transaction sees, through its cursor.
+fn snapshot_ids_through_tx(tx: *mut MoraineTxHandle) -> Vec<u64> {
+    let mut cursor: *mut MoraineMetadataCursor = ptr::null_mut();
+    let mut err = MoraineError::default();
+    // SAFETY: `tx` is live; outputs are valid local slots.
+    let code = unsafe {
+        moraine_tx_metadata_cursor_open(
+            tx,
+            0,
+            u64::MAX,
+            u64::MAX,
+            &raw mut cursor,
+            None,
+            ptr::null_mut(),
+            &raw mut err,
+        )
+    };
+    assert_eq!(code, codes::OK);
+    drain_snapshot_ids(cursor)
+}
+
+/// Every committed `ducklake_snapshot` id, through a fresh cursor.
+fn snapshot_ids_committed(handle: *mut MoraineCatalogHandle) -> Vec<u64> {
+    let mut cursor: *mut MoraineMetadataCursor = ptr::null_mut();
+    let mut err = MoraineError::default();
+    // SAFETY: `handle` is attached; outputs are valid local slots.
+    let code = unsafe {
+        moraine_metadata_cursor_open(
+            handle,
+            0,
+            u64::MAX,
+            u64::MAX,
+            &raw mut cursor,
+            None,
+            ptr::null_mut(),
+            &raw mut err,
+        )
+    };
+    assert_eq!(code, codes::OK);
+    drain_snapshot_ids(cursor)
+}
+
+fn drain_snapshot_ids(cursor: *mut MoraineMetadataCursor) -> Vec<u64> {
+    let mut ids = Vec::new();
+    loop {
+        let mut rows: *mut crate::dumps::MoraineSnapshotRow = ptr::null_mut();
+        let mut len: usize = 0;
+        let mut err = MoraineError::default();
+        // SAFETY: `cursor` is open; outputs are valid local slots.
+        let code = unsafe {
+            moraine_metadata_cursor_snapshots(
+                cursor,
+                &raw mut rows,
+                &raw mut len,
+                None,
+                ptr::null_mut(),
+                &raw mut err,
+            )
+        };
+        assert_eq!(code, codes::OK);
+        if len == 0 {
+            break;
+        }
+        // SAFETY: `rows` holds `len` rows the call just wrote.
+        ids.extend(
+            unsafe { std::slice::from_raw_parts(rows, len) }
+                .iter()
+                .map(|row| row.snapshot_id),
+        );
+        // SAFETY: freed exactly once.
+        unsafe { crate::dumps::moraine_dump_snapshots_free(rows, len) };
+    }
+    // SAFETY: the cursor is freed exactly once.
+    unsafe { moraine_metadata_cursor_free(cursor) };
+    ids
+}
+
+/// A stage and a read race on one handle without corrupting it: DuckDB
+/// drives concurrent pipelines through one staged tx, a Sink staging while
+/// another scan's init reads, and the handle serializes them.
 #[test]
-fn a_stage_and_a_dump_race_safely_on_one_handle() {
+fn a_stage_and_a_read_race_safely_on_one_handle() {
     let lake = TempDir::new("staged-race");
     let handle = attach_ok(lake.path());
-    let tx = begin(handle);
+    let (tx, snapshot) = begin_pinned(handle);
 
     let tx_addr = tx as usize;
     let stager = std::thread::spawn(move || {
@@ -820,18 +825,44 @@ fn a_stage_and_a_dump_race_safely_on_one_handle() {
     });
 
     for _ in 0..200 {
-        let mut rows: *mut MoraineDataFileRow = ptr::null_mut();
-        let mut len: usize = 0;
+        let mut cursor: *mut MoraineMetadataCursor = ptr::null_mut();
         let mut err = MoraineError::default();
         // SAFETY: `tx` stays live until the join below; outputs are
         // valid local slots.
-        let code =
-            unsafe { moraine_tx_dump_data_files(tx, &raw mut rows, &raw mut len, &raw mut err) };
-        // SAFETY: `err.message` is null or was just written by the dump.
+        let code = unsafe {
+            moraine_tx_metadata_cursor_open(
+                tx,
+                6,
+                u64::MAX,
+                u64::MAX,
+                &raw mut cursor,
+                None,
+                ptr::null_mut(),
+                &raw mut err,
+            )
+        };
+        // SAFETY: `err.message` is null or was just written by the open.
         let err_message = unsafe { err.message.as_ref() };
-        assert_eq!(code, codes::OK, "dump failed: {err_message:?}");
-        // SAFETY: exactly the array the dump just wrote.
-        unsafe { crate::dumps::moraine_dump_data_files_free(rows, len) };
+        assert_eq!(code, codes::OK, "cursor open failed: {err_message:?}");
+        let mut rows: *mut MoraineDataFileRow = ptr::null_mut();
+        let mut len: usize = 0;
+        // SAFETY: `cursor` is open; outputs are valid local slots.
+        let code = unsafe {
+            moraine_metadata_cursor_data_files(
+                cursor,
+                &raw mut rows,
+                &raw mut len,
+                None,
+                ptr::null_mut(),
+                &raw mut err,
+            )
+        };
+        assert_eq!(code, codes::OK);
+        // SAFETY: exactly the page the cursor just wrote, then the cursor.
+        unsafe {
+            crate::dumps::moraine_dump_data_files_free(rows, len);
+            moraine_metadata_cursor_free(cursor);
+        }
     }
     stager.join().expect("the staging thread panicked");
 
@@ -839,6 +870,7 @@ fn a_stage_and_a_dump_race_safely_on_one_handle() {
     // once.
     unsafe {
         moraine_tx_rollback(tx);
+        moraine_snapshot_free(snapshot);
         moraine_detach(handle);
     }
 }

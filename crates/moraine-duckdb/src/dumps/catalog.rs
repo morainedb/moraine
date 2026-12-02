@@ -1,15 +1,11 @@
 //! Dumps for the catalog entity tables: `ducklake_schema`,
 //! `ducklake_table`, `ducklake_view`, and `ducklake_column`.
 
-use std::ffi::{c_char, c_void};
+use std::ffi::c_char;
 
-use super::{conversion::dump_row, dump_rows, free_rows};
-use crate::{
-    error::MoraineError,
-    runtime::{MoraineCatalogHandle, MoraineInterruptProbe},
-};
+use super::{conversion::dump_row, free_rows};
 
-/// One `ducklake_schema` row, as returned by [`moraine_dump_schemas`].
+/// One `ducklake_schema` row, as the metadata cursors page it.
 #[repr(C)]
 pub struct MoraineSchemaRow {
     /// `schema_id`.
@@ -43,45 +39,12 @@ dump_row! {
     }
 }
 
-/// Dumps every `ducklake_schema` row — current and history — into
-/// `*out_items`/`*out_len`.
+/// Frees a page of rows a metadata cursor returned.
 ///
 /// # Safety
 ///
-/// The shared dump-entry contract (`dump_rows`): a live `handle` from
-/// [`moraine_attach_with_wal_store`](crate::abi::moraine_attach_with_wal_store), valid writable
-/// `out_items`/`out_len`, a `probe` callable with `probe_ctx` from any
-/// thread, and a null-or-writable `err`, all for the duration of the
-/// call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn moraine_dump_schemas(
-    handle: *mut MoraineCatalogHandle,
-    out_items: *mut *mut MoraineSchemaRow,
-    out_len: *mut usize,
-    probe: MoraineInterruptProbe,
-    probe_ctx: *mut c_void,
-    err: *mut MoraineError,
-) -> i32 {
-    // SAFETY: forwarded caller contract.
-    unsafe {
-        dump_rows(
-            handle,
-            out_items,
-            out_len,
-            probe,
-            probe_ctx,
-            err,
-            moraine::ffi_support::dump_schemas,
-        )
-    }
-}
-
-/// Frees the array returned by [`moraine_dump_schemas`].
-///
-/// # Safety
-///
-/// `items`/`len` must be exactly the pair a matching [`moraine_dump_schemas`]
-/// call wrote, not yet freed.
+/// `items`/`len` must be exactly the pair one cursor call wrote, not yet
+/// freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn moraine_dump_schemas_free(items: *mut MoraineSchemaRow, len: usize) {
     // SAFETY: forwarded caller contract.
@@ -90,7 +53,7 @@ pub unsafe extern "C" fn moraine_dump_schemas_free(items: *mut MoraineSchemaRow,
     }
 }
 
-/// One `ducklake_table` row, as returned by [`moraine_dump_tables`].
+/// One `ducklake_table` row, as the metadata cursors page it.
 /// `next_column_id` is moraine-internal field-id bookkeeping, not a
 /// DuckLake column, and is not carried here.
 #[repr(C)]
@@ -124,45 +87,12 @@ dump_row! {
     }
 }
 
-/// Dumps every `ducklake_table` row — current and history — into
-/// `*out_items`/`*out_len`.
+/// Frees a page of rows a metadata cursor returned.
 ///
 /// # Safety
 ///
-/// The shared dump-entry contract (`dump_rows`): a live `handle` from
-/// [`moraine_attach_with_wal_store`](crate::abi::moraine_attach_with_wal_store), valid writable
-/// `out_items`/`out_len`, a `probe` callable with `probe_ctx` from any
-/// thread, and a null-or-writable `err`, all for the duration of the
-/// call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn moraine_dump_tables(
-    handle: *mut MoraineCatalogHandle,
-    out_items: *mut *mut MoraineTableRow,
-    out_len: *mut usize,
-    probe: MoraineInterruptProbe,
-    probe_ctx: *mut c_void,
-    err: *mut MoraineError,
-) -> i32 {
-    // SAFETY: forwarded caller contract.
-    unsafe {
-        dump_rows(
-            handle,
-            out_items,
-            out_len,
-            probe,
-            probe_ctx,
-            err,
-            moraine::ffi_support::dump_tables,
-        )
-    }
-}
-
-/// Frees the array returned by [`moraine_dump_tables`].
-///
-/// # Safety
-///
-/// `items`/`len` must be exactly the pair a matching [`moraine_dump_tables`]
-/// call wrote, not yet freed.
+/// `items`/`len` must be exactly the pair one cursor call wrote, not yet
+/// freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn moraine_dump_tables_free(items: *mut MoraineTableRow, len: usize) {
     // SAFETY: forwarded caller contract.
@@ -171,7 +101,7 @@ pub unsafe extern "C" fn moraine_dump_tables_free(items: *mut MoraineTableRow, l
     }
 }
 
-/// One `ducklake_view` row, as returned by [`moraine_dump_views`].
+/// One `ducklake_view` row, as the metadata cursors page it.
 #[repr(C)]
 pub struct MoraineViewRow {
     /// `view_id`.
@@ -205,45 +135,12 @@ dump_row! {
     }
 }
 
-/// Dumps every `ducklake_view` row — current and history — into
-/// `*out_items`/`*out_len`.
+/// Frees a page of rows a metadata cursor returned.
 ///
 /// # Safety
 ///
-/// The shared dump-entry contract (`dump_rows`): a live `handle` from
-/// [`moraine_attach_with_wal_store`](crate::abi::moraine_attach_with_wal_store), valid writable
-/// `out_items`/`out_len`, a `probe` callable with `probe_ctx` from any
-/// thread, and a null-or-writable `err`, all for the duration of the
-/// call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn moraine_dump_views(
-    handle: *mut MoraineCatalogHandle,
-    out_items: *mut *mut MoraineViewRow,
-    out_len: *mut usize,
-    probe: MoraineInterruptProbe,
-    probe_ctx: *mut c_void,
-    err: *mut MoraineError,
-) -> i32 {
-    // SAFETY: forwarded caller contract.
-    unsafe {
-        dump_rows(
-            handle,
-            out_items,
-            out_len,
-            probe,
-            probe_ctx,
-            err,
-            moraine::ffi_support::dump_views,
-        )
-    }
-}
-
-/// Frees the array returned by [`moraine_dump_views`].
-///
-/// # Safety
-///
-/// `items`/`len` must be exactly the pair a matching [`moraine_dump_views`]
-/// call wrote, not yet freed.
+/// `items`/`len` must be exactly the pair one cursor call wrote, not yet
+/// freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn moraine_dump_views_free(items: *mut MoraineViewRow, len: usize) {
     // SAFETY: forwarded caller contract.
@@ -252,7 +149,7 @@ pub unsafe extern "C" fn moraine_dump_views_free(items: *mut MoraineViewRow, len
     }
 }
 
-/// One `ducklake_column` row, as returned by [`moraine_dump_columns`].
+/// One `ducklake_column` row, as the metadata cursors page it.
 /// Column tags (`ducklake_column_tag`) are a separate table, not a
 /// column, and are not carried here.
 #[repr(C)]
@@ -303,204 +200,16 @@ dump_row! {
     }
 }
 
-/// Dumps every `ducklake_column` row — current and history — into
-/// `*out_items`/`*out_len`.
+/// Frees a page of rows a metadata cursor returned.
 ///
 /// # Safety
 ///
-/// The shared dump-entry contract (`dump_rows`): a live `handle` from
-/// [`moraine_attach_with_wal_store`](crate::abi::moraine_attach_with_wal_store), valid writable
-/// `out_items`/`out_len`, a `probe` callable with `probe_ctx` from any
-/// thread, and a null-or-writable `err`, all for the duration of the
-/// call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn moraine_dump_columns(
-    handle: *mut MoraineCatalogHandle,
-    out_items: *mut *mut MoraineColumnRow,
-    out_len: *mut usize,
-    probe: MoraineInterruptProbe,
-    probe_ctx: *mut c_void,
-    err: *mut MoraineError,
-) -> i32 {
-    // SAFETY: forwarded caller contract.
-    unsafe {
-        dump_rows(
-            handle,
-            out_items,
-            out_len,
-            probe,
-            probe_ctx,
-            err,
-            moraine::ffi_support::dump_columns,
-        )
-    }
-}
-
-/// Frees the array returned by [`moraine_dump_columns`].
-///
-/// # Safety
-///
-/// `items`/`len` must be exactly the pair a matching [`moraine_dump_columns`]
-/// call wrote, not yet freed.
+/// `items`/`len` must be exactly the pair one cursor call wrote, not yet
+/// freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn moraine_dump_columns_free(items: *mut MoraineColumnRow, len: usize) {
     // SAFETY: forwarded caller contract.
     unsafe {
         free_rows(items, len);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::{ffi::CStr, ptr, sync::Arc};
-
-    use object_store::local::LocalFileSystem;
-
-    use super::*;
-    use crate::{
-        abi::{moraine_detach, moraine_error_free},
-        dumps::test_support::{TempDir, attach_ok, seed},
-        error::codes,
-    };
-
-    #[test]
-    fn dump_schemas_and_tables_return_current_and_history_rows() {
-        let dir = TempDir::new("schemas-tables");
-        seed(dir.path());
-        let handle = attach_ok(dir.path());
-
-        let mut schemas: *mut MoraineSchemaRow = ptr::null_mut();
-        let mut schemas_len: usize = 0;
-        let mut err = MoraineError::default();
-        // SAFETY: `handle` is attached; outputs are valid local slots.
-        let code = unsafe {
-            moraine_dump_schemas(
-                handle,
-                &raw mut schemas,
-                &raw mut schemas_len,
-                None,
-                ptr::null_mut(),
-                &raw mut err,
-            )
-        };
-        assert_eq!(code, codes::OK);
-        // `main` (bootstrap) + `sales`; the rename never touched a
-        // schema, so neither carries a history row.
-        assert_eq!(schemas_len, 2);
-        // SAFETY: just populated above with `schemas_len` live elements.
-        let schema_slice = unsafe { std::slice::from_raw_parts(schemas, schemas_len) };
-        assert!(schema_slice.iter().all(|s| !s.has_end_snapshot));
-
-        let mut tables: *mut MoraineTableRow = ptr::null_mut();
-        let mut tables_len: usize = 0;
-        // SAFETY: `handle` is attached; outputs are valid local slots.
-        let code = unsafe {
-            moraine_dump_tables(
-                handle,
-                &raw mut tables,
-                &raw mut tables_len,
-                None,
-                ptr::null_mut(),
-                &raw mut err,
-            )
-        };
-        assert_eq!(code, codes::OK);
-        assert_eq!(
-            tables_len, 2,
-            "rename must yield one current row + one history row"
-        );
-        // SAFETY: just populated above with `tables_len` live elements.
-        let table_slice = unsafe { std::slice::from_raw_parts(tables, tables_len) };
-        let ended = table_slice
-            .iter()
-            .find(|t| t.has_end_snapshot)
-            .expect("one row must be ended");
-        let live = table_slice
-            .iter()
-            .find(|t| !t.has_end_snapshot)
-            .expect("one row must be live");
-        // SAFETY: owned C strings written above, not yet freed.
-        let ended_name = unsafe { CStr::from_ptr(ended.table_name) }
-            .to_str()
-            .unwrap();
-        // SAFETY: same as above.
-        let live_name = unsafe { CStr::from_ptr(live.table_name) }.to_str().unwrap();
-        assert_eq!(ended_name, "orders");
-        assert_eq!(live_name, "orders2");
-        assert_eq!(ended.table_id, live.table_id);
-        // Exact lifecycle stitching: the ended row's end is the live
-        // row's begin.
-        assert_eq!(ended.end_snapshot, live.begin_snapshot);
-        assert!(live.begin_snapshot > ended.begin_snapshot);
-
-        // SAFETY: each from its matching allocator; freed exactly once.
-        unsafe {
-            moraine_dump_schemas_free(schemas, schemas_len);
-            moraine_dump_tables_free(tables, tables_len);
-            moraine_detach(handle);
-        }
-    }
-
-    /// A catalog string with an embedded NUL fails `moraine_dump_views`
-    /// with `CORRUPTION`, leaves the outputs untouched, and leaks nothing
-    /// from the rows that converted before it.
-    #[test]
-    fn embedded_nul_in_view_sql_reports_corruption_and_leaks_nothing() {
-        let dir = TempDir::new("embedded-nul");
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("test setup: build tokio runtime");
-        rt.block_on(async {
-            let store = Arc::new(
-                LocalFileSystem::new_with_prefix(dir.path()).expect("test setup: open local store"),
-            );
-            let catalog = moraine::Catalog::open(store, moraine::CatalogOptions::default())
-                .await
-                .expect("test setup: open catalog");
-            catalog
-                .commit(async |tx| {
-                    let schema = tx.create_schema("s").await?;
-                    tx.create_view(schema, "clean", "duckdb", "select 1")
-                        .await?;
-                    tx.create_view(schema, "poisoned", "duckdb", "select 1 as a\0b")
-                        .await?;
-                    Ok(())
-                })
-                .await
-                .expect("test setup: commit fixtures");
-            catalog.close().await.expect("test setup: close catalog");
-        });
-
-        let handle = attach_ok(dir.path());
-        let mut views: *mut MoraineViewRow = ptr::null_mut();
-        let mut views_len: usize = 0;
-        let mut err = MoraineError::default();
-        // SAFETY: `handle` is attached; outputs are valid local slots.
-        let code = unsafe {
-            moraine_dump_views(
-                handle,
-                &raw mut views,
-                &raw mut views_len,
-                None,
-                ptr::null_mut(),
-                &raw mut err,
-            )
-        };
-        assert_eq!(code, codes::CORRUPTION);
-        assert_eq!(err.code, codes::CORRUPTION);
-        // Nothing was handed to the caller, so there is nothing to free.
-        assert!(views.is_null());
-        assert_eq!(views_len, 0);
-        // SAFETY: just populated above.
-        let msg = unsafe { CStr::from_ptr(err.message) }.to_str().unwrap();
-        assert!(msg.contains("NUL"), "message: {msg}");
-
-        // SAFETY: `err.message` was just populated and not yet freed;
-        // `handle` came from `attach_ok` and is freed exactly once.
-        unsafe {
-            moraine_error_free(err.message);
-            moraine_detach(handle);
-        }
     }
 }

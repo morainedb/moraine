@@ -1,16 +1,12 @@
 //! Dumps for the column-mapping tables: `ducklake_column_mapping` and
 //! `ducklake_name_mapping`.
 
-use std::ffi::{c_char, c_void};
+use std::ffi::c_char;
 
-use super::{conversion::dump_row, dump_rows, free_rows};
-use crate::{
-    error::MoraineError,
-    runtime::{MoraineCatalogHandle, MoraineInterruptProbe},
-};
+use super::{conversion::dump_row, free_rows};
 
-/// One `ducklake_column_mapping` row, as returned by
-/// [`moraine_dump_column_mappings`].
+/// One `ducklake_column_mapping` row, as the metadata
+/// cursors page it.
 #[repr(C)]
 pub struct MoraineColumnMappingRow {
     /// `mapping_id`.
@@ -30,46 +26,12 @@ dump_row! {
     }
 }
 
-/// Dumps every `ducklake_column_mapping` row into
-/// `*out_items`/`*out_len`. Mappings are unversioned create-only records,
-/// so this is exactly the live rows.
+/// Frees the array the metadata cursors page.
 ///
 /// # Safety
 ///
-/// The shared dump-entry contract (`dump_rows`): a live `handle` from
-/// [`moraine_attach_with_wal_store`](crate::abi::moraine_attach_with_wal_store), valid writable
-/// `out_items`/`out_len`, a `probe` callable with `probe_ctx` from any
-/// thread, and a null-or-writable `err`, all for the duration of the
-/// call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn moraine_dump_column_mappings(
-    handle: *mut MoraineCatalogHandle,
-    out_items: *mut *mut MoraineColumnMappingRow,
-    out_len: *mut usize,
-    probe: MoraineInterruptProbe,
-    probe_ctx: *mut c_void,
-    err: *mut MoraineError,
-) -> i32 {
-    // SAFETY: forwarded caller contract.
-    unsafe {
-        dump_rows(
-            handle,
-            out_items,
-            out_len,
-            probe,
-            probe_ctx,
-            err,
-            moraine::ffi_support::dump_mappings,
-        )
-    }
-}
-
-/// Frees the array returned by [`moraine_dump_column_mappings`].
-///
-/// # Safety
-///
-/// `items`/`len` must be exactly the pair a matching
-/// [`moraine_dump_column_mappings`] call wrote, not yet freed.
+/// `items`/`len` must be exactly the pair one cursor call wrote, not yet
+/// freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn moraine_dump_column_mappings_free(
     items: *mut MoraineColumnMappingRow,
@@ -81,8 +43,8 @@ pub unsafe extern "C" fn moraine_dump_column_mappings_free(
     }
 }
 
-/// One `ducklake_name_mapping` row, as returned by
-/// [`moraine_dump_name_mappings`].
+/// One `ducklake_name_mapping` row, as the metadata
+/// cursors page it.
 #[repr(C)]
 pub struct MoraineNameMappingRow {
     /// `mapping_id`.
@@ -110,46 +72,12 @@ dump_row! {
     }
 }
 
-/// Dumps every `ducklake_name_mapping` row — flattened from the embedded
-/// rows of every mapping record, ordered by `(mapping_id, column_id)` —
-/// into `*out_items`/`*out_len`.
+/// Frees the array the metadata cursors page.
 ///
 /// # Safety
 ///
-/// The shared dump-entry contract (`dump_rows`): a live `handle` from
-/// [`moraine_attach_with_wal_store`](crate::abi::moraine_attach_with_wal_store), valid writable
-/// `out_items`/`out_len`, a `probe` callable with `probe_ctx` from any
-/// thread, and a null-or-writable `err`, all for the duration of the
-/// call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn moraine_dump_name_mappings(
-    handle: *mut MoraineCatalogHandle,
-    out_items: *mut *mut MoraineNameMappingRow,
-    out_len: *mut usize,
-    probe: MoraineInterruptProbe,
-    probe_ctx: *mut c_void,
-    err: *mut MoraineError,
-) -> i32 {
-    // SAFETY: forwarded caller contract.
-    unsafe {
-        dump_rows(
-            handle,
-            out_items,
-            out_len,
-            probe,
-            probe_ctx,
-            err,
-            moraine::ffi_support::dump_name_mapping_rows,
-        )
-    }
-}
-
-/// Frees the array returned by [`moraine_dump_name_mappings`].
-///
-/// # Safety
-///
-/// `items`/`len` must be exactly the pair a matching
-/// [`moraine_dump_name_mappings`] call wrote, not yet freed.
+/// `items`/`len` must be exactly the pair one cursor call wrote, not yet
+/// freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn moraine_dump_name_mappings_free(
     items: *mut MoraineNameMappingRow,
