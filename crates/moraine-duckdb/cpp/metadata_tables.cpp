@@ -143,15 +143,14 @@ duckdb::unique_ptr<duckdb::GlobalTableFunctionState> MetadataScanInitGlobal(duck
 		auto bound = bind_data.snapshot_floor.IsValid() ? bind_data.snapshot_floor
 		             : bind_data.live_bound.IsValid()   ? bind_data.live_bound
 		                                                : duckdb::optional_idx();
-		state->cursor = OpenMetadataCursor(handle, *bind_data.spec, scope, bound.IsValid() ? bound.GetIndex() : UINT64_MAX,
-		                                   context, staged);
+		state->cursor = OpenMetadataCursor(handle, *bind_data.spec, scope,
+		                                   bound.IsValid() ? bound.GetIndex() : UINT64_MAX, context, staged);
 		if (bind_data.spec->fixed_page_provider != nullptr) {
 			state->page = bind_data.spec->fixed_page_provider(handle, moraine_shim_is_interrupted, &context);
 		}
 		if (EmitsRowIds(state->column_ids)) {
-			auto resolver = std::make_shared<MetadataRowResolver>(
-			    MetadataRowResolver {handle, *bind_data.spec, context, ForkMetadataCursor(state->cursor.get(), context),
-			                         0, state->page});
+			auto resolver = std::make_shared<MetadataRowResolver>(MetadataRowResolver {
+			    handle, *bind_data.spec, context, ForkMetadataCursor(state->cursor.get(), context), 0, state->page});
 			state->row_id_base = transaction.RegisterScannedCursor(
 			    *bind_data.spec, [resolver](uint64_t index) { return resolver->Resolve(index); });
 		}
@@ -582,8 +581,7 @@ std::shared_ptr<const MetadataRows> MetadataRowsFor(duckdb::ClientContext &conte
 	if (spec.page_provider == nullptr) {
 		return std::make_shared<const MetadataRows>(spec.provider(handle, moraine_shim_is_interrupted, &context));
 	}
-	auto cursor =
-	    OpenMetadataCursor(handle, spec, UINT64_MAX, UINT64_MAX, context, transaction.StagedTxIfOpen());
+	auto cursor = OpenMetadataCursor(handle, spec, UINT64_MAX, UINT64_MAX, context, transaction.StagedTxIfOpen());
 	auto rows = std::make_shared<MetadataRows>();
 	if (spec.fixed_page_provider != nullptr) {
 		*rows = spec.fixed_page_provider(handle, moraine_shim_is_interrupted, &context);
