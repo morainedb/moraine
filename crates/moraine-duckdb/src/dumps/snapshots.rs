@@ -1,16 +1,12 @@
 //! Dumps for the snapshot tables: `ducklake_snapshot` (with its merged
 //! `ducklake_snapshot_changes` columns) and `ducklake_schema_versions`.
 
-use std::ffi::{c_char, c_void};
+use std::ffi::c_char;
 
-use super::{conversion::dump_row, dump_rows, free_rows};
-use crate::{
-    error::MoraineError,
-    runtime::{MoraineCatalogHandle, MoraineInterruptProbe},
-};
+use super::{conversion::dump_row, free_rows};
 
-/// One `ducklake_snapshot`/`ducklake_snapshot_changes` row (merged), as
-/// returned by [`moraine_dump_snapshots`]. `next_deletion_id` is
+/// One `ducklake_snapshot`/`ducklake_snapshot_changes` row (merged), as the
+/// metadata cursors page it. `next_deletion_id` is
 /// moraine-internal gc-file counter bookkeeping, not a DuckLake column,
 /// and is not carried here.
 #[repr(C)]
@@ -44,46 +40,12 @@ dump_row! {
     }
 }
 
-/// Dumps every `ducklake_snapshot` row into `*out_items`/`*out_len`.
-/// Snapshots carry no begin/end lifecycle of their own — this is the
-/// full committed history, not a current/history split.
+/// Frees a page of rows a metadata cursor returned.
 ///
 /// # Safety
 ///
-/// The shared dump-entry contract (`dump_rows`): a live `handle` from
-/// [`moraine_attach_with_wal_store`](crate::abi::moraine_attach_with_wal_store), valid writable
-/// `out_items`/`out_len`, a `probe` callable with `probe_ctx` from any
-/// thread, and a null-or-writable `err`, all for the duration of the
-/// call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn moraine_dump_snapshots(
-    handle: *mut MoraineCatalogHandle,
-    out_items: *mut *mut MoraineSnapshotRow,
-    out_len: *mut usize,
-    probe: MoraineInterruptProbe,
-    probe_ctx: *mut c_void,
-    err: *mut MoraineError,
-) -> i32 {
-    // SAFETY: forwarded caller contract.
-    unsafe {
-        dump_rows(
-            handle,
-            out_items,
-            out_len,
-            probe,
-            probe_ctx,
-            err,
-            moraine::ffi_support::dump_snapshots,
-        )
-    }
-}
-
-/// Frees the array returned by [`moraine_dump_snapshots`].
-///
-/// # Safety
-///
-/// `items`/`len` must be exactly the pair a matching [`moraine_dump_snapshots`]
-/// call wrote, not yet freed.
+/// `items`/`len` must be exactly the pair one cursor call wrote, not yet
+/// freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn moraine_dump_snapshots_free(items: *mut MoraineSnapshotRow, len: usize) {
     // SAFETY: forwarded caller contract.
@@ -92,8 +54,8 @@ pub unsafe extern "C" fn moraine_dump_snapshots_free(items: *mut MoraineSnapshot
     }
 }
 
-/// One `ducklake_schema_versions` row, as returned by
-/// [`moraine_dump_schema_versions`]: DuckLake's per-table schema-change
+/// One `ducklake_schema_versions` row, as the metadata
+/// cursors page it: DuckLake's per-table schema-change
 /// history, flattened from the snapshot records it folds into (see
 /// `moraine::ffi_support::SchemaVersionRow`).
 #[repr(C)]
@@ -115,45 +77,12 @@ dump_row! {
     }
 }
 
-/// Dumps every `ducklake_schema_versions` row into
-/// `*out_items`/`*out_len`, in snapshot order.
+/// Frees the array the metadata cursors page.
 ///
 /// # Safety
 ///
-/// The shared dump-entry contract (`dump_rows`): a live `handle` from
-/// [`moraine_attach_with_wal_store`](crate::abi::moraine_attach_with_wal_store), valid writable
-/// `out_items`/`out_len`, a `probe` callable with `probe_ctx` from any
-/// thread, and a null-or-writable `err`, all for the duration of the
-/// call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn moraine_dump_schema_versions(
-    handle: *mut MoraineCatalogHandle,
-    out_items: *mut *mut MoraineSchemaVersionRow,
-    out_len: *mut usize,
-    probe: MoraineInterruptProbe,
-    probe_ctx: *mut c_void,
-    err: *mut MoraineError,
-) -> i32 {
-    // SAFETY: forwarded caller contract.
-    unsafe {
-        dump_rows(
-            handle,
-            out_items,
-            out_len,
-            probe,
-            probe_ctx,
-            err,
-            moraine::ffi_support::dump_schema_versions,
-        )
-    }
-}
-
-/// Frees the array returned by [`moraine_dump_schema_versions`].
-///
-/// # Safety
-///
-/// `items`/`len` must be exactly the pair a matching
-/// [`moraine_dump_schema_versions`] call wrote, not yet freed.
+/// `items`/`len` must be exactly the pair one cursor call wrote, not yet
+/// freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn moraine_dump_schema_versions_free(
     items: *mut MoraineSchemaVersionRow,

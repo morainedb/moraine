@@ -4,15 +4,11 @@
 //! within its metadata connection, minting no snapshot — so these rows
 //! carry no lifecycle. They are simply what is set now.
 
-use std::ffi::{c_char, c_void};
+use std::ffi::c_char;
 
-use super::{conversion::dump_row, dump_rows, free_rows};
-use crate::{
-    error::MoraineError,
-    runtime::{MoraineCatalogHandle, MoraineInterruptProbe},
-};
+use super::{conversion::dump_row, free_rows};
 
-/// One `ducklake_metadata` row, as returned by [`moraine_dump_options`].
+/// One `ducklake_metadata` row, as the metadata cursors page it.
 #[repr(C)]
 pub struct MoraineOptionRow {
     /// `key`, owned.
@@ -36,45 +32,12 @@ dump_row! {
     }
 }
 
-/// Dumps every stored `ducklake_metadata` row into
-/// `*out_items`/`*out_len`.
+/// Frees the array the metadata cursors page.
 ///
 /// # Safety
 ///
-/// The shared dump-entry contract (`dump_rows`): a live `handle` from
-/// [`moraine_attach_with_wal_store`](crate::abi::moraine_attach_with_wal_store), valid writable
-/// `out_items`/`out_len`, a `probe` callable with `probe_ctx` from any
-/// thread, and a null-or-writable `err`, all for the duration of the
-/// call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn moraine_dump_options(
-    handle: *mut MoraineCatalogHandle,
-    out_items: *mut *mut MoraineOptionRow,
-    out_len: *mut usize,
-    probe: MoraineInterruptProbe,
-    probe_ctx: *mut c_void,
-    err: *mut MoraineError,
-) -> i32 {
-    // SAFETY: forwarded caller contract.
-    unsafe {
-        dump_rows(
-            handle,
-            out_items,
-            out_len,
-            probe,
-            probe_ctx,
-            err,
-            moraine::ffi_support::dump_options,
-        )
-    }
-}
-
-/// Frees the array returned by [`moraine_dump_options`].
-///
-/// # Safety
-///
-/// `items`/`len` must be exactly the pair a matching
-/// [`moraine_dump_options`] call wrote, not yet freed.
+/// `items`/`len` must be exactly the pair one cursor call wrote, not yet
+/// freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn moraine_dump_options_free(items: *mut MoraineOptionRow, len: usize) {
     // SAFETY: forwarded caller contract.

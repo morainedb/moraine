@@ -173,70 +173,6 @@ MetadataRows ProvidePage(MoraineMetadataCursor *cursor, MoraineInterruptProbe pr
 	});
 }
 
-// Bind committed readers without per-table wrappers or runtime captures.
-template <auto Dump, auto Free, auto Shape>
-MetadataRows ProvideRows(MoraineCatalogHandle *handle, MoraineInterruptProbe probe, void *probe_ctx) {
-	return DumpRows(handle, probe, probe_ctx, Dump, Free, Shape);
-}
-
-template <auto Dump, auto Free, auto Shape>
-MetadataRows ProvideScopedRows(MoraineCatalogHandle *handle, uint64_t table_id, MoraineInterruptProbe probe,
-                               void *probe_ctx) {
-	return DumpRows(handle, probe, probe_ctx, Dump, Free, Shape, table_id);
-}
-
-// Staged dumps take narrowing arguments before the outputs and no cancellation probe.
-template <typename Row, typename DumpFn, typename ShapeFn, typename... Args>
-MetadataRows TxDumpRows(MoraineTxHandle *tx, DumpFn dump, void (*free_fn)(Row *, size_t), ShapeFn shape, Args... args) {
-	return CollectRows<Row>(free_fn, shape, [&](Row **out_items, size_t *out_len, MoraineError *err) {
-		return dump(tx, args..., out_items, out_len, err);
-	});
-}
-
-// ABI signatures for whole-kind, live-bounded, and table-scoped staged dumps.
-template <typename Row>
-using RowFreeFn = void (*)(Row *, size_t);
-template <typename Row>
-using RowShapeFn = std::vector<duckdb::Value> (*)(const Row &);
-template <typename Row>
-using TxDumpFn = int32_t (*)(MoraineTxHandle *, Row **, size_t *, MoraineError *);
-template <typename Row>
-using TxDumpByFn = int32_t (*)(MoraineTxHandle *, uint64_t, Row **, size_t *, MoraineError *);
-template <typename Row>
-using TxDumpOfFn = int32_t (*)(MoraineTxHandle *, uint64_t, uint64_t, Row **, size_t *, MoraineError *);
-
-// Build staged readers using one row shape. Absent narrowing dumps leave empty providers.
-template <typename Row>
-MetadataTxProviders TxProviders(RowFreeFn<Row> free_fn, RowShapeFn<Row> shape, TxDumpFn<Row> dump,
-                                TxDumpByFn<Row> dump_live_at = nullptr, TxDumpOfFn<Row> dump_of = nullptr) {
-	MetadataTxProviders providers;
-	providers.provider = [=](MoraineTxHandle *tx, MoraineCatalogHandle *, MoraineInterruptProbe, void *) {
-		return TxDumpRows<Row>(tx, dump, free_fn, shape);
-	};
-	if (dump_live_at != nullptr) {
-		providers.live_provider = [=](MoraineTxHandle *tx, uint64_t live_bound) {
-			return TxDumpRows<Row>(tx, dump_live_at, free_fn, shape, live_bound);
-		};
-	}
-	if (dump_of != nullptr) {
-		providers.scoped_provider = [=](MoraineTxHandle *tx, uint64_t table_id, uint64_t filter_snapshot) {
-			return TxDumpRows<Row>(tx, dump_of, free_fn, shape, table_id, filter_snapshot);
-		};
-	}
-	return providers;
-}
-
-// Unversioned scoped dumps ignore the snapshot bound.
-template <typename Row>
-MetadataTxProviders UnversionedTxProviders(RowFreeFn<Row> free_fn, RowShapeFn<Row> shape, TxDumpFn<Row> dump,
-                                           TxDumpByFn<Row> dump_of) {
-	auto providers = TxProviders<Row>(free_fn, shape, dump);
-	providers.scoped_provider = [=](MoraineTxHandle *tx, uint64_t table_id, uint64_t) {
-		return TxDumpRows<Row>(tx, dump_of, free_fn, shape, table_id);
-	};
-	return providers;
-}
-
 // Snapshot and change tables project different columns from the same stored record.
 std::vector<duckdb::Value> SnapshotShape(const MoraineSnapshotRow &r) {
 	return {
@@ -644,24 +580,6 @@ MetadataRows ProvideFixedMetadata(MoraineCatalogHandle *handle, MoraineInterrupt
 	return FixedMetadataRows(handle, probe, probe_ctx, EXTENDED);
 }
 
-template <bool EXTENDED>
-MetadataRows ProvideMetadata(MoraineCatalogHandle *handle, MoraineInterruptProbe probe, void *probe_ctx) {
-	auto rows = FixedMetadataRows(handle, probe, probe_ctx, EXTENDED);
-	MergeStoredMetadataRows(rows, DumpRows<MoraineOptionRow>(handle, probe, probe_ctx, moraine_dump_options,
-	                                                         moraine_dump_options_free, OptionShape));
-	return rows;
-}
-
-// Overlay staged options on store facts that transactions cannot change.
-template <bool EXTENDED>
-MetadataRows TxProvideMetadata(MoraineTxHandle *tx, MoraineCatalogHandle *handle, MoraineInterruptProbe probe,
-                               void *probe_ctx) {
-	auto rows = FixedMetadataRows(handle, probe, probe_ctx, EXTENDED);
-	MergeStoredMetadataRows(
-	    rows, TxDumpRows<MoraineOptionRow>(tx, moraine_tx_dump_options, moraine_dump_options_free, OptionShape));
-	return rows;
-}
-
 // Project committed inline registrations using DuckLake's generated table names.
 // DuckLake reads this registry before staging a registration or after committing it.
 MetadataRows ProvideInlinedDataTables(MoraineCatalogHandle *handle, MoraineInterruptProbe probe, void *probe_ctx) {
@@ -698,8 +616,7 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 	            {"next_catalog_id", "BIGINT", false},
 	            {"next_file_id", "BIGINT", false},
 	        },
-	        ProvideRows<moraine_dump_snapshots, moraine_dump_snapshots_free, SnapshotShape>,
-	        TxProviders<MoraineSnapshotRow>(moraine_dump_snapshots_free, SnapshotShape, moraine_tx_dump_snapshots),
+	        nullptr,
 	        0,
 	        {},
 	        0,
@@ -714,9 +631,7 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 	            {"commit_message", "VARCHAR", false},
 	            {"commit_extra_info", "VARCHAR", false},
 	        },
-	        ProvideRows<moraine_dump_snapshots, moraine_dump_snapshots_free, SnapshotChangesShape>,
-	        TxProviders<MoraineSnapshotRow>(moraine_dump_snapshots_free, SnapshotChangesShape,
-	                                        moraine_tx_dump_snapshots),
+	        nullptr,
 	        1,
 	        {},
 	        0,
@@ -735,8 +650,7 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 	                {"path_is_relative", "BOOLEAN", false},
 	            },
 	            {{"parent_schema_id", "BIGINT", false}}),
-	        ProvideRows<moraine_dump_schemas, moraine_dump_schemas_free, SchemaShape<EXTENDED>>,
-	        TxProviders<MoraineSchemaRow>(moraine_dump_schemas_free, SchemaShape<EXTENDED>, moraine_tx_dump_schemas),
+	        nullptr,
 	        2,
 	        /* end key: schema_id */ {0},
 	        /* end_snapshot col */ 3,
@@ -754,9 +668,7 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 	            {"path", "VARCHAR", false},
 	            {"path_is_relative", "BOOLEAN", false},
 	        },
-	        ProvideRows<moraine_dump_tables, moraine_dump_tables_free, TableShape>,
-	        TxProviders<MoraineTableRow>(moraine_dump_tables_free, TableShape, moraine_tx_dump_tables,
-	                                     moraine_tx_dump_tables_live_at),
+	        nullptr,
 	        3,
 	        /* end key: table_id */ {0},
 	        /* end_snapshot col */ 3,
@@ -778,9 +690,7 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 	            {"sql", "VARCHAR", false},
 	            {"column_aliases", "VARCHAR", false},
 	        },
-	        ProvideRows<moraine_dump_views, moraine_dump_views_free, ViewShape>,
-	        TxProviders<MoraineViewRow>(moraine_dump_views_free, ViewShape, moraine_tx_dump_views,
-	                                    moraine_tx_dump_views_live_at),
+	        nullptr,
 	        4,
 	        /* end key: view_id */ {0},
 	        /* end_snapshot col */ 3,
@@ -806,9 +716,7 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 	            {"default_value_type", "VARCHAR", false},
 	            {"default_value_dialect", "VARCHAR", false},
 	        },
-	        ProvideRows<moraine_dump_columns, moraine_dump_columns_free, ColumnShape>,
-	        TxProviders<MoraineColumnRow>(moraine_dump_columns_free, ColumnShape, moraine_tx_dump_columns,
-	                                      moraine_tx_dump_columns_live_at),
+	        nullptr,
 	        5,
 	        /* end key: table_id, column_id (decoder order) */ {3, 0},
 	        /* end_snapshot col */ 2,
@@ -839,10 +747,7 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 	                {"partial_max", "BIGINT", false},
 	            },
 	            {{"row_group_count", "BIGINT", false}}),
-	        ProvideRows<moraine_dump_data_files, moraine_dump_data_files_free, DataFileShape<EXTENDED>>,
-	        TxProviders<MoraineDataFileRow>(moraine_dump_data_files_free, DataFileShape<EXTENDED>,
-	                                        moraine_tx_dump_data_files, moraine_tx_dump_data_files_live_at,
-	                                        moraine_tx_dump_data_files_of),
+	        nullptr,
 	        6,
 	        /* end key: table_id, data_file_id (decoder order) */ {1, 0},
 	        /* end_snapshot col */ 3,
@@ -850,7 +755,6 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 	        /* overlay_updatable */ false,
 	        /* scope column: table_id */ 1,
 	        /* live_narrowable */ true,
-	        ProvideScopedRows<moraine_dump_data_files_of, moraine_dump_data_files_free, DataFileShape<EXTENDED>>,
 	    },
 	    {
 	        "ducklake_delete_file",
@@ -871,10 +775,7 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 	                {"partial_max", "BIGINT", false},
 	            },
 	            {{"row_group_count", "BIGINT", false}}),
-	        ProvideRows<moraine_dump_delete_files, moraine_dump_delete_files_free, DeleteFileShape<EXTENDED>>,
-	        TxProviders<MoraineDeleteFileRow>(moraine_dump_delete_files_free, DeleteFileShape<EXTENDED>,
-	                                          moraine_tx_dump_delete_files, moraine_tx_dump_delete_files_live_at,
-	                                          moraine_tx_dump_delete_files_of),
+	        nullptr,
 	        7,
 	        /* end key: table_id, delete_file_id (decoder order) */ {1, 0},
 	        /* end_snapshot col */ 3,
@@ -882,7 +783,6 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 	        /* overlay_updatable */ false,
 	        /* scope column: table_id */ 1,
 	        /* live_narrowable */ true,
-	        ProvideScopedRows<moraine_dump_delete_files_of, moraine_dump_delete_files_free, DeleteFileShape<EXTENDED>>,
 	    },
 	    {
 	        "ducklake_table_stats",
@@ -892,9 +792,7 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 	            {"next_row_id", "BIGINT", false},
 	            {"file_size_bytes", "BIGINT", false},
 	        },
-	        ProvideRows<moraine_dump_table_stats, moraine_dump_table_stats_free, TableStatsShape>,
-	        TxProviders<MoraineTableStatsRow>(moraine_dump_table_stats_free, TableStatsShape,
-	                                          moraine_tx_dump_table_stats),
+	        nullptr,
 	        8,
 	        {},
 	        0,
@@ -914,11 +812,7 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 	                {"extra_stats", "VARCHAR", false},
 	            },
 	            {{"min_is_exact", "BOOLEAN", false}, {"max_is_exact", "BOOLEAN", false}}),
-	        ProvideRows<moraine_dump_table_column_stats, moraine_dump_table_column_stats_free,
-	                    TableColumnStatsShape<EXTENDED>>,
-	        TxProviders<MoraineTableColumnStatsRow>(moraine_dump_table_column_stats_free,
-	                                                TableColumnStatsShape<EXTENDED>,
-	                                                moraine_tx_dump_table_column_stats),
+	        nullptr,
 	        9,
 	        {},
 	        0,
@@ -941,11 +835,7 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 	                {"extra_stats", "VARCHAR", false},
 	            },
 	            {{"min_is_exact", "BOOLEAN", false}, {"max_is_exact", "BOOLEAN", false}}),
-	        ProvideRows<moraine_dump_file_column_stats, moraine_dump_file_column_stats_free,
-	                    FileColumnStatsShape<EXTENDED>>,
-	        UnversionedTxProviders<MoraineFileColumnStatsRow>(
-	            moraine_dump_file_column_stats_free, FileColumnStatsShape<EXTENDED>, moraine_tx_dump_file_column_stats,
-	            moraine_tx_dump_file_column_stats_of),
+	        nullptr,
 	        10,
 	        {},
 	        0,
@@ -953,8 +843,6 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 	        /* overlay updates */ true,
 	        /* scope column: table_id */ 1,
 	        /* live_narrowable */ false,
-	        ProvideScopedRows<moraine_dump_file_column_stats_of, moraine_dump_file_column_stats_free,
-	                          FileColumnStatsShape<EXTENDED>>,
 	    },
 	    {
 	        // Three-column form: (begin_snapshot, schema_version, table_id).
@@ -964,9 +852,7 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 	            {"schema_version", "BIGINT", false},
 	            {"table_id", "BIGINT", false},
 	        },
-	        ProvideRows<moraine_dump_schema_versions, moraine_dump_schema_versions_free, SchemaVersionShape>,
-	        TxProviders<MoraineSchemaVersionRow>(moraine_dump_schema_versions_free, SchemaVersionShape,
-	                                             moraine_tx_dump_schema_versions),
+	        nullptr,
 	        11,
 	        {},
 	        0,
@@ -981,8 +867,7 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 	            {"key", "VARCHAR", false},
 	            {"value", "VARCHAR", false},
 	        },
-	        ProvideRows<moraine_dump_tags, moraine_dump_tags_free, TagShape>,
-	        TxProviders<MoraineTagRow>(moraine_dump_tags_free, TagShape, moraine_tx_dump_tags),
+	        nullptr,
 	        17,
 	        /* end key: object_id, key (decoder order) */ {0, 3},
 	        /* end_snapshot col */ 2,
@@ -998,9 +883,7 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 	            {"key", "VARCHAR", false},
 	            {"value", "VARCHAR", false},
 	        },
-	        ProvideRows<moraine_dump_column_tags, moraine_dump_column_tags_free, ColumnTagShape>,
-	        TxProviders<MoraineColumnTagRow>(moraine_dump_column_tags_free, ColumnTagShape,
-	                                         moraine_tx_dump_column_tags),
+	        nullptr,
 	        18,
 	        /* end key: table_id, column_id, key (decoder order) */ {0, 1, 4},
 	        /* end_snapshot col */ 3,
@@ -1014,7 +897,6 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 	            {"schema_version", "BIGINT", false},
 	        },
 	        ProvideInlinedDataTables,
-	        {},
 	        kVoidInsertable,
 	    },
 	    {
@@ -1026,8 +908,7 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 	            {"begin_snapshot", "BIGINT", false},
 	            {"end_snapshot", "BIGINT", false},
 	        },
-	        ProvideRows<moraine_dump_macros, moraine_dump_macros_free, MacroShape>,
-	        TxProviders<MoraineMacroRow>(moraine_dump_macros_free, MacroShape, moraine_tx_dump_macros),
+	        nullptr,
 	        20,
 	        /* end key: macro_id */ {1},
 	        /* end_snapshot col */ 4,
@@ -1042,9 +923,7 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 	            {"sql", "VARCHAR", false},
 	            {"type", "VARCHAR", false},
 	        },
-	        ProvideRows<moraine_dump_macro_impls, moraine_dump_macro_impls_free, MacroImplShape>,
-	        TxProviders<MoraineMacroImplRow>(moraine_dump_macro_impls_free, MacroImplShape,
-	                                         moraine_tx_dump_macro_impls),
+	        nullptr,
 	        21,
 	        {},
 	        0,
@@ -1061,9 +940,7 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 	            {"default_value", "VARCHAR", false},
 	            {"default_value_type", "VARCHAR", false},
 	        },
-	        ProvideRows<moraine_dump_macro_parameters, moraine_dump_macro_parameters_free, MacroParameterShape>,
-	        TxProviders<MoraineMacroParameterRow>(moraine_dump_macro_parameters_free, MacroParameterShape,
-	                                              moraine_tx_dump_macro_parameters),
+	        nullptr,
 	        22,
 	        {},
 	        0,
@@ -1077,10 +954,7 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 	            {"begin_snapshot", "BIGINT", false},
 	            {"end_snapshot", "BIGINT", false},
 	        },
-	        ProvideRows<moraine_dump_partition_info, moraine_dump_partition_info_free, PartitionInfoShape>,
-	        TxProviders<MorainePartitionInfoRow>(moraine_dump_partition_info_free, PartitionInfoShape,
-	                                             moraine_tx_dump_partition_info,
-	                                             moraine_tx_dump_partition_info_live_at),
+	        nullptr,
 	        12,
 	        /* end key: table_id, partition_id (decoder order) */ {1, 0},
 	        /* end_snapshot col */ 3,
@@ -1098,9 +972,7 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 	            {"column_id", "BIGINT", false},
 	            {"transform", "VARCHAR", false},
 	        },
-	        ProvideRows<moraine_dump_partition_columns, moraine_dump_partition_columns_free, PartitionColumnShape>,
-	        TxProviders<MorainePartitionColumnRow>(moraine_dump_partition_columns_free, PartitionColumnShape,
-	                                               moraine_tx_dump_partition_columns),
+	        nullptr,
 	        13,
 	        {},
 	        0,
@@ -1114,10 +986,7 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 	            {"partition_key_index", "BIGINT", false},
 	            {"partition_value", "VARCHAR", false},
 	        },
-	        ProvideRows<moraine_dump_file_partition_values, moraine_dump_file_partition_values_free,
-	                    FilePartitionValueShape>,
-	        TxProviders<MoraineFilePartitionValueRow>(moraine_dump_file_partition_values_free, FilePartitionValueShape,
-	                                                  moraine_tx_dump_file_partition_values),
+	        nullptr,
 	        14,
 	        {},
 	        0,
@@ -1139,10 +1008,7 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 	            {"contains_nan", "BOOLEAN", false},
 	            {"extra_stats", "VARCHAR", false},
 	        },
-	        ProvideRows<moraine_dump_file_variant_stats, moraine_dump_file_variant_stats_free, FileVariantStatsShape>,
-	        UnversionedTxProviders<MoraineFileVariantStatsRow>(
-	            moraine_dump_file_variant_stats_free, FileVariantStatsShape, moraine_tx_dump_file_variant_stats,
-	            moraine_tx_dump_file_variant_stats_of),
+	        nullptr,
 	        27,
 	        {},
 	        0,
@@ -1150,8 +1016,6 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 	        /* overlay updates */ false,
 	        /* scope column: table_id */ 1,
 	        /* live_narrowable */ false,
-	        ProvideScopedRows<moraine_dump_file_variant_stats_of, moraine_dump_file_variant_stats_free,
-	                          FileVariantStatsShape>,
 	    },
 	    {
 	        "ducklake_files_scheduled_for_deletion",
@@ -1161,10 +1025,7 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 	            {"path_is_relative", "BOOLEAN", false},
 	            {"schedule_start", "TIMESTAMPTZ", false},
 	        },
-	        ProvideRows<moraine_dump_scheduled_deletions, moraine_dump_scheduled_deletions_free,
-	                    ScheduledDeletionShape>,
-	        TxProviders<MoraineScheduledDeletionRow>(moraine_dump_scheduled_deletions_free, ScheduledDeletionShape,
-	                                                 moraine_tx_dump_scheduled_deletions),
+	        nullptr,
 	        19,
 	        {},
 	        0,
@@ -1177,9 +1038,7 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 	            {"table_id", "BIGINT", false},
 	            {"type", "VARCHAR", false},
 	        },
-	        ProvideRows<moraine_dump_column_mappings, moraine_dump_column_mappings_free, ColumnMappingShape>,
-	        TxProviders<MoraineColumnMappingRow>(moraine_dump_column_mappings_free, ColumnMappingShape,
-	                                             moraine_tx_dump_column_mappings),
+	        nullptr,
 	        23,
 	        {},
 	        0,
@@ -1195,9 +1054,7 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 	            {"parent_column", "BIGINT", false},
 	            {"is_partition", "BOOLEAN", false},
 	        },
-	        ProvideRows<moraine_dump_name_mappings, moraine_dump_name_mappings_free, NameMappingShape>,
-	        TxProviders<MoraineNameMappingRow>(moraine_dump_name_mappings_free, NameMappingShape,
-	                                           moraine_tx_dump_name_mappings),
+	        nullptr,
 	        24,
 	        {},
 	        0,
@@ -1211,9 +1068,7 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 	            {"begin_snapshot", "BIGINT", false},
 	            {"end_snapshot", "BIGINT", false},
 	        },
-	        ProvideRows<moraine_dump_sort_info, moraine_dump_sort_info_free, SortInfoShape>,
-	        TxProviders<MoraineSortInfoRow>(moraine_dump_sort_info_free, SortInfoShape, moraine_tx_dump_sort_info,
-	                                        moraine_tx_dump_sort_info_live_at),
+	        nullptr,
 	        15,
 	        /* end key: table_id, sort_id (decoder order) */ {1, 0},
 	        /* end_snapshot col */ 3,
@@ -1233,9 +1088,7 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 	            {"sort_direction", "VARCHAR", false},
 	            {"null_order", "VARCHAR", false},
 	        },
-	        ProvideRows<moraine_dump_sort_expressions, moraine_dump_sort_expressions_free, SortExpressionShape>,
-	        TxProviders<MoraineSortExpressionRow>(moraine_dump_sort_expressions_free, SortExpressionShape,
-	                                              moraine_tx_dump_sort_expressions),
+	        nullptr,
 	        16,
 	        {},
 	        0,
@@ -1249,8 +1102,7 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 	            {"scope", "VARCHAR", false},
 	            {"scope_id", "BIGINT", false},
 	        },
-	        ProvideMetadata<EXTENDED>,
-	        {TxProvideMetadata<EXTENDED>},
+	        nullptr,
 	        // Options are unversioned. DuckLake updates existing keys, including synthesized defaults.
 	        25,
 	        {},
@@ -1270,9 +1122,7 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 		        {"key", "VARCHAR", false},
 		        {"value", "VARCHAR", false},
 		    },
-		    ProvideRows<moraine_dump_view_column_tags, moraine_dump_view_column_tags_free, ViewColumnTagShape>,
-		    TxProviders<MoraineViewColumnTagRow>(moraine_dump_view_column_tags_free, ViewColumnTagShape,
-		                                         moraine_tx_dump_view_column_tags),
+		    nullptr,
 		    26,
 		    /* end key: view_id, column_name, key (decoder order) */ {0, 1, 4},
 		    /* end_snapshot col */ 3,
@@ -1280,40 +1130,6 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 		});
 	}
 	for (auto &spec : specs) {
-		switch (spec.write_table_kind) {
-		case 0:
-		case 1:
-		case 11:
-		case 13:
-		case 14:
-		case 16:
-		case 17:
-		case 21:
-		case 22:
-		case 24:
-		case 25:
-		case 27:
-		case 2:
-		case 3:
-		case 4:
-		case 5:
-		case 6:
-		case 7:
-		case 8:
-		case 9:
-		case 10:
-		case 12:
-		case 15:
-		case 19:
-		case 20:
-		case 23:
-		case 18:
-		case 26:
-			spec.staged_page_supported = true;
-			break;
-		default:
-			break;
-		}
 		switch (spec.write_table_kind) {
 		case 25:
 			spec.page_provider = ProvideStoredOptionPage;

@@ -132,47 +132,37 @@ duckdb::unique_ptr<duckdb::GlobalTableFunctionState> MetadataScanInitGlobal(duck
 	auto catalog_transaction = catalog.GetCatalogTransaction(context);
 	auto &transaction = catalog_transaction.transaction->Cast<MoraineTransaction>();
 	auto *staged = transaction.StagedTxIfOpen();
-	if (bind_data.spec->page_provider != nullptr && (staged == nullptr || bind_data.spec->staged_page_supported)) {
+	if (bind_data.spec->page_provider != nullptr) {
 		auto *handle = moraine_snapshot_read_handle(transaction.Snapshot());
-		if (handle != nullptr) {
-			auto scope = bind_data.scope.IsValid() ? bind_data.scope.GetIndex() : UINT64_MAX;
-			// The snapshot tables read from their floor; every other kind takes
-			// the lifecycle bound.
-			auto bound = bind_data.snapshot_floor.IsValid() ? bind_data.snapshot_floor
-			             : bind_data.live_bound.IsValid()   ? bind_data.live_bound
-			                                                : duckdb::optional_idx();
-			state->cursor = OpenMetadataCursor(handle, *bind_data.spec, scope,
-			                                   bound.IsValid() ? bound.GetIndex() : UINT64_MAX, context, staged);
-			if (bind_data.spec->fixed_page_provider != nullptr) {
-				state->page = bind_data.spec->fixed_page_provider(handle, moraine_shim_is_interrupted, &context);
-			}
-			if (EmitsRowIds(state->column_ids)) {
-				auto resolver = std::make_shared<MetadataRowResolver>(
-				    MetadataRowResolver {handle, *bind_data.spec, context,
-				                         ForkMetadataCursor(state->cursor.get(), context), 0, state->page});
-				state->row_id_base = transaction.RegisterScannedCursor(
-				    *bind_data.spec, [resolver](uint64_t index) { return resolver->Resolve(index); });
-			}
-			state->page_provider = bind_data.spec->page_provider;
-			return state;
+		if (handle == nullptr) {
+			handle = catalog.Cast<MoraineCatalog>().Handle();
 		}
+		auto scope = bind_data.scope.IsValid() ? bind_data.scope.GetIndex() : UINT64_MAX;
+		// The snapshot tables read from their floor; every other kind takes
+		// the lifecycle bound.
+		auto bound = bind_data.snapshot_floor.IsValid() ? bind_data.snapshot_floor
+		             : bind_data.live_bound.IsValid()   ? bind_data.live_bound
+		                                                : duckdb::optional_idx();
+		state->cursor = OpenMetadataCursor(handle, *bind_data.spec, scope, bound.IsValid() ? bound.GetIndex() : UINT64_MAX,
+		                                   context, staged);
+		if (bind_data.spec->fixed_page_provider != nullptr) {
+			state->page = bind_data.spec->fixed_page_provider(handle, moraine_shim_is_interrupted, &context);
+		}
+		if (EmitsRowIds(state->column_ids)) {
+			auto resolver = std::make_shared<MetadataRowResolver>(
+			    MetadataRowResolver {handle, *bind_data.spec, context, ForkMetadataCursor(state->cursor.get(), context),
+			                         0, state->page});
+			state->row_id_base = transaction.RegisterScannedCursor(
+			    *bind_data.spec, [resolver](uint64_t index) { return resolver->Resolve(index); });
+		}
+		state->page_provider = bind_data.spec->page_provider;
+		return state;
 	}
 
 	if (bind_data.rows == nullptr) {
-		// Register row IDs against the narrowed result used by the scan.
-		auto live_bound = bind_data.live_bound;
-		if (bind_data.scope.IsValid()) {
-			state->rows =
-			    ScopedMetadataRowsFor(context, catalog, *bind_data.spec, bind_data.scope.GetIndex(), live_bound);
-		} else {
-			state->rows = MetadataRowsFor(context, catalog, *bind_data.spec, live_bound);
-		}
+		state->rows = MetadataRowsFor(context, catalog, *bind_data.spec);
 	}
-
-	// Only UPDATE/DELETE scans need row-ID resolution.
 	if (EmitsRowIds(state->column_ids)) {
-		auto catalog_transaction = catalog.GetCatalogTransaction(context);
-		auto &transaction = catalog_transaction.transaction->Cast<MoraineTransaction>();
 		state->row_id_base =
 		    transaction.RegisterScannedRows(*bind_data.spec, state->rows != nullptr ? state->rows : bind_data.rows);
 	}
@@ -582,46 +572,30 @@ duckdb::unique_ptr<duckdb::BaseStatistics> MoraineMetadataTableEntry::GetStatist
 }
 
 std::shared_ptr<const MetadataRows> MetadataRowsFor(duckdb::ClientContext &context, duckdb::Catalog &catalog,
-                                                    const MetadataTableSpec &spec, duckdb::optional_idx live_bound) {
+                                                    const MetadataTableSpec &spec) {
 	auto catalog_transaction = catalog.GetCatalogTransaction(context);
 	auto &transaction = catalog_transaction.transaction->Cast<MoraineTransaction>();
 	auto *handle = moraine_snapshot_read_handle(transaction.Snapshot());
 	if (handle == nullptr) {
 		handle = catalog.Cast<MoraineCatalog>().Handle();
 	}
-	if (auto *staged = transaction.StagedTxIfOpen()) {
-		if (live_bound.IsValid() && spec.live_narrowable && spec.tx.live_provider) {
-			return std::make_shared<const MetadataRows>(spec.tx.live_provider(staged, live_bound.GetIndex()));
+	if (spec.page_provider == nullptr) {
+		return std::make_shared<const MetadataRows>(spec.provider(handle, moraine_shim_is_interrupted, &context));
+	}
+	auto cursor =
+	    OpenMetadataCursor(handle, spec, UINT64_MAX, UINT64_MAX, context, transaction.StagedTxIfOpen());
+	auto rows = std::make_shared<MetadataRows>();
+	if (spec.fixed_page_provider != nullptr) {
+		*rows = spec.fixed_page_provider(handle, moraine_shim_is_interrupted, &context);
+	}
+	while (true) {
+		auto page = spec.page_provider(cursor.get(), moraine_shim_is_interrupted, &context);
+		if (page.empty()) {
+			break;
 		}
-		if (spec.tx.provider) {
-			return std::make_shared<const MetadataRows>(
-			    spec.tx.provider(staged, handle, moraine_shim_is_interrupted, &context));
-		}
+		rows->insert(rows->end(), std::make_move_iterator(page.begin()), std::make_move_iterator(page.end()));
 	}
-	return std::make_shared<const MetadataRows>(spec.provider(handle, moraine_shim_is_interrupted, &context));
-}
-
-std::shared_ptr<const MetadataRows> ScopedMetadataRowsFor(duckdb::ClientContext &context, duckdb::Catalog &catalog,
-                                                          const MetadataTableSpec &spec, uint64_t table_id,
-                                                          duckdb::optional_idx live_bound) {
-	auto catalog_transaction = catalog.GetCatalogTransaction(context);
-	auto &transaction = catalog_transaction.transaction->Cast<MoraineTransaction>();
-	if (auto *staged = transaction.StagedTxIfOpen()) {
-		if (!spec.tx.scoped_provider) {
-			return MetadataRowsFor(context, catalog, spec, live_bound);
-		}
-		auto filter = live_bound.IsValid() && spec.live_narrowable ? live_bound.GetIndex() : kEveryVersion;
-		return std::make_shared<const MetadataRows>(spec.tx.scoped_provider(staged, table_id, filter));
-	}
-	if (spec.scoped_provider == nullptr) {
-		return MetadataRowsFor(context, catalog, spec, live_bound);
-	}
-	auto *handle = moraine_snapshot_read_handle(transaction.Snapshot());
-	if (handle == nullptr) {
-		handle = catalog.Cast<MoraineCatalog>().Handle();
-	}
-	return std::make_shared<const MetadataRows>(
-	    spec.scoped_provider(handle, table_id, moraine_shim_is_interrupted, &context));
+	return rows;
 }
 
 duckdb::TableFunction MoraineMetadataTableEntry::GetScanFunction(duckdb::ClientContext &context,

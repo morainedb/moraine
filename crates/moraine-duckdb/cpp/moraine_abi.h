@@ -41,11 +41,6 @@ enum {
 };
 
 
-// The `filter_snapshot` that asks for every version rather than the ones
-// live at a snapshot. Zero is a real snapshot id, so the sentinel is the
-// one value no snapshot can carry.
-#define MORAINE_EVERY_VERSION UINT64_MAX
-
 // An index's build lifecycle, as [`moraine_indexes`] reports it. `building`
 // collapses everything but `Ready`, so a terminally poisoned index is
 // distinguishable only here.
@@ -703,7 +698,7 @@ typedef struct MoraineInlineChunk {
   void *owner;
 } MoraineInlineChunk;
 
-// One `ducklake_schema` row, as returned by [`moraine_dump_schemas`].
+// One `ducklake_schema` row, as the metadata cursors page it.
 typedef struct MoraineSchemaRow {
   // `schema_id`.
   uint64_t schema_id;
@@ -727,7 +722,7 @@ typedef struct MoraineSchemaRow {
   uint64_t parent_schema_id;
 } MoraineSchemaRow;
 
-// One `ducklake_table` row, as returned by [`moraine_dump_tables`].
+// One `ducklake_table` row, as the metadata cursors page it.
 // `next_column_id` is moraine-internal field-id bookkeeping, not a
 // DuckLake column, and is not carried here.
 typedef struct MoraineTableRow {
@@ -751,7 +746,7 @@ typedef struct MoraineTableRow {
   bool path_is_relative;
 } MoraineTableRow;
 
-// One `ducklake_view` row, as returned by [`moraine_dump_views`].
+// One `ducklake_view` row, as the metadata cursors page it.
 typedef struct MoraineViewRow {
   // `view_id`.
   uint64_t view_id;
@@ -775,7 +770,7 @@ typedef struct MoraineViewRow {
   char *column_aliases;
 } MoraineViewRow;
 
-// One `ducklake_column` row, as returned by [`moraine_dump_columns`].
+// One `ducklake_column` row, as the metadata cursors page it.
 // Column tags (`ducklake_column_tag`) are a separate table, not a
 // column, and are not carried here.
 typedef struct MoraineColumnRow {
@@ -811,8 +806,8 @@ typedef struct MoraineColumnRow {
   char *default_value_dialect;
 } MoraineColumnRow;
 
-// One `ducklake_data_file` row, as returned by
-// [`moraine_dump_data_files`]. Per-file partition values
+// One `ducklake_data_file` row, as the metadata
+// cursors page it. Per-file partition values
 // (`ducklake_file_partition_value`) are a separate table and not
 // carried here.
 typedef struct MoraineDataFileRow {
@@ -867,8 +862,8 @@ typedef struct MoraineDataFileRow {
   uint64_t row_group_count;
 } MoraineDataFileRow;
 
-// One `ducklake_delete_file` row, as returned by
-// [`moraine_dump_delete_files`].
+// One `ducklake_delete_file` row, as the metadata
+// cursors page it.
 typedef struct MoraineDeleteFileRow {
   // `delete_file_id`.
   uint64_t delete_file_id;
@@ -906,8 +901,8 @@ typedef struct MoraineDeleteFileRow {
   uint64_t row_group_count;
 } MoraineDeleteFileRow;
 
-// One `ducklake_file_partition_value` row, as returned by
-// [`moraine_dump_file_partition_values`] — flattened from the data-file
+// One `ducklake_file_partition_value` row, as the metadata
+// cursors page it — flattened from the data-file
 // record's embedded partition values.
 typedef struct MoraineFilePartitionValueRow {
   // `data_file_id`.
@@ -920,8 +915,8 @@ typedef struct MoraineFilePartitionValueRow {
   char *partition_value;
 } MoraineFilePartitionValueRow;
 
-// One `ducklake_files_scheduled_for_deletion` row, as returned by
-// [`moraine_dump_scheduled_deletions`].
+// One `ducklake_files_scheduled_for_deletion` row, as the metadata
+// cursors page it.
 typedef struct MoraineScheduledDeletionRow {
   // `data_file_id`.
   uint64_t data_file_id;
@@ -933,7 +928,7 @@ typedef struct MoraineScheduledDeletionRow {
   int64_t schedule_start_micros;
 } MoraineScheduledDeletionRow;
 
-// One `ducklake_macro` row, as returned by [`moraine_dump_macros`].
+// One `ducklake_macro` row, as the metadata cursors page it.
 typedef struct MoraineMacroRow {
   // `schema_id`.
   uint64_t schema_id;
@@ -949,8 +944,8 @@ typedef struct MoraineMacroRow {
   uint64_t end_snapshot;
 } MoraineMacroRow;
 
-// One `ducklake_macro_impl` row, as returned by
-// [`moraine_dump_macro_impls`].
+// One `ducklake_macro_impl` row, as the metadata
+// cursors page it.
 typedef struct MoraineMacroImplRow {
   // `macro_id`.
   uint64_t macro_id;
@@ -964,8 +959,8 @@ typedef struct MoraineMacroImplRow {
   char *macro_type;
 } MoraineMacroImplRow;
 
-// One `ducklake_macro_parameters` row, as returned by
-// [`moraine_dump_macro_parameters`].
+// One `ducklake_macro_parameters` row, as the metadata
+// cursors page it.
 typedef struct MoraineMacroParameterRow {
   // `macro_id`.
   uint64_t macro_id;
@@ -983,8 +978,8 @@ typedef struct MoraineMacroParameterRow {
   char *default_value_type;
 } MoraineMacroParameterRow;
 
-// One `ducklake_column_mapping` row, as returned by
-// [`moraine_dump_column_mappings`].
+// One `ducklake_column_mapping` row, as the metadata
+// cursors page it.
 typedef struct MoraineColumnMappingRow {
   // `mapping_id`.
   uint64_t mapping_id;
@@ -994,8 +989,8 @@ typedef struct MoraineColumnMappingRow {
   char *map_type;
 } MoraineColumnMappingRow;
 
-// One `ducklake_name_mapping` row, as returned by
-// [`moraine_dump_name_mappings`].
+// One `ducklake_name_mapping` row, as the metadata
+// cursors page it.
 typedef struct MoraineNameMappingRow {
   // `mapping_id`.
   uint64_t mapping_id;
@@ -1013,7 +1008,7 @@ typedef struct MoraineNameMappingRow {
   bool is_partition;
 } MoraineNameMappingRow;
 
-// One `ducklake_metadata` row, as returned by [`moraine_dump_options`].
+// One `ducklake_metadata` row, as the metadata cursors page it.
 typedef struct MoraineOptionRow {
   // `key`, owned.
   char *key;
@@ -1027,10 +1022,8 @@ typedef struct MoraineOptionRow {
   uint64_t scope_id;
 } MoraineOptionRow;
 
-// One `ducklake_partition_info` row, as returned by
-// [`moraine_dump_partition_info`]. Partition columns
-// (`ducklake_partition_column`) are a separate table served by
-// [`moraine_dump_partition_columns`].
+// One `ducklake_partition_info` row, as the metadata cursors page it.
+// Partition columns (`ducklake_partition_column`) are a separate table.
 typedef struct MorainePartitionInfoRow {
   // `partition_id`.
   uint64_t partition_id;
@@ -1044,8 +1037,8 @@ typedef struct MorainePartitionInfoRow {
   uint64_t end_snapshot;
 } MorainePartitionInfoRow;
 
-// One `ducklake_partition_column` row, as returned by
-// [`moraine_dump_partition_columns`] — flattened from the partition
+// One `ducklake_partition_column` row, as the metadata
+// cursors page it — flattened from the partition
 // record's embedded columns.
 typedef struct MorainePartitionColumnRow {
   // `partition_id`.
@@ -1060,10 +1053,8 @@ typedef struct MorainePartitionColumnRow {
   char *transform;
 } MorainePartitionColumnRow;
 
-// One `ducklake_sort_info` row, as returned by
-// [`moraine_dump_sort_info`]. Sort expressions
-// (`ducklake_sort_expression`) are a separate table served by
-// [`moraine_dump_sort_expressions`].
+// One `ducklake_sort_info` row, as the metadata cursors page it. Sort
+// expressions (`ducklake_sort_expression`) are a separate table.
 typedef struct MoraineSortInfoRow {
   // `sort_id`.
   uint64_t sort_id;
@@ -1077,8 +1068,8 @@ typedef struct MoraineSortInfoRow {
   uint64_t end_snapshot;
 } MoraineSortInfoRow;
 
-// One `ducklake_sort_expression` row, as returned by
-// [`moraine_dump_sort_expressions`] — flattened from the sort record's
+// One `ducklake_sort_expression` row, as the metadata
+// cursors page it — flattened from the sort record's
 // embedded expressions.
 typedef struct MoraineSortExpressionRow {
   // `sort_id`.
@@ -1097,8 +1088,8 @@ typedef struct MoraineSortExpressionRow {
   char *null_order;
 } MoraineSortExpressionRow;
 
-// One `ducklake_snapshot`/`ducklake_snapshot_changes` row (merged), as
-// returned by [`moraine_dump_snapshots`]. `next_deletion_id` is
+// One `ducklake_snapshot`/`ducklake_snapshot_changes` row (merged), as the
+// metadata cursors page it. `next_deletion_id` is
 // moraine-internal gc-file counter bookkeeping, not a DuckLake column,
 // and is not carried here.
 typedef struct MoraineSnapshotRow {
@@ -1122,8 +1113,8 @@ typedef struct MoraineSnapshotRow {
   char *commit_extra_info;
 } MoraineSnapshotRow;
 
-// One `ducklake_schema_versions` row, as returned by
-// [`moraine_dump_schema_versions`]: DuckLake's per-table schema-change
+// One `ducklake_schema_versions` row, as the metadata
+// cursors page it: DuckLake's per-table schema-change
 // history, flattened from the snapshot records it folds into (see
 // `moraine::ffi_support::SchemaVersionRow`).
 typedef struct MoraineSchemaVersionRow {
@@ -1135,8 +1126,8 @@ typedef struct MoraineSchemaVersionRow {
   uint64_t table_id;
 } MoraineSchemaVersionRow;
 
-// One `ducklake_table_stats` row, as returned by
-// [`moraine_dump_table_stats`]. Unversioned — no lifecycle columns.
+// One `ducklake_table_stats` row, as the metadata
+// cursors page it. Unversioned — no lifecycle columns.
 typedef struct MoraineTableStatsRow {
   // `table_id`.
   uint64_t table_id;
@@ -1148,8 +1139,8 @@ typedef struct MoraineTableStatsRow {
   uint64_t file_size_bytes;
 } MoraineTableStatsRow;
 
-// One `ducklake_table_column_stats` row, as returned by
-// [`moraine_dump_table_column_stats`]. Unversioned.
+// One `ducklake_table_column_stats` row, as the metadata
+// cursors page it. Unversioned.
 typedef struct MoraineTableColumnStatsRow {
   // `table_id`.
   uint64_t table_id;
@@ -1179,8 +1170,8 @@ typedef struct MoraineTableColumnStatsRow {
   bool max_is_exact;
 } MoraineTableColumnStatsRow;
 
-// One `ducklake_file_column_stats` row, as returned by
-// [`moraine_dump_file_column_stats`]. Unversioned. Variant stats
+// One `ducklake_file_column_stats` row, as the metadata
+// cursors page it. Unversioned. Variant stats
 // (`ducklake_file_variant_stats`) are a separate table and not carried
 // here.
 typedef struct MoraineFileColumnStatsRow {
@@ -1220,8 +1211,8 @@ typedef struct MoraineFileColumnStatsRow {
   bool max_is_exact;
 } MoraineFileColumnStatsRow;
 
-// One `ducklake_file_variant_stats` row, as returned by
-// [`moraine_dump_file_variant_stats`] — flattened from the embedded
+// One `ducklake_file_variant_stats` row, as the metadata
+// cursors page it — flattened from the embedded
 // entries of the column's statistics record.
 typedef struct MoraineFileVariantStatsRow {
   // `data_file_id`.
@@ -1256,7 +1247,7 @@ typedef struct MoraineFileVariantStatsRow {
   char *extra_stats;
 } MoraineFileVariantStatsRow;
 
-// One `ducklake_tag` row, as returned by [`moraine_dump_tags`] —
+// One `ducklake_tag` row, as the metadata cursors page it —
 // flattened from the object's container record; ended entries included,
 // lifecycle carried verbatim.
 typedef struct MoraineTagRow {
@@ -1274,8 +1265,8 @@ typedef struct MoraineTagRow {
   char *value;
 } MoraineTagRow;
 
-// One `ducklake_column_tag` row, as returned by
-// [`moraine_dump_column_tags`] — flattened from the column's latest
+// One `ducklake_column_tag` row, as the metadata
+// cursors page it — flattened from the column's latest
 // record (a version transition carries entries forward, so only the
 // latest record's set is emitted).
 typedef struct MoraineColumnTagRow {
@@ -1295,8 +1286,8 @@ typedef struct MoraineColumnTagRow {
   char *value;
 } MoraineColumnTagRow;
 
-// One `ducklake_view_column_tag` row, as returned by
-// [`moraine_dump_view_column_tags`] — flattened from the view's latest
+// One `ducklake_view_column_tag` row, as the metadata
+// cursors page it — flattened from the view's latest
 // record, as column tags are from their column's.
 typedef struct MoraineViewColumnTagRow {
   // `view_id`.
@@ -2809,753 +2800,221 @@ int32_t moraine_arrow_decode_stream(const uint8_t *body,
                                     ArrowArray *out_array,
                                     struct MoraineError *err);
 
-// Dumps every `ducklake_schema` row — current and history — into
-// `*out_items`/`*out_len`.
+// Frees a page of rows a metadata cursor returned.
 //
 // # Safety
 //
-// The shared dump-entry contract (`dump_rows`): a live `handle` from
-// [`moraine_attach_with_wal_store`](crate::abi::moraine_attach_with_wal_store), valid writable
-// `out_items`/`out_len`, a `probe` callable with `probe_ctx` from any
-// thread, and a null-or-writable `err`, all for the duration of the
-// call.
-int32_t moraine_dump_schemas(struct MoraineCatalogHandle *handle,
-                             struct MoraineSchemaRow **out_items,
-                             size_t *out_len,
-                             MoraineInterruptProbe probe,
-                             void *probe_ctx,
-                             struct MoraineError *err);
-
-// Frees the array returned by [`moraine_dump_schemas`].
-//
-// # Safety
-//
-// `items`/`len` must be exactly the pair a matching [`moraine_dump_schemas`]
-// call wrote, not yet freed.
+// `items`/`len` must be exactly the pair one cursor call wrote, not yet
+// freed.
 void moraine_dump_schemas_free(struct MoraineSchemaRow *items, size_t len);
 
-// Dumps every `ducklake_table` row — current and history — into
-// `*out_items`/`*out_len`.
+// Frees a page of rows a metadata cursor returned.
 //
 // # Safety
 //
-// The shared dump-entry contract (`dump_rows`): a live `handle` from
-// [`moraine_attach_with_wal_store`](crate::abi::moraine_attach_with_wal_store), valid writable
-// `out_items`/`out_len`, a `probe` callable with `probe_ctx` from any
-// thread, and a null-or-writable `err`, all for the duration of the
-// call.
-int32_t moraine_dump_tables(struct MoraineCatalogHandle *handle,
-                            struct MoraineTableRow **out_items,
-                            size_t *out_len,
-                            MoraineInterruptProbe probe,
-                            void *probe_ctx,
-                            struct MoraineError *err);
-
-// Frees the array returned by [`moraine_dump_tables`].
-//
-// # Safety
-//
-// `items`/`len` must be exactly the pair a matching [`moraine_dump_tables`]
-// call wrote, not yet freed.
+// `items`/`len` must be exactly the pair one cursor call wrote, not yet
+// freed.
 void moraine_dump_tables_free(struct MoraineTableRow *items, size_t len);
 
-// Dumps every `ducklake_view` row — current and history — into
-// `*out_items`/`*out_len`.
+// Frees a page of rows a metadata cursor returned.
 //
 // # Safety
 //
-// The shared dump-entry contract (`dump_rows`): a live `handle` from
-// [`moraine_attach_with_wal_store`](crate::abi::moraine_attach_with_wal_store), valid writable
-// `out_items`/`out_len`, a `probe` callable with `probe_ctx` from any
-// thread, and a null-or-writable `err`, all for the duration of the
-// call.
-int32_t moraine_dump_views(struct MoraineCatalogHandle *handle,
-                           struct MoraineViewRow **out_items,
-                           size_t *out_len,
-                           MoraineInterruptProbe probe,
-                           void *probe_ctx,
-                           struct MoraineError *err);
-
-// Frees the array returned by [`moraine_dump_views`].
-//
-// # Safety
-//
-// `items`/`len` must be exactly the pair a matching [`moraine_dump_views`]
-// call wrote, not yet freed.
+// `items`/`len` must be exactly the pair one cursor call wrote, not yet
+// freed.
 void moraine_dump_views_free(struct MoraineViewRow *items, size_t len);
 
-// Dumps every `ducklake_column` row — current and history — into
-// `*out_items`/`*out_len`.
+// Frees a page of rows a metadata cursor returned.
 //
 // # Safety
 //
-// The shared dump-entry contract (`dump_rows`): a live `handle` from
-// [`moraine_attach_with_wal_store`](crate::abi::moraine_attach_with_wal_store), valid writable
-// `out_items`/`out_len`, a `probe` callable with `probe_ctx` from any
-// thread, and a null-or-writable `err`, all for the duration of the
-// call.
-int32_t moraine_dump_columns(struct MoraineCatalogHandle *handle,
-                             struct MoraineColumnRow **out_items,
-                             size_t *out_len,
-                             MoraineInterruptProbe probe,
-                             void *probe_ctx,
-                             struct MoraineError *err);
-
-// Frees the array returned by [`moraine_dump_columns`].
-//
-// # Safety
-//
-// `items`/`len` must be exactly the pair a matching [`moraine_dump_columns`]
-// call wrote, not yet freed.
+// `items`/`len` must be exactly the pair one cursor call wrote, not yet
+// freed.
 void moraine_dump_columns_free(struct MoraineColumnRow *items, size_t len);
 
-// Dumps every `ducklake_data_file` row — current and history — into
-// `*out_items`/`*out_len`.
+// Frees the array the metadata cursors page.
 //
 // # Safety
 //
-// The shared dump-entry contract (`dump_rows`): a live `handle` from
-// [`moraine_attach_with_wal_store`](crate::abi::moraine_attach_with_wal_store), valid writable
-// `out_items`/`out_len`, a `probe` callable with `probe_ctx` from any
-// thread, and a null-or-writable `err`, all for the duration of the
-// call.
-int32_t moraine_dump_data_files(struct MoraineCatalogHandle *handle,
-                                struct MoraineDataFileRow **out_items,
-                                size_t *out_len,
-                                MoraineInterruptProbe probe,
-                                void *probe_ctx,
-                                struct MoraineError *err);
-
-// Dumps one table's `ducklake_data_file` rows into
-// `*out_items`/`*out_len`, in the order [`moraine_dump_data_files`] would
-// emit them. Freed with [`moraine_dump_data_files_free`].
-//
-// # Safety
-//
-// As [`moraine_dump_data_files`].
-int32_t moraine_dump_data_files_of(struct MoraineCatalogHandle *handle,
-                                   uint64_t table_id,
-                                   struct MoraineDataFileRow **out_items,
-                                   size_t *out_len,
-                                   MoraineInterruptProbe probe,
-                                   void *probe_ctx,
-                                   struct MoraineError *err);
-
-// Frees the array returned by [`moraine_dump_data_files`].
-//
-// # Safety
-//
-// `items`/`len` must be exactly the pair a matching
-// [`moraine_dump_data_files`] call wrote, not yet freed.
+// `items`/`len` must be exactly the pair one cursor call wrote, not yet
+// freed.
 void moraine_dump_data_files_free(struct MoraineDataFileRow *items, size_t len);
 
-// Dumps every `ducklake_delete_file` row — current and history — into
-// `*out_items`/`*out_len`.
+// Frees the array the metadata cursors page.
 //
 // # Safety
 //
-// The shared dump-entry contract (`dump_rows`): a live `handle` from
-// [`moraine_attach_with_wal_store`](crate::abi::moraine_attach_with_wal_store), valid writable
-// `out_items`/`out_len`, a `probe` callable with `probe_ctx` from any
-// thread, and a null-or-writable `err`, all for the duration of the
-// call.
-int32_t moraine_dump_delete_files(struct MoraineCatalogHandle *handle,
-                                  struct MoraineDeleteFileRow **out_items,
-                                  size_t *out_len,
-                                  MoraineInterruptProbe probe,
-                                  void *probe_ctx,
-                                  struct MoraineError *err);
-
-// Dumps one table's `ducklake_delete_file` rows into
-// `*out_items`/`*out_len`, in the order [`moraine_dump_delete_files`]
-// would emit them. Freed with [`moraine_dump_delete_files_free`].
-//
-// # Safety
-//
-// As [`moraine_dump_delete_files`].
-int32_t moraine_dump_delete_files_of(struct MoraineCatalogHandle *handle,
-                                     uint64_t table_id,
-                                     struct MoraineDeleteFileRow **out_items,
-                                     size_t *out_len,
-                                     MoraineInterruptProbe probe,
-                                     void *probe_ctx,
-                                     struct MoraineError *err);
-
-// Frees the array returned by [`moraine_dump_delete_files`].
-//
-// # Safety
-//
-// `items`/`len` must be exactly the pair a matching
-// [`moraine_dump_delete_files`] call wrote, not yet freed.
+// `items`/`len` must be exactly the pair one cursor call wrote, not yet
+// freed.
 void moraine_dump_delete_files_free(struct MoraineDeleteFileRow *items, size_t len);
 
-// Dumps every `ducklake_file_partition_value` row — one per embedded
-// partition value of every data-file record, current and history — into
-// `*out_items`/`*out_len`.
+// Frees the array the metadata cursors page.
 //
 // # Safety
 //
-// The shared dump-entry contract (`dump_rows`): a live `handle` from
-// [`moraine_attach_with_wal_store`](crate::abi::moraine_attach_with_wal_store), valid writable
-// `out_items`/`out_len`, a `probe` callable with `probe_ctx` from any
-// thread, and a null-or-writable `err`, all for the duration of the
-// call.
-int32_t moraine_dump_file_partition_values(struct MoraineCatalogHandle *handle,
-                                           struct MoraineFilePartitionValueRow **out_items,
-                                           size_t *out_len,
-                                           MoraineInterruptProbe probe,
-                                           void *probe_ctx,
-                                           struct MoraineError *err);
-
-// Frees the array returned by [`moraine_dump_file_partition_values`].
-//
-// # Safety
-//
-// `items`/`len` must be exactly the pair a matching
-// [`moraine_dump_file_partition_values`] call wrote, not yet freed.
+// `items`/`len` must be exactly the pair one cursor call wrote, not yet
+// freed.
 void moraine_dump_file_partition_values_free(struct MoraineFilePartitionValueRow *items,
                                              size_t len);
 
-// Dumps every `ducklake_files_scheduled_for_deletion` row into
-// `*out_items`/`*out_len`.
+// Frees the array the metadata cursors page.
 //
 // # Safety
 //
-// The shared dump-entry contract (`dump_rows`): a live `handle` from
-// [`moraine_attach_with_wal_store`](crate::abi::moraine_attach_with_wal_store), valid writable
-// `out_items`/`out_len`, a `probe` callable with `probe_ctx` from any
-// thread, and a null-or-writable `err`, all for the duration of the
-// call.
-int32_t moraine_dump_scheduled_deletions(struct MoraineCatalogHandle *handle,
-                                         struct MoraineScheduledDeletionRow **out_items,
-                                         size_t *out_len,
-                                         MoraineInterruptProbe probe,
-                                         void *probe_ctx,
-                                         struct MoraineError *err);
-
-// Frees the array returned by [`moraine_dump_scheduled_deletions`].
-//
-// # Safety
-//
-// `items`/`len` must be exactly the pair a matching
-// [`moraine_dump_scheduled_deletions`] call wrote, not yet freed.
+// `items`/`len` must be exactly the pair one cursor call wrote, not yet
+// freed.
 void moraine_dump_scheduled_deletions_free(struct MoraineScheduledDeletionRow *items, size_t len);
 
-// Dumps every `ducklake_macro` row — current and history — into
-// `*out_items`/`*out_len`.
+// Frees a page of rows a metadata cursor returned.
 //
 // # Safety
 //
-// The shared dump-entry contract (`dump_rows`): a live `handle` from
-// [`moraine_attach_with_wal_store`](crate::abi::moraine_attach_with_wal_store), valid writable
-// `out_items`/`out_len`, a `probe` callable with `probe_ctx` from any
-// thread, and a null-or-writable `err`, all for the duration of the
-// call.
-int32_t moraine_dump_macros(struct MoraineCatalogHandle *handle,
-                            struct MoraineMacroRow **out_items,
-                            size_t *out_len,
-                            MoraineInterruptProbe probe,
-                            void *probe_ctx,
-                            struct MoraineError *err);
-
-// Frees the array returned by [`moraine_dump_macros`].
-//
-// # Safety
-//
-// `items`/`len` must be exactly the pair a matching [`moraine_dump_macros`]
-// call wrote, not yet freed.
+// `items`/`len` must be exactly the pair one cursor call wrote, not yet
+// freed.
 void moraine_dump_macros_free(struct MoraineMacroRow *items, size_t len);
 
-// Dumps every `ducklake_macro_impl` row — flattened from the embedded
-// implementations of every macro record, history included, ordered by
-// `(macro_id, impl_id)`. DuckLake's macro reconstruction consumes rows
-// in served order.
+// Frees the array the metadata cursors page.
 //
 // # Safety
 //
-// The shared dump-entry contract (`dump_rows`): a live `handle` from
-// [`moraine_attach_with_wal_store`](crate::abi::moraine_attach_with_wal_store), valid writable
-// `out_items`/`out_len`, a `probe` callable with `probe_ctx` from any
-// thread, and a null-or-writable `err`, all for the duration of the
-// call.
-int32_t moraine_dump_macro_impls(struct MoraineCatalogHandle *handle,
-                                 struct MoraineMacroImplRow **out_items,
-                                 size_t *out_len,
-                                 MoraineInterruptProbe probe,
-                                 void *probe_ctx,
-                                 struct MoraineError *err);
-
-// Frees the array returned by [`moraine_dump_macro_impls`].
-//
-// # Safety
-//
-// `items`/`len` must be exactly the pair a matching
-// [`moraine_dump_macro_impls`] call wrote, not yet freed.
+// `items`/`len` must be exactly the pair one cursor call wrote, not yet
+// freed.
 void moraine_dump_macro_impls_free(struct MoraineMacroImplRow *items, size_t len);
 
-// Dumps every `ducklake_macro_parameters` row — flattened from the
-// embedded parameters of every implementation, history included, ordered
-// by `(macro_id, impl_id, column_id)`. DuckLake's macro reconstruction
-// consumes rows in served order.
+// Frees the array the metadata cursors page.
 //
 // # Safety
 //
-// The shared dump-entry contract (`dump_rows`): a live `handle` from
-// [`moraine_attach_with_wal_store`](crate::abi::moraine_attach_with_wal_store), valid writable
-// `out_items`/`out_len`, a `probe` callable with `probe_ctx` from any
-// thread, and a null-or-writable `err`, all for the duration of the
-// call.
-int32_t moraine_dump_macro_parameters(struct MoraineCatalogHandle *handle,
-                                      struct MoraineMacroParameterRow **out_items,
-                                      size_t *out_len,
-                                      MoraineInterruptProbe probe,
-                                      void *probe_ctx,
-                                      struct MoraineError *err);
-
-// Frees the array returned by [`moraine_dump_macro_parameters`].
-//
-// # Safety
-//
-// `items`/`len` must be exactly the pair a matching
-// [`moraine_dump_macro_parameters`] call wrote, not yet freed.
+// `items`/`len` must be exactly the pair one cursor call wrote, not yet
+// freed.
 void moraine_dump_macro_parameters_free(struct MoraineMacroParameterRow *items, size_t len);
 
-// Dumps every `ducklake_column_mapping` row into
-// `*out_items`/`*out_len`. Mappings are unversioned create-only records,
-// so this is exactly the live rows.
+// Frees the array the metadata cursors page.
 //
 // # Safety
 //
-// The shared dump-entry contract (`dump_rows`): a live `handle` from
-// [`moraine_attach_with_wal_store`](crate::abi::moraine_attach_with_wal_store), valid writable
-// `out_items`/`out_len`, a `probe` callable with `probe_ctx` from any
-// thread, and a null-or-writable `err`, all for the duration of the
-// call.
-int32_t moraine_dump_column_mappings(struct MoraineCatalogHandle *handle,
-                                     struct MoraineColumnMappingRow **out_items,
-                                     size_t *out_len,
-                                     MoraineInterruptProbe probe,
-                                     void *probe_ctx,
-                                     struct MoraineError *err);
-
-// Frees the array returned by [`moraine_dump_column_mappings`].
-//
-// # Safety
-//
-// `items`/`len` must be exactly the pair a matching
-// [`moraine_dump_column_mappings`] call wrote, not yet freed.
+// `items`/`len` must be exactly the pair one cursor call wrote, not yet
+// freed.
 void moraine_dump_column_mappings_free(struct MoraineColumnMappingRow *items, size_t len);
 
-// Dumps every `ducklake_name_mapping` row — flattened from the embedded
-// rows of every mapping record, ordered by `(mapping_id, column_id)` —
-// into `*out_items`/`*out_len`.
+// Frees the array the metadata cursors page.
 //
 // # Safety
 //
-// The shared dump-entry contract (`dump_rows`): a live `handle` from
-// [`moraine_attach_with_wal_store`](crate::abi::moraine_attach_with_wal_store), valid writable
-// `out_items`/`out_len`, a `probe` callable with `probe_ctx` from any
-// thread, and a null-or-writable `err`, all for the duration of the
-// call.
-int32_t moraine_dump_name_mappings(struct MoraineCatalogHandle *handle,
-                                   struct MoraineNameMappingRow **out_items,
-                                   size_t *out_len,
-                                   MoraineInterruptProbe probe,
-                                   void *probe_ctx,
-                                   struct MoraineError *err);
-
-// Frees the array returned by [`moraine_dump_name_mappings`].
-//
-// # Safety
-//
-// `items`/`len` must be exactly the pair a matching
-// [`moraine_dump_name_mappings`] call wrote, not yet freed.
+// `items`/`len` must be exactly the pair one cursor call wrote, not yet
+// freed.
 void moraine_dump_name_mappings_free(struct MoraineNameMappingRow *items, size_t len);
 
-// Dumps every stored `ducklake_metadata` row into
-// `*out_items`/`*out_len`.
+// Frees the array the metadata cursors page.
 //
 // # Safety
 //
-// The shared dump-entry contract (`dump_rows`): a live `handle` from
-// [`moraine_attach_with_wal_store`](crate::abi::moraine_attach_with_wal_store), valid writable
-// `out_items`/`out_len`, a `probe` callable with `probe_ctx` from any
-// thread, and a null-or-writable `err`, all for the duration of the
-// call.
-int32_t moraine_dump_options(struct MoraineCatalogHandle *handle,
-                             struct MoraineOptionRow **out_items,
-                             size_t *out_len,
-                             MoraineInterruptProbe probe,
-                             void *probe_ctx,
-                             struct MoraineError *err);
-
-// Frees the array returned by [`moraine_dump_options`].
-//
-// # Safety
-//
-// `items`/`len` must be exactly the pair a matching
-// [`moraine_dump_options`] call wrote, not yet freed.
+// `items`/`len` must be exactly the pair one cursor call wrote, not yet
+// freed.
 void moraine_dump_options_free(struct MoraineOptionRow *items, size_t len);
 
-// Dumps every `ducklake_partition_info` row — current and history — into
-// `*out_items`/`*out_len`.
+// Frees the array the metadata cursors page.
 //
 // # Safety
 //
-// The shared dump-entry contract (`dump_rows`): a live `handle` from
-// [`moraine_attach_with_wal_store`](crate::abi::moraine_attach_with_wal_store), valid writable
-// `out_items`/`out_len`, a `probe` callable with `probe_ctx` from any
-// thread, and a null-or-writable `err`, all for the duration of the
-// call.
-int32_t moraine_dump_partition_info(struct MoraineCatalogHandle *handle,
-                                    struct MorainePartitionInfoRow **out_items,
-                                    size_t *out_len,
-                                    MoraineInterruptProbe probe,
-                                    void *probe_ctx,
-                                    struct MoraineError *err);
-
-// Frees the array returned by [`moraine_dump_partition_info`].
-//
-// # Safety
-//
-// `items`/`len` must be exactly the pair a matching
-// [`moraine_dump_partition_info`] call wrote, not yet freed.
+// `items`/`len` must be exactly the pair one cursor call wrote, not yet
+// freed.
 void moraine_dump_partition_info_free(struct MorainePartitionInfoRow *items, size_t len);
 
-// Dumps every `ducklake_partition_column` row — one per embedded column
-// of every partition record, current and history — into
-// `*out_items`/`*out_len`.
+// Frees the array the metadata cursors page.
 //
 // # Safety
 //
-// The shared dump-entry contract (`dump_rows`): a live `handle` from
-// [`moraine_attach_with_wal_store`](crate::abi::moraine_attach_with_wal_store), valid writable
-// `out_items`/`out_len`, a `probe` callable with `probe_ctx` from any
-// thread, and a null-or-writable `err`, all for the duration of the
-// call.
-int32_t moraine_dump_partition_columns(struct MoraineCatalogHandle *handle,
-                                       struct MorainePartitionColumnRow **out_items,
-                                       size_t *out_len,
-                                       MoraineInterruptProbe probe,
-                                       void *probe_ctx,
-                                       struct MoraineError *err);
-
-// Frees the array returned by [`moraine_dump_partition_columns`].
-//
-// # Safety
-//
-// `items`/`len` must be exactly the pair a matching
-// [`moraine_dump_partition_columns`] call wrote, not yet freed.
+// `items`/`len` must be exactly the pair one cursor call wrote, not yet
+// freed.
 void moraine_dump_partition_columns_free(struct MorainePartitionColumnRow *items, size_t len);
 
-// Dumps every `ducklake_sort_info` row — current and history — into
-// `*out_items`/`*out_len`.
+// Frees a page of rows a metadata cursor returned.
 //
 // # Safety
 //
-// The shared dump-entry contract (`dump_rows`): a live `handle` from
-// [`moraine_attach_with_wal_store`](crate::abi::moraine_attach_with_wal_store), valid writable
-// `out_items`/`out_len`, a `probe` callable with `probe_ctx` from any
-// thread, and a null-or-writable `err`, all for the duration of the
-// call.
-int32_t moraine_dump_sort_info(struct MoraineCatalogHandle *handle,
-                               struct MoraineSortInfoRow **out_items,
-                               size_t *out_len,
-                               MoraineInterruptProbe probe,
-                               void *probe_ctx,
-                               struct MoraineError *err);
-
-// Frees the array returned by [`moraine_dump_sort_info`].
-//
-// # Safety
-//
-// `items`/`len` must be exactly the pair a matching [`moraine_dump_sort_info`]
-// call wrote, not yet freed.
+// `items`/`len` must be exactly the pair one cursor call wrote, not yet
+// freed.
 void moraine_dump_sort_info_free(struct MoraineSortInfoRow *items, size_t len);
 
-// Dumps every `ducklake_sort_expression` row — one per embedded
-// expression of every sort record, current and history — into
-// `*out_items`/`*out_len`.
+// Frees the array the metadata cursors page.
 //
 // # Safety
 //
-// The shared dump-entry contract (`dump_rows`): a live `handle` from
-// [`moraine_attach_with_wal_store`](crate::abi::moraine_attach_with_wal_store), valid writable
-// `out_items`/`out_len`, a `probe` callable with `probe_ctx` from any
-// thread, and a null-or-writable `err`, all for the duration of the
-// call.
-int32_t moraine_dump_sort_expressions(struct MoraineCatalogHandle *handle,
-                                      struct MoraineSortExpressionRow **out_items,
-                                      size_t *out_len,
-                                      MoraineInterruptProbe probe,
-                                      void *probe_ctx,
-                                      struct MoraineError *err);
-
-// Frees the array returned by [`moraine_dump_sort_expressions`].
-//
-// # Safety
-//
-// `items`/`len` must be exactly the pair a matching
-// [`moraine_dump_sort_expressions`] call wrote, not yet freed.
+// `items`/`len` must be exactly the pair one cursor call wrote, not yet
+// freed.
 void moraine_dump_sort_expressions_free(struct MoraineSortExpressionRow *items, size_t len);
 
-// Dumps every `ducklake_snapshot` row into `*out_items`/`*out_len`.
-// Snapshots carry no begin/end lifecycle of their own — this is the
-// full committed history, not a current/history split.
+// Frees a page of rows a metadata cursor returned.
 //
 // # Safety
 //
-// The shared dump-entry contract (`dump_rows`): a live `handle` from
-// [`moraine_attach_with_wal_store`](crate::abi::moraine_attach_with_wal_store), valid writable
-// `out_items`/`out_len`, a `probe` callable with `probe_ctx` from any
-// thread, and a null-or-writable `err`, all for the duration of the
-// call.
-int32_t moraine_dump_snapshots(struct MoraineCatalogHandle *handle,
-                               struct MoraineSnapshotRow **out_items,
-                               size_t *out_len,
-                               MoraineInterruptProbe probe,
-                               void *probe_ctx,
-                               struct MoraineError *err);
-
-// Frees the array returned by [`moraine_dump_snapshots`].
-//
-// # Safety
-//
-// `items`/`len` must be exactly the pair a matching [`moraine_dump_snapshots`]
-// call wrote, not yet freed.
+// `items`/`len` must be exactly the pair one cursor call wrote, not yet
+// freed.
 void moraine_dump_snapshots_free(struct MoraineSnapshotRow *items, size_t len);
 
-// Dumps every `ducklake_schema_versions` row into
-// `*out_items`/`*out_len`, in snapshot order.
+// Frees the array the metadata cursors page.
 //
 // # Safety
 //
-// The shared dump-entry contract (`dump_rows`): a live `handle` from
-// [`moraine_attach_with_wal_store`](crate::abi::moraine_attach_with_wal_store), valid writable
-// `out_items`/`out_len`, a `probe` callable with `probe_ctx` from any
-// thread, and a null-or-writable `err`, all for the duration of the
-// call.
-int32_t moraine_dump_schema_versions(struct MoraineCatalogHandle *handle,
-                                     struct MoraineSchemaVersionRow **out_items,
-                                     size_t *out_len,
-                                     MoraineInterruptProbe probe,
-                                     void *probe_ctx,
-                                     struct MoraineError *err);
-
-// Frees the array returned by [`moraine_dump_schema_versions`].
-//
-// # Safety
-//
-// `items`/`len` must be exactly the pair a matching
-// [`moraine_dump_schema_versions`] call wrote, not yet freed.
+// `items`/`len` must be exactly the pair one cursor call wrote, not yet
+// freed.
 void moraine_dump_schema_versions_free(struct MoraineSchemaVersionRow *items, size_t len);
 
-// Dumps every `ducklake_table_stats` row into
-// `*out_items`/`*out_len`.
+// Frees the array the metadata cursors page.
 //
 // # Safety
 //
-// The shared dump-entry contract (`dump_rows`): a live `handle` from
-// [`moraine_attach_with_wal_store`](crate::abi::moraine_attach_with_wal_store), valid writable
-// `out_items`/`out_len`, a `probe` callable with `probe_ctx` from any
-// thread, and a null-or-writable `err`, all for the duration of the
-// call.
-int32_t moraine_dump_table_stats(struct MoraineCatalogHandle *handle,
-                                 struct MoraineTableStatsRow **out_items,
-                                 size_t *out_len,
-                                 MoraineInterruptProbe probe,
-                                 void *probe_ctx,
-                                 struct MoraineError *err);
-
-// Frees the array returned by [`moraine_dump_table_stats`].
-//
-// # Safety
-//
-// `items`/`len` must be exactly the pair a matching
-// [`moraine_dump_table_stats`] call wrote, not yet freed.
+// `items`/`len` must be exactly the pair one cursor call wrote, not yet
+// freed.
 void moraine_dump_table_stats_free(struct MoraineTableStatsRow *items, size_t len);
 
-// Dumps every `ducklake_table_column_stats` row into
-// `*out_items`/`*out_len`.
+// Frees the array the metadata cursors page.
 //
 // # Safety
 //
-// The shared dump-entry contract (`dump_rows`): a live `handle` from
-// [`moraine_attach_with_wal_store`](crate::abi::moraine_attach_with_wal_store), valid writable
-// `out_items`/`out_len`, a `probe` callable with `probe_ctx` from any
-// thread, and a null-or-writable `err`, all for the duration of the
-// call.
-int32_t moraine_dump_table_column_stats(struct MoraineCatalogHandle *handle,
-                                        struct MoraineTableColumnStatsRow **out_items,
-                                        size_t *out_len,
-                                        MoraineInterruptProbe probe,
-                                        void *probe_ctx,
-                                        struct MoraineError *err);
-
-// Frees the array returned by [`moraine_dump_table_column_stats`].
-//
-// # Safety
-//
-// `items`/`len` must be exactly the pair a matching
-// [`moraine_dump_table_column_stats`] call wrote, not yet freed.
+// `items`/`len` must be exactly the pair one cursor call wrote, not yet
+// freed.
 void moraine_dump_table_column_stats_free(struct MoraineTableColumnStatsRow *items, size_t len);
 
-// Dumps every `ducklake_file_column_stats` row into
-// `*out_items`/`*out_len`.
+// Frees the array the metadata cursors page.
 //
 // # Safety
 //
-// The shared dump-entry contract (`dump_rows`): a live `handle` from
-// [`moraine_attach_with_wal_store`](crate::abi::moraine_attach_with_wal_store), valid writable
-// `out_items`/`out_len`, a `probe` callable with `probe_ctx` from any
-// thread, and a null-or-writable `err`, all for the duration of the
-// call.
-int32_t moraine_dump_file_column_stats(struct MoraineCatalogHandle *handle,
-                                       struct MoraineFileColumnStatsRow **out_items,
-                                       size_t *out_len,
-                                       MoraineInterruptProbe probe,
-                                       void *probe_ctx,
-                                       struct MoraineError *err);
-
-// Dumps one table's `ducklake_file_column_stats` rows into
-// `*out_items`/`*out_len`, in the order
-// [`moraine_dump_file_column_stats`] would emit them. Free with
-// [`moraine_dump_file_column_stats_free`].
-//
-// # Safety
-//
-// The shared dump-entry contract (`dump_rows`): a live `handle` from
-// [`moraine_attach_with_wal_store`](crate::abi::moraine_attach_with_wal_store), valid writable
-// `out_items`/`out_len`, a `probe` callable with `probe_ctx` from any
-// thread, and a null-or-writable `err`, all for the duration of the call.
-int32_t moraine_dump_file_column_stats_of(struct MoraineCatalogHandle *handle,
-                                          uint64_t table_id,
-                                          struct MoraineFileColumnStatsRow **out_items,
-                                          size_t *out_len,
-                                          MoraineInterruptProbe probe,
-                                          void *probe_ctx,
-                                          struct MoraineError *err);
-
-// Frees the array returned by [`moraine_dump_file_column_stats`].
-//
-// # Safety
-//
-// `items`/`len` must be exactly the pair a matching
-// [`moraine_dump_file_column_stats`] call wrote, not yet freed.
+// `items`/`len` must be exactly the pair one cursor call wrote, not yet
+// freed.
 void moraine_dump_file_column_stats_free(struct MoraineFileColumnStatsRow *items, size_t len);
 
-// Dumps every `ducklake_file_variant_stats` row into
-// `*out_items`/`*out_len`.
+// Frees the array the metadata cursors page.
 //
 // # Safety
 //
-// The shared dump-entry contract (`dump_rows`): a live `handle` from
-// [`moraine_attach_with_wal_store`](crate::abi::moraine_attach_with_wal_store), valid writable
-// `out_items`/`out_len`, a `probe` callable with `probe_ctx` from any
-// thread, and a null-or-writable `err`, all for the duration of the
-// call.
-int32_t moraine_dump_file_variant_stats(struct MoraineCatalogHandle *handle,
-                                        struct MoraineFileVariantStatsRow **out_items,
-                                        size_t *out_len,
-                                        MoraineInterruptProbe probe,
-                                        void *probe_ctx,
-                                        struct MoraineError *err);
-
-// Dumps one table's `ducklake_file_variant_stats` rows into
-// `*out_items`/`*out_len`, in the order
-// [`moraine_dump_file_variant_stats`] would emit them. Free with
-// [`moraine_dump_file_variant_stats_free`].
-//
-// # Safety
-//
-// As [`moraine_dump_file_variant_stats`].
-int32_t moraine_dump_file_variant_stats_of(struct MoraineCatalogHandle *handle,
-                                           uint64_t table_id,
-                                           struct MoraineFileVariantStatsRow **out_items,
-                                           size_t *out_len,
-                                           MoraineInterruptProbe probe,
-                                           void *probe_ctx,
-                                           struct MoraineError *err);
-
-// Frees the array returned by [`moraine_dump_file_variant_stats`].
-//
-// # Safety
-//
-// `items`/`len` must be exactly the pair a matching
-// [`moraine_dump_file_variant_stats`] call wrote, not yet freed.
+// `items`/`len` must be exactly the pair one cursor call wrote, not yet
+// freed.
 void moraine_dump_file_variant_stats_free(struct MoraineFileVariantStatsRow *items, size_t len);
 
-// Dumps every `ducklake_tag` row into `*out_items`/`*out_len`.
+// Frees the array the metadata cursors page.
 //
 // # Safety
 //
-// The shared dump-entry contract (`dump_rows`): a live `handle` from
-// [`moraine_attach_with_wal_store`](crate::abi::moraine_attach_with_wal_store), valid writable
-// `out_items`/`out_len`, a `probe` callable with `probe_ctx` from any
-// thread, and a null-or-writable `err`, all for the duration of the
-// call.
-int32_t moraine_dump_tags(struct MoraineCatalogHandle *handle,
-                          struct MoraineTagRow **out_items,
-                          size_t *out_len,
-                          MoraineInterruptProbe probe,
-                          void *probe_ctx,
-                          struct MoraineError *err);
-
-// Frees the array returned by [`moraine_dump_tags`].
-//
-// # Safety
-//
-// `items`/`len` must be exactly the pair a matching [`moraine_dump_tags`] call
-// wrote, not yet freed.
+// `items`/`len` must be exactly the pair one cursor call wrote, not yet
+// freed.
 void moraine_dump_tags_free(struct MoraineTagRow *items, size_t len);
 
-// Dumps every `ducklake_column_tag` row into `*out_items`/`*out_len`.
+// Frees the array the metadata cursors page.
 //
 // # Safety
 //
-// The shared dump-entry contract (`dump_rows`): a live `handle` from
-// [`moraine_attach_with_wal_store`](crate::abi::moraine_attach_with_wal_store), valid writable
-// `out_items`/`out_len`, a `probe` callable with `probe_ctx` from any
-// thread, and a null-or-writable `err`, all for the duration of the
-// call.
-int32_t moraine_dump_column_tags(struct MoraineCatalogHandle *handle,
-                                 struct MoraineColumnTagRow **out_items,
-                                 size_t *out_len,
-                                 MoraineInterruptProbe probe,
-                                 void *probe_ctx,
-                                 struct MoraineError *err);
-
-// Frees the array returned by [`moraine_dump_column_tags`].
-//
-// # Safety
-//
-// `items`/`len` must be exactly the pair a matching
-// [`moraine_dump_column_tags`] call wrote, not yet freed.
+// `items`/`len` must be exactly the pair one cursor call wrote, not yet
+// freed.
 void moraine_dump_column_tags_free(struct MoraineColumnTagRow *items, size_t len);
 
-// Dumps every `ducklake_view_column_tag` row into
-// `*out_items`/`*out_len`.
+// Frees the array the metadata cursors page.
 //
 // # Safety
 //
-// The shared dump-entry contract (`dump_rows`): a live `handle` from
-// [`moraine_attach_with_wal_store`](crate::abi::moraine_attach_with_wal_store), valid writable
-// `out_items`/`out_len`, a `probe` callable with `probe_ctx` from any
-// thread, and a null-or-writable `err`, all for the duration of the
-// call.
-int32_t moraine_dump_view_column_tags(struct MoraineCatalogHandle *handle,
-                                      struct MoraineViewColumnTagRow **out_items,
-                                      size_t *out_len,
-                                      MoraineInterruptProbe probe,
-                                      void *probe_ctx,
-                                      struct MoraineError *err);
-
-// Frees the array returned by [`moraine_dump_view_column_tags`].
-//
-// # Safety
-//
-// `items`/`len` must be exactly the pair a matching
-// [`moraine_dump_view_column_tags`] call wrote, not yet freed.
+// `items`/`len` must be exactly the pair one cursor call wrote, not yet
+// freed.
 void moraine_dump_view_column_tags_free(struct MoraineViewColumnTagRow *items, size_t len);
 
 // Opens a scan of `table_id`'s inlined rows under the `scan_kind`
@@ -4256,466 +3715,6 @@ int32_t moraine_tx_commit(struct MoraineTxHandle *tx,
 // `tx`, if non-null, must be a pointer previously returned by
 // [`moraine_tx_begin`] and not yet committed or rolled back.
 void moraine_tx_rollback(struct MoraineTxHandle *tx);
-
-// Dumps every `ducklake_snapshot` row as this transaction sees it:
-// committed rows at the transaction's read point minus the snapshot
-// deletes staged so far. Freed with `moraine_dump_snapshots_free`.
-//
-// # Safety
-//
-// `tx` must be a pointer previously returned by [`moraine_tx_begin`]
-// and not yet committed or rolled back; its catalog must still be
-// attached. `out_items`/`out_len` must be valid, writable pointers.
-// `err`, if non-null, must be a valid, writable [`MoraineError`]. All
-// for the duration of this call.
-int32_t moraine_tx_dump_snapshots(struct MoraineTxHandle *tx,
-                                  struct MoraineSnapshotRow **out_items,
-                                  size_t *out_len,
-                                  struct MoraineError *err);
-
-// Dumps transaction-visible `ducklake_data_file` rows.
-// Free with `moraine_dump_data_files_free`.
-//
-// # Safety
-//
-// Same pointer and lifetime contract as [`moraine_tx_dump_snapshots`].
-int32_t moraine_tx_dump_data_files(struct MoraineTxHandle *tx,
-                                   struct MoraineDataFileRow **out_items,
-                                   size_t *out_len,
-                                   struct MoraineError *err);
-
-// As [`moraine_tx_dump_data_files`], for a caller that keeps a row only
-// while `filter_snapshot < end_snapshot` (or it is null) — the shape
-// every DuckLake read of this table carries.
-//
-// Once `filter_snapshot` reaches the transaction's read point, no ended
-// version can satisfy that, so the ended half is not read; the rows are
-// the same ones either way. Freed with `moraine_dump_data_files_free`.
-//
-// # Safety
-//
-// As [`moraine_tx_dump_data_files`].
-int32_t moraine_tx_dump_data_files_live_at(struct MoraineTxHandle *tx,
-                                           uint64_t filter_snapshot,
-                                           struct MoraineDataFileRow **out_items,
-                                           size_t *out_len,
-                                           struct MoraineError *err);
-
-// As [`moraine_tx_dump_data_files`], narrowed to one table and, unless
-// `filter_snapshot` is [`MORAINE_EVERY_VERSION`], to the versions live at
-// it: the rows the whole dump would show for `table_id`, staged rows
-// included. Freed with `moraine_dump_data_files_free`.
-//
-// # Safety
-//
-// As [`moraine_tx_dump_data_files`].
-int32_t moraine_tx_dump_data_files_of(struct MoraineTxHandle *tx,
-                                      uint64_t table_id,
-                                      uint64_t filter_snapshot,
-                                      struct MoraineDataFileRow **out_items,
-                                      size_t *out_len,
-                                      struct MoraineError *err);
-
-// Dumps transaction-visible `ducklake_delete_file` rows.
-// Free with `moraine_dump_delete_files_free`.
-//
-// # Safety
-//
-// Same pointer and lifetime contract as [`moraine_tx_dump_snapshots`].
-int32_t moraine_tx_dump_delete_files(struct MoraineTxHandle *tx,
-                                     struct MoraineDeleteFileRow **out_items,
-                                     size_t *out_len,
-                                     struct MoraineError *err);
-
-// As [`moraine_tx_dump_delete_files`], narrowed as
-// [`moraine_tx_dump_data_files_of`] is. Freed with
-// `moraine_dump_delete_files_free`.
-//
-// # Safety
-//
-// As [`moraine_tx_dump_delete_files`].
-int32_t moraine_tx_dump_delete_files_of(struct MoraineTxHandle *tx,
-                                        uint64_t table_id,
-                                        uint64_t filter_snapshot,
-                                        struct MoraineDeleteFileRow **out_items,
-                                        size_t *out_len,
-                                        struct MoraineError *err);
-
-// As [`moraine_tx_dump_delete_files`], for a caller that keeps a row only
-// while `filter_snapshot < end_snapshot` (or it is null). Once
-// `filter_snapshot` reaches the transaction's read point the ended half is not
-// read; the rows are the same ones either way. Freed with
-// `moraine_dump_delete_files_free`.
-//
-// # Safety
-//
-// As [`moraine_tx_dump_delete_files`].
-int32_t moraine_tx_dump_delete_files_live_at(struct MoraineTxHandle *tx,
-                                             uint64_t filter_snapshot,
-                                             struct MoraineDeleteFileRow **out_items,
-                                             size_t *out_len,
-                                             struct MoraineError *err);
-
-// Dumps transaction-visible `ducklake_file_column_stats` rows.
-// Free with `moraine_dump_file_column_stats_free`.
-//
-// # Safety
-//
-// Same pointer and lifetime contract as [`moraine_tx_dump_snapshots`].
-int32_t moraine_tx_dump_file_column_stats(struct MoraineTxHandle *tx,
-                                          struct MoraineFileColumnStatsRow **out_items,
-                                          size_t *out_len,
-                                          struct MoraineError *err);
-
-// As [`moraine_tx_dump_file_column_stats`], narrowed to one table: the
-// rows the whole dump would show for `table_id`, staged rows included.
-// Freed with `moraine_dump_file_column_stats_free`.
-//
-// # Safety
-//
-// As [`moraine_tx_dump_file_column_stats`].
-int32_t moraine_tx_dump_file_column_stats_of(struct MoraineTxHandle *tx,
-                                             uint64_t table_id,
-                                             struct MoraineFileColumnStatsRow **out_items,
-                                             size_t *out_len,
-                                             struct MoraineError *err);
-
-// Dumps transaction-visible `ducklake_files_scheduled_for_deletion` rows.
-// Free with `moraine_dump_scheduled_deletions_free`.
-//
-// # Safety
-//
-// Same pointer and lifetime contract as [`moraine_tx_dump_snapshots`].
-int32_t moraine_tx_dump_scheduled_deletions(struct MoraineTxHandle *tx,
-                                            struct MoraineScheduledDeletionRow **out_items,
-                                            size_t *out_len,
-                                            struct MoraineError *err);
-
-// Dumps transaction-visible `ducklake_column` rows.
-// Free with `moraine_dump_columns_free`.
-//
-// # Safety
-//
-// Same pointer and lifetime contract as [`moraine_tx_dump_snapshots`].
-int32_t moraine_tx_dump_columns(struct MoraineTxHandle *tx,
-                                struct MoraineColumnRow **out_items,
-                                size_t *out_len,
-                                struct MoraineError *err);
-
-// As [`moraine_tx_dump_columns`], for a caller that keeps a row only while
-// `filter_snapshot < end_snapshot` (or it is null). Once `filter_snapshot`
-// reaches the transaction's read point the ended half is not read; the
-// rows are the same ones either way. Freed with `moraine_dump_columns_free`.
-//
-// # Safety
-//
-// As [`moraine_tx_dump_columns`].
-int32_t moraine_tx_dump_columns_live_at(struct MoraineTxHandle *tx,
-                                        uint64_t filter_snapshot,
-                                        struct MoraineColumnRow **out_items,
-                                        size_t *out_len,
-                                        struct MoraineError *err);
-
-// Dumps transaction-visible `ducklake_table` rows.
-// Free with `moraine_dump_tables_free`.
-//
-// # Safety
-//
-// Same pointer and lifetime contract as [`moraine_tx_dump_snapshots`].
-int32_t moraine_tx_dump_tables(struct MoraineTxHandle *tx,
-                               struct MoraineTableRow **out_items,
-                               size_t *out_len,
-                               struct MoraineError *err);
-
-// As [`moraine_tx_dump_tables`], for a caller that keeps a row only while
-// `filter_snapshot < end_snapshot` (or it is null). Once `filter_snapshot`
-// reaches the transaction's read point the ended half is not read; the
-// rows are the same ones either way. Freed with `moraine_dump_tables_free`.
-//
-// # Safety
-//
-// As [`moraine_tx_dump_tables`].
-int32_t moraine_tx_dump_tables_live_at(struct MoraineTxHandle *tx,
-                                       uint64_t filter_snapshot,
-                                       struct MoraineTableRow **out_items,
-                                       size_t *out_len,
-                                       struct MoraineError *err);
-
-// Dumps transaction-visible `ducklake_schema` rows.
-// Free with `moraine_dump_schemas_free`.
-//
-// # Safety
-//
-// Same pointer and lifetime contract as [`moraine_tx_dump_snapshots`].
-int32_t moraine_tx_dump_schemas(struct MoraineTxHandle *tx,
-                                struct MoraineSchemaRow **out_items,
-                                size_t *out_len,
-                                struct MoraineError *err);
-
-// Dumps transaction-visible `ducklake_view` rows.
-// Free with `moraine_dump_views_free`.
-//
-// # Safety
-//
-// Same pointer and lifetime contract as [`moraine_tx_dump_snapshots`].
-int32_t moraine_tx_dump_views(struct MoraineTxHandle *tx,
-                              struct MoraineViewRow **out_items,
-                              size_t *out_len,
-                              struct MoraineError *err);
-
-// As [`moraine_tx_dump_views`], for a caller that keeps a row only while
-// `filter_snapshot < end_snapshot` (or it is null). Once `filter_snapshot`
-// reaches the transaction's read point the ended half is not read; the
-// rows are the same ones either way. Freed with `moraine_dump_views_free`.
-//
-// # Safety
-//
-// As [`moraine_tx_dump_views`].
-int32_t moraine_tx_dump_views_live_at(struct MoraineTxHandle *tx,
-                                      uint64_t filter_snapshot,
-                                      struct MoraineViewRow **out_items,
-                                      size_t *out_len,
-                                      struct MoraineError *err);
-
-// Dumps transaction-visible `ducklake_table_stats` rows.
-// Free with `moraine_dump_table_stats_free`.
-//
-// # Safety
-//
-// Same pointer and lifetime contract as [`moraine_tx_dump_snapshots`].
-int32_t moraine_tx_dump_table_stats(struct MoraineTxHandle *tx,
-                                    struct MoraineTableStatsRow **out_items,
-                                    size_t *out_len,
-                                    struct MoraineError *err);
-
-// Dumps transaction-visible `ducklake_table_column_stats` rows.
-// Free with `moraine_dump_table_column_stats_free`.
-//
-// # Safety
-//
-// Same pointer and lifetime contract as [`moraine_tx_dump_snapshots`].
-int32_t moraine_tx_dump_table_column_stats(struct MoraineTxHandle *tx,
-                                           struct MoraineTableColumnStatsRow **out_items,
-                                           size_t *out_len,
-                                           struct MoraineError *err);
-
-// Dumps transaction-visible `ducklake_partition_info` rows.
-// Free with `moraine_dump_partition_info_free`.
-//
-// # Safety
-//
-// Same pointer and lifetime contract as [`moraine_tx_dump_snapshots`].
-int32_t moraine_tx_dump_partition_info(struct MoraineTxHandle *tx,
-                                       struct MorainePartitionInfoRow **out_items,
-                                       size_t *out_len,
-                                       struct MoraineError *err);
-
-// As [`moraine_tx_dump_partition_info`], for a caller that keeps a row only
-// while `filter_snapshot < end_snapshot` (or it is null). Once
-// `filter_snapshot` reaches the transaction's read point the ended half is not
-// read; the rows are the same ones either way. Freed with
-// `moraine_dump_partition_info_free`.
-//
-// # Safety
-//
-// As [`moraine_tx_dump_partition_info`].
-int32_t moraine_tx_dump_partition_info_live_at(struct MoraineTxHandle *tx,
-                                               uint64_t filter_snapshot,
-                                               struct MorainePartitionInfoRow **out_items,
-                                               size_t *out_len,
-                                               struct MoraineError *err);
-
-// Dumps transaction-visible `ducklake_sort_info` rows.
-// Free with `moraine_dump_sort_info_free`.
-//
-// # Safety
-//
-// Same pointer and lifetime contract as [`moraine_tx_dump_snapshots`].
-int32_t moraine_tx_dump_sort_info(struct MoraineTxHandle *tx,
-                                  struct MoraineSortInfoRow **out_items,
-                                  size_t *out_len,
-                                  struct MoraineError *err);
-
-// As [`moraine_tx_dump_sort_info`], for a caller that keeps a row only while
-// `filter_snapshot < end_snapshot` (or it is null). Once `filter_snapshot`
-// reaches the transaction's read point the ended half is not read; the
-// rows are the same ones either way. Freed with `moraine_dump_sort_info_free`.
-//
-// # Safety
-//
-// As [`moraine_tx_dump_sort_info`].
-int32_t moraine_tx_dump_sort_info_live_at(struct MoraineTxHandle *tx,
-                                          uint64_t filter_snapshot,
-                                          struct MoraineSortInfoRow **out_items,
-                                          size_t *out_len,
-                                          struct MoraineError *err);
-
-// Dumps transaction-visible `ducklake_macro` rows.
-// Free with `moraine_dump_macros_free`.
-//
-// # Safety
-//
-// Same pointer and lifetime contract as [`moraine_tx_dump_snapshots`].
-int32_t moraine_tx_dump_macros(struct MoraineTxHandle *tx,
-                               struct MoraineMacroRow **out_items,
-                               size_t *out_len,
-                               struct MoraineError *err);
-
-// Dumps transaction-visible `ducklake_column_mapping` rows.
-// Free with `moraine_dump_column_mappings_free`.
-//
-// # Safety
-//
-// Same pointer and lifetime contract as [`moraine_tx_dump_snapshots`].
-int32_t moraine_tx_dump_column_mappings(struct MoraineTxHandle *tx,
-                                        struct MoraineColumnMappingRow **out_items,
-                                        size_t *out_len,
-                                        struct MoraineError *err);
-
-// Dumps transaction-visible `ducklake_partition_column` rows.
-// Free with `moraine_dump_partition_columns_free`.
-//
-// # Safety
-//
-// Same pointer and lifetime contract as [`moraine_tx_dump_snapshots`].
-int32_t moraine_tx_dump_partition_columns(struct MoraineTxHandle *tx,
-                                          struct MorainePartitionColumnRow **out_items,
-                                          size_t *out_len,
-                                          struct MoraineError *err);
-
-// Dumps transaction-visible `ducklake_file_partition_value` rows.
-// Free with `moraine_dump_file_partition_values_free`.
-//
-// # Safety
-//
-// Same pointer and lifetime contract as [`moraine_tx_dump_snapshots`].
-int32_t moraine_tx_dump_file_partition_values(struct MoraineTxHandle *tx,
-                                              struct MoraineFilePartitionValueRow **out_items,
-                                              size_t *out_len,
-                                              struct MoraineError *err);
-
-// Dumps transaction-visible `ducklake_file_variant_stats` rows.
-// Free with `moraine_dump_file_variant_stats_free`.
-//
-// # Safety
-//
-// Same pointer and lifetime contract as [`moraine_tx_dump_snapshots`].
-int32_t moraine_tx_dump_file_variant_stats(struct MoraineTxHandle *tx,
-                                           struct MoraineFileVariantStatsRow **out_items,
-                                           size_t *out_len,
-                                           struct MoraineError *err);
-
-// As [`moraine_tx_dump_file_variant_stats`], narrowed to one table: the
-// rows the whole dump would show for `table_id`, staged rows included.
-// Freed with `moraine_dump_file_variant_stats_free`.
-//
-// # Safety
-//
-// As [`moraine_tx_dump_file_variant_stats`].
-int32_t moraine_tx_dump_file_variant_stats_of(struct MoraineTxHandle *tx,
-                                              uint64_t table_id,
-                                              struct MoraineFileVariantStatsRow **out_items,
-                                              size_t *out_len,
-                                              struct MoraineError *err);
-
-// Dumps transaction-visible `ducklake_sort_expression` rows.
-// Free with `moraine_dump_sort_expressions_free`.
-//
-// # Safety
-//
-// Same pointer and lifetime contract as [`moraine_tx_dump_snapshots`].
-int32_t moraine_tx_dump_sort_expressions(struct MoraineTxHandle *tx,
-                                         struct MoraineSortExpressionRow **out_items,
-                                         size_t *out_len,
-                                         struct MoraineError *err);
-
-// Dumps transaction-visible `ducklake_column_tag` rows.
-// Free with `moraine_dump_column_tags_free`.
-//
-// # Safety
-//
-// Same pointer and lifetime contract as [`moraine_tx_dump_snapshots`].
-int32_t moraine_tx_dump_column_tags(struct MoraineTxHandle *tx,
-                                    struct MoraineColumnTagRow **out_items,
-                                    size_t *out_len,
-                                    struct MoraineError *err);
-
-// Dumps transaction-visible `ducklake_view_column_tag` rows.
-// Free with `moraine_dump_view_column_tags_free`.
-//
-// # Safety
-//
-// Same pointer and lifetime contract as [`moraine_tx_dump_snapshots`].
-int32_t moraine_tx_dump_view_column_tags(struct MoraineTxHandle *tx,
-                                         struct MoraineViewColumnTagRow **out_items,
-                                         size_t *out_len,
-                                         struct MoraineError *err);
-
-// Dumps transaction-visible `ducklake_macro_impl` rows.
-// Free with `moraine_dump_macro_impls_free`.
-//
-// # Safety
-//
-// Same pointer and lifetime contract as [`moraine_tx_dump_snapshots`].
-int32_t moraine_tx_dump_macro_impls(struct MoraineTxHandle *tx,
-                                    struct MoraineMacroImplRow **out_items,
-                                    size_t *out_len,
-                                    struct MoraineError *err);
-
-// Dumps transaction-visible `ducklake_macro_parameters` rows.
-// Free with `moraine_dump_macro_parameters_free`.
-//
-// # Safety
-//
-// Same pointer and lifetime contract as [`moraine_tx_dump_snapshots`].
-int32_t moraine_tx_dump_macro_parameters(struct MoraineTxHandle *tx,
-                                         struct MoraineMacroParameterRow **out_items,
-                                         size_t *out_len,
-                                         struct MoraineError *err);
-
-// Dumps transaction-visible `ducklake_name_mapping` rows.
-// Free with `moraine_dump_name_mappings_free`.
-//
-// # Safety
-//
-// Same pointer and lifetime contract as [`moraine_tx_dump_snapshots`].
-int32_t moraine_tx_dump_name_mappings(struct MoraineTxHandle *tx,
-                                      struct MoraineNameMappingRow **out_items,
-                                      size_t *out_len,
-                                      struct MoraineError *err);
-
-// Dumps transaction-visible `ducklake_tag` rows.
-// Free with `moraine_dump_tags_free`.
-//
-// # Safety
-//
-// Same pointer and lifetime contract as [`moraine_tx_dump_snapshots`].
-int32_t moraine_tx_dump_tags(struct MoraineTxHandle *tx,
-                             struct MoraineTagRow **out_items,
-                             size_t *out_len,
-                             struct MoraineError *err);
-
-// Dumps transaction-visible `ducklake_metadata` rows.
-// Free with `moraine_dump_options_free`.
-//
-// # Safety
-//
-// Same pointer and lifetime contract as [`moraine_tx_dump_snapshots`].
-int32_t moraine_tx_dump_options(struct MoraineTxHandle *tx,
-                                struct MoraineOptionRow **out_items,
-                                size_t *out_len,
-                                struct MoraineError *err);
-
-// Dumps transaction-visible `ducklake_schema_versions` rows.
-// Free with `moraine_dump_schema_versions_free`.
-//
-// # Safety
-//
-// Same pointer and lifetime contract as [`moraine_tx_dump_snapshots`].
-int32_t moraine_tx_dump_schema_versions(struct MoraineTxHandle *tx,
-                                        struct MoraineSchemaVersionRow **out_items,
-                                        size_t *out_len,
-                                        struct MoraineError *err);
 
 // Stages `inline/schema`: the Arrow IPC schema for one `(table_id,
 // schema_version)`, written once at inline-table creation, consuming the

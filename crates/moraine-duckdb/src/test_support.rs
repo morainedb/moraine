@@ -2,16 +2,19 @@
 //! attach/transaction drivers, and staged-row cell constructors.
 
 use std::{
-    ffi::{CStr, CString},
+    ffi::{CStr, CString, c_void},
     path::{Path, PathBuf},
     ptr,
     sync::atomic::{AtomicU64, Ordering},
 };
 
 use crate::{
-    abi::moraine_attach_with_wal_store,
+    abi::{moraine_attach_with_wal_store, moraine_snapshot_scoped},
     error::{MoraineError, codes},
-    runtime::MoraineCatalogHandle,
+    metadata_cursor::{
+        MoraineMetadataCursor, moraine_metadata_cursor_free, moraine_metadata_cursor_open,
+    },
+    runtime::{MoraineCatalogHandle, MoraineInterruptProbe, MoraineSnapshotHandle},
     staged::{MoraineCell, MoraineTxHandle, moraine_tx_begin, moraine_tx_commit, moraine_tx_stage},
 };
 
@@ -132,6 +135,105 @@ pub(crate) fn attach_with_data_path(dir: &Path, data_dir: &Path) -> *mut Moraine
     assert_eq!(code, codes::OK, "attach failed: {err_message:?}");
     assert!(!handle.is_null());
     handle
+}
+
+/// The committed rows of `table_kind`, read through a fresh cursor as one
+/// page; the kind must fit a page. The caller frees the rows.
+pub(crate) fn committed_page<Row>(
+    handle: *mut MoraineCatalogHandle,
+    table_kind: i32,
+    next: unsafe extern "C" fn(
+        *mut MoraineMetadataCursor,
+        *mut *mut Row,
+        *mut usize,
+        MoraineInterruptProbe,
+        *mut c_void,
+        *mut MoraineError,
+    ) -> i32,
+) -> (*mut Row, usize) {
+    let mut cursor: *mut MoraineMetadataCursor = ptr::null_mut();
+    let mut err = MoraineError::default();
+    // SAFETY: `handle` is attached; outputs are valid local slots.
+    let code = unsafe {
+        moraine_metadata_cursor_open(
+            handle,
+            table_kind,
+            u64::MAX,
+            u64::MAX,
+            &raw mut cursor,
+            None,
+            ptr::null_mut(),
+            &raw mut err,
+        )
+    };
+    assert_eq!(code, codes::OK, "cursor open failed");
+    let mut rows: *mut Row = ptr::null_mut();
+    let mut len: usize = 0;
+    // SAFETY: `cursor` is open; outputs are valid local slots.
+    let code = unsafe {
+        next(
+            cursor,
+            &raw mut rows,
+            &raw mut len,
+            None,
+            ptr::null_mut(),
+            &raw mut err,
+        )
+    };
+    assert_eq!(code, codes::OK, "cursor page failed");
+    let mut rest: *mut Row = ptr::null_mut();
+    let mut rest_len: usize = 0;
+    // SAFETY: as above; the kind fits one page, so this page is empty.
+    let code = unsafe {
+        next(
+            cursor,
+            &raw mut rest,
+            &raw mut rest_len,
+            None,
+            ptr::null_mut(),
+            &raw mut err,
+        )
+    };
+    assert_eq!(code, codes::OK);
+    assert_eq!(rest_len, 0, "the kind did not fit one page");
+    // SAFETY: the cursor is freed exactly once; the page stays the caller's.
+    unsafe { moraine_metadata_cursor_free(cursor) };
+    (rows, len)
+}
+
+/// Opens a staged-row transaction pinned to a fresh snapshot, which its
+/// metadata cursors read at. The caller frees the snapshot after the
+/// transaction ends.
+pub(crate) fn begin_pinned(
+    handle: *mut MoraineCatalogHandle,
+) -> (*mut MoraineTxHandle, *mut MoraineSnapshotHandle) {
+    let mut snapshot: *mut MoraineSnapshotHandle = ptr::null_mut();
+    let mut err = MoraineError::default();
+    // SAFETY: `handle` is attached; outputs are valid local slots.
+    let code = unsafe {
+        moraine_snapshot_scoped(
+            handle,
+            &raw mut snapshot,
+            None,
+            ptr::null_mut(),
+            &raw mut err,
+        )
+    };
+    assert_eq!(code, codes::OK, "snapshot failed");
+    let mut tx: *mut MoraineTxHandle = ptr::null_mut();
+    // SAFETY: `handle` and `snapshot` are live; outputs are valid local slots.
+    let code = unsafe {
+        moraine_tx_begin(
+            handle,
+            snapshot,
+            &raw mut tx,
+            None,
+            ptr::null_mut(),
+            &raw mut err,
+        )
+    };
+    assert_eq!(code, codes::OK, "begin failed");
+    (tx, snapshot)
 }
 
 /// Opens a staged-row transaction and asserts success.

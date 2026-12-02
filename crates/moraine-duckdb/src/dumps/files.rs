@@ -2,16 +2,12 @@
 //! `ducklake_delete_file`, `ducklake_file_partition_value`, and
 //! `ducklake_files_scheduled_for_deletion`.
 
-use std::ffi::{c_char, c_void};
+use std::ffi::c_char;
 
-use super::{conversion::dump_row, dump_rows, free_rows};
-use crate::{
-    error::MoraineError,
-    runtime::{MoraineCatalogHandle, MoraineInterruptProbe},
-};
+use super::{conversion::dump_row, free_rows};
 
-/// One `ducklake_data_file` row, as returned by
-/// [`moraine_dump_data_files`]. Per-file partition values
+/// One `ducklake_data_file` row, as the metadata
+/// cursors page it. Per-file partition values
 /// (`ducklake_file_partition_value`) are a separate table and not
 /// carried here.
 #[repr(C)]
@@ -92,76 +88,12 @@ dump_row! {
     }
 }
 
-/// Dumps every `ducklake_data_file` row — current and history — into
-/// `*out_items`/`*out_len`.
+/// Frees the array the metadata cursors page.
 ///
 /// # Safety
 ///
-/// The shared dump-entry contract (`dump_rows`): a live `handle` from
-/// [`moraine_attach_with_wal_store`](crate::abi::moraine_attach_with_wal_store), valid writable
-/// `out_items`/`out_len`, a `probe` callable with `probe_ctx` from any
-/// thread, and a null-or-writable `err`, all for the duration of the
-/// call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn moraine_dump_data_files(
-    handle: *mut MoraineCatalogHandle,
-    out_items: *mut *mut MoraineDataFileRow,
-    out_len: *mut usize,
-    probe: MoraineInterruptProbe,
-    probe_ctx: *mut c_void,
-    err: *mut MoraineError,
-) -> i32 {
-    // SAFETY: forwarded caller contract.
-    unsafe {
-        dump_rows(
-            handle,
-            out_items,
-            out_len,
-            probe,
-            probe_ctx,
-            err,
-            moraine::ffi_support::dump_data_files,
-        )
-    }
-}
-
-/// Dumps one table's `ducklake_data_file` rows into
-/// `*out_items`/`*out_len`, in the order [`moraine_dump_data_files`] would
-/// emit them. Freed with [`moraine_dump_data_files_free`].
-///
-/// # Safety
-///
-/// As [`moraine_dump_data_files`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn moraine_dump_data_files_of(
-    handle: *mut MoraineCatalogHandle,
-    table_id: u64,
-    out_items: *mut *mut MoraineDataFileRow,
-    out_len: *mut usize,
-    probe: MoraineInterruptProbe,
-    probe_ctx: *mut c_void,
-    err: *mut MoraineError,
-) -> i32 {
-    // SAFETY: forwarded caller contract.
-    unsafe {
-        dump_rows(
-            handle,
-            out_items,
-            out_len,
-            probe,
-            probe_ctx,
-            err,
-            async |catalog| moraine::ffi_support::dump_data_files_of(catalog, table_id).await,
-        )
-    }
-}
-
-/// Frees the array returned by [`moraine_dump_data_files`].
-///
-/// # Safety
-///
-/// `items`/`len` must be exactly the pair a matching
-/// [`moraine_dump_data_files`] call wrote, not yet freed.
+/// `items`/`len` must be exactly the pair one cursor call wrote, not yet
+/// freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn moraine_dump_data_files_free(items: *mut MoraineDataFileRow, len: usize) {
     // SAFETY: forwarded caller contract.
@@ -170,8 +102,8 @@ pub unsafe extern "C" fn moraine_dump_data_files_free(items: *mut MoraineDataFil
     }
 }
 
-/// One `ducklake_delete_file` row, as returned by
-/// [`moraine_dump_delete_files`].
+/// One `ducklake_delete_file` row, as the metadata
+/// cursors page it.
 #[repr(C)]
 pub struct MoraineDeleteFileRow {
     /// `delete_file_id`.
@@ -232,76 +164,12 @@ dump_row! {
     }
 }
 
-/// Dumps every `ducklake_delete_file` row — current and history — into
-/// `*out_items`/`*out_len`.
+/// Frees the array the metadata cursors page.
 ///
 /// # Safety
 ///
-/// The shared dump-entry contract (`dump_rows`): a live `handle` from
-/// [`moraine_attach_with_wal_store`](crate::abi::moraine_attach_with_wal_store), valid writable
-/// `out_items`/`out_len`, a `probe` callable with `probe_ctx` from any
-/// thread, and a null-or-writable `err`, all for the duration of the
-/// call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn moraine_dump_delete_files(
-    handle: *mut MoraineCatalogHandle,
-    out_items: *mut *mut MoraineDeleteFileRow,
-    out_len: *mut usize,
-    probe: MoraineInterruptProbe,
-    probe_ctx: *mut c_void,
-    err: *mut MoraineError,
-) -> i32 {
-    // SAFETY: forwarded caller contract.
-    unsafe {
-        dump_rows(
-            handle,
-            out_items,
-            out_len,
-            probe,
-            probe_ctx,
-            err,
-            moraine::ffi_support::dump_delete_files,
-        )
-    }
-}
-
-/// Dumps one table's `ducklake_delete_file` rows into
-/// `*out_items`/`*out_len`, in the order [`moraine_dump_delete_files`]
-/// would emit them. Freed with [`moraine_dump_delete_files_free`].
-///
-/// # Safety
-///
-/// As [`moraine_dump_delete_files`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn moraine_dump_delete_files_of(
-    handle: *mut MoraineCatalogHandle,
-    table_id: u64,
-    out_items: *mut *mut MoraineDeleteFileRow,
-    out_len: *mut usize,
-    probe: MoraineInterruptProbe,
-    probe_ctx: *mut c_void,
-    err: *mut MoraineError,
-) -> i32 {
-    // SAFETY: forwarded caller contract.
-    unsafe {
-        dump_rows(
-            handle,
-            out_items,
-            out_len,
-            probe,
-            probe_ctx,
-            err,
-            async |catalog| moraine::ffi_support::dump_delete_files_of(catalog, table_id).await,
-        )
-    }
-}
-
-/// Frees the array returned by [`moraine_dump_delete_files`].
-///
-/// # Safety
-///
-/// `items`/`len` must be exactly the pair a matching
-/// [`moraine_dump_delete_files`] call wrote, not yet freed.
+/// `items`/`len` must be exactly the pair one cursor call wrote, not yet
+/// freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn moraine_dump_delete_files_free(
     items: *mut MoraineDeleteFileRow,
@@ -313,8 +181,8 @@ pub unsafe extern "C" fn moraine_dump_delete_files_free(
     }
 }
 
-/// One `ducklake_file_partition_value` row, as returned by
-/// [`moraine_dump_file_partition_values`] — flattened from the data-file
+/// One `ducklake_file_partition_value` row, as the metadata
+/// cursors page it — flattened from the data-file
 /// record's embedded partition values.
 #[repr(C)]
 pub struct MoraineFilePartitionValueRow {
@@ -337,46 +205,12 @@ dump_row! {
     }
 }
 
-/// Dumps every `ducklake_file_partition_value` row — one per embedded
-/// partition value of every data-file record, current and history — into
-/// `*out_items`/`*out_len`.
+/// Frees the array the metadata cursors page.
 ///
 /// # Safety
 ///
-/// The shared dump-entry contract (`dump_rows`): a live `handle` from
-/// [`moraine_attach_with_wal_store`](crate::abi::moraine_attach_with_wal_store), valid writable
-/// `out_items`/`out_len`, a `probe` callable with `probe_ctx` from any
-/// thread, and a null-or-writable `err`, all for the duration of the
-/// call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn moraine_dump_file_partition_values(
-    handle: *mut MoraineCatalogHandle,
-    out_items: *mut *mut MoraineFilePartitionValueRow,
-    out_len: *mut usize,
-    probe: MoraineInterruptProbe,
-    probe_ctx: *mut c_void,
-    err: *mut MoraineError,
-) -> i32 {
-    // SAFETY: forwarded caller contract.
-    unsafe {
-        dump_rows(
-            handle,
-            out_items,
-            out_len,
-            probe,
-            probe_ctx,
-            err,
-            moraine::ffi_support::dump_file_partition_value_rows,
-        )
-    }
-}
-
-/// Frees the array returned by [`moraine_dump_file_partition_values`].
-///
-/// # Safety
-///
-/// `items`/`len` must be exactly the pair a matching
-/// [`moraine_dump_file_partition_values`] call wrote, not yet freed.
+/// `items`/`len` must be exactly the pair one cursor call wrote, not yet
+/// freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn moraine_dump_file_partition_values_free(
     items: *mut MoraineFilePartitionValueRow,
@@ -388,8 +222,8 @@ pub unsafe extern "C" fn moraine_dump_file_partition_values_free(
     }
 }
 
-/// One `ducklake_files_scheduled_for_deletion` row, as returned by
-/// [`moraine_dump_scheduled_deletions`].
+/// One `ducklake_files_scheduled_for_deletion` row, as the metadata
+/// cursors page it.
 #[repr(C)]
 pub struct MoraineScheduledDeletionRow {
     /// `data_file_id`.
@@ -411,45 +245,12 @@ dump_row! {
     }
 }
 
-/// Dumps every `ducklake_files_scheduled_for_deletion` row into
-/// `*out_items`/`*out_len`.
+/// Frees the array the metadata cursors page.
 ///
 /// # Safety
 ///
-/// The shared dump-entry contract (`dump_rows`): a live `handle` from
-/// [`moraine_attach_with_wal_store`](crate::abi::moraine_attach_with_wal_store), valid writable
-/// `out_items`/`out_len`, a `probe` callable with `probe_ctx` from any
-/// thread, and a null-or-writable `err`, all for the duration of the
-/// call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn moraine_dump_scheduled_deletions(
-    handle: *mut MoraineCatalogHandle,
-    out_items: *mut *mut MoraineScheduledDeletionRow,
-    out_len: *mut usize,
-    probe: MoraineInterruptProbe,
-    probe_ctx: *mut c_void,
-    err: *mut MoraineError,
-) -> i32 {
-    // SAFETY: forwarded caller contract.
-    unsafe {
-        dump_rows(
-            handle,
-            out_items,
-            out_len,
-            probe,
-            probe_ctx,
-            err,
-            moraine::ffi_support::dump_scheduled_deletions,
-        )
-    }
-}
-
-/// Frees the array returned by [`moraine_dump_scheduled_deletions`].
-///
-/// # Safety
-///
-/// `items`/`len` must be exactly the pair a matching
-/// [`moraine_dump_scheduled_deletions`] call wrote, not yet freed.
+/// `items`/`len` must be exactly the pair one cursor call wrote, not yet
+/// freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn moraine_dump_scheduled_deletions_free(
     items: *mut MoraineScheduledDeletionRow,

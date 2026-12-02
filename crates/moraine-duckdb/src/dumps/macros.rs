@@ -1,15 +1,11 @@
 //! Dumps for the macro tables: `ducklake_macro`, `ducklake_macro_impl`,
 //! and `ducklake_macro_parameters`.
 
-use std::ffi::{c_char, c_void};
+use std::ffi::c_char;
 
-use super::{conversion::dump_row, dump_rows, free_rows};
-use crate::{
-    error::MoraineError,
-    runtime::{MoraineCatalogHandle, MoraineInterruptProbe},
-};
+use super::{conversion::dump_row, free_rows};
 
-/// One `ducklake_macro` row, as returned by [`moraine_dump_macros`].
+/// One `ducklake_macro` row, as the metadata cursors page it.
 #[repr(C)]
 pub struct MoraineMacroRow {
     /// `schema_id`.
@@ -35,45 +31,12 @@ dump_row! {
     }
 }
 
-/// Dumps every `ducklake_macro` row — current and history — into
-/// `*out_items`/`*out_len`.
+/// Frees a page of rows a metadata cursor returned.
 ///
 /// # Safety
 ///
-/// The shared dump-entry contract (`dump_rows`): a live `handle` from
-/// [`moraine_attach_with_wal_store`](crate::abi::moraine_attach_with_wal_store), valid writable
-/// `out_items`/`out_len`, a `probe` callable with `probe_ctx` from any
-/// thread, and a null-or-writable `err`, all for the duration of the
-/// call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn moraine_dump_macros(
-    handle: *mut MoraineCatalogHandle,
-    out_items: *mut *mut MoraineMacroRow,
-    out_len: *mut usize,
-    probe: MoraineInterruptProbe,
-    probe_ctx: *mut c_void,
-    err: *mut MoraineError,
-) -> i32 {
-    // SAFETY: forwarded caller contract.
-    unsafe {
-        dump_rows(
-            handle,
-            out_items,
-            out_len,
-            probe,
-            probe_ctx,
-            err,
-            moraine::ffi_support::dump_macros,
-        )
-    }
-}
-
-/// Frees the array returned by [`moraine_dump_macros`].
-///
-/// # Safety
-///
-/// `items`/`len` must be exactly the pair a matching [`moraine_dump_macros`]
-/// call wrote, not yet freed.
+/// `items`/`len` must be exactly the pair one cursor call wrote, not yet
+/// freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn moraine_dump_macros_free(items: *mut MoraineMacroRow, len: usize) {
     // SAFETY: forwarded caller contract.
@@ -82,8 +45,8 @@ pub unsafe extern "C" fn moraine_dump_macros_free(items: *mut MoraineMacroRow, l
     }
 }
 
-/// One `ducklake_macro_impl` row, as returned by
-/// [`moraine_dump_macro_impls`].
+/// One `ducklake_macro_impl` row, as the metadata
+/// cursors page it.
 #[repr(C)]
 pub struct MoraineMacroImplRow {
     /// `macro_id`.
@@ -107,47 +70,12 @@ dump_row! {
     }
 }
 
-/// Dumps every `ducklake_macro_impl` row — flattened from the embedded
-/// implementations of every macro record, history included, ordered by
-/// `(macro_id, impl_id)`. DuckLake's macro reconstruction consumes rows
-/// in served order.
+/// Frees the array the metadata cursors page.
 ///
 /// # Safety
 ///
-/// The shared dump-entry contract (`dump_rows`): a live `handle` from
-/// [`moraine_attach_with_wal_store`](crate::abi::moraine_attach_with_wal_store), valid writable
-/// `out_items`/`out_len`, a `probe` callable with `probe_ctx` from any
-/// thread, and a null-or-writable `err`, all for the duration of the
-/// call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn moraine_dump_macro_impls(
-    handle: *mut MoraineCatalogHandle,
-    out_items: *mut *mut MoraineMacroImplRow,
-    out_len: *mut usize,
-    probe: MoraineInterruptProbe,
-    probe_ctx: *mut c_void,
-    err: *mut MoraineError,
-) -> i32 {
-    // SAFETY: forwarded caller contract.
-    unsafe {
-        dump_rows(
-            handle,
-            out_items,
-            out_len,
-            probe,
-            probe_ctx,
-            err,
-            moraine::ffi_support::dump_macro_impl_rows,
-        )
-    }
-}
-
-/// Frees the array returned by [`moraine_dump_macro_impls`].
-///
-/// # Safety
-///
-/// `items`/`len` must be exactly the pair a matching
-/// [`moraine_dump_macro_impls`] call wrote, not yet freed.
+/// `items`/`len` must be exactly the pair one cursor call wrote, not yet
+/// freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn moraine_dump_macro_impls_free(
     items: *mut MoraineMacroImplRow,
@@ -159,8 +87,8 @@ pub unsafe extern "C" fn moraine_dump_macro_impls_free(
     }
 }
 
-/// One `ducklake_macro_parameters` row, as returned by
-/// [`moraine_dump_macro_parameters`].
+/// One `ducklake_macro_parameters` row, as the metadata
+/// cursors page it.
 #[repr(C)]
 pub struct MoraineMacroParameterRow {
     /// `macro_id`.
@@ -188,47 +116,12 @@ dump_row! {
     }
 }
 
-/// Dumps every `ducklake_macro_parameters` row — flattened from the
-/// embedded parameters of every implementation, history included, ordered
-/// by `(macro_id, impl_id, column_id)`. DuckLake's macro reconstruction
-/// consumes rows in served order.
+/// Frees the array the metadata cursors page.
 ///
 /// # Safety
 ///
-/// The shared dump-entry contract (`dump_rows`): a live `handle` from
-/// [`moraine_attach_with_wal_store`](crate::abi::moraine_attach_with_wal_store), valid writable
-/// `out_items`/`out_len`, a `probe` callable with `probe_ctx` from any
-/// thread, and a null-or-writable `err`, all for the duration of the
-/// call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn moraine_dump_macro_parameters(
-    handle: *mut MoraineCatalogHandle,
-    out_items: *mut *mut MoraineMacroParameterRow,
-    out_len: *mut usize,
-    probe: MoraineInterruptProbe,
-    probe_ctx: *mut c_void,
-    err: *mut MoraineError,
-) -> i32 {
-    // SAFETY: forwarded caller contract.
-    unsafe {
-        dump_rows(
-            handle,
-            out_items,
-            out_len,
-            probe,
-            probe_ctx,
-            err,
-            moraine::ffi_support::dump_macro_parameter_rows,
-        )
-    }
-}
-
-/// Frees the array returned by [`moraine_dump_macro_parameters`].
-///
-/// # Safety
-///
-/// `items`/`len` must be exactly the pair a matching
-/// [`moraine_dump_macro_parameters`] call wrote, not yet freed.
+/// `items`/`len` must be exactly the pair one cursor call wrote, not yet
+/// freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn moraine_dump_macro_parameters_free(
     items: *mut MoraineMacroParameterRow,

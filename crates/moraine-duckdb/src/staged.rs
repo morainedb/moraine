@@ -5,7 +5,6 @@
 //! transaction. Commit conflicts surface without internal retry. The owning
 //! catalog and its runtime must outlive every [`MoraineTxHandle`].
 
-mod dumps;
 mod inline;
 
 use std::{
@@ -14,7 +13,6 @@ use std::{
     sync::{Mutex, MutexGuard},
 };
 
-pub use dumps::*;
 pub use inline::*;
 use moraine::ffi_support::staged::{
     Cell, RowOperation, StagedTransaction, TableKind, staged_begin, staged_begin_scoped,

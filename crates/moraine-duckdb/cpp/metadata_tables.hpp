@@ -29,11 +29,6 @@ struct MetadataColumnSpec {
 using MetadataRowProvider = MetadataRows (*)(MoraineCatalogHandle *handle, MoraineInterruptProbe probe,
                                              void *probe_ctx);
 
-// As `MetadataRowProvider`, for one table's rows of a narrowable kind, in
-// the order the whole-kind provider emits them.
-using MetadataScopedRowProvider = MetadataRows (*)(MoraineCatalogHandle *handle, uint64_t table_id,
-                                                   MoraineInterruptProbe probe, void *probe_ctx);
-
 // Shared table-kind sentinel for read-only projections.
 constexpr int32_t kNotWritable = -1;
 
@@ -44,38 +39,13 @@ constexpr uint64_t kEveryVersion = UINT64_MAX;
 // already stages the registration.
 constexpr int32_t kVoidInsertable = -2;
 
-// As `MetadataRowProvider`, through an open staged transaction: the rows it
-// sees at its pinned read point, its own staged rows overlaid. `handle` and
-// the probe pair reach only `ducklake_metadata`'s provider, whose fixed rows
-// are store facts no transaction stages.
-using MetadataTxRowProvider = std::function<MetadataRows(MoraineTxHandle *tx, MoraineCatalogHandle *handle,
-                                                         MoraineInterruptProbe probe, void *probe_ctx)>;
-
-// As `MetadataTxRowProvider`, for a reader that keeps a row only while
-// `live_bound < end_snapshot` (or it is null): the ended half is skipped
-// once `live_bound` reaches the transaction's read point.
-using MetadataTxLiveRowProvider = std::function<MetadataRows(MoraineTxHandle *tx, uint64_t live_bound)>;
-
-// As `MetadataTxRowProvider`, narrowed to one table and, unless
-// `filter_snapshot` is `kEveryVersion`, to the versions live at it.
-using MetadataTxScopedRowProvider =
-    std::function<MetadataRows(MoraineTxHandle *tx, uint64_t table_id, uint64_t filter_snapshot)>;
-
-// Staged readers share one row shape. Unsupported readers are empty.
-struct MetadataTxProviders {
-	MetadataTxRowProvider provider;
-	MetadataTxLiveRowProvider live_provider;
-	MetadataTxScopedRowProvider scoped_provider;
-};
-
 using MetadataPageProvider = MetadataRows (*)(MoraineMetadataCursor *, MoraineInterruptProbe, void *);
 
 struct MetadataTableSpec {
 	const char *name;
 	std::vector<MetadataColumnSpec> columns;
+	// Rows of a kind the cursors do not page, read whole.
 	MetadataRowProvider provider;
-	// Readers that include the transaction's staged writes.
-	MetadataTxProviders tx;
 	// Staged ABI table kind, or a sentinel for read-only/no-op projections.
 	int32_t write_table_kind = kNotWritable;
 	// Lifecycle-update key columns in ABI decoder order, which can differ from
@@ -91,27 +61,17 @@ struct MetadataTableSpec {
 	int32_t scope_column = -1;
 	// Allows lifecycle filters to skip ended versions at the pinned head.
 	bool live_narrowable = false;
-	// Materializes one table's rows. Set exactly where `scope_column` is;
-	// without it a narrowable scan falls back to the whole kind.
-	//
-	// Preserve field order: table specs use positional initializers.
-	MetadataScopedRowProvider scoped_provider = nullptr;
+	// Pages the kind through a metadata cursor, at the transaction's read
+	// point with its staged rows overlaid. Preserve field order: table specs
+	// use positional initializers.
 	MetadataPageProvider page_provider = nullptr;
 	// A bounded prefix of synthetic rows, replayed with the same read handle.
 	MetadataRowProvider fixed_page_provider = nullptr;
-	bool staged_page_supported = false;
 };
 
-// Builds operation-owned rows, including the staged overlay when present.
+// Every row of the kind as the transaction sees it, its staged rows overlaid.
 std::shared_ptr<const MetadataRows> MetadataRowsFor(duckdb::ClientContext &context, duckdb::Catalog &catalog,
-                                                    const MetadataTableSpec &spec,
-                                                    duckdb::optional_idx live_bound = duckdb::optional_idx());
-
-// Builds one table's rows, including staged changes.
-// Fall back to MetadataRowsFor when a scoped provider is unavailable.
-std::shared_ptr<const MetadataRows> ScopedMetadataRowsFor(duckdb::ClientContext &context, duckdb::Catalog &catalog,
-                                                          const MetadataTableSpec &spec, uint64_t table_id,
-                                                          duckdb::optional_idx live_bound = duckdb::optional_idx());
+                                                    const MetadataTableSpec &spec);
 
 // Whether this store records the catalog version whose shape adds
 // 1.1's columns and tables. One read of the store's recorded version.

@@ -160,9 +160,10 @@ than at attach.
 moraine intercepts at DuckDB's catalog, table-scan, and DML layer. It never
 parses SQL. The catalog exposes every `ducklake_*` table DuckLake queries as an
 entry with DuckLake's own column list, transcribed in
-`cpp/metadata_table_specs.cpp`, and serves each from a `moraine_dump_*`
-provider. Tables with no modeled records are registered and empty, because
-DuckLake's commit batches join them unconditionally. `ducklake_metadata` is
+`cpp/metadata_table_specs.cpp`, and pages each through a metadata cursor at
+the transaction's read point, its staged rows overlaid. Tables with no modeled
+records are registered and empty, because DuckLake's commit batches join them
+unconditionally. `ducklake_metadata` is
 synthesized from store facts, so a fresh moraine store is a valid DuckLake
 catalog and DuckLake's bootstrap DDL never runs against one.
 
