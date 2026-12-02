@@ -596,35 +596,50 @@ pub(crate) fn warm_shape(bytes: Option<u64>) -> ScanShape {
     }
 }
 
-/// Reads one entry of each subspace every statement reads, the system keys,
-/// the live catalog, and the snapshot records, so their SST metadata is
-/// resident. Best-effort; returns how many subspaces warmed and how many
-/// failed.
-pub(crate) async fn warm_every_statement(
+/// The subspaces every statement reads: the system keys, the live catalog,
+/// and the snapshot records. Only these are worth bringing in whole.
+const EVERY_STATEMENT: [key::Subspace; 3] = [
+    key::Subspace::System,
+    key::Subspace::Current,
+    key::Subspace::Snapshot,
+];
+
+/// The warm shape for one segment: [`warm_shape`] for a subspace every
+/// statement reads, one seek for any other, so a rarely read subspace costs
+/// its SST metadata and one block, never the segment.
+fn warm_shape_for(subspace: key::Subspace, bytes: Option<u64>) -> ScanShape {
+    if EVERY_STATEMENT.contains(&subspace) {
+        warm_shape(bytes)
+    } else {
+        ScanShape::seek().retain()
+    }
+}
+
+/// Reads one entry of every segment the manifest lists, so each written
+/// subspace's SST metadata is resident before the first statement opens it.
+/// Best-effort; returns how many segments warmed and how many failed.
+pub(crate) async fn warm_written_segments(
     handle: ReadHandle<'_>,
     segments: &[census::SegmentSize],
 ) -> (usize, usize) {
-    let subspaces = [
-        key::Subspace::System,
-        key::Subspace::Current,
-        key::Subspace::Snapshot,
-    ];
+    let written: Vec<(Vec<u8>, ScanShape)> = segments
+        .iter()
+        .filter(|segment| !segment.prefix.is_empty())
+        .map(|segment| {
+            let shape = match key::Subspace::of_prefix(&segment.prefix) {
+                Some(subspace) => warm_shape_for(subspace, Some(segment.bytes)),
+                None => ScanShape::seek().retain(),
+            };
+            (segment.prefix.clone(), shape)
+        })
+        .collect();
 
-    let (warmed, failed) = stream::iter(subspaces.into_iter().map(|subspace| {
-        let prefix = key::subspace_prefix(subspace);
-        let shape = warm_shape(
-            segments
-                .iter()
-                .find(|segment| segment.prefix == prefix)
-                .map(|segment| segment.bytes),
-        );
-        async move {
-            let mut iterator = handle.scan_prefix(&prefix, .., shape).await?;
-            iterator.next().await?;
-            Ok::<(), Error>(())
-        }
+    let (warmed, failed) = stream::iter(written.into_iter().map(|(prefix, shape)| async move {
+        let mut iterator = handle.scan_prefix(&prefix, .., shape).await?;
+        iterator.next().await?;
+        Ok::<(), Error>(())
     }))
-    .buffer_unordered(subspaces.len())
+    .buffer_unordered(key::Subspace::ALL.len())
     .fold((0_usize, 0_usize), |(warmed, failed), result| async move {
         match result {
             Ok(()) => (warmed + 1, failed),
@@ -632,14 +647,17 @@ pub(crate) async fn warm_every_statement(
         }
     })
     .await;
-    tracing::info!(warmed, failed, "warmed the subspaces every statement reads");
+    tracing::info!(warmed, failed, "warmed every written segment");
     (warmed, failed)
 }
 
 #[cfg(test)]
 mod tests {
     use object_store::memory::InMemory;
-    use slatedb::IsolationLevel;
+    use slatedb::{
+        IsolationLevel, WriteBatch,
+        config::{FlushOptions, FlushType},
+    };
 
     use super::*;
     use crate::store::key::{self, Key, SysKey};
@@ -648,18 +666,83 @@ mod tests {
         Arc::new(InMemory::new())
     }
 
-    /// The warm touches the three subspaces every statement reads and
-    /// nothing else.
+    /// The warm touches every segment the manifest lists, so a cold
+    /// reader's first read of a subspace outside the three every statement
+    /// reads issues no object-store request.
     #[tokio::test]
-    async fn the_warm_touches_what_every_statement_reads() {
-        let (db, _counters) = StoreBuilder::new("warm", memory_store())
+    async fn the_warm_touches_every_written_segment() {
+        let store = memory_store();
+        let (db, _) = StoreBuilder::new("warm/segments", Arc::clone(&store))
             .open_writer()
             .await
             .unwrap();
-        let tx = db.begin(IsolationLevel::Snapshot).unwrap();
-        assert_eq!(warm_every_statement(ReadHandle::Tx(&tx), &[]).await, (3, 0));
-        tx.rollback();
+        let inline = Key::Inline(key::InlineKey::FileDeleteTable { table_id: 7 }).encode();
+        let schema_version = Key::SchemaVersion {
+            table_id: 7,
+            begin_snapshot: 3,
+        }
+        .encode();
+        let mut batch = WriteBatch::new();
+        batch.put(
+            Key::current(key::EntityKey::Schema { schema_id: 1 }).encode(),
+            b"schema".as_slice(),
+        );
+        batch.put(inline.clone(), b"inline".as_slice());
+        batch.put(schema_version.clone(), b"version".as_slice());
+        db.write(batch).await.unwrap();
+        db.flush_with_options(FlushOptions {
+            flush_type: FlushType::MemTable,
+        })
+        .await
+        .unwrap();
         db.close().await.unwrap();
+
+        let (reader, counters) = StoreBuilder::new("warm/segments", store)
+            .open_reader()
+            .await
+            .unwrap();
+        let segments = census::manifest_bytes(&reader.status().current_manifest).segments;
+        for subspace in [key::Subspace::Inline, key::Subspace::SchemaVersion] {
+            let prefix = key::subspace_prefix(subspace);
+            assert!(
+                segments.iter().any(|segment| segment.prefix == prefix),
+                "{subspace:?} was written and should be a segment"
+            );
+        }
+        assert_eq!(
+            warm_written_segments(ReadHandle::Reader(&reader), &segments).await,
+            (segments.len(), 0)
+        );
+
+        let before = counters.object_store_tally().main_gets;
+        let handle = ReadHandle::Reader(&reader);
+        assert!(handle.get(&inline).await.unwrap().is_some());
+        assert!(handle.get(&schema_version).await.unwrap().is_some());
+        assert_eq!(
+            counters.object_store_tally().main_gets,
+            before,
+            "a warmed segment's first read is served from the cache"
+        );
+        reader.close().await.unwrap();
+    }
+
+    /// A segment outside the three every statement reads warms in seek
+    /// shape whatever its size: one block, not the segment.
+    #[test]
+    fn only_the_statement_subspaces_warm_whole() {
+        let small = Some(4 * 1024);
+        assert_eq!(
+            warm_shape_for(key::Subspace::Current, small),
+            ScanShape::wide().retain()
+        );
+        assert_eq!(
+            warm_shape_for(key::Subspace::Inline, small),
+            ScanShape::seek().retain()
+        );
+        assert_eq!(
+            warm_shape_for(key::Subspace::History, small),
+            ScanShape::seek().retain()
+        );
     }
 
     /// A subspace whose segment fits one read-ahead warms in probe shape,

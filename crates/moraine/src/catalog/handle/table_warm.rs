@@ -37,7 +37,7 @@ async fn warm_prefix(handle: ReadHandle<'_>, prefix: Vec<u8>) -> Result<()> {
 }
 
 impl ReadOnlyCatalog {
-    /// Warms the SST metadata of the subspaces every statement reads into
+    /// Warms the SST metadata of every subspace the store has written into
     /// the cache, for a host that attaches first and warms after. Best-effort;
     /// a block that cannot be read is left to the read that needs it.
     ///
@@ -47,7 +47,7 @@ impl ReadOnlyCatalog {
     pub async fn warm_store(&self) -> Result<()> {
         let manifest = census::manifest_bytes(&self.store.current_manifest());
         let session = self.begin_read().await?;
-        let _ = open::warm_every_statement(session.handle(), &manifest.segments).await;
+        let _ = open::warm_written_segments(session.handle(), &manifest.segments).await;
         session.finish();
         Ok(())
     }
