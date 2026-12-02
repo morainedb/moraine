@@ -54,10 +54,10 @@ void MoraineMetadataManager::VisitMetadata(const char *name, duckdb::optional_id
 	auto bound = snapshot.IsValid() ? snapshot.GetIndex() : kEveryVersion;
 	MoraineMetadataCursor *cursor = nullptr;
 	MoraineError error {};
-	auto code = staged ? moraine_tx_metadata_cursor_open(staged, spec.write_table_kind, scope, bound, &cursor,
+	auto code = staged ? moraine_tx_metadata_cursor_open(staged, spec.table_kind, scope, bound, &cursor,
 	                                                     moraine_shim_is_interrupted, &context, &error)
-	                   : moraine_metadata_cursor_open(metadata_transaction.ReadHandle(), spec.write_table_kind, scope,
-	                                                  bound, &cursor, moraine_shim_is_interrupted, &context, &error);
+	                   : moraine_metadata_cursor_open(metadata_transaction.ReadHandle(), spec.table_kind, scope, bound,
+	                                                  &cursor, moraine_shim_is_interrupted, &context, &error);
 	if (code != MORAINE_OK) {
 		ThrowMoraineError(error);
 	}

@@ -8,6 +8,8 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+use moraine::ffi_support::staged::{Cell, RowOperation, TableKind};
+
 use crate::{
     abi::{moraine_attach_with_wal_store, moraine_snapshot_scoped},
     error::{MoraineError, codes},
@@ -15,7 +17,7 @@ use crate::{
         MoraineMetadataCursor, moraine_metadata_cursor_free, moraine_metadata_cursor_open,
     },
     runtime::{MoraineCatalogHandle, MoraineInterruptProbe, MoraineSnapshotHandle},
-    staged::{MoraineCell, MoraineTxHandle, moraine_tx_begin, moraine_tx_commit, moraine_tx_stage},
+    staged::{MoraineCell, MoraineTxHandle, moraine_tx_begin, moraine_tx_commit},
 };
 
 /// A directory under the OS temp dir, unique per call, removed on drop.
@@ -259,30 +261,54 @@ pub(crate) fn begin(handle: *mut MoraineCatalogHandle) -> *mut MoraineTxHandle {
     tx
 }
 
-/// Stages one row and asserts success.
+/// Stages one row operation on the transaction's core state and asserts
+/// success.
+pub(crate) fn stage_operation(tx: *mut MoraineTxHandle, operation: RowOperation) {
+    // SAFETY: `tx` is a live handle from `moraine_tx_begin`.
+    let tx = unsafe { &*tx };
+    tx.lock()
+        .expect("test setup: lock the staged transaction")
+        .try_stage(operation)
+        .expect("test setup: stage a row");
+}
+
+/// Stages one row of `table_kind` (`TableKind`'s discriminant order) as an
+/// insert (`0`), delete (`1`), end-snapshot update (`2`), or
+/// begin-snapshot update (`3`).
 pub(crate) fn stage(
     tx: *mut MoraineTxHandle,
     table_kind: i32,
     operation_kind: i32,
     cells: &[MoraineCell],
 ) {
-    let mut err = MoraineError::default();
-    // SAFETY: `tx` is a live handle from `moraine_tx_begin`; `cells` is a
-    // valid slice for the duration of this call.
-    let code = unsafe {
-        moraine_tx_stage(
-            tx,
-            table_kind,
-            operation_kind,
-            cells.as_ptr(),
-            cells.len(),
-            &raw mut err,
-        )
+    let table = TableKind::try_from(table_kind).expect("test setup: known table kind");
+    let cells: Vec<Cell> = cells
+        .iter()
+        .map(|cell| match cell.kind {
+            0 => Cell::Null,
+            1 => Cell::U64(cell.u64_value),
+            2 => Cell::I64(cell.i64_value),
+            3 => Cell::Bool(cell.bool_value),
+            4 => {
+                // SAFETY: test cells carry NUL-terminated strings from `StrArena`.
+                Cell::Str(
+                    unsafe { CStr::from_ptr(cell.str_value) }
+                        .to_str()
+                        .unwrap()
+                        .to_owned(),
+                )
+            }
+            other => panic!("test setup: unknown cell kind {other}"),
+        })
+        .collect();
+    let operation = match operation_kind {
+        0 => RowOperation::Insert { table, cells },
+        1 => RowOperation::Delete { table, cells },
+        2 => RowOperation::UpdateSetEnd { table, cells },
+        3 => RowOperation::UpdateSetBegin { table, cells },
+        other => panic!("test setup: unknown operation kind {other}"),
     };
-    // SAFETY: `err.message` is null or was just written by `moraine_tx_stage`.
-    assert_eq!(code, codes::OK, "stage failed: {:?}", unsafe {
-        err.message.as_ref()
-    });
+    stage_operation(tx, operation);
 }
 
 /// Commits a staged transaction, asserting success and returning the

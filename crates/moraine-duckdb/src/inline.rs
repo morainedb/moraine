@@ -997,17 +997,15 @@ pub unsafe extern "C" fn moraine_inline_file_deletes_free(
 mod tests {
     use std::ptr;
 
+    use moraine::ffi_support::staged::RowOperation;
+
     use super::*;
     use crate::{
         abi::moraine_detach,
-        arrow_ipc::MoraineArrowBytes,
-        staged::{
-            MoraineTxHandle, moraine_tx_stage_inline_flush_delete,
-            moraine_tx_stage_inline_inline_delete, moraine_tx_stage_inline_insert_owned,
-            moraine_tx_stage_inline_schema_owned,
-        },
+        staged::MoraineTxHandle,
         test_support::{
-            StrArena, TempDir, attach_ok, begin, commit, i64_cell, null_cell, stage, u64_cell,
+            StrArena, TempDir, attach_ok, begin, commit, i64_cell, null_cell, stage,
+            stage_operation, u64_cell,
         },
     };
 
@@ -1121,19 +1119,14 @@ mod tests {
         let handle = attach_ok(dir.path());
 
         let tx = begin(handle);
-        let mut err = MoraineError::default();
-        // SAFETY: `tx` is live; the schema bytes are owned by the call; `err`
-        // is a valid local slot.
-        let code = unsafe {
-            moraine_tx_stage_inline_schema_owned(
-                tx,
-                1,
-                0,
-                MoraineArrowBytes::from_vec(b"schema".to_vec()).unwrap(),
-                &raw mut err,
-            )
-        };
-        assert_eq!(code, codes::OK);
+        stage_operation(
+            tx,
+            RowOperation::InlineSchema {
+                table_id: 1,
+                schema_version: 0,
+                arrow_schema: b"schema".to_vec(),
+            },
+        );
         assert_eq!(registered_table_count(handle), 0);
 
         commit(tx);
@@ -1257,33 +1250,26 @@ mod tests {
 
         let tx = begin(handle);
         let mut arena = StrArena::new();
-        let mut err = MoraineError::default();
-        // SAFETY: `tx` is live; the schema bytes are owned by the call.
-        let code = unsafe {
-            moraine_tx_stage_inline_schema_owned(
-                tx,
-                1,
-                0,
-                MoraineArrowBytes::from_vec(b"schema".to_vec()).unwrap(),
-                &raw mut err,
-            )
-        };
-        assert_eq!(code, codes::OK);
+        stage_operation(
+            tx,
+            RowOperation::InlineSchema {
+                table_id: 1,
+                schema_version: 0,
+                arrow_schema: b"schema".to_vec(),
+            },
+        );
         for chunk in 0..2u64 {
-            // SAFETY: `tx` is live; the body is owned by the call.
-            let code = unsafe {
-                moraine_tx_stage_inline_insert_owned(
-                    tx,
-                    1,
-                    0,
-                    1,
-                    chunk * 2,
-                    2,
-                    MoraineArrowBytes::from_vec(format!("chunk-{chunk}").into_bytes()).unwrap(),
-                    &raw mut err,
-                )
-            };
-            assert_eq!(code, codes::OK);
+            stage_operation(
+                tx,
+                RowOperation::InlineInsert {
+                    table_id: 1,
+                    schema_version: 0,
+                    begin_snapshot: 1,
+                    row_id_start: chunk * 2,
+                    row_count: 2,
+                    arrow_body: format!("chunk-{chunk}").into_bytes().into(),
+                },
+            );
         }
         stage_snapshot(tx, &mut arena, 1);
         commit(tx);
@@ -1359,36 +1345,27 @@ mod tests {
         let tx = begin(handle);
         let mut arena = StrArena::new();
         let schema_bytes = b"schema";
-        let mut err = MoraineError::default();
-        // SAFETY: `tx` is live; `schema_bytes` is a valid slice; outputs
-        // are valid local slots.
-        let code = unsafe {
-            moraine_tx_stage_inline_schema_owned(
-                tx,
-                1,
-                0,
-                MoraineArrowBytes::from_vec(schema_bytes.to_vec()).unwrap(),
-                &raw mut err,
-            )
-        };
-        assert_eq!(code, codes::OK);
+        stage_operation(
+            tx,
+            RowOperation::InlineSchema {
+                table_id: 1,
+                schema_version: 0,
+                arrow_schema: schema_bytes.to_vec(),
+            },
+        );
 
         let body = b"chunk-body";
-        // SAFETY: `tx` is live; `body` is a valid slice; outputs are
-        // valid local slots.
-        let code = unsafe {
-            moraine_tx_stage_inline_insert_owned(
-                tx,
-                1,
-                0,
-                1,
-                0,
-                2,
-                MoraineArrowBytes::from_vec(body.to_vec()).unwrap(),
-                &raw mut err,
-            )
-        };
-        assert_eq!(code, codes::OK);
+        stage_operation(
+            tx,
+            RowOperation::InlineInsert {
+                table_id: 1,
+                schema_version: 0,
+                begin_snapshot: 1,
+                row_id_start: 0,
+                row_count: 2,
+                arrow_body: body.to_vec().into(),
+            },
+        );
         stage_snapshot(tx, &mut arena, 1);
         commit(tx);
 
@@ -1470,18 +1447,14 @@ mod tests {
         // Tombstone row 0; a `Table` scan at snapshot 2 must no longer
         // return it.
         let inline_delete_tx = begin(handle);
-        let mut inline_delete_err = MoraineError::default();
-        // SAFETY: `inline_delete_tx` is live; outputs are valid local slots.
-        let code = unsafe {
-            moraine_tx_stage_inline_inline_delete(
-                inline_delete_tx,
-                1,
-                0,
-                2,
-                &raw mut inline_delete_err,
-            )
-        };
-        assert_eq!(code, codes::OK);
+        stage_operation(
+            inline_delete_tx,
+            RowOperation::InlineInlineDelete {
+                table_id: 1,
+                row_id: 0,
+                end_snapshot: 2,
+            },
+        );
         let mut inline_delete_arena = StrArena::new();
         stage_snapshot(inline_delete_tx, &mut inline_delete_arena, 2);
         commit(inline_delete_tx);
@@ -1499,11 +1472,14 @@ mod tests {
         // Flush: every chunk begun at or before snapshot 2 is removed,
         // along with its consumed inline delete.
         let flush_tx = begin(handle);
-        let mut flush_err = MoraineError::default();
-        // SAFETY: `flush_tx` is live; outputs are valid local slots.
-        let code =
-            unsafe { moraine_tx_stage_inline_flush_delete(flush_tx, 1, 0, 2, &raw mut flush_err) };
-        assert_eq!(code, codes::OK);
+        stage_operation(
+            flush_tx,
+            RowOperation::InlineFlushDelete {
+                table_id: 1,
+                schema_version: 0,
+                flush_snapshot: 2,
+            },
+        );
         let mut flush_arena = StrArena::new();
         stage_snapshot(flush_tx, &mut flush_arena, 3);
         commit(flush_tx);

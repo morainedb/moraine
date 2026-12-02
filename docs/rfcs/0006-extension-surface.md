@@ -172,22 +172,14 @@ reconstruction therefore need no logic in moraine. Stored column types are
 translated at one point, `DuckLakeColumnType`, from DuckDB SQL names to
 DuckLake's lowercase vocabulary.
 
-DuckLake's `INSERT`, `UPDATE`, and `DELETE` against these tables reach the core
-through four entry points: `moraine_tx_begin`, `moraine_tx_stage`,
-`moraine_tx_commit`, and `moraine_tx_rollback`. Every id, counter,
-`schema_version`, and `begin_snapshot` value DuckLake authors crosses the ABI
-verbatim. One convention is interpreted: an `UPDATE ... SET end_snapshot`
-becomes a `current`-key delete plus a `history`-key write, because
-[the storage format](0001-storage-format.md) encodes the lifecycle columns in
-the key. DuckLake's delete-rewrite also issues an
-`UPDATE ... SET begin_snapshot` against the replacement file it inserted in the
-same transaction, staged as `RowOperation::UpdateSetBegin` on
-`ducklake_data_file` only.
-
-The shim enforces DuckLake's primary keys. An insert whose id
-already names a live row under one of them is refused with `CONSTRAINT`, and the
-message carries no retry substring. No name uniqueness is enforced on any name
-column, because DuckLake declares none and polices naming in its binder.
+The metadata catalog is read-only. `INSERT`, `UPDATE`, `DELETE`, `CREATE
+TABLE`, and `DROP` against any of its tables, the inline tables included, are
+refused at plan time with `moraine: the metadata catalog is read-only`. Every
+write reaches the core as a typed request or through the maintenance verbs
+`moraine_tx_expire_snapshots` and `moraine_tx_remove_scheduled_files`; the
+metadata transaction (`moraine_tx_begin`, `moraine_tx_commit`,
+`moraine_tx_rollback`) pins its reads and carries that staging. Tests that need
+a state no statement produces seed it through the `moraine` crate.
 
 With inlining on, DuckLake creates and drives per-table physical tables named
 `ducklake_inlined_data_<table_id>_<schema_version>` and

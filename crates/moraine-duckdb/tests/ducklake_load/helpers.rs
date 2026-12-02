@@ -70,6 +70,41 @@ pub const ROW_COUNT: u64 = 5;
 /// the real Parquet file's stats: DuckLake's own reader uses the
 /// registered `footer_size` to seek to the file's metadata footer, so a
 /// placeholder `0` throws `Invalid Input Error: Invalid footer length`.
+/// Runs `f` against the store's catalog, opened through the `moraine` crate
+/// between CLI sessions: the way a test seeds state no SQL statement writes.
+pub fn with_catalog(dir: &Path, f: impl AsyncFnOnce(&Catalog)) {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("test setup: build tokio runtime");
+    rt.block_on(async {
+        let store =
+            Arc::new(LocalFileSystem::new_with_prefix(dir).expect("test setup: open local store"));
+        let catalog = Catalog::open(store, CatalogOptions::default())
+            .await
+            .expect("test setup: open catalog");
+        f(&catalog).await;
+        catalog.close().await.expect("test setup: close catalog");
+    });
+}
+
+/// Deregisters one inlined table version, as the flush cleanup of an emptied
+/// version does, through the core's staged transaction.
+pub fn deregister_inline_table(dir: &Path, table_id: u64, schema_version: u64) {
+    use moraine::ffi_support::staged::{RowOperation, staged_begin};
+    with_catalog(dir, async |catalog| {
+        let mut tx = staged_begin(catalog, None, String::new(), None)
+            .await
+            .expect("test setup: begin a staged transaction");
+        tx.try_stage(RowOperation::InlineSchemaDrop {
+            table_id,
+            schema_version,
+        })
+        .expect("test setup: stage the deregistration");
+        tx.commit().await.expect("test setup: commit");
+    });
+}
+
 pub fn seed(dir: &Path, file_size_bytes: u64, footer_size: u64) {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()

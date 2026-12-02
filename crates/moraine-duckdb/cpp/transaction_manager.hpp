@@ -67,25 +67,7 @@ public:
 	// Transfers ownership to the caller; null if no write transaction was opened.
 	MoraineTxHandle *TakeStagedTx();
 
-	// Assigns stable row IDs that remain addressable after later scans and writes.
-	uint64_t RegisterScannedRows(const MetadataTableSpec &spec, std::shared_ptr<const MetadataRows> rows);
-	using ScannedRowResolver = std::function<const std::vector<duckdb::Value> *(uint64_t)>;
-	static constexpr uint64_t kScannedRunCapacity = uint64_t(1) << 40;
-	uint64_t RegisterScannedCursor(const MetadataTableSpec &spec, ScannedRowResolver resolver);
-
-	// The row a scan emitted `row_id` for, or null if no run of this
-	// transaction covers it. A streamed row stays valid until the next lookup.
-	const std::vector<duckdb::Value> *ScannedRow(const MetadataTableSpec &spec, uint64_t row_id) const;
-
 private:
-	// One scan's rows, at the id its first row was handed out at.
-	struct ScannedRun {
-		const MetadataTableSpec *spec;
-		uint64_t base;
-		std::shared_ptr<const MetadataRows> rows;
-		ScannedRowResolver resolver;
-	};
-
 	MoraineSnapshotHandle *snapshot_;
 	MoraineCatalogHandle *catalog_handle_;
 	bool schemas_loaded_ = false;
@@ -98,9 +80,6 @@ private:
 	// Serializes opening and taking the staged transaction.
 	mutable std::mutex staged_state_lock_;
 	// Ascending runs; executor scans and write sinks may access these concurrently.
-	std::vector<ScannedRun> scanned_runs_;
-	uint64_t next_scanned_row_id_ = 0;
-	mutable std::mutex scanned_runs_lock_;
 
 	// Caller holds staged_state_lock_.
 	MoraineTxHandle *OpenStagedTx();

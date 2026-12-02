@@ -1,7 +1,6 @@
 #include "metadata_manager.hpp"
 
 #include "catalog.hpp"
-#include "staged_write.hpp"
 #include "transaction_manager.hpp"
 
 #include "storage/ducklake_catalog.hpp"

@@ -29,15 +29,11 @@ struct MetadataColumnSpec {
 using MetadataRowProvider = MetadataRows (*)(MoraineCatalogHandle *handle, MoraineInterruptProbe probe,
                                              void *probe_ctx);
 
-// Shared table-kind sentinel for read-only projections.
-constexpr int32_t kNotWritable = -1;
+// A synthesized table with no keyspace kind of its own.
+constexpr int32_t kNoTableKind = -1;
 
 // Every-version sentinel; zero is a valid snapshot ID.
 constexpr uint64_t kEveryVersion = UINT64_MAX;
-
-// Accept inline-registry INSERTs without staging them twice: the paired CREATE TABLE
-// already stages the registration.
-constexpr int32_t kVoidInsertable = -2;
 
 using MetadataPageProvider = MetadataRows (*)(MoraineMetadataCursor *, MoraineInterruptProbe, void *);
 
@@ -46,17 +42,12 @@ struct MetadataTableSpec {
 	std::vector<MetadataColumnSpec> columns;
 	// Rows of a kind the cursors do not page, read whole.
 	MetadataRowProvider provider;
-	// Staged ABI table kind, or a sentinel for read-only/no-op projections.
-	int32_t write_table_kind = kNotWritable;
-	// Lifecycle-update key columns in ABI decoder order, which can differ from
-	// declaration order. Empty means end_snapshot UPDATE is unsupported.
+	// The keyspace kind the cursor reads, or `kNoTableKind`.
+	int32_t table_kind = kNoTableKind;
+	// Key columns of a versioned kind. Empty for unversioned kinds.
 	std::vector<duckdb::idx_t> end_key_columns;
 	// Lifecycle column; meaningful only when end_key_columns is nonempty.
 	duckdb::idx_t end_snapshot_column = 0;
-	// Delete key columns in ABI decoder order. Empty rejects matching deletes.
-	std::vector<duckdb::idx_t> delete_key_columns;
-	// Arbitrary SET lists update unversioned statistics rows in place.
-	bool overlay_updatable = false;
 	// Table ID column for scoped dumps, or -1 to materialize the whole kind.
 	int32_t scope_column = -1;
 	// Allows lifecycle filters to skip ended versions at the pinned head.
@@ -82,8 +73,7 @@ bool MoraineServesExtendedCatalog(MoraineCatalogHandle *handle);
 // shape; returns the same static instance every call for a given shape.
 const std::vector<MetadataTableSpec> &MoraineMetadataTableSpecs(bool extended = false);
 
-// A synthesized metadata table. Scans materialize rows through its spec;
-// staged writes use the same spec to decode row IDs and columns.
+// A synthesized metadata table. Scans materialize rows through its spec.
 class MoraineMetadataTableEntry : public duckdb::TableCatalogEntry {
 public:
 	MoraineMetadataTableEntry(duckdb::Catalog &catalog, duckdb::SchemaCatalogEntry &schema,
@@ -96,10 +86,6 @@ public:
 	                                      duckdb::unique_ptr<duckdb::FunctionData> &bind_data) override;
 	duckdb::TableStorageInfo GetStorageInfo(duckdb::ClientContext &context) override;
 
-	// Exposed for the staged-write path (staged_write.cpp): the column
-	// shape and `table_kind` needed to translate an incoming DataChunk row
-	// into a `moraine_tx_stage` call, and the catalog handle
-	// `moraine_tx_begin` opens against.
 	const MetadataTableSpec &Spec() const {
 		return spec_;
 	}

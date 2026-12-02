@@ -323,41 +323,6 @@ fn ducklake_set_option_overwrites_an_existing_option_row() {
     );
 }
 
-/// An option row can be removed, which is what resets an option to its
-/// default. The staged delete carries the row's key columns — key and
-/// scope — as every other raw-delete kind does, so the core has to decode
-/// that shape rather than a whole row.
-#[test]
-#[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
-fn ducklake_an_option_row_can_be_deleted() {
-    let dir = TempDir::new("setopt-delete-store");
-    let data_dir = TempDir::new("setopt-delete-data");
-    let store = dir.path();
-    let data_path = data_dir.path();
-
-    run_ducklake_sql(
-        store,
-        data_path,
-        "CALL lake.set_option('parquet_compression', 'zstd');",
-    );
-    run_ducklake_sql(
-        store,
-        data_path,
-        "DELETE FROM __ducklake_metadata_lake.ducklake_metadata \
-         WHERE key = 'parquet_compression';",
-    );
-    assert_eq!(
-        csv_rows(&run_ducklake_sql(
-            store,
-            data_path,
-            "SELECT count(*) FROM __ducklake_metadata_lake.ducklake_metadata \
-             WHERE key = 'parquet_compression';",
-        )),
-        vec![vec!["0"]],
-        "the option is gone, so it resolves to its default again"
-    );
-}
-
 /// A name-mapping registration is data-only: registering foreign Parquet
 /// writes `ducklake_column_mapping` / `ducklake_name_mapping` rows and a
 /// data file, and must carry `schema_version` forward — the mapping
@@ -574,10 +539,4 @@ fn append_statistics_match_sql_after_schema_changes_and_rollback() {
     twin.probe("SELECT table_id, column_id, contains_null, contains_nan, min_value, max_value, extra_stats FROM __ducklake_metadata_lake.ducklake_table_column_stats ORDER BY table_id, column_id;");
     twin.probe("SELECT rowid, i, s, f, added FROM lake.main.t ORDER BY rowid;");
     twin.probe("SELECT snapshot_id, changes_made, author, commit_message, commit_extra_info FROM __ducklake_metadata_lake.ducklake_snapshot_changes ORDER BY snapshot_id;");
-
-    twin.apply(
-        "DELETE FROM __ducklake_metadata_lake.ducklake_table_column_stats WHERE column_id = 2;
-                INSERT INTO lake.main.t VALUES (60, 'missing stats stay missing', 6.0, 45);",
-    );
-    twin.probe("SELECT column_id, min_value, max_value FROM __ducklake_metadata_lake.ducklake_table_column_stats ORDER BY column_id;");
 }

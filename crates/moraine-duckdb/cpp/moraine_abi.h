@@ -704,9 +704,9 @@ typedef struct MoraineInlineChunk {
   void *owner;
 } MoraineInlineChunk;
 
-// One value in a staged row. Mirrors [`Cell`] as a tagged struct across
-// the C boundary; `str_value` is borrowed, valid only for the duration of
-// the [`moraine_tx_stage`] call that reads it.
+// One value in a request row, as a tagged struct across the C boundary;
+// `str_value` is borrowed, valid only for the duration of the call that
+// reads it.
 typedef struct MoraineCell {
   // `0` = NULL, `1` = u64, `2` = i64, `3` = bool, `4` = string.
   int32_t kind;
@@ -1446,14 +1446,6 @@ typedef struct MoraineFileChangeRow {
   // Number of inline masks.
   size_t inlined_len;
 } MoraineFileChangeRow;
-
-// One physical inline version selected for deletion.
-typedef struct MoraineInlineRowVersion {
-  // Logical row identifier.
-  uint64_t row_id;
-  // Snapshot that inserted this version.
-  uint64_t begin_snapshot;
-} MoraineInlineRowVersion;
 
 #ifdef __cplusplus
 extern "C" {
@@ -3920,36 +3912,6 @@ int32_t moraine_tx_begin(struct MoraineCatalogHandle *handle,
                          void *probe_ctx,
                          struct MoraineError *err);
 
-// Accumulates one staged row mutation. Nothing touches the store until
-// [`moraine_tx_commit`]. `table_kind` is [`TableKind`]'s discriminant
-// order (`0` = `Snapshot`, `1` = `SnapshotChanges`, `2` = `Schema`, `3` =
-// `Table`, `4` = `View`, `5` = `Column`, `6` = `DataFile`, `7` =
-// `DeleteFile`, `8` = `TableStats`, `9` = `TableColumnStats`, `10` =
-// `FileColumnStats`, `11` = `SchemaVersions`, `12` = `PartitionInfo`,
-// `13` = `PartitionColumn`, `14` = `FilePartitionValue`, `15` =
-// `SortInfo`, `16` = `SortExpression`, `17` = `Tag`, `18` =
-// `ColumnTag`, `19` = `FilesScheduledForDeletion`); `operation_kind` is
-// `0` = insert, `1` = delete, `2` = update-sets-`end_snapshot`, `3` =
-// update-sets-`begin_snapshot`. `cells` are positional
-// in the column order the shim declares for `table_kind`'s table (a delete
-// or update-set-end row carries only the key columns, per [`RowOperation`]'s
-// variants).
-//
-// # Safety
-//
-// `tx` must be a pointer previously returned by [`moraine_tx_begin`]
-// and not yet committed or rolled back. `cells`, if `cells_len` is
-// nonzero, must point to `cells_len` valid [`MoraineCell`]s (every
-// non-null `str_value` inside a valid NUL-terminated UTF-8 C string).
-// `err`, if non-null, must be a valid, writable [`MoraineError`]. All
-// for the duration of this call.
-int32_t moraine_tx_stage(struct MoraineTxHandle *tx,
-                         int32_t table_kind,
-                         int32_t operation_kind,
-                         const struct MoraineCell *cells,
-                         size_t cells_len,
-                         struct MoraineError *err);
-
 // Stages the expiry of `snapshots` onto `tx`: their records and every
 // version, file, and inlined row no surviving snapshot sees go, the files
 // scheduled for removal. Writes the reclaimed name-mapping ids to
@@ -4039,145 +4001,6 @@ int32_t moraine_tx_commit(struct MoraineTxHandle *tx,
 // `tx`, if non-null, must be a pointer previously returned by
 // [`moraine_tx_begin`] and not yet committed or rolled back.
 void moraine_tx_rollback(struct MoraineTxHandle *tx);
-
-// Stages `inline/schema`: the Arrow IPC schema for one `(table_id,
-// schema_version)`, written once at inline-table creation, consuming the
-// encoded buffer.
-//
-// # Safety
-//
-// `tx` must be a pointer previously returned by [`moraine_tx_begin`] and
-// not yet committed or rolled back. `arrow_schema` must be an unconsumed
-// value returned by [`crate::arrow_ipc::moraine_arrow_encode_schema`].
-// `err`, if non-null, must be a valid, writable [`MoraineError`]. All for
-// the duration of this call.
-int32_t moraine_tx_stage_inline_schema_owned(struct MoraineTxHandle *tx,
-                                             uint64_t table_id,
-                                             uint64_t schema_version,
-                                             struct MoraineArrowBytes arrow_schema,
-                                             struct MoraineError *err);
-
-// Consumes an encoded Arrow chunk body directly into the staged row.
-//
-// # Safety
-//
-// Same `tx`/`err` contract as [`moraine_tx_stage_inline_schema_owned`].
-// `arrow_body` must be an unconsumed value returned by
-// [`crate::arrow_ipc::moraine_arrow_encode_chunk`].
-int32_t moraine_tx_stage_inline_insert_owned(struct MoraineTxHandle *tx,
-                                             uint64_t table_id,
-                                             uint64_t schema_version,
-                                             uint64_t begin_snapshot,
-                                             uint64_t row_id_start,
-                                             uint64_t row_count,
-                                             struct MoraineArrowBytes arrow_body,
-                                             struct MoraineError *err);
-
-// Stages `inline/inline_delete`: tombstones one inlined-insert row.
-//
-// # Safety
-//
-// `tx` must be a pointer previously returned by [`moraine_tx_begin`]
-// and not yet committed or rolled back. `err`, if non-null, must be a
-// valid, writable [`MoraineError`]. Both for the duration of this call.
-int32_t moraine_tx_stage_inline_inline_delete(struct MoraineTxHandle *tx,
-                                              uint64_t table_id,
-                                              uint64_t row_id,
-                                              uint64_t end_snapshot,
-                                              struct MoraineError *err);
-
-// Stages `inline/file_delete`: an inlined delete against a Parquet-file row.
-//
-// # Safety
-//
-// Same contract as [`moraine_tx_stage_inline_inline_delete`].
-int32_t moraine_tx_stage_inline_file_delete(struct MoraineTxHandle *tx,
-                                            uint64_t table_id,
-                                            uint64_t data_file_id,
-                                            uint64_t row_id,
-                                            uint64_t begin_snapshot,
-                                            struct MoraineError *err);
-
-// Stages the removal of one live `inline/file_delete` record, which a
-// `DELETE` against `ducklake_inlined_delete_<table_id>` translates to.
-// Naming a record the table does not carry is [`codes::CORRUPTION`], not
-// a no-op.
-//
-// # Safety
-//
-// Same contract as [`moraine_tx_stage_inline_inline_delete`].
-int32_t moraine_tx_stage_inline_file_delete_remove(struct MoraineTxHandle *tx,
-                                                   uint64_t table_id,
-                                                   uint64_t data_file_id,
-                                                   uint64_t row_id,
-                                                   struct MoraineError *err);
-
-// Stages exact inline-version deletion, preserving unselected rows.
-//
-// # Safety
-//
-// Same `tx`/`err` contract as [`moraine_tx_stage_inline_inline_delete`].
-// `rows` must address `len` readable elements for this call, or may be
-// null when `len` is zero. The elements are copied before returning.
-int32_t moraine_tx_stage_inline_rows_delete(struct MoraineTxHandle *tx,
-                                            uint64_t table_id,
-                                            uint64_t schema_version,
-                                            const struct MoraineInlineRowVersion *rows,
-                                            size_t len,
-                                            struct MoraineError *err);
-
-// Stages a flush-delete: removes every `inline/insert` chunk begun at or
-// before `flush_snapshot` for `(table_id, schema_version)`, plus the
-// `inline/inline_delete` tombstones those chunks' rows consumed.
-//
-// # Safety
-//
-// Same contract as [`moraine_tx_stage_inline_inline_delete`].
-int32_t moraine_tx_stage_inline_flush_delete(struct MoraineTxHandle *tx,
-                                             uint64_t table_id,
-                                             uint64_t schema_version,
-                                             uint64_t flush_snapshot,
-                                             struct MoraineError *err);
-
-// Stages the table-wide form of
-// [`moraine_tx_stage_inline_file_delete_remove`]: removes every
-// `inline/file_delete` record for `table_id` in one operation.
-//
-// Staged in place of the per-record calls when a clear matched every
-// record the table carries, which is what a flush's unqualified `DELETE`
-// against `ducklake_inlined_delete_<table_id>` always does.
-//
-// # Safety
-//
-// Same contract as [`moraine_tx_stage_inline_inline_delete`].
-int32_t moraine_tx_stage_inline_file_delete_clear(struct MoraineTxHandle *tx,
-                                                  uint64_t table_id,
-                                                  struct MoraineError *err);
-
-// Stages the drop of `ducklake_inlined_delete_<table_id>`: removes every
-// `inline/file_delete` record for the table and the existence marker with
-// them, so the name stops resolving rather than resolving empty.
-//
-// # Safety
-//
-// Same contract as [`moraine_tx_stage_inline_inline_delete`].
-int32_t moraine_tx_stage_inline_file_delete_table_drop(struct MoraineTxHandle *tx,
-                                                       uint64_t table_id,
-                                                       struct MoraineError *err);
-
-// Stages a schema-version-scoped deregistration: removes only the
-// `inline/schema` record for `(table_id, schema_version)`, leaving any
-// other schema version's `inline/*` records untouched.
-//
-// # Safety
-//
-// `tx` must be a pointer previously returned by [`moraine_tx_begin`]
-// and not yet committed or rolled back. `err`, if non-null, must be a
-// valid, writable [`MoraineError`]. Both for the duration of this call.
-int32_t moraine_tx_stage_inline_schema_drop(struct MoraineTxHandle *tx,
-                                            uint64_t table_id,
-                                            uint64_t schema_version,
-                                            struct MoraineError *err);
 
 #ifdef __cplusplus
 }  // extern "C"

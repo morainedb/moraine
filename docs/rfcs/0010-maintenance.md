@@ -108,11 +108,8 @@ path is inserted into `ducklake_files_scheduled_for_deletion`. Time travel
 into the merged file filters rows by `snapshot_id`.
 
 **Rewrite.** Survivors are written to a new file with their original row
-ids. The source data file and its consumed delete file are ended with `SET
-end_snapshot`. The replacement's `begin_snapshot` is then rebased with
-`UPDATE ducklake_data_file SET begin_snapshot`
-(`RowOperation::UpdateSetBegin`), which only `ducklake_data_file` accepts
-and only for its live version. Nothing is scheduled.
+ids. The source data file and its consumed delete file end at the commit,
+and the replacement begins there. Nothing is scheduled.
 
 Compaction never allocates row ids. DuckLake stages no change to
 `next_row_id`, so the table statistics carry whatever was there. Index

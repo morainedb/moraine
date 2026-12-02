@@ -1,39 +1,5 @@
 use crate::helpers::*;
 
-/// A selective metadata deletion cannot drain unmatched rows in its chunk.
-#[test]
-#[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
-fn selective_inline_deletion_preserves_unmatched_rows() {
-    let store = TempDir::new("inline-selective-store");
-    let data = TempDir::new("inline-selective-data");
-    run_ducklake_sql(
-        store.path(),
-        data.path(),
-        "CREATE TABLE lake.main.t(i BIGINT);\
-         INSERT INTO lake.main.t VALUES (1), (2), (3);\
-         DELETE FROM __ducklake_metadata_lake.ducklake_inlined_data_1_1 WHERE i = 99;",
-    );
-    run_ducklake_sql(
-        store.path(),
-        data.path(),
-        "DELETE FROM __ducklake_metadata_lake.ducklake_inlined_data_1_1 WHERE i = 2;",
-    );
-    let read = || {
-        csv_rows(&run_ducklake_sql(
-            store.path(),
-            data.path(),
-            "SELECT i FROM lake.main.t ORDER BY i;",
-        ))
-    };
-    assert_eq!(read(), vec![vec!["1"], vec!["3"]]);
-    run_ducklake_sql(
-        store.path(),
-        data.path(),
-        "CALL ducklake_flush_inlined_data('lake');",
-    );
-    assert_eq!(read(), vec![vec!["1"], vec!["3"]]);
-}
-
 #[test]
 #[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
 fn ducklake_inline_data_round_trip_through_flush() {
@@ -1089,12 +1055,13 @@ fn ducklake_inline_flush_spans_several_scan_windows() {
     assert_ne!(post_flush_files, vec![vec!["0".to_string()]]);
 }
 
-/// Re-creating a deregistered inlined table registers it again, so rows
-/// written under it afterwards drain. Its retained schema record keeps
-/// the name resolving and must not read as "already there".
+/// An inline write into a table whose current version is deregistered
+/// registers a fresh version, as DuckLake mints one, and the rows drain at
+/// the next flush. The retained record of the old version keeps its name
+/// resolving.
 #[test]
 #[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
-fn recreating_a_deregistered_inlined_table_registers_it_again() {
+fn writing_under_a_deregistered_inlined_table_registers_it_again() {
     let dir = TempDir::new("inline-reregister");
     let data_dir = TempDir::new("inline-reregister-data");
     let store = dir.path();
@@ -1121,7 +1088,7 @@ fn recreating_a_deregistered_inlined_table_registers_it_again() {
         data_path,
         "CALL ducklake_flush_inlined_data('lake');",
     );
-    run_standalone_sql(store, "DROP TABLE m.ducklake_inlined_data_1_1;");
+    deregister_inline_table(store, 1, 1);
     let after_drop = csv_rows(&run_standalone_sql(
         store,
         "SELECT count(*) FROM m.ducklake_inlined_data_tables;",
@@ -1136,29 +1103,25 @@ fn recreating_a_deregistered_inlined_table_registers_it_again() {
     ));
     assert_eq!(still_binds, vec![vec!["0".to_string()]]);
 
-    run_standalone_sql(
-        store,
-        "CREATE TABLE IF NOT EXISTS m.ducklake_inlined_data_1_1(row_id BIGINT, \
-         begin_snapshot BIGINT, end_snapshot BIGINT, i BIGINT);",
-    );
-    let after_recreate = csv_rows(&run_standalone_sql(
+    run_ducklake_sql(store, data_path, "INSERT INTO lake.main.t VALUES (3);");
+    let after_write = csv_rows(&run_standalone_sql(
         store,
         "SELECT table_name, schema_version FROM m.ducklake_inlined_data_tables;",
     ));
     assert_eq!(
-        after_recreate,
+        after_write,
         vec![vec![
-            "ducklake_inlined_data_1_1".to_string(),
-            "1".to_string()
+            "ducklake_inlined_data_1_2".to_string(),
+            "2".to_string()
         ]],
-        "a re-created version is registered again, so a flush enumerates it"
+        "the write registers a fresh version, so a flush enumerates it"
     );
 
     // Rows written under the re-registered version reach a data file.
     run_ducklake_sql(
         store,
         data_path,
-        "INSERT INTO lake.main.t VALUES (3);\nCALL ducklake_flush_inlined_data('lake');",
+        "CALL ducklake_flush_inlined_data('lake');",
     );
     let flushed = csv_rows(&run_standalone_sql(
         store,
@@ -1192,7 +1155,7 @@ fn attaching_re_registers_a_deregistered_inlined_table_that_still_holds_rows() {
 
     // The stranding: the version leaves the registry with its rows still
     // under it, so no later flush enumerates it and nothing re-creates it.
-    run_standalone_sql(store, "DROP TABLE m.ducklake_inlined_data_1_1;");
+    deregister_inline_table(store, 1, 1);
 
     let read_only = csv_rows(&run_standalone_read_only_sql(
         store,
