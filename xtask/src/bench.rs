@@ -10,6 +10,7 @@
 //! seeding are excluded, and `ATTACH` is itself a timed phase.
 
 pub mod backends;
+pub mod cli;
 pub mod concurrent;
 mod endpoints;
 pub mod in_process;
@@ -31,7 +32,7 @@ use backends::{BackendKind, PostgresHandle, QuackHandle, RemoteCatalog, SessionP
 use report::{Report, Row};
 use timing::{Statement, phase_seconds};
 
-use crate::{catalog_target::CatalogTarget, duckdb, ducklake_patch};
+use crate::{catalog_target::CatalogTarget, duckdb};
 
 /// The WAL flush spacing the latency workloads pin moraine to, so they
 /// measure catalog work rather than the wait for the next flush.
@@ -207,9 +208,11 @@ impl SessionContext {
     /// Builds and packages the extension, finds the CLI, and reads the
     /// store from the environment; `local_root` holds local catalogs.
     fn prepare(local_root: PathBuf, cache_dir: Option<PathBuf>) -> anyhow::Result<Self> {
-        let extension = duckdb::build_and_package_extension(&ducklake_patch::prepare()?)?;
+        let cli::Artifacts {
+            cli,
+            moraine: extension,
+        } = cli::Artifacts::prepare()?;
         println!("ok: packaged {}", extension.display());
-        let cli = duckdb::ensure_duckdb_cli()?;
         println!("ok: duckdb CLI at {}", cli.display());
 
         let store = CatalogTarget::from_environment(local_root);

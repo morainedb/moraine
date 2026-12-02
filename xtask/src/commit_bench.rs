@@ -5,23 +5,17 @@
 //! time; Moraine's tracing event supplies core commit time; SlateDB's
 //! recorder supplies the physical request count and request-latency sum.
 
-use std::{
-    env,
-    fmt::Write as _,
-    io::Write as _,
-    path::Path,
-    process::{Command, Stdio},
-};
+use std::{env, fmt::Write as _};
 
 use anyhow::{Context, bail, ensure};
 
 use crate::{
     bench::{
+        cli::{Artifacts, marker_fields, parse_field},
         support::TempDir,
         timing::{median, parse_run_times, spread},
     },
     catalog_target::{CatalogTarget, sql_literal},
-    duckdb, ducklake_patch,
 };
 
 const DEFAULT_FILES: &[usize] = &[16];
@@ -93,29 +87,8 @@ struct Breakdown {
     errors: u64,
 }
 
-fn parse_field<T>(fields: &[&str], index: usize, name: &str) -> anyhow::Result<T>
-where
-    T: std::str::FromStr,
-    T::Err: std::error::Error + Send + Sync + 'static,
-{
-    fields
-        .get(index)
-        .with_context(|| format!("missing `{name}`"))?
-        .parse()
-        .with_context(|| format!("parsing `{name}`"))
-}
-
 fn parse_breakdown(stdout: &str) -> anyhow::Result<Breakdown> {
-    let row = stdout
-        .lines()
-        .find(|line| line.starts_with(MARKER))
-        .with_context(|| format!("benchmark result row is missing from CLI output:\n{stdout}"))?;
-    let fields: Vec<&str> = row.split(',').collect();
-    ensure!(
-        fields.len() == 19,
-        "benchmark result has {} fields",
-        fields.len()
-    );
+    let fields = marker_fields(stdout, MARKER, 19)?;
     Ok(Breakdown {
         metadata_statements: parse_field(&fields, 1, "metadata_statements")?,
         metadata_milliseconds: parse_field(&fields, 2, "metadata_ms")?,
@@ -172,13 +145,8 @@ fn report_sql() -> &'static str {
      FROM metadata, committed_scan, core, durable, after, io_before AS before;"
 }
 
-struct Artifacts<'a> {
-    cli: &'a Path,
-    moraine: &'a Path,
-}
-
 fn run_once(
-    artifacts: &Artifacts<'_>,
+    artifacts: &Artifacts,
     target: &CatalogTarget,
     files: usize,
     commits: usize,
@@ -191,22 +159,7 @@ fn run_once(
     let data_path = temp.data();
     let catalog_uri = target.catalog_uri(&format!("commit-breakdown-{files}"))?;
 
-    let mut script = String::new();
-    let _ = writeln!(script, "SET threads=1;");
-    let _ = writeln!(
-        script,
-        "SET extension_directory={};",
-        sql_literal(&duckdb::extension_install_directory().display().to_string())
-    );
-    script.push_str(&target.extensions_sql());
-    let _ = writeln!(
-        script,
-        "LOAD {};",
-        sql_literal(&artifacts.moraine.display().to_string())
-    );
-    if let Some(secret) = target.secret_sql()? {
-        let _ = writeln!(script, "{secret}");
-    }
+    let mut script = artifacts.preamble(target)?;
     let _ = writeln!(
         script,
         "ATTACH {} AS lake (DATA_PATH {}, META_FLUSH_INTERVAL_MS {flush_milliseconds}, READ_WRITE);",
@@ -238,29 +191,8 @@ fn run_once(
     script.push_str(report_sql());
     script.push('\n');
 
-    let mut child = Command::new(artifacts.cli)
-        .arg("-unsigned")
-        .arg("-batch")
-        .arg("-csv")
-        .env("MORAINE_LOG", "debug")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("spawning DuckDB for the commit benchmark")?;
-    child
-        .stdin
-        .take()
-        .context("opening DuckDB stdin")?
-        .write_all(script.as_bytes())
-        .context("writing the commit benchmark")?;
-    let output = child.wait_with_output().context("waiting for DuckDB")?;
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    ensure!(
-        output.status.success(),
-        "commit benchmark failed:\n--- script ---\n{script}\n--- stdout ---\n{stdout}\n--- stderr ---\n{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let stdout =
+        artifacts.run_script(&script, "the commit benchmark", &[("MORAINE_LOG", "debug")])?;
     let times = parse_run_times(&stdout);
     ensure!(
         times.len() == commits,
@@ -301,12 +233,7 @@ fn count_per_commit(value: u64, commits: usize) -> f64 {
 pub fn run(arguments: &[String]) -> anyhow::Result<()> {
     let options = parse_options(arguments)?;
     let target = CatalogTarget::from_environment_s3_only()?;
-    let moraine = duckdb::build_and_package_extension(&ducklake_patch::prepare()?)?;
-    let cli = duckdb::ensure_duckdb_cli()?;
-    let artifacts = Artifacts {
-        cli: &cli,
-        moraine: &moraine,
-    };
+    let artifacts = Artifacts::prepare()?;
 
     println!(
         "\n# DuckLake commit breakdown against {}",

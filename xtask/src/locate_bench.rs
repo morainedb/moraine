@@ -9,7 +9,11 @@ use std::{fmt::Write as _, path::Path, process::Command, time::Instant};
 
 use anyhow::{Context, bail, ensure};
 
-use crate::{bench::support::TempDir, catalog_target::sql_literal, duckdb, ducklake_patch};
+use crate::{
+    bench::{cli::Artifacts, support::TempDir},
+    catalog_target::sql_literal,
+    duckdb,
+};
 
 /// Files the lake is built with. Enough that a scan reading one instead of
 /// all of them is unambiguous, few enough to stay a minute-scale run.
@@ -262,8 +266,7 @@ fn files_read(cli: &Path, preamble: &str, key: usize) -> anyhow::Result<Option<u
 /// Builds a lake, then reports what locating its rows costs and saves.
 pub fn run(arguments: &[String]) -> anyhow::Result<()> {
     let options = parse_options(arguments)?;
-    let moraine = duckdb::build_and_package_extension(&ducklake_patch::prepare()?)?;
-    let cli = duckdb::ensure_duckdb_cli()?;
+    let Artifacts { cli, moraine } = Artifacts::prepare()?;
 
     let temp = TempDir::new(duckdb::workspace_root().join("target/locate-bench/lake"))?;
     let preamble = preamble(&moraine, &temp);
