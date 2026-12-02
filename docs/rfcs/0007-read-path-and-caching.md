@@ -371,16 +371,20 @@ implementation constants and have no attach option.
 statement reads in one concurrent batch: the format stamp and migration marker
 in `system`, the recorded log store in `current`, and the newest snapshot
 record, so the first statement owes no table open for any of them.
-`ReadOnlyCatalog::warm_store` then reads one entry of each of the three
-subspaces every statement reads, `system`, `current`, and `snapshot`, in
-retaining shape, so their SST index and filter are resident for the first
-plan and, through the disk tier, for every later process; a subspace whose
-segment fits one read-ahead is brought in whole. The extension runs it on the
-handle's worker once the attach has returned, so the attach does not wait on
-it, and it is not configurable. `ReadOnlyCatalog::warm_tables` reads, in
-`seek().retain()` shape, the first entry of each named table's index and
-inline ranges, eight ranges at a time process-wide. The extension runs it
-after a commit for the tables the commit wrote.
+`ReadOnlyCatalog::warm_store` then reads one entry of every segment the
+manifest lists, in retaining shape, so each written subspace's SST index and
+filter are resident for the first statement that opens it and, through the
+disk tier, for every later process. The three subspaces every statement
+reads, `system`, `current`, and `snapshot`, are brought in whole when their
+segment fits one read-ahead; every other subspace is one seek, its SST
+metadata and one block, so a cold scan's first read of inlined data or a
+schema version is served from the cache rather than three dependent round
+trips. The extension runs it on the handle's worker once the attach has
+returned, so the attach does not wait on it, and it is not configurable.
+`ReadOnlyCatalog::warm_tables` reads, in `seek().retain()` shape, the first
+entry of each named table's index and inline ranges, eight ranges at a time
+process-wide. The extension runs it after a commit for the tables the commit
+wrote.
 
 **Lookup retention.** Row-lookup directories and revision-keyed probe memos
 share the lookup allowance. Directories additionally keep local ceilings of
