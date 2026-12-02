@@ -13,6 +13,7 @@ use arrow::{
 
 use super::{MoraineRowId, borrow_str, guard, resolve_table};
 use crate::{
+    abi::{borrow, borrow_mut},
     error::{AbiError, MoraineError, codes},
     runtime::{MoraineCatalogHandle, MoraineInterruptProbe, MoraineSnapshotHandle},
 };
@@ -149,7 +150,7 @@ pub unsafe extern "C" fn moraine_row_scan_open(
             })
             .collect();
         // SAFETY: caller supplies a live snapshot for this call.
-        let snapshot = unsafe { &*snapshot };
+        let snapshot = unsafe { borrow(snapshot, "snapshot") }?;
         let handle = snapshot.read_alias.as_ref();
         let reads = handle.catalog.reads();
         let files: Vec<_> = pairs.iter().filter_map(|(_, file)| *file).collect();
@@ -212,7 +213,7 @@ pub unsafe extern "C" fn moraine_row_scan_is_selective(
             return Err(AbiError::invalid_argument("null scan estimate argument"));
         }
         // SAFETY: caller supplies a live exclusive cursor.
-        let scan = unsafe { &mut *scan };
+        let scan = unsafe { borrow_mut(scan, "scan") }?;
         // SAFETY: caller supplies valid cancellation pointers.
         let selective = unsafe {
             scan.handle
@@ -313,7 +314,7 @@ pub unsafe extern "C" fn moraine_row_scan_next_arrow(
             *has_batch = false;
         }
         // SAFETY: the cursor and cancellation pointers are live for this call.
-        let scan = unsafe { &mut *scan };
+        let scan = unsafe { borrow_mut(scan, "scan") }?;
         // SAFETY: caller supplies valid cancellation pointers.
         let batch = unsafe {
             scan.handle

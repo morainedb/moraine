@@ -10,6 +10,7 @@ use std::{
 
 use super::{MoraineRowId, borrow_str, free_array, guard, resolve_table, write_reserved_array};
 use crate::{
+    abi::borrow,
     error::{AbiError, MoraineError, codes},
     runtime::{MoraineCatalogHandle, MoraineInterruptProbe},
 };
@@ -89,9 +90,6 @@ pub unsafe extern "C" fn moraine_locate_row_positions(
 ) -> i32 {
     let attempt =
         || -> Result<(Vec<moraine::LocatedDeletion>, moraine::MemoryReservation), AbiError> {
-            if handle.is_null() {
-                return Err(AbiError::invalid_argument("`handle` is null"));
-            }
             if out_files.is_null() || out_files_len.is_null() {
                 return Err(AbiError::invalid_argument("output pointer is null"));
             }
@@ -100,7 +98,7 @@ pub unsafe extern "C" fn moraine_locate_row_positions(
             }
 
             // SAFETY: caller contract for `handle`.
-            let handle_ref = unsafe { &*handle };
+            let handle_ref = unsafe { borrow(handle, "handle") }?;
             // SAFETY: caller contract for the string pointers.
             let schema = unsafe { borrow_str(schema_name, "schema_name") }?;
             // SAFETY: caller contract.

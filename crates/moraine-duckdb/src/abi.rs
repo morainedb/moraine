@@ -96,6 +96,83 @@ pub(crate) unsafe fn guard<T>(
     }
 }
 
+/// `pointer` as a shared reference; a null is an invalid argument named
+/// `name`.
+///
+/// # Safety
+///
+/// `pointer`, if non-null, must be valid for reads for `'a`.
+pub(crate) unsafe fn borrow<'a, T>(pointer: *const T, name: &str) -> Result<&'a T, AbiError> {
+    // SAFETY: caller contract above, after the null check.
+    unsafe { pointer.as_ref() }
+        .ok_or_else(|| AbiError::invalid_argument(format!("`{name}` is null")))
+}
+
+/// `pointer` as an exclusive reference; a null is an invalid argument named
+/// `name`.
+///
+/// # Safety
+///
+/// `pointer`, if non-null, must be valid for reads and writes for `'a` and
+/// not aliased for its duration.
+pub(crate) unsafe fn borrow_mut<'a, T>(pointer: *mut T, name: &str) -> Result<&'a mut T, AbiError> {
+    // SAFETY: caller contract above, after the null check.
+    unsafe { pointer.as_mut() }
+        .ok_or_else(|| AbiError::invalid_argument(format!("`{name}` is null")))
+}
+
+/// `pointer`/`len` as a slice; a null pointer is valid only with a zero
+/// length.
+///
+/// # Safety
+///
+/// `pointer`, if non-null, must point to `len` readable `T`s for `'a`.
+pub(crate) unsafe fn borrow_slice<'a, T>(
+    pointer: *const T,
+    len: usize,
+    name: &str,
+) -> Result<&'a [T], AbiError> {
+    if pointer.is_null() {
+        if len != 0 {
+            return Err(AbiError::invalid_argument(format!(
+                "`{name}` is null but its length is nonzero"
+            )));
+        }
+        return Ok(&[]);
+    }
+    // SAFETY: caller contract above.
+    Ok(unsafe { std::slice::from_raw_parts(pointer, len) })
+}
+
+/// Runs `attempt` under [`guard`] and writes its value to `out`, which is
+/// checked before any work.
+///
+/// # Safety
+///
+/// `out`, if non-null, must be writable; `err`, if non-null, must be a
+/// valid, writable [`MoraineError`]. Both for the duration of this call.
+pub(crate) unsafe fn guard_into<T>(
+    err: *mut MoraineError,
+    out: *mut T,
+    attempt: impl FnOnce() -> Result<T, AbiError>,
+) -> i32 {
+    let checked = || {
+        if out.is_null() {
+            return Err(AbiError::invalid_argument("output pointer is null"));
+        }
+        attempt()
+    };
+    // SAFETY: `err` forwarded under this function's contract.
+    match unsafe { guard(err, checked) } {
+        Ok(value) => {
+            // SAFETY: checked non-null above; writable by contract.
+            unsafe { *out = value };
+            codes::OK
+        }
+        Err(code) => code,
+    }
+}
+
 /// Converts a Rust string to an owned [`CString`].
 ///
 /// An embedded NUL byte is reported as [`codes::CORRUPTION`] rather than

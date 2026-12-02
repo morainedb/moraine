@@ -15,7 +15,7 @@ use moraine::ffi_support::staged::{
 use tracing::warn;
 
 use crate::{
-    abi::guard,
+    abi::{borrow, guard, guard_into},
     error::{AbiError, MoraineError, codes},
     runtime::{MoraineCatalogHandle, MoraineInterruptProbe},
 };
@@ -86,7 +86,7 @@ pub unsafe extern "C" fn moraine_tx_metadata_cursor_open(
             ));
         }
         // SAFETY: caller supplies a live transaction whose catalog outlives it.
-        let tx = unsafe { &*tx };
+        let tx = unsafe { borrow(tx, "tx") }?;
         // SAFETY: the transaction retains its live catalog pointer.
         let catalog = unsafe { &*tx.catalog };
         let transaction = tx.lock()?;
@@ -107,17 +107,8 @@ pub unsafe extern "C" fn moraine_tx_metadata_cursor_open(
             cursor, catalog,
         ))
     };
-    // SAFETY: caller supplies a writable error pointer if non-null.
-    match unsafe { guard(err, attempt) } {
-        Ok(cursor) => {
-            // SAFETY: checked non-null output is writable by contract.
-            unsafe {
-                *out = Box::into_raw(cursor);
-            }
-            codes::OK
-        }
-        Err(code) => code,
-    }
+    // SAFETY: `err` and `out` validity is this function's own safety contract.
+    unsafe { guard_into(err, out, || attempt().map(Box::into_raw)) }
 }
 
 /// Decodes the ABI's `table_kind` through the core's wire table
@@ -155,14 +146,8 @@ pub unsafe extern "C" fn moraine_tx_begin(
     err: *mut MoraineError,
 ) -> i32 {
     let attempt = || -> Result<Box<MoraineTxHandle>, AbiError> {
-        if handle.is_null() {
-            return Err(AbiError::invalid_argument("`handle` is null"));
-        }
-        if out.is_null() {
-            return Err(AbiError::invalid_argument("`out` is null"));
-        }
         // SAFETY: caller contract for `handle`.
-        let handle_ref = unsafe { &*handle };
+        let handle_ref = unsafe { borrow(handle, "handle") }?;
         // SAFETY: caller contract for `snapshot`: null, or a live handle.
         // SAFETY: `probe`/`probe_ctx` validity is this function's own
         // safety contract.
@@ -202,17 +187,8 @@ pub unsafe extern "C" fn moraine_tx_begin(
         }))
     };
 
-    // SAFETY: `err` validity is this function's own safety contract.
-    match unsafe { guard(err, attempt) } {
-        Ok(handle) => {
-            // SAFETY: checked non-null above; caller contract.
-            unsafe {
-                *out = Box::into_raw(handle);
-            }
-            codes::OK
-        }
-        Err(code) => code,
-    }
+    // SAFETY: `err` and `out` validity is this function's own safety contract.
+    unsafe { guard_into(err, out, || attempt().map(Box::into_raw)) }
 }
 
 /// Stages the expiry of `snapshots` onto `tx`: their records and every
@@ -241,9 +217,6 @@ pub unsafe extern "C" fn moraine_tx_expire_snapshots(
     err: *mut MoraineError,
 ) -> i32 {
     let attempt = || -> Result<Vec<u64>, AbiError> {
-        if tx.is_null() {
-            return Err(AbiError::invalid_argument("`tx` is null"));
-        }
         if (snapshots.is_null() && snapshots_len != 0)
             || out_mappings.is_null()
             || out_mappings_len.is_null()
@@ -259,7 +232,7 @@ pub unsafe extern "C" fn moraine_tx_expire_snapshots(
             unsafe { std::slice::from_raw_parts(snapshots, snapshots_len) }.to_vec()
         };
         // SAFETY: caller supplies a live transaction whose catalog outlives it.
-        let tx = unsafe { &*tx };
+        let tx = unsafe { borrow(tx, "tx") }?;
         // SAFETY: the transaction retains its live catalog pointer.
         let catalog = unsafe { &*tx.catalog };
         let mut transaction = tx.lock()?;
@@ -302,9 +275,6 @@ pub unsafe extern "C" fn moraine_tx_remove_scheduled_files(
     err: *mut MoraineError,
 ) -> i32 {
     let attempt = || -> Result<(), AbiError> {
-        if tx.is_null() {
-            return Err(AbiError::invalid_argument("`tx` is null"));
-        }
         if file_ids.is_null() && file_ids_len != 0 {
             return Err(AbiError::invalid_argument("`file_ids` is null"));
         }
@@ -315,7 +285,7 @@ pub unsafe extern "C" fn moraine_tx_remove_scheduled_files(
             unsafe { std::slice::from_raw_parts(file_ids, file_ids_len) }
         };
         // SAFETY: caller supplies a live transaction.
-        let tx = unsafe { &*tx };
+        let tx = unsafe { borrow(tx, "tx") }?;
         tx.lock()?.remove_scheduled_files(ids)?;
         Ok(())
     };
@@ -405,7 +375,7 @@ pub unsafe extern "C" fn moraine_tx_commit(
             return Err(AbiError::invalid_argument("`out_snapshot_id` is null"));
         }
         // SAFETY: `catalog` outlives `tx` per `moraine_tx_begin`'s contract.
-        let catalog_ref = unsafe { &*catalog };
+        let catalog_ref = unsafe { borrow(catalog, "catalog") }?;
         // SAFETY: `probe`/`probe_ctx` validity is this function's own
         // safety contract.
         let report =
@@ -447,17 +417,9 @@ pub unsafe extern "C" fn moraine_tx_commit(
         Ok(report.snapshot_id.get())
     };
 
-    // SAFETY: `err` validity is this function's own safety contract.
-    match unsafe { guard(err, attempt) } {
-        Ok(id) => {
-            // SAFETY: checked non-null above; caller contract.
-            unsafe {
-                *out_snapshot_id = id;
-            }
-            codes::OK
-        }
-        Err(code) => code,
-    }
+    // SAFETY: `err` and `out_snapshot_id` validity is this function's own safety
+    // contract.
+    unsafe { guard_into(err, out_snapshot_id, attempt) }
 }
 
 /// Discards every staged row without writing anything, consuming `tx`.

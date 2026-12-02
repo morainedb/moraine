@@ -4,6 +4,7 @@ use std::{ffi::c_void, ptr};
 
 use super::guard;
 use crate::{
+    abi::borrow,
     error::{AbiError, MoraineError, codes},
     runtime::{MoraineCatalogHandle, MoraineInterruptProbe, MoraineSnapshotHandle},
 };
@@ -28,7 +29,7 @@ pub unsafe extern "C" fn moraine_snapshot_scoped(
             return Err(AbiError::invalid_argument("null read scope argument"));
         }
         // SAFETY: caller guarantees a live catalog handle.
-        let handle = unsafe { &*handle };
+        let handle = unsafe { borrow(handle, "handle") }?;
         let open = async {
             let scope = handle.catalog.reads().index_read_scope().await?;
             let snapshot = {

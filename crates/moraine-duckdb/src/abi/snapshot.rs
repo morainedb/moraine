@@ -9,6 +9,7 @@ use moraine::ffi_support::catalog_read::SnapshotProjection;
 
 use super::{free_array, free_c_string, guard, snapshot_list, to_c_string};
 use crate::{
+    abi::borrow,
     error::{AbiError, MoraineError, codes},
     runtime::MoraineSnapshotHandle,
 };
@@ -379,14 +380,11 @@ pub unsafe extern "C" fn moraine_snapshot_stamp(
     err: *mut MoraineError,
 ) -> i32 {
     let attempt = || -> Result<(u64, u64), AbiError> {
-        if snapshot.is_null() {
-            return Err(AbiError::invalid_argument("`snapshot` is null"));
-        }
         if out_snapshot_id.is_null() || out_batch_seq.is_null() {
             return Err(AbiError::invalid_argument("output pointer is null"));
         }
         // SAFETY: caller contract for `snapshot`.
-        let snapshot = unsafe { &*snapshot };
+        let snapshot = unsafe { borrow(snapshot, "snapshot") }?;
         Ok(snapshot.stamp)
     };
 
@@ -418,14 +416,11 @@ pub unsafe extern "C" fn moraine_snapshot_id(
     err: *mut MoraineError,
 ) -> i32 {
     let attempt = || -> Result<u64, AbiError> {
-        if snapshot.is_null() {
-            return Err(AbiError::invalid_argument("`snapshot` is null"));
-        }
         if out_snapshot_id.is_null() {
             return Err(AbiError::invalid_argument("`out_snapshot_id` is null"));
         }
         // SAFETY: caller contract for `snapshot`.
-        let snapshot = unsafe { &*snapshot };
+        let snapshot = unsafe { borrow(snapshot, "snapshot") }?;
         Ok(snapshot.stamp.0)
     };
 

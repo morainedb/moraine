@@ -7,6 +7,7 @@ use std::{
 
 use super::{borrow_str, guard};
 use crate::{
+    abi::borrow,
     error::{AbiError, MoraineError, codes},
     runtime::{MoraineCatalogHandle, MoraineInterruptProbe},
 };
@@ -52,7 +53,7 @@ pub unsafe extern "C" fn moraine_plan_orphan_deletion(
             })
             .collect::<Result<_, _>>()?;
         // SAFETY: the handle is live by the caller contract.
-        let handle = unsafe { &*handle };
+        let handle = unsafe { borrow(handle, "handle") }?;
         // SAFETY: probe pointers follow the caller's ABI contract.
         let planned = unsafe {
             handle.block_on_commit(

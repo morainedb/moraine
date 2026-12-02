@@ -12,8 +12,8 @@ use moraine::CatalogOptions;
 
 use crate::{
     abi::{
-        MoraineS3Config, StoreKind, borrow_s3_creds, borrow_str, free_array, free_c_string, guard,
-        to_c_string, write_reserved_array,
+        MoraineS3Config, StoreKind, borrow, borrow_s3_creds, borrow_str, free_array, free_c_string,
+        guard, to_c_string, write_reserved_array,
     },
     error::{AbiError, MoraineError, codes},
     runtime::{MoraineCatalogHandle, new_runtime},
@@ -87,14 +87,11 @@ pub unsafe extern "C" fn moraine_create_checkpoint(
     err: *mut MoraineError,
 ) -> i32 {
     let attempt = || -> Result<(), AbiError> {
-        if handle.is_null() {
-            return Err(AbiError::invalid_argument("`handle` is null"));
-        }
         if out_id.is_null() {
             return Err(AbiError::invalid_argument("`out_id` is null"));
         }
         // SAFETY: caller contract for `handle`.
-        let handle_ref = unsafe { &*handle };
+        let handle_ref = unsafe { borrow(handle, "handle") }?;
         let lifetime = (lifetime_ms > 0).then(|| std::time::Duration::from_millis(lifetime_ms));
         let checkpoint = handle_ref
             .block_on(handle_ref.catalog.writer()?.create_checkpoint(lifetime))

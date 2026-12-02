@@ -6,7 +6,7 @@ use moraine::ffi_support::metadata_cursor::{FileChange, FileChangeCursor, FileCh
 
 use super::MoraineMetadataCursor;
 use crate::{
-    abi::{free_array, guard, write_reserved_array},
+    abi::{borrow, free_array, guard, guard_into, write_reserved_array},
     dumps::{DumpRow, MoraineDataFileRow, MoraineDeleteFileRow, convert_rows},
     error::{AbiError, MoraineError, codes},
     inline::MoraineInlineFileDeleteRow,
@@ -206,7 +206,7 @@ pub unsafe extern "C" fn moraine_file_changes_open(
             _ => return Err(AbiError::invalid_argument("unknown file-change kind")),
         };
         // SAFETY: the caller supplies a live cursor.
-        let owned = unsafe { &*cursor };
+        let owned = unsafe { borrow(cursor, "cursor") }?;
         let cursor = owned
             .cursor
             .lock()
@@ -228,17 +228,8 @@ pub unsafe extern "C" fn moraine_file_changes_open(
                 .read_alias(owned.handle.catalog.reads().clone()),
         }))
     };
-    // SAFETY: the caller supplies a writable error slot if non-null.
-    match unsafe { guard(err, attempt) } {
-        Ok(cursor) => {
-            // SAFETY: output is checked non-null and writable by contract.
-            unsafe {
-                *out = Box::into_raw(cursor);
-            }
-            codes::OK
-        }
-        Err(code) => code,
-    }
+    // SAFETY: `err` and `out` validity is this function's own safety contract.
+    unsafe { guard_into(err, out, || attempt().map(Box::into_raw)) }
 }
 
 /// Returns a bounded page of owned file changes; cancellation makes the cursor
@@ -261,7 +252,7 @@ pub unsafe extern "C" fn moraine_file_changes_next(
             return Err(AbiError::invalid_argument("null file-change page argument"));
         }
         // SAFETY: the caller supplies a live cursor.
-        let owned = unsafe { &*cursor };
+        let owned = unsafe { borrow(cursor, "cursor") }?;
         let mut held = owned
             .cursor
             .lock()

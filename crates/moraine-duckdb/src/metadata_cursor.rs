@@ -10,7 +10,7 @@ use moraine::ffi_support::{
 };
 
 use crate::{
-    abi::{guard, write_reserved_array},
+    abi::{borrow, guard, guard_into, write_reserved_array},
     dumps::{
         DumpRow, MoraineColumnMappingRow, MoraineColumnRow, MoraineDataFileRow,
         MoraineDeleteFileRow, MoraineFileColumnStatsRow, MoraineMacroRow, MorainePartitionInfoRow,
@@ -57,7 +57,7 @@ pub unsafe extern "C" fn moraine_metadata_cursor_fork(
             ));
         }
         // SAFETY: caller supplies a live cursor.
-        let owned = unsafe { &*cursor };
+        let owned = unsafe { borrow(cursor, "cursor") }?;
         let held = owned
             .cursor
             .lock()
@@ -73,17 +73,8 @@ pub unsafe extern "C" fn moraine_metadata_cursor_fork(
         }?;
         Ok(MoraineMetadataCursor::new(fork, &owned.handle))
     };
-    // SAFETY: caller supplies a writable error slot if non-null.
-    match unsafe { guard(err, attempt) } {
-        Ok(cursor) => {
-            // SAFETY: output was checked non-null and is writable by contract.
-            unsafe {
-                *out = Box::into_raw(cursor);
-            }
-            codes::OK
-        }
-        Err(code) => code,
-    }
+    // SAFETY: `err` and `out` validity is this function's own safety contract.
+    unsafe { guard_into(err, out, || attempt().map(Box::into_raw)) }
 }
 
 /// Restarts an entity cursor at a snapshot within its pinned revision.
@@ -105,7 +96,7 @@ pub unsafe extern "C" fn moraine_metadata_cursor_at_snapshot(
             return Err(AbiError::invalid_argument("null metadata cursor"));
         }
         // SAFETY: caller supplies a live cursor.
-        let owned = unsafe { &*cursor };
+        let owned = unsafe { borrow(cursor, "cursor") }?;
         let mut held = owned
             .cursor
             .lock()
@@ -154,7 +145,7 @@ pub unsafe extern "C" fn moraine_metadata_cursor_open(
             return Err(AbiError::invalid_argument("null cursor input or output"));
         }
         // SAFETY: the caller supplies a live catalog handle.
-        let handle = unsafe { &*handle };
+        let handle = unsafe { borrow(handle, "handle") }?;
         let kind = TableKind::try_from(table_kind)
             .map_err(|_| AbiError::invalid_argument("unknown metadata kind"))?;
         // SAFETY: the caller supplies the callback and context lifetime.
@@ -172,17 +163,8 @@ pub unsafe extern "C" fn moraine_metadata_cursor_open(
         }?;
         Ok(MoraineMetadataCursor::new(cursor, handle))
     };
-    // SAFETY: the caller supplies a writable error pointer, if present.
-    match unsafe { guard(err, attempt) } {
-        Ok(cursor) => {
-            // SAFETY: checked non-null; writable by the caller's contract.
-            unsafe {
-                *out = Box::into_raw(cursor);
-            }
-            codes::OK
-        }
-        Err(code) => code,
-    }
+    // SAFETY: `err` and `out` validity is this function's own safety contract.
+    unsafe { guard_into(err, out, || attempt().map(Box::into_raw)) }
 }
 
 /// Releases a cursor and its read scope; null is a no-op.
@@ -218,7 +200,7 @@ unsafe fn next_page<Row: DumpRow>(
             return Err(AbiError::invalid_argument("null metadata page argument"));
         }
         // SAFETY: the caller supplies a live cursor.
-        let owned = unsafe { &*cursor };
+        let owned = unsafe { borrow(cursor, "cursor") }?;
         let mut held = owned
             .cursor
             .lock()
