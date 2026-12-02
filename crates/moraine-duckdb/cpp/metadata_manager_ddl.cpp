@@ -576,7 +576,7 @@ void MoraineMetadataManager::CompleteCapturedChange(CapturedChange &change, cons
 }
 
 void MoraineMetadataManager::OnDropFile(duckdb::TableIndex table_id, duckdb::DataFileIndex data_file_id,
-                                        const duckdb::string &, duckdb::idx_t, duckdb::idx_t) {
+                                        const duckdb::string &, duckdb::idx_t row_count, duckdb::idx_t) {
 	// A delete that covers a whole committed file drops it instead of
 	// writing a delete file; the request expires it with history.
 	if (duckdb::DuckLakeTransaction::IsTransactionLocal(table_id.index) ||
@@ -584,7 +584,7 @@ void MoraineMetadataManager::OnDropFile(duckdb::TableIndex table_id, duckdb::Dat
 		throw duckdb::InternalException("moraine: dropped file %llu of table %llu is not committed", data_file_id.index,
 		                                table_id.index);
 	}
-	dropped_files.emplace_back(table_id.index, data_file_id.index);
+	dropped_files.push_back(DroppedFile {table_id.index, data_file_id.index, row_count});
 }
 
 } // namespace moraine_duckdb

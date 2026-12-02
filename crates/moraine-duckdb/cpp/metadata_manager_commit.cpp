@@ -547,6 +547,23 @@ duckdb::unordered_map<uint64_t, uint64_t> RootPositions(const duckdb::DuckLakeTa
 
 namespace {
 
+// The files this commit dropped from one table, with their rows.
+struct DroppedFiles {
+	std::set<duckdb::DataFileIndex> ids;
+	duckdb::idx_t row_count = 0;
+};
+
+DroppedFiles DroppedFrom(const duckdb::vector<DroppedFile> &dropped_files, uint64_t table_id) {
+	DroppedFiles dropped;
+	for (auto &file : dropped_files) {
+		if (file.table_id == table_id) {
+			dropped.ids.insert(duckdb::DataFileIndex(file.data_file_id));
+			dropped.row_count += file.row_count;
+		}
+	}
+	return dropped;
+}
+
 // The cells of a delete file's record after its target: the file, its own
 // dating, and the delete file it replaces. A DELETE that replaces a file
 // carries the replaced file's start instead, which the core dates it from.
@@ -1116,6 +1133,53 @@ bool MoraineMetadataManager::RequestPublishes(duckdb::DuckLakeTransaction &flush
 	return publishes;
 }
 
+void MoraineMetadataManager::AddBoundsOfDroppedTables(duckdb::DuckLakeTransaction &flush_transaction,
+                                                      duckdb::DuckLakeSnapshot snapshot,
+                                                      const duckdb::unordered_set<uint64_t> &handled,
+                                                      void *request_handle) {
+	auto &request = *static_cast<RequestHandle *>(request_handle);
+	auto &lake = transaction.GetCatalog();
+	duckdb::unordered_set<uint64_t> seen;
+	for (auto &dropped_file : dropped_files) {
+		auto table_id = duckdb::TableIndex(dropped_file.table_id);
+		if (handled.count(table_id.index) || !seen.insert(table_id.index).second) {
+			continue;
+		}
+		auto current = lake.GetTableStats(flush_transaction, table_id);
+		auto entry = lake.GetEntryById(flush_transaction, snapshot, table_id);
+		if (!current || current->record_count_unknown || !entry) {
+			continue;
+		}
+		auto dropped = DroppedFrom(dropped_files, table_id.index);
+		auto recomputed =
+		    RecomputeBoundsAfterDrop(flush_transaction, snapshot, entry->Cast<duckdb::DuckLakeTableEntry>(),
+		                             dropped.ids, dropped.row_count, *current);
+		if (!recomputed) {
+			continue;
+		}
+		duckdb::DuckLakeNewGlobalStats before;
+		before.initialized = true;
+		before.stats = *current;
+		duckdb::DuckLakeNewGlobalStats after;
+		after.initialized = true;
+		after.stats = std::move(*recomputed);
+		auto before_info = duckdb::DuckLakeTransaction::ConvertNewGlobalStats(table_id, before);
+		auto after_info = duckdb::DuckLakeTransaction::ConvertNewGlobalStats(table_id, after);
+		for (auto &column : after_info.column_stats) {
+			auto *baseline = FindColumn(before_info, column.column_id);
+			if (!baseline) {
+				continue;
+			}
+			CellRecord record;
+			record.Existing(table_id.index);
+			record.ExistingColumn(column.column_id.index);
+			ColumnStatsCells(record, column);
+			ColumnStatsCells(record, *baseline);
+			request.Add(kUpdateColumnStats, record);
+		}
+	}
+}
+
 void MoraineMetadataManager::FlushChangesTyped(duckdb::DuckLakeTransaction &flush_transaction,
                                                duckdb::DuckLakeSnapshot transaction_snapshot,
                                                const duckdb::TransactionChangeInformation &transaction_changes) {
@@ -1136,8 +1200,8 @@ void MoraineMetadataManager::FlushChangesTyped(duckdb::DuckLakeTransaction &flus
 
 	for (auto &dropped : dropped_files) {
 		CellRecord record;
-		record.U64(dropped.first);
-		record.U64(dropped.second);
+		record.U64(dropped.table_id);
+		record.U64(dropped.data_file_id);
 		request.Add(kDropDataFile, record);
 	}
 	uint64_t placeholder = 1;
@@ -1217,6 +1281,7 @@ void MoraineMetadataManager::FlushChangesTyped(duckdb::DuckLakeTransaction &flus
 	// data files with the delete files attached to them, standalone delete
 	// files, then compaction outputs.
 	AddFlushes(flush_transaction, transaction_snapshot, &request, placeholder);
+	duckdb::unordered_set<uint64_t> stats_handled;
 	for (auto &entry : flush_transaction.GetLocalChanges().Changes()) {
 		auto table_id = entry.first;
 		auto &table_changes = entry.second;
@@ -1260,6 +1325,9 @@ void MoraineMetadataManager::FlushChangesTyped(duckdb::DuckLakeTransaction &flus
 			throw duckdb::InternalException("moraine: typed commit lost table %llu", table_id.index);
 		}
 		auto &table = *table_entry;
+		if (has_baseline) {
+			ResolveNullOnlyBounds(flush_transaction, transaction_snapshot, table, table_changes, after.stats);
+		}
 
 		// A column this transaction added starts from its default's statistics
 		// for the rows the table had, as DuckLake seeds it before merging.
@@ -1308,8 +1376,7 @@ void MoraineMetadataManager::FlushChangesTyped(duckdb::DuckLakeTransaction &flus
 			record.U64(info.footer_size.IsValid() ? info.footer_size.GetIndex() : 0);
 			record.OptStr(!info.encryption_key.empty(), Base64Key(info.encryption_key));
 			if (file.mapping_id.IsValid()) {
-				record.U64(1);
-				record.U64(file.mapping_id.index);
+				ObjectRef(record, file.mapping_id.index);
 			}
 			request.Add(kRegisterDataFile, record);
 			if (created_here) {
@@ -1449,14 +1516,30 @@ void MoraineMetadataManager::FlushChangesTyped(duckdb::DuckLakeTransaction &flus
 			}
 			request.Add(kUpdateTableStats, record);
 		}
-		// The core drops a table's column bounds with a dropped file; DuckLake's
-		// merged bounds would put the dropped rows' bounds back.
-		bool dropped_from = false;
-		for (auto &dropped : dropped_files) {
-			dropped_from |= dropped.first == table_id.index;
+		// The core drops a table's column bounds with a dropped file, since
+		// DuckLake's merged bounds would put the dropped rows' bounds back;
+		// the exact bounds of what remains replace them where they can be
+		// computed. Bounds once dropped otherwise stay unknown: merged from
+		// nothing, they would describe this commit's rows alone.
+		auto dropped = DroppedFrom(dropped_files, table_id.index);
+		bool bounds_unknown =
+		    has_baseline && !created_here && before_info.column_stats.empty() && before_info.record_count > 0;
+		bool skip_bounds = bounds_unknown;
+		if (!dropped.ids.empty()) {
+			skip_bounds = true;
+			if (has_baseline) {
+				if (auto recomputed = RecomputeBoundsAfterDrop(flush_transaction, transaction_snapshot, table,
+				                                               dropped.ids, dropped.row_count, before.stats)) {
+					duckdb::DuckLakeNewGlobalStats globals;
+					globals.initialized = true;
+					globals.stats = std::move(*recomputed);
+					after_info = duckdb::DuckLakeTransaction::ConvertNewGlobalStats(table_id, globals);
+					skip_bounds = false;
+				}
+			}
 		}
 		for (auto &column : after_info.column_stats) {
-			if (dropped_from) {
+			if (skip_bounds) {
 				break;
 			}
 			// DuckLake only updates the rows a table with statistics has; a
@@ -1484,7 +1567,9 @@ void MoraineMetadataManager::FlushChangesTyped(duckdb::DuckLakeTransaction &flus
 			}
 			request.Add(kUpdateColumnStats, record);
 		}
+		stats_handled.insert(table_id.index);
 	}
+	AddBoundsOfDroppedTables(flush_transaction, transaction_snapshot, stats_handled, &request);
 
 	for (auto &entry : flush_transaction.GetLocalChanges().Changes()) {
 		auto table_id = entry.first;

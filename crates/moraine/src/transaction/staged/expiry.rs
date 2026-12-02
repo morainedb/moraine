@@ -1,7 +1,7 @@
 //! Snapshot expiry planned by moraine, staged as the row deletes DuckLake's
 //! cleanup would issue.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map::Entry};
 
 use super::{Cell, RowOperation, StagedTransaction, TableKind, proto, store_inline};
 use crate::{error::Result, store::key::InlineOperation};
@@ -234,7 +234,8 @@ impl StagedTransaction {
         survivors: &Survivors,
     ) -> Result<HashSet<u64>> {
         let mut removed = HashSet::new();
-        let stats = self.visible_file_column_stats().await?;
+        // Statistics are read per table with a dead file, once.
+        let mut stats_by_table: HashMap<u64, Vec<proto::FileColumnStatsValue>> = HashMap::new();
         for file in self.visible_data_files().await? {
             if !dead_tables.contains_key(&file.table_id)
                 && !survivors.dead(file.begin_snapshot, file.end_snapshot)
@@ -249,9 +250,14 @@ impl StagedTransaction {
                     end_cell(file.end_snapshot),
                 ],
             });
-            for column in stats
-                .iter()
-                .filter(|s| s.table_id == file.table_id && s.data_file_id == file.data_file_id)
+            if let Entry::Vacant(vacant) = stats_by_table.entry(file.table_id) {
+                vacant.insert(self.visible_file_column_stats_of(file.table_id).await?);
+            }
+            for column in stats_by_table
+                .get(&file.table_id)
+                .into_iter()
+                .flatten()
+                .filter(|s| s.data_file_id == file.data_file_id)
             {
                 self.stage(RowOperation::Delete {
                     table: TableKind::FileColumnStats,

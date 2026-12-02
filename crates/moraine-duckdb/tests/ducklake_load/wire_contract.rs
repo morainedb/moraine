@@ -1741,7 +1741,7 @@ fn typed_commits_route_flushes_of_several_inline_versions_without_metadata_sql()
 }
 
 /// Files added by name take a name mapping that the typed route publishes
-/// with them.
+/// with them; a later file with the same shape reuses the committed mapping.
 #[test]
 #[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
 fn typed_commits_route_name_mappings_without_metadata_sql() {
@@ -1787,7 +1787,81 @@ fn typed_commits_route_name_mappings_without_metadata_sql() {
         )),
         vec![vec!["1", "3", "1"]]
     );
+
+    let second = data.path().join("region=west").join("second.parquet");
+    std::fs::create_dir_all(second.parent().unwrap()).unwrap();
+    run_ducklake_sql(
+        store.path(),
+        data.path(),
+        &format!(
+            "COPY (SELECT 40::BIGINT b, 30::BIGINT a) TO '{}' (FORMAT parquet);
+             CALL ducklake_add_data_files('lake', 't', '{}', hive_partitioning := true);",
+            second.display(),
+            second.display()
+        ),
+    );
+    assert_eq!(
+        csv_rows(&run_ducklake_sql(
+            store.path(),
+            data.path(),
+            "SELECT (SELECT count(*) FROM __ducklake_metadata_lake.ducklake_column_mapping),
+                    (SELECT count(*) FROM __ducklake_metadata_lake.ducklake_data_file WHERE mapping_id IS NOT NULL),
+                    (SELECT string_agg(a || ':' || region, '|' ORDER BY a) FROM lake.main.t);"
+        )),
+        vec![vec!["1", "2", "10:east|30:west"]]
+    );
 }
+
+/// A table's column bounds follow stock DuckLake through a whole-file
+/// delete and the files added after it: the remaining rows' exact bounds
+/// after the drop, bounds adopted into a column that held only NULLs, and
+/// reads and deletes that match row for row.
+#[test]
+#[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
+fn bounds_follow_stock_ducklake_through_whole_file_deletes() {
+    let store = TempDir::new("bounds-after-drop");
+    let data = TempDir::new("bounds-after-drop-data");
+    let reference_meta = TempDir::new("bounds-after-drop-ref-meta");
+    let reference_data = TempDir::new("bounds-after-drop-ref-data");
+    let foreign = TempDir::new("bounds-after-drop-files");
+    let apply = |sql: &str| {
+        run_ducklake_sql(store.path(), data.path(), sql);
+        run_reference_ducklake_sql(reference_meta.path(), reference_data.path(), sql);
+    };
+    let probe = |sql: &str| {
+        assert_eq!(
+            csv_rows(&run_ducklake_sql(store.path(), data.path(), sql)),
+            csv_rows(&run_reference_ducklake_sql(
+                reference_meta.path(),
+                reference_data.path(),
+                sql
+            )),
+            "{sql}"
+        );
+    };
+
+    apply(
+        "CREATE TABLE lake.main.t(value BIGINT, c0 BIGINT); INSERT INTO lake.main.t (value) VALUES (99), (99);",
+    );
+    for generation in 0..2 {
+        let dir = foreign.path().join(format!("g{generation}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        apply(&format!(
+            "COPY (SELECT 1000::BIGINT AS value, 7::BIGINT AS c0) TO '{}' (FORMAT parquet);
+             CALL ducklake_add_data_files('lake', 't', '{}');",
+            dir.join("f.parquet").display(),
+            dir.join("*.parquet").display()
+        ));
+        probe("SELECT value, count(*) FROM lake.main.t GROUP BY value ORDER BY value;");
+        probe(BOUNDS);
+        apply("DELETE FROM lake.main.t WHERE value = 1000;");
+        probe("SELECT value, count(*) FROM lake.main.t GROUP BY value ORDER BY value;");
+        probe(BOUNDS);
+    }
+}
+
+const BOUNDS: &str = "SELECT column_id, contains_null, min_value, max_value \
+                      FROM __ducklake_metadata_lake.ducklake_table_column_stats ORDER BY column_id;";
 
 /// A delete that matched no rows rides along with the transaction's other
 /// changes instead of sending the commit back to the SQL loop.

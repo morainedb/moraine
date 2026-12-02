@@ -5,6 +5,9 @@
 
 #include "duckdb/main/client_context_state.hpp"
 
+#include <optional>
+#include <set>
+
 struct MoraineFileChangeRow;
 struct MoraineCommitReceipt;
 
@@ -12,6 +15,8 @@ namespace duckdb {
 struct AlterTableInfo;
 struct SetCommentInfo;
 struct SetColumnCommentInfo;
+struct LocalTableDataChanges;
+struct DuckLakeTableStats;
 } // namespace duckdb
 
 namespace moraine_duckdb {
@@ -115,6 +120,13 @@ struct CapturedChange {
 struct PendingOption {
 	duckdb::DuckLakeConfigOption option;
 	bool reset = false;
+};
+
+//! A committed data file a transaction dropped whole.
+struct DroppedFile {
+	uint64_t table_id;
+	uint64_t data_file_id;
+	uint64_t row_count;
 };
 
 //! Each root column's field id to its position among the table's columns.
@@ -285,8 +297,25 @@ private:
 	duckdb::string ConfigOptionLockSql() const override;
 
 	duckdb::vector<CapturedChange> captured_changes;
-	//! Committed data files this transaction dropped whole, as (table, file).
-	duckdb::vector<std::pair<uint64_t, uint64_t>> dropped_files;
+	//! Committed data files this transaction dropped whole.
+	duckdb::vector<DroppedFile> dropped_files;
+	//! Clears the unknown mark on the bounds of columns no live row holds a
+	//! value of, when this commit's rows set them; DuckLake's commit does the
+	//! same before merging.
+	void ResolveNullOnlyBounds(duckdb::DuckLakeTransaction &flush_transaction, duckdb::DuckLakeSnapshot snapshot,
+	                           const duckdb::DuckLakeTableEntry &table,
+	                           const duckdb::LocalTableDataChanges &table_changes, duckdb::DuckLakeTableStats &stats);
+	//! Adds the recomputed bounds of the tables this commit only dropped
+	//! files from; `handled` names the tables the appends already covered.
+	void AddBoundsOfDroppedTables(duckdb::DuckLakeTransaction &flush_transaction, duckdb::DuckLakeSnapshot snapshot,
+	                              const duckdb::unordered_set<uint64_t> &handled, void *request_handle);
+	//! The table's exact statistics from the files and inlined rows that
+	//! remain after this commit dropped `dropped`, or none when a remaining
+	//! deletion or an older inlined shape makes them inexact.
+	std::optional<duckdb::DuckLakeTableStats>
+	RecomputeBoundsAfterDrop(duckdb::DuckLakeTransaction &flush_transaction, duckdb::DuckLakeSnapshot snapshot,
+	                         const duckdb::DuckLakeTableEntry &table, const std::set<duckdb::DataFileIndex> &dropped,
+	                         duckdb::idx_t dropped_row_count, const duckdb::DuckLakeTableStats &current);
 	//! The latest local version of each table this transaction created or
 	//! reshaped, by the id DuckLake uses for it.
 	duckdb::unordered_map<uint64_t, duckdb::optional_ptr<const duckdb::DuckLakeTableEntry>> local_tables;
