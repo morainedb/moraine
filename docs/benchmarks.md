@@ -72,23 +72,24 @@ MORAINE_S3_BUCKET=... MORAINE_S3_PREFIX=... AWS_REGION=... \
 <!-- /site:omit -->
 
 AWS S3 in us-east-1 from the benchmark runner<!-- site:omit -->,
-2026-12-02 at `0a07d69b`<!-- /site:omit -->, medians of seven commits:
+2026-12-03 at `3e4d8fb6`<!-- /site:omit -->, medians of seven commits:
 
 | files | commit | DuckLake metadata | moraine core | durable wait | requests |
 |---:|---:|---:|---:|---:|---|
-| 16 | 35.0 ms | 0 | 29.3 ms | 28.9 ms | 1.0 PUT 28.7 ms |
-| 128 | 40.0 ms | 0 | 32.3 ms | 31.3 ms | 1.0 PUT 31.2 ms |
+| 16 | 39.0 ms | 0 | 36.9 ms | 36.4 ms | 1.0 PUT 36.3 ms |
+| 128 | 36.0 ms | 0 | 29.1 ms | 28.3 ms | 1.0 PUT 28.4 ms |
 
 - **One request per commit**, and it is the commit: the object write that
   makes it durable. Nothing else is on the path.
-- The durable wait is the commit: 29 ms of the 35, and the single PUT
+- The durable wait is the commit: 36 ms of the 39, and the single PUT
   accounts for all of it. No DuckLake metadata SQL runs on the path any
   more; the commit arrives as one typed request, where the previous stamp
   counted 10 to 14 ms of statements.
 - The durable wait does not grow with the file count, so the cost is per
-  commit rather than per file.
+  commit rather than per file; the two rows differ by the PUT's own
+  spread, 33 to 59 ms at 16 files.
 - The store under the log sets the floor. This table is the standard
-  bucket; with the log on Express the same commit is about 12 ms, measured
+  bucket; with the log on Express the same commit is about 10 ms, measured
   against the other catalogs below.
 
 ### Small writes
@@ -99,17 +100,17 @@ From the five-catalog run below, serial, medians of three:
 
 | phase | moraine | log on Express | duckdb | postgres | quack |
 |---|---:|---:|---:|---:|---:|
-| 20 single-row inserts, 2 columns | 704 ms | 246 ms | 243 ms | 308 ms | 539 ms |
-| 20 single-row inserts, 32 columns | 796 ms | 274 ms | 373 ms | 346 ms | 782 ms |
-| 10 tables created with 1,000 inline rows each | 415 ms | 157 ms | 332 ms | 457 ms | 1.75 s |
+| 20 single-row inserts, 2 columns | 722 ms | 207 ms | 228 ms | 282 ms | 545 ms |
+| 20 single-row inserts, 32 columns | 926 ms | 255 ms | 346 ms | 321 ms | 807 ms |
+| 10 tables created with 1,000 inline rows each | 373 ms | 148 ms | 336 ms | 510 ms | 1.83 s |
 
-- **Row width costs moraine little**: 32 columns against 2 is 274 ms
-  against 246, one object either way. The file catalog and Quack pay half
+- **Row width costs moraine little**: 32 columns against 2 is 255 ms
+  against 207, one object either way. The file catalog and Quack pay half
   again as much and RDS an eighth more, per-column metadata on every
   commit.
 - A thousand inlined rows per table write no Parquet on any catalog; moraine
-  with its log on Express lands them in 157 ms against 332 for the local
-  file, 457 for RDS and 1.75 s for Quack.
+  with its log on Express lands them in 148 ms against 336 for the local
+  file, 510 for RDS and 1.83 s for Quack.
 
 <!-- site:omit -->
 ### Concurrent writers
@@ -118,18 +119,18 @@ From the five-catalog run below, serial, medians of three:
 together on a barrier, each a thread of one process. A window bounds the
 burst: every writer commits into it until it closes, and the catalog is
 asked what landed. Swept until the rate stopped rising, moraine only,
-2026-12-02 at `0a07d69b`, five-second windows, three repeats:
+2026-12-03 at `3e4d8fb6`, five-second windows, three repeats:
 
 | writers | 1 | 2 | 4 | 8 | 16 | 32 | 64 |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| standard bucket | 27 | 56 | 103 | 147 | 323 | 524 | 623 |
-| log on Express | 87 | 149 | 254 | 420 | 576 | 673 | 732 |
+| standard bucket | 31 | 55 | 100 | 207 | 359 | 533 | 682 |
+| log on Express | 90 | 150 | 264 | 415 | 577 | 680 | 736 |
 
 A commit waits on requests rather than on cores, so the rate climbs with
 the width. Both stores are still climbing at sixty-four writers: the
-standard bucket at 623 commits a second, twenty-three times its
-single-writer rate, and the log on Express at 732. Its lead of 3.2× at one
-writer narrows to 1.2× there, since both converge on what a shared flush
+standard bucket at 682 commits a second, twenty-two times its
+single-writer rate, and the log on Express at 736. Its lead of 2.9× at one
+writer narrows to 1.1× there, since both converge on what a shared flush
 can carry.
 
 Across processes, both embedded catalogs are single-writer: moraine fences
@@ -145,9 +146,9 @@ the connection sweep is therefore the one to read for scaling.
 | flush interval | median commit |
 |---|---|
 | 1 ms | 0.2 ms |
-| 10 ms | 2.3 ms |
+| 10 ms | 2.4 ms |
 | 100 ms (default) | 11.4 ms |
-| 250 ms | 26.4 ms |
+| 250 ms | 26.5 ms |
 
 A lone writer waits a tenth of the interval plus about 0.5 ms of compute.
 Before the pacing floor existed it waited the whole interval (103 ms at
@@ -160,9 +161,9 @@ delay against the flush interval. 30 commits per cell, median:
 
 | PUT round trip | flush 1 ms | flush 25 ms | flush 100 ms |
 |---|---|---|---|
-| 0 ms | 0.2 ms | 3.3 ms | 11.4 ms |
-| 5 ms | 6.4 ms | 6.4 ms | 11.5 ms |
-| 25 ms | 26.5 ms | 26.5 ms | 26.5 ms |
+| 0 ms | 0.2 ms | 3.4 ms | 11.4 ms |
+| 5 ms | 6.5 ms | 6.5 ms | 10.6 ms |
+| 25 ms | 26.6 ms | 26.5 ms | 26.5 ms |
 | 100 ms | 102 ms | 102 ms | 102 ms |
 
 Once the round trip exceeds the pacing floor, the interval no longer
@@ -177,16 +178,16 @@ against a RustFS on the same machine, where a PUT costs about 1 ms. The
 `Real S3
 benchmark` workflow runs it from an ARM CodeBuild worker against
 same-region AWS S3, and `cargo xtask benchmarks` runs it from the
-benchmark runner. Twenty commits per interval, the runner, 2026-12-02 at
-`0a07d69b`:
+benchmark runner. Twenty commits per interval, the runner, 2026-12-03 at
+`3e4d8fb6`:
 
 | flush interval | median | min | max |
 |---|---|---|---|
-| 1 ms | 29.6 ms | 25.1 ms | 108.2 ms |
-| 25 ms | 30.8 ms | 24.9 ms | 90.4 ms |
-| 100 ms | 33.4 ms | 24.4 ms | 91.8 ms |
+| 1 ms | 28.2 ms | 26.3 ms | 39.8 ms |
+| 25 ms | 26.2 ms | 23.4 ms | 35.1 ms |
+| 100 ms | 27.5 ms | 23.5 ms | 37.8 ms |
 
-The S3 floor is one round trip, about 30 ms, at every interval. Before the
+The S3 floor is one round trip, about 27 ms, at every interval. Before the
 pacing floor (2026-08) the default interval cost 101.9 ms.
 <!-- /site:omit -->
 
@@ -199,10 +200,10 @@ the WAL objects written.
 | concurrency | wall | commits/s | WAL writes | mean batch |
 |---|---|---|---|---|
 | 1 | 1.42 s | 90 | 128 | 1.0 |
-| 4 | 354 ms | 361 | 32 | 4.0 |
-| 16 | 89 ms | 1,444 | 8 | 16.0 |
-| 64 | 20 ms | 6,363 | 2 | 64.0 |
-| 128 | 20 ms | 6,541 | 2 | 64.0 |
+| 4 | 353 ms | 362 | 32 | 4.0 |
+| 16 | 88 ms | 1,457 | 8 | 16.0 |
+| 64 | 20 ms | 6,417 | 2 | 64.0 |
+| 128 | 20 ms | 6,383 | 2 | 64.0 |
 
 Batch size equals concurrency up to the 64-member ceiling, and throughput
 scales linearly with K in this run.
@@ -252,9 +253,9 @@ stacks by `profile_index_append`.
 
 | batch | commits | median sweep | entries/s |
 |---|---|---|---|
-| 256 | 196 | 142 ms | 352,282 |
-| 4,096 | 13 | 170 ms | 293,856 |
-| 65,536 | 1 | 189 ms | 264,772 |
+| 256 | 196 | 143 ms | 348,735 |
+| 4,096 | 13 | 172 ms | 291,209 |
+| 65,536 | 1 | 185 ms | 270,437 |
 
 The sweep is compute-bound; batch size does not matter. Before the pacing
 floor each batch waited a full flush and the 256 case took 20 s.
@@ -364,11 +365,11 @@ cargo xtask benchmarks
 ```
 <!-- /site:omit -->
 
-<!-- site:omit -->2026-12-02 at `0a07d69b`.<!-- /site:omit -->
+<!-- site:omit -->2026-12-03 at `3e4d8fb6`.<!-- /site:omit -->
 A `c6i.2xlarge` runner in us-east-1 `us-east-1c`,
 with the standard bucket, the directory bucket, RDS Postgres 16
 (`db.t4g.small`) and a `t4g.large` Quack server in that same zone.
-Measured TCP connects: 0.30 ms to S3, 0.27 ms to RDS, 0.11 ms to Quack.
+Measured TCP connects: 0.58 ms to S3, 0.27 ms to RDS, 0.19 ms to Quack.
 Parquet is local, the DuckDB file catalog is local and is the control.
 Three repeats. Each workload seeds in one process and measures in
 another (no cache directory).
@@ -377,30 +378,29 @@ Serial phases, medians:
 
 | phase | moraine | log on Express | duckdb | postgres | quack |
 |---|---:|---:|---:|---:|---:|
-| attach | 702 ms | 624 ms | 18 ms | 197 ms | 168 ms |
-| 20 single-row commits | 704 ms | 246 ms | 243 ms | 308 ms | 539 ms |
-| full scan | 11 ms | 46 ms | 39 ms | 70 ms | 77 ms |
-| 20 repeated deletes | 786 ms | 347 ms | 444 ms | 556 ms | 1.05 s |
-| merge adjacent files | 107 ms | 66 ms | 51 ms | 69 ms | 100 ms |
+| attach | 707 ms | 811 ms | 17 ms | 188 ms | 167 ms |
+| 20 single-row commits | 722 ms | 207 ms | 228 ms | 282 ms | 545 ms |
+| full scan | 11 ms | 12 ms | 39 ms | 62 ms | 76 ms |
+| 20 repeated deletes | 881 ms | 310 ms | 438 ms | 581 ms | 1.08 s |
+| merge adjacent files | 137 ms | 72 ms | 56 ms | 76 ms | 99 ms |
 
-- **Twenty commits take 246 ms with the log on Express**, against 243 ms
-  for the local file, 308 ms for RDS Postgres, and 539 ms for Quack: a
+- **Twenty commits take 207 ms with the log on Express**, against 228 ms
+  for the local file, 282 ms for RDS Postgres, and 545 ms for Quack: a
   database's commit latency with no database to run. The same twenty take
-  704 ms on the standard bucket alone, so the store under the log is the
+  722 ms on the standard bucket alone, so the store under the log is the
   difference.
-- **A cold scan is 11 ms**, against 39 ms for the file and 70 ms for RDS:
-  the attach warms every segment of the catalog in the background, so the
-  first statement finds its records resident. A scan that arrives before
-  that warm has finished pays the reads itself, which is the log-on-Express
-  cell: 11 ms in one repeat and 51 in the other two.
-- **Attach is the cost**: 600 to 700 ms against 18 ms for the file and under
+- **A cold scan is 11 ms**, against 39 ms for the file and 62 ms for RDS:
+  the open warms every segment of the catalog before it returns, so the
+  first statement finds its records resident whichever store holds the
+  log.
+- **Attach is the cost**: 600 to 800 ms against 17 ms for the file and under
   200 for the servers, paid once per process. A long-lived writer pays it
   once; a process that attaches per invocation pays it every time.
 - Serially the ranking is requests per commit, not the network: the round
   trips above are sub-millisecond. With the log on Express, twenty
-  repeated deletes land in 347 ms against 444 for the file and 556 for
-  RDS, and a merge in 66 ms against 51 and 69.
-- If writers do pile up, throughput rises rather than falls: 90 to 570
+  repeated deletes land in 310 ms against 438 for the file and 581 for
+  RDS, and a merge in 72 ms against 56 and 76.
+- If writers do pile up, throughput rises rather than falls: 91 to 571
   commits a second from one writer to sixteen with the log on Express,
   where every other catalog declines from its first and Quack collapses
   to 2. Concurrent commits share one flush.
@@ -410,11 +410,11 @@ Commits per second, writers sharing one process:
 
 | writers | moraine | log on Express | duckdb | postgres | quack |
 |---:|---:|---:|---:|---:|---:|
-| 1 | 31 | 90 | 110 | 76 | 38 |
-| 2 | 44 | 147 | 95 | 73 | 25 |
-| 4 | 102 | 276 | 82 | 48 | 11 |
-| 8 | 180 | 412 | 82 | 28 | 4 |
-| 16 | 355 | 570 | 76 | 19 | 2 |
+| 1 | 30 | 91 | 111 | 85 | 39 |
+| 2 | 53 | 151 | 94 | 60 | 25 |
+| 4 | 108 | 265 | 84 | 50 | 11 |
+| 8 | 190 | 425 | 85 | 26 | 5 |
+| 16 | 353 | 571 | 64 | 17 | 2 |
 
 <!-- /site:omit -->
 
@@ -424,15 +424,15 @@ write-ahead log on the directory bucket. Twenty single-row commits:
 
 | store | 20 commits | 32-column commits | attach |
 |---|---:|---:|---:|
-| standard | 814 ms | 865 ms | 583 ms |
-| log on Express | 215 ms | 271 ms | 651 ms |
-| all Express | 201 ms | 250 ms | 234 ms |
+| standard | 630 ms | 690 ms | 568 ms |
+| log on Express | 221 ms | 260 ms | 607 ms |
+| all Express | 203 ms | 242 ms | 220 ms |
 
 The store under the log is worth nearly all of what all of Express buys
-on a commit, 215 ms against 201, because a commit is one write and it
+on a commit, 221 ms against 203, because a commit is one write and it
 goes to the log. Attach does not move with the log's store, which
 follows: it reads the catalog, never the log. The catalog on Express
-cuts it to 234 ms.
+cuts it to 220 ms.
 <!-- /site:omit -->
 
 What a second attach costs: the catalog is attached, detached, and
@@ -440,39 +440,38 @@ attached again in one process, each attach timed.
 
 | phase | moraine | log on Express | duckdb | postgres | quack |
 |---|---:|---:|---:|---:|---:|
-| attach | 644 ms | 932 ms | 5 ms | 54 ms | 69 ms |
-| re-attach | 624 ms | 862 ms | 3 ms | 52 ms | 63 ms |
-| count after it | 3 ms | 4 ms | 31 ms | 54 ms | 63 ms |
+| attach | 615 ms | 652 ms | 5 ms | 56 ms | 69 ms |
+| re-attach | 557 ms | 561 ms | 3 ms | 51 ms | 63 ms |
+| count after it | 4 ms | 4 ms | 29 ms | 51 ms | 62 ms |
 
 An attach gets a little cheaper for having been done before, not much:
-moraine's second attach saves 3% on the standard store and 8% with the
-log on Express, and Postgres 4%. The cost is what every attach does — open
+moraine's second attach saves 9% on the standard store and 14% with the
+log on Express, and Postgres 9%. The cost is what every attach does — open
 the store, read the manifest, materialize the first view — rather than
 reads a warm cache could serve, so a long-lived process pays it per attach
 and not once. What does reduce it is a cache directory carried across
 restarts, which the cold reader measures separately.
 
 Reading is the other way around: once attached, both moraine stores
-answer a count in 3 or 4 ms against 31 ms for the file, 54 ms for Postgres
-and 63 ms for Quack.
+answer a count in 4 ms against 29 ms for the file, 51 ms for Postgres and
+62 ms for Quack.
 
 The same workloads with a cache directory every attach shares, moraine's
 two stores:
 
 | phase | moraine | +cache | log on Express | +cache |
 |---|---:|---:|---:|---:|
-| full scan | 11 ms | 12 ms | 46 ms | 12 ms |
-| bulk delete | 50 ms | 73 ms | 21 ms | 20 ms |
-| merge | 107 ms | 117 ms | 66 ms | 73 ms |
-| 20 serial inserts | 704 ms | 1.25 s | 246 ms | 217 ms |
+| full scan | 11 ms | 12 ms | 12 ms | 11 ms |
+| bulk delete | 51 ms | 62 ms | 20 ms | 22 ms |
+| merge | 137 ms | 106 ms | 72 ms | 85 ms |
+| 20 serial inserts | 722 ms | 671 ms | 207 ms | 217 ms |
 
-The cache directory no longer buys a scan anything: the attach warms the
+The cache directory no longer buys a scan anything: the open warms the
 catalog's segments on its own, so a cold scan is 11 or 12 ms with or
-without one, and the 46 is the race described above. Commits do not
-improve either — 246 ms against 217 with the log on Express, and the
-standard store's two runs differ by more than any cache could serve —
-because they pay round trips, which no cache serves. The fast store under
-the log earns its keep on commits alone.
+without one. Commits do not improve either — 207 ms against 217 with the
+log on Express, 722 against 671 on the standard store, both inside the
+run-to-run spread — because they pay round trips, which no cache serves.
+The fast store under the log earns its keep on commits alone.
 
 ## Reads
 
@@ -514,18 +513,18 @@ MORAINE_S3_BUCKET=... [MORAINE_S3_ENDPOINT=...] \
 <!-- /site:omit -->
 
 AWS S3 in us-east-1 from the benchmark runner<!-- site:omit -->,
-2026-12-02 at `0a07d69b`<!-- /site:omit -->, one table, no delete files,
+2026-12-03 at `3e4d8fb6`<!-- /site:omit -->, one table, no delete files,
 five cold processes per size sharing a cache directory:
 
 | files | attach | store open | listing | plan | warm repeat | cold requests |
 |---:|---:|---:|---:|---:|---:|---|
-| 2,000 | 362 ms | 352 ms | 10 ms | 35 ms | 27 ms | 20 / 360 ms |
-| 20,000 | 409 ms | 398 ms | 68 ms | 305 ms | 248 ms | 20 / 391 ms |
+| 2,000 | 388 ms | 380 ms | 10 ms | 36 ms | 27 ms | 20 / 396 ms |
+| 20,000 | 393 ms | 386 ms | 69 ms | 316 ms | 251 ms | 20 / 370 ms |
 
-- Attach moves little with the file count, and nearly all of it is the
-  store open. Ten times the files cost about 50 ms more.
-- The plan is what grows, 35 ms to 305 ms, and the warm repeat tracks it
-  at 248 ms while issuing no object-store request at all. That cost is
+- Attach does not move with the file count, and nearly all of it is the
+  store open. Ten times the files cost 5 ms more.
+- The plan is what grows, 36 ms to 316 ms, and the warm repeat tracks it
+  at 251 ms while issuing no object-store request at all. That cost is
   DuckDB planning over the file list, not the catalog reading it.
 - A cold attach issues twenty catalog-store requests at either size,
   listings, head probes, and the log reader's own requests included.
@@ -561,17 +560,18 @@ Findings, 2026-08, before the demand-loaded catalog:
 
 `measure_attach_latency_against_the_endpoint`: 40 tables × 8 columns,
 160 statistics rewrites, then seven fresh read-only handles before and
-after `compact_store`. The benchmark runner, same-region S3, 2026-12-02
-at `0a07d69b`, a fixed reader:
+after `compact_store`. The benchmark runner, same-region S3, 2026-12-03
+at `3e4d8fb6`, a fixed reader:
 
 | state | subspace bytes / SSTs | open | first view | total |
 |---|---:|---:|---:|---:|
-| churned | 146,140 / 54 | 336 ms | 70 ms | 404 ms |
-| merged | 100,466 / 21 | 327 ms | 72 ms | 422 ms |
+| churned | 95,429 / 28 | 301 ms | 0.1 ms | 301 ms |
+| merged | 116,466 / 45 | 466 ms | 0.1 ms | 466 ms |
 
-This catalog attached in about 0.4 s. Compaction cut the SST count by 60%
-without reducing attach latency. A live reader, which also writes a
-manifest checkpoint, attached in 576 ms.
+This catalog attached in 0.3 s, and the first view costs nothing: the open
+warms what it reads. Compaction here rewrote 28 SSTs as 45, and the open
+over them took 0.47 s; a live reader, which also writes a manifest
+checkpoint, attached in 447 and 622 ms.
 <!-- /site:omit -->
 
 <!-- site:omit -->### What an attach reads
@@ -584,10 +584,10 @@ rewrites statistics so only dead versions grow:
 | churn rounds | `current` bytes | L0 SSTs | `snapshot` bytes | attach |
 |---|---|---|---|---|
 | 0 | 21,657 | 1 | 3,139 | 0.04 ms |
-| 40 | 32,868 | 5 | 5,801 | 0.15 ms |
-| 160 | 32,868 | 5 | 11,479 | 0.17 ms |
+| 40 | 32,868 | 5 | 5,801 | 0.06 ms |
+| 160 | 32,868 | 5 | 11,479 | 0.07 ms |
 
-Attach cost quadruples while live entities stay constant. The last two rows
+Attach cost nearly doubles while live entities stay constant. The last two rows
 differ only in `snapshot`, one record per commit. `compact_store` removes
 the dead versions.
 
@@ -596,23 +596,26 @@ the GET count is the slope:
 
 | per-GET latency | churned (38 SSTs) | merged (14 SSTs) |
 |---|---|---|
-| 0 ms | 0.16 ms | 0.14 ms |
-| 10 ms | 33.6 ms | 33.5 ms |
-| slope (GETs) | 3.3 | 3.3 |
+| 0 ms | 0.08 ms | 0.07 ms |
+| 10 ms | 0.11 ms | 0.10 ms |
+| slope (GETs) | 0.0 | 0.0 |
 
-The merge cut SSTs by 63% and did not reduce GETs, matching the S3 run
-above. In-memory on the benchmark runner, 2026-12-02 at `0a07d69b`.
+After the first open in a process, an attach issues no GET: the open's
+warm admitted what the next one reads, so the per-GET latency never
+reaches it. The S3 run above, one fresh process per attach, pays them.
+In-memory on the benchmark runner, 2026-12-03 at `3e4d8fb6`.
 
 `measure_attach_cost_by_index_size` grows only the `index` subspace:
 
 | entries | `index` bytes | all SSTs | manifest | open | first view |
 |---|---|---|---|---|---|
-| 0 | 0 | 6 | 6 KB | 0.92 ms | 0.04 ms |
-| 262,144 | 9.5 MB | 57 | 1.6 MB | 1.68 ms | 0.15 ms |
-| 1,048,576 | 37.8 MB | 76 | 10.8 MB | 3.07 ms | 0.18 ms |
+| 0 | 0 | 6 | 6 KB | 1.28 ms | 0.05 ms |
+| 262,144 | 9.5 MB | 57 | 1.6 MB | 2.65 ms | 0.06 ms |
+| 1,048,576 | 37.8 MB | 76 | 10.8 MB | 3.80 ms | 0.06 ms |
 
 The manifest lists every SST and is read whole, so attach grows with SST
-count (about 30 µs each), never with bytes. A production attach took 833 s
+count (about 35 µs each), never with bytes; the open's warm moved what
+the first view read into the open. A production attach took 833 s
 to read 12.8 MB because SlateDB's default scan fetched one 4 KB block per
 round trip. Reading 4 MiB ahead with eight fetches in
 flight fixed it.
@@ -623,7 +626,7 @@ flight fixed it.
 ### Materialization and refresh
 
 `measure_materialization_by_catalog_size` opens a read scope at 250 to 20,000
-entities: 0.06 ms at every size. Since the demand-loaded catalog
+entities: 0.05 to 0.06 ms at every size. Since the demand-loaded catalog
 (2026-11) a scope decodes nothing until a lookup, so scope creation no longer
 measures the cost of reading those entities. In 2026-08 it measured 5 to 7 µs
 per entity.
@@ -633,11 +636,11 @@ behind head replays the changelog or rescans. Median of 9:
 
 | entities | gap commits | churn / entities | rescan | replay |
 |---|---|---|---|---|
-| 503 | 1 | 0.01 | 0.99 ms | 0.07 ms |
-| 503 | 32 | 0.32 | 1.25 ms | 0.87 ms |
-| 503 | 64 | 0.61 | 1.57 ms | 1.70 ms |
-| 8,003 | 1 | 0.001 | 18.1 ms | 0.98 ms |
-| 8,003 | 64 | 0.04 | 17.5 ms | 3.02 ms |
+| 503 | 1 | 0.01 | 1.03 ms | 0.07 ms |
+| 503 | 32 | 0.32 | 1.31 ms | 0.90 ms |
+| 503 | 64 | 0.61 | 1.62 ms | 1.75 ms |
+| 8,003 | 1 | 0.001 | 19.0 ms | 1.02 ms |
+| 8,003 | 64 | 0.04 | 20.4 ms | 3.52 ms |
 
 Replaying changes becomes slower than rescanning when about 60% of the catalog
 has changed; Moraine switches to a rescan at 50%. The changelog cap is 4,096
@@ -653,15 +656,15 @@ flat 17,344 bytes at any commit count, and snapshot records are back to
 ### Warm reads
 
 `measure_warm_read_attribution`, 2,000 reads per thread over 50
-tables, 2026-12-02 at `0a07d69b`; since `c224745` a
+tables, 2026-12-03 at `3e4d8fb6`; since `c224745` a
 read-only transaction pins the writer's publication instead of listing the
 manifest:
 
 | threads | read-write | read-only | held view, no check |
 |---|---|---|---|
-| 1 | 8.5 µs | 11 µs | 0.23 µs |
-| 8 | 20.1 µs | 97 µs | 2.8 µs |
-| 24 | 63.9 µs | 291 µs | 8.6 µs |
+| 1 | 8.8 µs | 11 µs | 0.24 µs |
+| 8 | 20.0 µs | 102 µs | 2.6 µs |
+| 24 | 64.4 µs | 308 µs | 8.3 µs |
 
 Reads through the writer plateau near 380,000 reads a second. Reads through a
 read-only handle plateau near 80,000 a second from four threads up. Before
@@ -696,7 +699,7 @@ record cost compared with deep cloning or sharing an existing value?
 cargo test -p moraine --lib --release --locked measure_decoding_and_shared_reuse -- --ignored --nocapture --test-threads=1
 ```
 
-2026-12-02 at `0a07d69b`, the `c6i.2xlarge` benchmark runner, release
+2026-12-03 at `3e4d8fb6`, the `c6i.2xlarge` benchmark runner, release
 build with the test allocation counter. Each
 mode runs 100,000 iterations over a 69-byte framed `DataFileValue` containing
 one path string. CPU is measured on the calling thread; no store or I/O is
@@ -704,9 +707,9 @@ involved.
 
 | operation | CPU per record | allocations per record | allocated bytes per record |
 |---|---:|---:|---:|
-| protobuf decode | 96 ns | 1 | 50 |
-| deep clone | 47 ns | 1 | 50 |
-| shared ownership clone | 11 ns | 0 | 0 |
+| protobuf decode | 95 ns | 1 | 50 |
+| deep clone | 51 ns | 1 | 50 |
+| shared ownership clone | 14 ns | 0 | 0 |
 
 This small-record fixture isolates ownership costs. It does not measure a
 catalog lookup, larger nested records, or the benefit of a decoded-value cache.
@@ -723,21 +726,21 @@ twenty runs issued; the per-check time is amortized against a session that
 runs none, through the DuckDB CLI over a local store:
 
 The floor columns are the current code on the benchmark
-runner, 2026-12-02 at `0a07d69b`; the
+runner, 2026-12-03 at `3e4d8fb6`; the
 paged-scan columns are the code it replaced and cannot be re-measured:
 
 | retained | GETs, paged scan | GETs, from the floor | ms per check, paged | floor |
 |---:|---:|---:|---:|---:|
-| 128 | 302 | 0 | 12.8 | 1.46 |
-| 512 | 607 | 12 | 7.5 | 1.51 |
-| 2,048 | 1,553 | 19 | noise | 1.20 |
+| 128 | 302 | 0 | 12.8 | 1.36 |
+| 512 | 607 | 12 | 7.5 | 1.49 |
+| 2,048 | 1,553 | 16 | noise | 1.51 |
 
 The paged scan read and decoded every retained snapshot and DuckDB filtered
 afterwards, so both its reads and its time grew with the retained count. A
 cursor that opens at the pushed `snapshot_id` floor reads only the snapshots
 since the transaction began, so its cost is **flat in the retained count**
 instead: no reads at all over twenty checks at 128 snapshots retained,
-twelve at 512 and nineteen at 2,048, against 302, 607 and 1,553 for the
+twelve at 512 and sixteen at 2,048, against 302, 607 and 1,553 for the
 paged scan. The check stays near a millisecond whatever is retained.
 <!-- /site:omit -->
 
@@ -760,31 +763,33 @@ run:
 
 | entries | index bytes | cold GETs | cold bytes / probe | warm GETs | warm ms / probe |
 |---|---|---|---|---|---|
-| 8,192 | 297 KB | 34 | 4,530 | 0 | 0.034 |
-| 1,048,576 | 37.8 MB | 41 | 61,595 | 0 | 0.036 |
+| 8,192 | 297 KB | 0 | 0 | 0 | 0.033 |
+| 1,048,576 | 37.8 MB | 30 | 3,826 | 0 | 0.036 |
 
-A cold probe into 37.8 MB fetches 62 KB (a part-grained cache would fetch
-4 MiB). A warm probe fetches nothing.
+A cold probe into 37.8 MB fetches 3.8 KB (a part-grained cache would fetch
+4 MiB); a 297 KB index is resident from the open and a cold probe fetches
+nothing. A warm probe fetches nothing at either size.
 
 `measure_index_maintenance_by_store_size`: 32 commits of 8,192 rows into
 one unique index. Clustered commits cost 46 to 48 ms throughout;
-scattered ones 1.0 to 1.4× that.
+scattered ones 1.0 to 1.3× that.
 
 ### Lookup latency on AWS S3
 
 `measure_index_lookup_latency_against_the_endpoint`: unique and
 non-unique indexes over 64 files × 2,000 rows, fresh read-only attaches,
-five repetitions, the benchmark runner, 2026-12-02 at `0a07d69b`:
+five repetitions, the benchmark runner, 2026-12-03 at `3e4d8fb6`:
 
 | phase | median | GETs |
 |---|---:|---:|
-| `attach_read_only` | 439 ms | 34 |
-| `cold_first_lookup` | 139 ms | 6 |
-| `warm_second_lookup` | 0.10 ms | 0 |
-| `in_list_lookup_many` (50 keys) | 54 ms | 40 |
+| `attach_read_only` | 367 ms | 112 |
+| `cold_first_lookup` | 18 ms | 1 |
+| `warm_second_lookup` | 0.09 ms | 0 |
+| `in_list_lookup_many` (50 keys) | 45 ms | 40 |
 
-The first lookup is a chain of six dependent round trips; a fifty-key list
-on a fresh attach fans out to forty.
+The attach opens the index's SSTs in its warm, 112 requests in parallel
+rounds, so the first lookup is one round trip where it was a chain of six;
+a fifty-key list on a fresh attach still fans out to forty.
 <!-- /site:omit -->
 
 ### Located lookups
@@ -793,9 +798,9 @@ Row summaries (a range, Roaring bitmap, or sorted vector per data file)
 map a row id to the files that hold it, so a lookup opens the files that
 hold the row rather than every file of the table.
 
-<!-- site:omit -->2026-12-02 at `0a07d69b`.<!-- /site:omit -->
+<!-- site:omit -->2026-12-03 at `3e4d8fb6`.<!-- /site:omit -->
 On the benchmark runner, 16 files × 2,000 rows over AWS S3: 166,520
-summary bytes, a cold lookup of 78 ms and a warm one of 1.4 ms. After
+summary bytes, a cold lookup of 84 ms and a warm one of 1.2 ms. After
 six update batches, each of which wrote a file whose row-id range spans the
 table, the located join still reads 1 file.
 
@@ -808,9 +813,9 @@ Apple M2, 64 files × 8,000 rows: 121,664 summary bytes (a quarter byte per
 row), 0.2 ms warm lookup, and the same 1 file after six batches.
 
 `measure_located_lookup_latency_against_the_endpoint` builds summaries
-from 64 real Parquet objects on AWS S3 (2026-12-02 at `0a07d69b`): 177 ms
-cold with 64 data-store GETs, one per file in a single wave; 1.0 ms warm
-with none.
+from 64 real Parquet objects on AWS S3 (2026-12-03 at `3e4d8fb6`): 124 ms
+cold with 64 data-store GETs, one per file in a single wave, and none to
+the catalog; 1.0 ms warm with none.
 
 `row_lookups` (allocation tests), warm, one hit:
 
@@ -844,14 +849,14 @@ reuses an earlier run's data. Output is CSV.
 `measure_staged_build_peak_heap` profiles one `create_index_staged` call
 with dhat's allocator, 1,024-byte string values, 8 MiB cache. A local
 filesystem store on the `c6i.2xlarge` benchmark runner<!-- site:omit -->,
-2026-12-02 at `0a07d69b`<!-- /site:omit -->:
+2026-12-03 at `3e4d8fb6`<!-- /site:omit -->:
 
 | chunks × rows | step entries | peak heap | retained at return | time |
 |---|---:|---:|---:|---:|
-| 16 × 128 | 128 | 3.18 MB | 2.68 MB | 0.15 s |
-| 128 × 128 | 128 | 22.52 MB | 21.07 MB | 1.2 s |
-| 128 × 128 | 16 | 24.24 MB | 22.64 MB | 13 s |
-| 16 × 1,024 | 128 | 23.33 MB | 21.08 MB | 1.1 s |
+| 16 × 128 | 128 | 3.15 MB | 2.64 MB | 0.14 s |
+| 128 × 128 | 128 | 22.52 MB | 21.06 MB | 1.2 s |
+| 128 × 128 | 16 | 24.24 MB | 22.63 MB | 13 s |
+| 16 × 1,024 | 128 | 23.30 MB | 21.05 MB | 1.1 s |
 
 `BuildStep.entries` bounds the commit buffer, not the heap; most of the
 peak is the resulting index and store buffers. A smaller step costs 13×

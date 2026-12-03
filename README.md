@@ -74,16 +74,16 @@ catalog file on local disk, since that is its only option.
 
 | | Moraine | Moraine, log on Express | DuckDB file | Postgres |
 |---|---:|---:|---:|---:|
-| 20 single-row commits, one connection | 704 ms | 246 ms | 243 ms | 308 ms |
-| commits per second, one process, 1 connection | 31 | 90 | 110 | 76 |
-| commits per second, one process, 8 connections | 180 | 412 | 82 | 28 |
-| attach, a fresh process | 702 ms | 624 ms | 18 ms | 197 ms |
-| full scan, cold cache | 11 ms | 46 ms | 39 ms | 70 ms |
-| read a count, already attached | 3 ms | 4 ms | 31 ms | 54 ms |
+| 20 single-row commits, one connection | 722 ms | 207 ms | 228 ms | 282 ms |
+| commits per second, one process, 1 connection | 30 | 91 | 111 | 85 |
+| commits per second, one process, 8 connections | 190 | 425 | 85 | 26 |
+| attach, a fresh process | 707 ms | 811 ms | 17 ms | 188 ms |
+| full scan, cold cache | 11 ms | 12 ms | 39 ms | 62 ms |
+| read a count, already attached | 4 ms | 4 ms | 29 ms | 51 ms |
 
 A commit is one object write, the write-ahead-log entry that makes it
-durable, so its cost is that round trip: the twenty above take 704 ms
-on S3 and 246 ms with the log on S3 Express. That is why one connection
+durable, so its cost is that round trip: the twenty above take 722 ms
+on S3 and 207 ms with the log on S3 Express. That is why one connection
 is slower here than a catalog on a local file or a nearby Postgres, and
 why there is no server to run. Attach is a start-up cost, paid once by a
 process that stays attached. It and the scan are a fresh process with no
