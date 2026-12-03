@@ -9,9 +9,11 @@
 
 use moraine::{
     ColumnAlteration, ColumnDef, ColumnId, ColumnRef, ColumnStats, DataFile, DataFileId,
-    DeleteFile, FileColumnStats, FlushedDataFile, MacroId, MacroImplementationDef,
-    MacroParameterDef, ObjectRef, OptionScope, Placeholder, RequestOperation as Op, SchemaId,
-    SnapshotId, SortKeyDef, TableCounts, TableId, TagTarget, ViewId, ffi_support::staged::Cell,
+    DeleteFile, FileColumnStats, FileVariantStats, FlushedDataFile, MacroId,
+    MacroImplementationDef, MacroParameterDef, MappingId, MergedSource, NameMappingDef, ObjectRef,
+    OptionRef, OptionScope, PathIdentity, Placeholder, ReplacedDeleteFile, RequestOperation as Op,
+    RewrittenFile, SchemaId, SnapshotId, SortKeyDef, TableCounts, TableId, TagRef, TagTarget,
+    ViewId, ffi_support::staged::Cell,
 };
 
 use crate::error::AbiError;
@@ -144,9 +146,22 @@ impl<'a> Cursor<'a> {
         Ok(values)
     }
 
+    /// Three cells: uuid, path, and whether the path is relative.
+    fn table_identity(&mut self) -> Result<PathIdentity, AbiError> {
+        Ok(PathIdentity {
+            uuid: self.str()?,
+            path: self.str()?,
+            path_is_relative: self.bool()?,
+        })
+    }
+
     /// Whether cells remain unread.
     pub(super) fn remaining(&self) -> bool {
         self.next < self.cells.len()
+    }
+
+    fn remaining_len(&self) -> usize {
+        self.cells.len().saturating_sub(self.next)
     }
 
     fn table_counts(&mut self) -> Result<TableCounts, AbiError> {
@@ -187,24 +202,42 @@ impl<'a> Cursor<'a> {
         })
     }
 
-    fn tag_target(&mut self) -> Result<TagTarget, AbiError> {
+    fn delete_file(&mut self) -> Result<DeleteFile, AbiError> {
+        Ok(DeleteFile {
+            data_file_id: DataFileId::new(0),
+            path: self.str()?,
+            path_is_relative: self.bool()?,
+            format: self.str()?,
+            delete_count: self.u64()?,
+            file_size_bytes: self.u64()?,
+            footer_size: self.u64()?,
+            encryption_key: self.opt_str()?,
+        })
+    }
+
+    fn tag_target(&mut self) -> Result<TagRef, AbiError> {
         let kind = self.u64()?;
         let id = self.u64()?;
         match kind {
-            0 => Ok(TagTarget::Schema(SchemaId::new(id))),
-            1 => Ok(TagTarget::Table(TableId::new(id))),
-            2 => Ok(TagTarget::View(ViewId::new(id))),
+            0 => Ok(TagRef::Existing(TagTarget::Schema(SchemaId::new(id)))),
+            1 => Ok(TagRef::Existing(TagTarget::Table(TableId::new(id)))),
+            2 => Ok(TagRef::Existing(TagTarget::View(ViewId::new(id)))),
+            3 => Ok(TagRef::CreatedSchema(Placeholder::new(id))),
+            4 => Ok(TagRef::CreatedTable(Placeholder::new(id))),
+            5 => Ok(TagRef::CreatedView(Placeholder::new(id))),
             _ => Err(self.malformed("is not a tag target kind")),
         }
     }
 
-    fn option_scope(&mut self) -> Result<OptionScope, AbiError> {
+    fn option_scope(&mut self) -> Result<OptionRef, AbiError> {
         let kind = self.u64()?;
         let id = self.u64()?;
         match kind {
-            0 => Ok(OptionScope::Global),
-            1 => Ok(OptionScope::Schema(SchemaId::new(id))),
-            2 => Ok(OptionScope::Table(TableId::new(id))),
+            0 => Ok(OptionRef::Existing(OptionScope::Global)),
+            1 => Ok(OptionRef::Existing(OptionScope::Schema(SchemaId::new(id)))),
+            2 => Ok(OptionRef::Existing(OptionScope::Table(TableId::new(id)))),
+            3 => Ok(OptionRef::CreatedSchema(Placeholder::new(id))),
+            4 => Ok(OptionRef::CreatedTable(Placeholder::new(id))),
             _ => Err(self.malformed("is not an option scope kind")),
         }
     }
@@ -214,23 +247,45 @@ impl<'a> Cursor<'a> {
 pub(super) fn operation(kind: i32, cells: &[Cell]) -> Result<Op, AbiError> {
     let name = operation_name(kind)?;
     let mut cursor = Cursor::new(name, cells);
-    let operation = if kind < 19 {
+    let operation = if kind < 14 {
         definition_operation(kind, &mut cursor)?
-    } else {
+    } else if kind < 19 {
+        view_macro_operation(kind, &mut cursor)?
+    } else if kind < 29 {
         data_operation(kind, &mut cursor)?
+    } else if kind < 41 {
+        inline_operation(kind, &mut cursor)?
+    } else {
+        late_operation(kind, &mut cursor)?
     };
     cursor.finish()?;
     Ok(operation)
 }
 
-/// Kinds 0 through 18: schema, table, column, layout, view, and macro
-/// operations.
+/// Kind 0: a schema, with its identity (three cells) and its parent (two)
+/// each optional after the name, the identity first.
+fn create_schema_operation(cursor: &mut Cursor<'_>) -> Result<Op, AbiError> {
+    let placeholder = cursor.placeholder()?;
+    let name = cursor.str()?;
+    let identity = (cursor.remaining_len() >= 3)
+        .then(|| cursor.table_identity())
+        .transpose()?;
+    let parent = cursor
+        .remaining()
+        .then(|| cursor.object(SchemaId::new))
+        .transpose()?;
+    Ok(Op::CreateSchema {
+        placeholder,
+        name,
+        identity,
+        parent,
+    })
+}
+
+/// Kinds 0 through 13: schema, table, column, and layout operations.
 fn definition_operation(kind: i32, cursor: &mut Cursor<'_>) -> Result<Op, AbiError> {
     Ok(match kind {
-        0 => Op::CreateSchema {
-            placeholder: cursor.placeholder()?,
-            name: cursor.str()?,
-        },
+        0 => create_schema_operation(cursor)?,
         1 => Op::DropSchema {
             schema: SchemaId::new(cursor.u64()?),
         },
@@ -239,6 +294,10 @@ fn definition_operation(kind: i32, cursor: &mut Cursor<'_>) -> Result<Op, AbiErr
             schema: cursor.object(SchemaId::new)?,
             name: cursor.str()?,
             columns: Vec::new(),
+            identity: cursor
+                .remaining()
+                .then(|| cursor.table_identity())
+                .transpose()?,
         },
         3 => Op::RenameTable {
             table: TableId::new(cursor.u64()?),
@@ -269,10 +328,27 @@ fn definition_operation(kind: i32, cursor: &mut Cursor<'_>) -> Result<Op, AbiErr
                 let nulls_allowed = cursor.opt_bool()?;
                 let changes_default = cursor.bool()?;
                 let default_value = cursor.opt_str()?;
+                // Optional: the new default's type and dialect, then the
+                // initial default behind a flag.
+                let (default_value_type, default_value_dialect) = if cursor.remaining() {
+                    (cursor.opt_str()?, cursor.opt_str()?)
+                } else {
+                    (None, None)
+                };
+                let initial_default = if cursor.remaining() {
+                    let changes_initial = cursor.bool()?;
+                    let initial = cursor.opt_str()?;
+                    changes_initial.then_some(initial)
+                } else {
+                    None
+                };
                 ColumnAlteration {
                     column_type,
                     nulls_allowed,
                     default_value: changes_default.then_some(default_value),
+                    default_value_type,
+                    default_value_dialect,
+                    initial_default,
                 }
             },
         },
@@ -294,13 +370,35 @@ fn definition_operation(kind: i32, cursor: &mut Cursor<'_>) -> Result<Op, AbiErr
         13 => Op::ClearSorting {
             table: cursor.object(TableId::new)?,
         },
-        14 => Op::CreateView {
-            placeholder: cursor.placeholder()?,
-            schema: cursor.object(SchemaId::new)?,
-            name: cursor.str()?,
-            dialect: cursor.str()?,
-            sql: cursor.str()?,
-        },
+        _ => return Err(AbiError::invalid_argument("unreachable operation kind")),
+    })
+}
+
+/// Kinds 14 through 18: view and macro operations.
+fn view_macro_operation(kind: i32, cursor: &mut Cursor<'_>) -> Result<Op, AbiError> {
+    Ok(match kind {
+        14 => {
+            let placeholder = cursor.placeholder()?;
+            let schema = cursor.object(SchemaId::new)?;
+            let name = cursor.str()?;
+            let dialect = cursor.str()?;
+            let sql = cursor.str()?;
+            // Optional: the identity an external client assigned.
+            let (uuid, column_aliases) = if cursor.remaining() {
+                (Some(cursor.str()?), cursor.opt_str()?)
+            } else {
+                (None, None)
+            };
+            Op::CreateView {
+                placeholder,
+                schema,
+                name,
+                dialect,
+                sql,
+                uuid,
+                column_aliases,
+            }
+        }
         15 => Op::AlterView {
             view: ViewId::new(cursor.u64()?),
             dialect: cursor.str()?,
@@ -322,16 +420,28 @@ fn definition_operation(kind: i32, cursor: &mut Cursor<'_>) -> Result<Op, AbiErr
     })
 }
 
-/// Kinds 19 through 30: file, statistics, tag, option, and inlined-data
-/// operations.
+/// Kinds 19 through 28: file, statistics, tag, and option operations.
 fn data_operation(kind: i32, cursor: &mut Cursor<'_>) -> Result<Op, AbiError> {
     Ok(match kind {
-        19 => Op::RegisterDataFile {
-            placeholder: cursor.placeholder()?,
-            table: cursor.object(TableId::new)?,
-            file: cursor.data_file()?,
-        },
-        20 => Op::ExpireDataFile {
+        19 => {
+            let placeholder = cursor.placeholder()?;
+            let table = cursor.object(TableId::new)?;
+            let file = cursor.data_file()?;
+            // Optional: the name mapping the file is read through.
+            let mapping = if cursor.remaining() {
+                Some(cursor.object(MappingId::new)?)
+            } else {
+                None
+            };
+            Op::RegisterDataFile {
+                placeholder,
+                table,
+                file,
+                mapping,
+                column_refs: Vec::new(),
+            }
+        }
+        20 => Op::DropDataFile {
             table: TableId::new(cursor.u64()?),
             file: DataFileId::new(cursor.u64()?),
         },
@@ -339,16 +449,18 @@ fn data_operation(kind: i32, cursor: &mut Cursor<'_>) -> Result<Op, AbiError> {
             placeholder: cursor.placeholder()?,
             table: cursor.object(TableId::new)?,
             data_file: cursor.object(DataFileId::new)?,
-            file: DeleteFile {
-                data_file_id: DataFileId::new(0),
-                path: cursor.str()?,
-                path_is_relative: cursor.bool()?,
-                format: cursor.str()?,
-                delete_count: cursor.u64()?,
-                file_size_bytes: cursor.u64()?,
-                footer_size: cursor.u64()?,
-                encryption_key: cursor.opt_str()?,
-            },
+            file: cursor.delete_file()?,
+            replacing: cursor
+                .remaining()
+                .then(|| -> Result<ReplacedDeleteFile, AbiError> {
+                    Ok(ReplacedDeleteFile {
+                        id: moraine::DeleteFileId::new(cursor.u64()?),
+                        path: cursor.str()?,
+                        path_is_relative: cursor.bool()?,
+                        deletes_since: cursor.opt_u64()?.map(SnapshotId::new),
+                    })
+                })
+                .transpose()?,
         },
         22 => Op::ExpireDeleteFile {
             table: TableId::new(cursor.u64()?),
@@ -389,6 +501,14 @@ fn data_operation(kind: i32, cursor: &mut Cursor<'_>) -> Result<Op, AbiError> {
             scope: cursor.option_scope()?,
             key: cursor.str()?,
         },
+        _ => return Err(AbiError::invalid_argument("unreachable operation kind")),
+    })
+}
+
+/// Kinds 29 through 40: inlined-data, commit-record, maintenance, tag, and
+/// late catalog operations.
+fn inline_operation(kind: i32, cursor: &mut Cursor<'_>) -> Result<Op, AbiError> {
+    Ok(match kind {
         29 => Op::InlineDelete {
             table: cursor.object(TableId::new)?,
             row_id: cursor.u64()?,
@@ -396,7 +516,9 @@ fn data_operation(kind: i32, cursor: &mut Cursor<'_>) -> Result<Op, AbiError> {
         30 => Op::FlushInlinedData {
             table: TableId::new(cursor.u64()?),
             schema_version: cursor.u64()?,
+            flush_snapshot: SnapshotId::new(cursor.u64()?),
             flushed: Vec::new(),
+            placeholders: Vec::new(),
         },
         31 => Op::SetCommitInfo {
             author: cursor.opt_str()?,
@@ -408,12 +530,109 @@ fn data_operation(kind: i32, cursor: &mut Cursor<'_>) -> Result<Op, AbiError> {
             data_file: cursor.object(DataFileId::new)?,
             row_ids: cursor.rest_u64()?,
         },
+        33 => Op::MergeDataFiles {
+            table: TableId::new(cursor.u64()?),
+            sources: Vec::new(),
+            outputs: Vec::new(),
+        },
+        34 => Op::RewriteDataFiles {
+            table: TableId::new(cursor.u64()?),
+            sources: cursor
+                .rest_u64()?
+                .into_iter()
+                .map(DataFileId::new)
+                .collect(),
+            outputs: Vec::new(),
+        },
+        35 => Op::SetColumnTag {
+            table: cursor.object(TableId::new)?,
+            column: cursor.column()?,
+            key: cursor.str()?,
+            value: cursor.str()?,
+        },
+        36 => Op::RemoveColumnTag {
+            table: cursor.object(TableId::new)?,
+            column: cursor.column()?,
+            key: cursor.str()?,
+        },
+        37 => Op::RenameView {
+            view: ViewId::new(cursor.u64()?),
+            new_name: cursor.str()?,
+        },
+        38 => Op::AddField {
+            placeholder: cursor.placeholder()?,
+            table: cursor.object(TableId::new)?,
+            parent: cursor.column()?,
+            def: ColumnDef::default(),
+        },
+        39 => Op::NoteDeleteAttempt {
+            table: cursor.object(TableId::new)?,
+        },
+        40 => Op::CreateNameMapping {
+            placeholder: cursor.placeholder()?,
+            table: cursor.object(TableId::new)?,
+            entries: Vec::new(),
+            targets: Vec::new(),
+        },
+        _ => return Err(AbiError::invalid_argument("unreachable operation kind")),
+    })
+}
+
+/// Kinds 41 through 44: dated delete files, file-delete flushes, and view
+/// column tags.
+fn late_operation(kind: i32, cursor: &mut Cursor<'_>) -> Result<Op, AbiError> {
+    Ok(match kind {
+        41 => {
+            let placeholder = cursor.placeholder()?;
+            let table = cursor.object(TableId::new)?;
+            let data_file = cursor.object(DataFileId::new)?;
+            let file = cursor.delete_file()?;
+            let begin_snapshot = SnapshotId::new(cursor.u64()?);
+            let partial_max = cursor.opt_u64()?.map(SnapshotId::new);
+            // The replaced file's deletions are carried forward from the
+            // snapshot the new file begins at.
+            let replacing = cursor
+                .remaining()
+                .then(|| -> Result<ReplacedDeleteFile, AbiError> {
+                    Ok(ReplacedDeleteFile {
+                        id: moraine::DeleteFileId::new(cursor.u64()?),
+                        path: cursor.str()?,
+                        path_is_relative: cursor.bool()?,
+                        deletes_since: Some(begin_snapshot),
+                    })
+                })
+                .transpose()?;
+            Op::RegisterDeleteFileDated {
+                placeholder,
+                table,
+                data_file,
+                file,
+                begin_snapshot,
+                partial_max,
+                replacing,
+            }
+        }
+        42 => Op::FlushInlineFileDeletes {
+            table: TableId::new(cursor.u64()?),
+            flush_snapshot: SnapshotId::new(cursor.u64()?),
+        },
+        43 => Op::SetViewColumnTag {
+            view: cursor.object(ViewId::new)?,
+            column_name: cursor.str()?,
+            key: cursor.str()?,
+            value: cursor.str()?,
+        },
+        44 => Op::RemoveViewColumnTag {
+            view: cursor.object(ViewId::new)?,
+            column_name: cursor.str()?,
+            key: cursor.str()?,
+        },
         _ => return Err(AbiError::invalid_argument("unreachable operation kind")),
     })
 }
 
 fn operation_name(kind: i32) -> Result<&'static str, AbiError> {
-    const NAMES: [&str; 33] = [
+    const NAMES: [&str; 45] = [
         "create_schema",
         "drop_schema",
         "create_table",
@@ -434,7 +653,7 @@ fn operation_name(kind: i32) -> Result<&'static str, AbiError> {
         "create_macro",
         "drop_macro",
         "register_data_file",
-        "expire_data_file",
+        "drop_data_file",
         "register_delete_file",
         "expire_delete_file",
         "update_table_stats",
@@ -447,6 +666,18 @@ fn operation_name(kind: i32) -> Result<&'static str, AbiError> {
         "flush_inlined_data",
         "set_commit_info",
         "inline_file_delete",
+        "merge_data_files",
+        "rewrite_data_files",
+        "set_column_tag",
+        "remove_column_tag",
+        "rename_view",
+        "add_field",
+        "note_delete_attempt",
+        "create_name_mapping",
+        "register_delete_file_dated",
+        "flush_inline_file_deletes",
+        "set_view_column_tag",
+        "remove_view_column_tag",
     ];
     usize::try_from(kind)
         .ok()
@@ -462,7 +693,32 @@ pub(super) fn detail(kind: i32, cells: &[Cell], last: &mut Op) -> Result<(), Abi
     match kind {
         0..=2 => shape_detail(kind, cells, last),
         3 | 4 => macro_detail(kind, cells, last),
-        5..=7 => file_detail(kind, cells, last),
+        5..=8 => file_detail(kind, cells, last),
+        9..=11 => compaction_detail(kind, cells, last),
+        12 => {
+            let mut cursor = Cursor::new("name_mapping", cells);
+            let column_id = cursor.u64()?;
+            let source_name = cursor.str()?;
+            let target = cursor.column()?;
+            let entry = NameMappingDef {
+                column_id,
+                source_name,
+                target_field_id: 0,
+                parent_column: cursor.opt_u64()?,
+                is_partition: cursor.bool()?,
+            };
+            cursor.finish()?;
+            match last {
+                Op::CreateNameMapping {
+                    entries, targets, ..
+                } => {
+                    entries.push(entry);
+                    targets.push(target);
+                    Ok(())
+                }
+                _ => Err(mismatch("name mapping")),
+            }
+        }
         _ => Err(AbiError::invalid_argument(format!(
             "commit request: unknown detail kind {kind}"
         ))),
@@ -480,21 +736,27 @@ fn shape_detail(kind: i32, cells: &[Cell], last: &mut Op) -> Result<(), AbiError
     match kind {
         0 => {
             let mut cursor = Cursor::new("column", cells);
-            let column = ColumnDef {
+            let mut column = ColumnDef {
                 name: cursor.str()?,
                 column_type: cursor.str()?,
                 nulls_allowed: cursor.bool()?,
                 default_value: cursor.opt_str()?,
-                children: Vec::new(),
+                ..Default::default()
             };
             let depth = cursor.u64()?;
+            // Optional: the default's type and dialect, and the initial default.
+            if cursor.remaining() {
+                column.default_value_type = cursor.opt_str()?;
+                column.default_value_dialect = cursor.opt_str()?;
+                column.initial_default = cursor.opt_str()?;
+            }
             cursor.finish()?;
             let columns = match last {
                 Op::CreateTable { columns, .. } => columns,
-                Op::AddColumn { def, .. } if depth > 0 => {
+                Op::AddColumn { def, .. } | Op::AddField { def, .. } if depth > 0 => {
                     return nest(&mut def.children, column, depth - 1);
                 }
-                Op::AddColumn { def, .. } => {
+                Op::AddColumn { def, .. } | Op::AddField { def, .. } => {
                     *def = column;
                     return Ok(());
                 }
@@ -605,6 +867,7 @@ fn file_detail(kind: i32, cells: &[Cell], last: &mut Op) -> Result<(), AbiError>
                 max_value: cursor.opt_str()?,
                 contains_nan: cursor.opt_bool()?,
                 extra_stats: cursor.opt_str()?,
+                variant_stats: Vec::new(),
             };
             cursor.finish()?;
             last_file(last)
@@ -619,21 +882,112 @@ fn file_detail(kind: i32, cells: &[Cell], last: &mut Op) -> Result<(), AbiError>
             let begin_snapshot = SnapshotId::new(cursor.u64()?);
             let partial_max = cursor.opt_u64()?.map(SnapshotId::new);
             let file = cursor.data_file()?;
+            // A trailing placeholder names the file for a delete file in
+            // the same request.
+            let placeholder = cursor
+                .remaining()
+                .then(|| cursor.placeholder())
+                .transpose()?;
             cursor.finish()?;
-            match last {
-                Op::FlushInlinedData { flushed, .. } => {
-                    flushed.push(FlushedDataFile {
-                        file,
-                        row_id_start,
-                        begin_snapshot,
-                        partial_max,
-                    });
+            let flushed_file = FlushedDataFile {
+                file,
+                row_id_start,
+                begin_snapshot,
+                partial_max,
+            };
+            match (last, placeholder) {
+                (
+                    Op::FlushInlinedData {
+                        flushed,
+                        placeholders,
+                        ..
+                    },
+                    placeholder,
+                ) => {
+                    if let Some(placeholder) = placeholder {
+                        placeholders.push(placeholder);
+                    }
+                    flushed.push(flushed_file);
+                    Ok(())
+                }
+                (Op::MergeDataFiles { outputs, .. }, None) => {
+                    outputs.push(flushed_file);
                     Ok(())
                 }
                 _ => Err(mismatch("flushed file")),
             }
         }
+        8 => {
+            let mut cursor = Cursor::new("column_ref", cells);
+            let provisional = ColumnId::new(cursor.u64()?);
+            let column = cursor.column()?;
+            cursor.finish()?;
+            match last {
+                Op::RegisterDataFile { column_refs, .. } => {
+                    column_refs.push((provisional, column));
+                    Ok(())
+                }
+                _ => Err(mismatch("column reference")),
+            }
+        }
         _ => Err(mismatch("file")),
+    }
+}
+
+/// Details 9 through 11: merged sources, rewritten files, and variant
+/// field statistics.
+fn compaction_detail(kind: i32, cells: &[Cell], last: &mut Op) -> Result<(), AbiError> {
+    match kind {
+        11 => {
+            let mut cursor = Cursor::new("variant_stats", cells);
+            let stats = FileVariantStats {
+                variant_path: cursor.str()?,
+                shredded_type: cursor.str()?,
+                column_size_bytes: cursor.u64()?,
+                value_count: cursor.opt_u64()?,
+                null_count: cursor.opt_u64()?,
+                min_value: cursor.opt_str()?,
+                max_value: cursor.opt_str()?,
+                contains_nan: cursor.opt_bool()?,
+                extra_stats: cursor.opt_str()?,
+            };
+            cursor.finish()?;
+            let column = last_file(last)
+                .and_then(|file| file.column_stats.last_mut())
+                .ok_or_else(|| mismatch("variant statistics"))?;
+            column.variant_stats.push(stats);
+            Ok(())
+        }
+        10 => {
+            let mut cursor = Cursor::new("rewritten_file", cells);
+            let row_id_start = cursor.opt_u64()?;
+            let file = cursor.data_file()?;
+            cursor.finish()?;
+            match last {
+                Op::RewriteDataFiles { outputs, .. } => {
+                    outputs.push(RewrittenFile { file, row_id_start });
+                    Ok(())
+                }
+                _ => Err(mismatch("rewritten file")),
+            }
+        }
+        9 => {
+            let mut cursor = Cursor::new("merged_source", cells);
+            let source = MergedSource {
+                id: DataFileId::new(cursor.u64()?),
+                path: cursor.str()?,
+                path_is_relative: cursor.bool()?,
+            };
+            cursor.finish()?;
+            match last {
+                Op::MergeDataFiles { sources, .. } => {
+                    sources.push(source);
+                    Ok(())
+                }
+                _ => Err(mismatch("merged source")),
+            }
+        }
+        _ => Err(mismatch("compaction")),
     }
 }
 
@@ -642,6 +996,8 @@ fn last_file(last: &mut Op) -> Option<&mut DataFile> {
     match last {
         Op::RegisterDataFile { file, .. } => Some(file),
         Op::FlushInlinedData { flushed, .. } => flushed.last_mut().map(|entry| &mut entry.file),
+        Op::MergeDataFiles { outputs, .. } => outputs.last_mut().map(|entry| &mut entry.file),
+        Op::RewriteDataFiles { outputs, .. } => outputs.last_mut().map(|entry| &mut entry.file),
         _ => None,
     }
 }

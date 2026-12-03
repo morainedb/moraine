@@ -420,15 +420,23 @@ fn diff_views(
     new_snapshot: u64,
 ) {
     for view_id in flat_ids(scope, &base.views, &state.views, |t| &t.views) {
+        // A dropped view takes its open column tags with it.
+        let dropped = !state.views.contains_key(&view_id);
         stage_transition_with_internal(
             writes,
             EntityKey::View { view_id },
             base.views.get(&view_id).map(Arc::as_ref),
             state.views.get(&view_id).map(Arc::as_ref),
             new_snapshot,
-            |prior| proto::ViewValue {
-                end_snapshot: Some(new_snapshot),
-                ..prior.clone()
+            |prior| {
+                let mut ended = prior.clone();
+                ended.end_snapshot = Some(new_snapshot);
+                if dropped {
+                    for tag in &mut ended.column_tags {
+                        tag.end_snapshot.get_or_insert(new_snapshot);
+                    }
+                }
+                ended
             },
             |view| proto::ViewValue {
                 column_tags: Vec::new(),

@@ -1099,6 +1099,23 @@ impl CatalogSnapshot {
         );
     }
 
+    /// Removes every table-level column statistics record of a table.
+    pub(crate) fn delete_table_column_stats_of(&mut self, table_id: u64) {
+        let columns: Vec<u64> = self
+            .table_column_stats
+            .get(&table_id)
+            .map(|stats| stats.keys().copied().collect())
+            .unwrap_or_default();
+        for column_id in columns {
+            remove_nested(
+                &mut self.table_column_stats,
+                &mut self.nested_entity_count,
+                table_id,
+                &column_id,
+            );
+        }
+    }
+
     pub(crate) fn put_file_column_stats(&mut self, value: impl Into<Arc<FileColumnStatsValue>>) {
         let value = value.into();
         put_nested(

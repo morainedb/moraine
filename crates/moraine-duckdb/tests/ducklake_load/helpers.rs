@@ -103,6 +103,7 @@ pub fn seed(dir: &Path, file_size_bytes: u64, footer_size: u64) {
                                 nulls_allowed: false,
                                 default_value: None,
                                 children: Vec::new(),
+                                ..Default::default()
                             },
                             ColumnDef {
                                 name: "amount".into(),
@@ -110,6 +111,7 @@ pub fn seed(dir: &Path, file_size_bytes: u64, footer_size: u64) {
                                 nulls_allowed: true,
                                 default_value: None,
                                 children: Vec::new(),
+                                ..Default::default()
                             },
                         ],
                     )

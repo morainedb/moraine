@@ -2924,6 +2924,23 @@ int32_t moraine_commit_request_inline_insert(struct MoraineCommitRequestHandle *
                                              uint64_t row_id_start,
                                              struct MoraineError *err);
 
+// Registers the inlined-data table of a table at `schema_version` with the
+// Arrow IPC schema its rows decode against. `table_kind` is `0` for an
+// existing table (`table_id` its id) or `1` for a created one (`table_id`
+// its placeholder).
+//
+// # Safety
+//
+// `request` as above; `arrow_schema`, when its length is nonzero, must be
+// readable for that length during the call.
+int32_t moraine_commit_request_inline_table(struct MoraineCommitRequestHandle *request,
+                                            int32_t table_kind,
+                                            uint64_t table_id,
+                                            uint64_t schema_version,
+                                            const uint8_t *arrow_schema,
+                                            size_t arrow_schema_len,
+                                            struct MoraineError *err);
+
 // Commits the request against `baseline`, the snapshot the client
 // validated its changes against, and writes the outcome to `*out`. The
 // request stays intact, so a caller re-validating at a newer snapshot can
@@ -3932,6 +3949,50 @@ int32_t moraine_tx_stage(struct MoraineTxHandle *tx,
                          const struct MoraineCell *cells,
                          size_t cells_len,
                          struct MoraineError *err);
+
+// Stages the expiry of `snapshots` onto `tx`: their records and every
+// version, file, and inlined row no surviving snapshot sees go, the files
+// scheduled for removal. Writes the reclaimed name-mapping ids to
+// `*out_mappings` (`*out_mappings_len` of them), which
+// [`moraine_u64_list_free`] releases.
+//
+// # Safety
+//
+// `tx` must be a pointer previously returned by [`moraine_tx_begin`] and
+// not yet committed or rolled back; `snapshots` must point to
+// `snapshots_len` readable `u64`s; `out_mappings` and `out_mappings_len`
+// must be writable; `probe`, if non-null, must be safe to call with
+// `probe_ctx` from any thread; `err`, if non-null, must be a valid,
+// writable [`MoraineError`]. All for the duration of this call.
+int32_t moraine_tx_expire_snapshots(struct MoraineTxHandle *tx,
+                                    const uint64_t *snapshots,
+                                    size_t snapshots_len,
+                                    uint64_t **out_mappings,
+                                    size_t *out_mappings_len,
+                                    MoraineInterruptProbe probe,
+                                    void *probe_ctx,
+                                    struct MoraineError *err);
+
+// Stages the removal of `file_ids` (`file_ids_len` of them) from the
+// deletion schedule onto `tx`.
+//
+// # Safety
+//
+// `tx` must be a pointer previously returned by [`moraine_tx_begin`] and
+// not yet committed or rolled back; `file_ids` must point to
+// `file_ids_len` readable `u64`s; `err`, if non-null, must be a valid,
+// writable [`MoraineError`]. All for the duration of this call.
+int32_t moraine_tx_remove_scheduled_files(struct MoraineTxHandle *tx,
+                                          const uint64_t *file_ids,
+                                          size_t file_ids_len,
+                                          struct MoraineError *err);
+
+// Frees a list [`moraine_tx_expire_snapshots`] returned.
+//
+// # Safety
+//
+// `list` and `len` must be exactly what one call returned, freed once.
+void moraine_u64_list_free(uint64_t *list, size_t len);
 
 // Translates every staged row and lands them in one atomic batch,
 // consuming `tx`. On success, writes the new snapshot id to

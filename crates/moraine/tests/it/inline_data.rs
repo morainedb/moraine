@@ -537,12 +537,12 @@ async fn tombstoning_a_row_the_same_commit_flushes_is_refused() {
     assert_eq!(row_ids(&catalog, table).await, Vec::<u64>::new());
 }
 
-/// The flushed file's ceiling is the ids the table had allocated when the
-/// commit began, so a file cannot claim rows the same commit inlined —
-/// those rows are in the surviving chunk, and counting them in the file
-/// too would put them in two places at once.
+/// A flushed file starts below the ids the table had allocated when the
+/// commit began: rows the same commit inlined stay in their chunk. Its row
+/// count is no id span, since every version of a row rides along, so a
+/// count past the allocation is accepted.
 #[tokio::test]
-async fn a_flushed_file_may_not_claim_the_ids_its_own_commit_minted() {
+async fn a_flushed_file_may_not_start_at_the_ids_its_own_commit_minted() {
     let (catalog, _, table, _) = seeded().await;
     let inlined = catalog
         .commit(async |tx| {
@@ -555,6 +555,25 @@ async fn a_flushed_file_may_not_claim_the_ids_its_own_commit_minted() {
     let err = catalog
         .commit(async move |tx| {
             tx.inline_insert(table, &chunk("b", 1), &[]).await?;
+            tx.flush_inlined_data(
+                table,
+                0,
+                &[FlushedDataFile {
+                    file: datafile(1),
+                    row_id_start: 2,
+                    begin_snapshot: inlined,
+                    partial_max: None,
+                }],
+            )
+            .await?;
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Constraint(_)), "{err}");
+
+    catalog
+        .commit(async move |tx| {
             tx.flush_inlined_data(
                 table,
                 0,
@@ -572,8 +591,7 @@ async fn a_flushed_file_may_not_claim_the_ids_its_own_commit_minted() {
             Ok(())
         })
         .await
-        .unwrap_err();
-    assert!(matches!(err, Error::Constraint(_)), "{err}");
+        .unwrap();
 }
 
 #[tokio::test]
@@ -611,7 +629,7 @@ async fn a_flushed_file_must_be_backdated_and_stay_inside_the_allocated_ids() {
         "{not_backdated}"
     );
 
-    // Past the allocated ids: the file claims rows the table never minted.
+    // Past the allocated ids: the file starts at rows the table never minted.
     let past_end = catalog
         .commit(async move |tx| {
             tx.flush_inlined_data(
@@ -619,7 +637,7 @@ async fn a_flushed_file_must_be_backdated_and_stay_inside_the_allocated_ids() {
                 0,
                 &[FlushedDataFile {
                     file: datafile(2),
-                    row_id_start: 1,
+                    row_id_start: 2,
                     begin_snapshot: inlined,
                     partial_max: None,
                 }],

@@ -42,6 +42,7 @@ async fn write_memory_measurement_fixture() {
                     nulls_allowed: true,
                     default_value: None,
                     children: Vec::new(),
+                    ..Default::default()
                 })
                 .collect();
             table.set(Some(tx.create_table(schema, "measurement", &columns)?));

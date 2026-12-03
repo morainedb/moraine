@@ -447,6 +447,7 @@ mod tests {
                             nulls_allowed: false,
                             default_value: None,
                             children: Vec::new(),
+                            ..Default::default()
                         }],
                     )?;
                     if round % 2 == 0 {

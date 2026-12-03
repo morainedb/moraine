@@ -64,6 +64,21 @@ pub(crate) mod test_support {
     /// alongside its new current row — the fixture every dump test below
     /// exercises. Also carries a schema, two columns, a data file, a
     /// delete file, a view, and every statistics kind.
+    /// The statistics the seeded file carries for `column`.
+    fn seeded_column_stats(column: moraine::ColumnId) -> FileColumnStats {
+        FileColumnStats {
+            column_id: column,
+            column_size_bytes: 100,
+            value_count: Some(10),
+            null_count: Some(0),
+            min_value: Some("1".into()),
+            max_value: Some("10".into()),
+            contains_nan: None,
+            extra_stats: None,
+            variant_stats: Vec::new(),
+        }
+    }
+
     pub(crate) fn seed(dir: &Path) {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -91,6 +106,7 @@ pub(crate) mod test_support {
                                     nulls_allowed: false,
                                     default_value: None,
                                     children: Vec::new(),
+                                    ..Default::default()
                                 },
                                 ColumnDef {
                                     name: "amount".into(),
@@ -98,6 +114,7 @@ pub(crate) mod test_support {
                                     nulls_allowed: true,
                                     default_value: None,
                                     children: Vec::new(),
+                                    ..Default::default()
                                 },
                             ],
                         )
@@ -115,16 +132,7 @@ pub(crate) mod test_support {
                                 footer_size: 64,
                                 encryption_key: Some("a2V5LWRhdGE=".into()),
                                 partition_values: vec![],
-                                column_stats: vec![FileColumnStats {
-                                    column_id: column,
-                                    column_size_bytes: 100,
-                                    value_count: Some(10),
-                                    null_count: Some(0),
-                                    min_value: Some("1".into()),
-                                    max_value: Some("10".into()),
-                                    contains_nan: None,
-                                    extra_stats: None,
-                                }],
+                                column_stats: vec![seeded_column_stats(column)],
                             },
                             &[],
                         )

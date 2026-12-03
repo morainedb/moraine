@@ -1314,6 +1314,7 @@ mod tests {
                             nulls_allowed: false,
                             default_value: None,
                             children: Vec::new(),
+                            ..Default::default()
                         },
                         ColumnDef {
                             name: "amount".into(),
@@ -1321,6 +1322,7 @@ mod tests {
                             nulls_allowed: true,
                             default_value: None,
                             children: Vec::new(),
+                            ..Default::default()
                         },
                     ],
                 )?;
@@ -1345,6 +1347,7 @@ mod tests {
                             max_value: Some("10".into()),
                             contains_nan: None,
                             extra_stats: None,
+                            variant_stats: Vec::new(),
                         }],
                     },
                     &[],
@@ -2033,6 +2036,7 @@ mod tests {
                         nulls_allowed: false,
                         default_value: None,
                         children: Vec::new(),
+                        ..Default::default()
                     }],
                 )?;
                 let column = tx.columns_of(table)[0].id;
@@ -2060,6 +2064,7 @@ mod tests {
                                 max_value: Some("9".into()),
                                 contains_nan: None,
                                 extra_stats: None,
+                                variant_stats: Vec::new(),
                             }],
                         },
                         &[],
@@ -2117,6 +2122,7 @@ mod tests {
                         nulls_allowed: false,
                         default_value: None,
                         children: Vec::new(),
+                        ..Default::default()
                     }],
                 )?;
                 for path in ["returns/a.parquet", "returns/b.parquet"] {
@@ -2194,6 +2200,7 @@ mod tests {
                         nulls_allowed: false,
                         default_value: None,
                         children: Vec::new(),
+                        ..Default::default()
                     }],
                 )?;
                 // One delete file per data file is the rule, so each

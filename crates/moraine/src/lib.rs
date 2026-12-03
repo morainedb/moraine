@@ -34,6 +34,7 @@
 //!                 nulls_allowed: false,
 //!                 default_value: None,
 //!                 children: Vec::new(),
+//!                 ..Default::default()
 //!             }],
 //!         ).await?;
 //!         Ok(())
@@ -324,19 +325,20 @@ pub use catalog::{
     CensusRequest, ColumnAlteration, ColumnDef, ColumnId, ColumnInfo, ColumnOrder, ColumnStats,
     CommitMember, CompactStoreReport, CompactStoreRequest, CompactionTarget, DataFile, DataFileId,
     DataFileInfo, DeleteFile, DeleteFileId, DeleteFileInfo, ExcludedPositions, FileColumnStats,
-    FileIndexEntry, FileIndexRemoval, FileRowCandidate, FlushedDataFile, IndexComparison, IndexDef,
-    IndexEntry, IndexId, IndexInfo, IndexMaintenance, IndexPredicate, IndexPredicateRows,
-    IndexReadIdentity, IndexReadScope, IndexState, IndexVerification, InlineChunk, LiveCount,
-    LocatedDeletion, LocatedRowScan, MAX_CATALOG_VERSION, MacroId, MacroImplementationDef,
-    MacroInfo, MacroParameterDef, MaintenanceBoundary, MaintenanceCoverage, MaintenanceKind,
-    MaintenanceProgress, MaintenanceReport, MaintenanceRequest, MaintenanceState,
+    FileIndexEntry, FileIndexRemoval, FileRowCandidate, FileVariantStats, FlushedDataFile,
+    IndexComparison, IndexDef, IndexEntry, IndexId, IndexInfo, IndexMaintenance, IndexPredicate,
+    IndexPredicateRows, IndexReadIdentity, IndexReadScope, IndexState, IndexVerification,
+    InlineChunk, LiveCount, LocatedDeletion, LocatedRowScan, MAX_CATALOG_VERSION, MacroId,
+    MacroImplementationDef, MacroInfo, MacroParameterDef, MaintenanceBoundary, MaintenanceCoverage,
+    MaintenanceKind, MaintenanceProgress, MaintenanceReport, MaintenanceRequest, MaintenanceState,
     MaintenanceStatusPass, MaintenanceStatusStep, MappingId, MappingInfo, MergeOutcome,
-    MigrationRequest, NameMappingDef, OptionScope, PartitionColumnDef, PartitionId, PartitionSpec,
-    ReadOnlyCatalog, ReadScope, RecentRow, RowSummaryProgress, RowSummaryPublish,
-    SUPERSEDED_CATALOG_VERSION, ScheduledDeletion, SchemaId, SchemaInfo, SnapshotId, SnapshotInfo,
-    SortId, SortKeyDef, SortSpec, StoreCensus, StoreCheckpoint, StoreObjects, SubspaceCensus,
-    SubspaceMerge, SubspaceName, TableId, TableInfo, TableStats, TagEntry, TagTarget, Timestamp,
-    ViewId, ViewInfo, serves_catalog_version, store_paths_overlap,
+    MergedSource, MigrationRequest, NameMappingDef, OptionScope, PartitionColumnDef, PartitionId,
+    PartitionSpec, PathIdentity, ReadOnlyCatalog, ReadScope, RecentRow, ReplacedDeleteFile,
+    RewrittenFile, RowSummaryProgress, RowSummaryPublish, SUPERSEDED_CATALOG_VERSION,
+    ScheduledDeletion, SchemaId, SchemaInfo, SnapshotId, SnapshotInfo, SortId, SortKeyDef,
+    SortSpec, StoreCensus, StoreCheckpoint, StoreObjects, SubspaceCensus, SubspaceMerge,
+    SubspaceName, TableId, TableInfo, TableStats, TagEntry, TagTarget, Timestamp, ViewId, ViewInfo,
+    serves_catalog_version, store_paths_overlap,
 };
 pub use commit_log::{
     CatalogHooks, CommitLogProvider, CommitStore, Inspect, ReaderSession, SlotAdoption, SlotCommit,
@@ -364,8 +366,8 @@ pub use store::{
     wal_store::WalStore,
 };
 pub use transaction::{
-    ColumnRef, CommitReceipt, CommitRequest, CreatedId, MigrationReport, ObjectRef, Placeholder,
-    RequestOperation, TableCounts, Transaction, WalStoreMove,
+    ColumnRef, CommitReceipt, CommitRequest, CreatedId, MigrationReport, ObjectRef, OptionRef,
+    Placeholder, RequestOperation, TableCounts, TagRef, Transaction, WalStoreMove,
 };
 
 mod maintenance_schedule;

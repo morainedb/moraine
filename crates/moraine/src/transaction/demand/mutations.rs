@@ -4,8 +4,9 @@ use super::{
     ColumnAlteration, ColumnDef, ColumnId, ColumnOrder, ColumnStats, DataFile, DataFileId,
     DeleteFile, DeleteFileId, EntityKey, FileIndexEntry, FileIndexRemoval, FlushedDataFile,
     IndexDef, IndexEntry, IndexId, IndexMaintenance, IndexState, InlineChunk, Kind, MacroId,
-    MacroImplementationDef, OptionScope, PartitionColumnDef, PartitionId, Result, SchemaId,
-    SnapshotId, SortId, SortKeyDef, TableId, TagTarget, Transaction, ViewId,
+    MacroImplementationDef, MappingId, MergedSource, NameMappingDef, OptionScope,
+    PartitionColumnDef, PartitionId, PathIdentity, ReplacedDeleteFile, Result, RewrittenFile,
+    SchemaId, SnapshotId, SortId, SortKeyDef, TableId, TagTarget, Transaction, ViewId,
 };
 
 impl Transaction {
@@ -19,6 +20,145 @@ impl Transaction {
     pub async fn create_schema(&mut self, name: &str) -> Result<SchemaId> {
         self.namespace(Kind::Schema, 0, Some(name)).await?;
         self.inner.create_schema(name)
+    }
+    /// [`Self::create_schema`] under the UUID and data path an external
+    /// client already assigned the schema.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::create_schema`]; also [`crate::Error::Constraint`] when
+    /// the identity lacks a uuid or a path.
+    pub async fn create_schema_identified(
+        &mut self,
+        name: &str,
+        identity: &PathIdentity,
+    ) -> Result<SchemaId> {
+        self.namespace(Kind::Schema, 0, Some(name)).await?;
+        self.inner.create_schema_identified(name, identity)
+    }
+
+    /// Creates a schema beneath `parent`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::create_schema`]; also [`crate::Error::NotFound`] if the
+    /// parent does not exist.
+    pub async fn create_nested_schema(
+        &mut self,
+        name: &str,
+        identity: Option<&PathIdentity>,
+        parent: SchemaId,
+    ) -> Result<SchemaId> {
+        self.namespace(Kind::Schema, 0, Some(name)).await?;
+        self.point(EntityKey::Schema {
+            schema_id: parent.get(),
+        })
+        .await?;
+        self.inner.create_nested_schema(name, identity, parent)
+    }
+    /// Rewrites live data files without their deleted rows: sources and
+    /// their delete files end here with history, outputs begin here under
+    /// preserved row ids, bytes move with them, and the row count keeps the
+    /// gross count so bounds stay inexact.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::NotFound`] if the table or a source is not
+    /// live, or [`crate::Error::Constraint`] if no source is named or an
+    /// output's row ids run past the table's allocation.
+    pub async fn rewrite_data_files(
+        &mut self,
+        table: TableId,
+        sources: &[DataFileId],
+        outputs: &[RewrittenFile],
+    ) -> Result<Vec<DataFileId>> {
+        self.definition(table).await?;
+        self.data_files_of(table).await?;
+        self.delete_files_of(table).await?;
+        self.inner.rewrite_data_files(table, sources, outputs)
+    }
+    /// Merges live data files into files the caller already wrote: sources
+    /// go outright and are scheduled for removal, outputs are registered
+    /// backdated under the sources' row ids and snapshots.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::NotFound`] if the table or a source is not
+    /// live, or [`crate::Error::Constraint`] if no source is named or an
+    /// output fails the checks a flushed file must pass.
+    pub async fn merge_data_files(
+        &mut self,
+        table: TableId,
+        sources: &[MergedSource],
+        outputs: &[FlushedDataFile],
+    ) -> Result<Vec<DataFileId>> {
+        self.definition(table).await?;
+        self.data_files_of(table).await?;
+        self.delete_files_of(table).await?;
+        self.ensure(super::Selection::Range(
+            Kind::FileColumnStats,
+            Some(table.get()),
+        ))
+        .await?;
+        self.inner.merge_data_files(table, sources, outputs)
+    }
+    /// [`Self::flush_inlined_data`] draining only the chunks committed at or
+    /// below `flush_snapshot`, the snapshot the flushed files were read at.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::flush_inlined_data`]; also [`crate::Error::Constraint`]
+    /// when `flush_snapshot` is not below this commit's snapshot.
+    pub async fn flush_inlined_data_at(
+        &mut self,
+        table: TableId,
+        schema_version: u64,
+        flush_snapshot: SnapshotId,
+        flushed: &[FlushedDataFile],
+    ) -> Result<Vec<DataFileId>> {
+        self.definition(table).await?;
+        self.data_files_of(table).await?;
+        self.inner
+            .flush_inlined_data_at(table, schema_version, flush_snapshot, flushed)
+    }
+    /// [`Self::register_delete_file`] for a data file that already has a
+    /// live delete file, which `replacing` names: its record is removed
+    /// without a history mirror and its file scheduled for removal.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::register_delete_file`], and [`crate::Error::Constraint`]
+    /// when `replacing` is not the data file's live delete file.
+    pub async fn register_delete_file_replacing(
+        &mut self,
+        table: TableId,
+        file: DeleteFile,
+        replacing: &ReplacedDeleteFile,
+        index_entries: &[FileIndexRemoval],
+    ) -> Result<DeleteFileId> {
+        self.definition(table).await?;
+        self.data_files_of(table).await?;
+        self.delete_files_of(table).await?;
+        self.inner
+            .register_delete_file_replacing(table, file, replacing, index_entries)
+    }
+    /// [`Self::create_table`] under the UUID and data path an external
+    /// client already assigned the table.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::create_table`]; also [`crate::Error::Constraint`] when the
+    /// identity lacks a uuid or a path.
+    pub async fn create_table_identified(
+        &mut self,
+        schema: SchemaId,
+        name: &str,
+        columns: &[ColumnDef],
+        identity: &PathIdentity,
+    ) -> Result<TableId> {
+        self.relation(schema, name).await?;
+        self.inner
+            .create_table_identified(schema, name, columns, identity)
     }
     /// Drops a schema.
     ///
@@ -102,6 +242,10 @@ impl Transaction {
             self.range(kind, Some(table.get())).await?;
         }
         self.options(OptionScope::Table(table)).await?;
+        self.point(EntityKey::Tag {
+            object_id: table.get(),
+        })
+        .await?;
         self.inner.drop_table(table)
     }
     /// Adds a column. Field ids and positions are never reused.
@@ -117,6 +261,23 @@ impl Transaction {
         self.definition(table).await?;
         self.inner.add_column(table, def)
     }
+    /// Adds a field beneath a struct column.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::NotFound`] if the table or parent is not
+    /// live, or [`crate::Error::AlreadyExists`] if the parent has a field
+    /// of that name.
+    pub async fn add_field(
+        &mut self,
+        table: TableId,
+        parent: ColumnId,
+        def: &ColumnDef,
+    ) -> Result<ColumnId> {
+        self.definition(table).await?;
+        self.inner.add_field(table, parent, def)
+    }
+
     /// Renames a column. Renaming to the current name errors, matching
     /// SQL engines.
     ///
@@ -148,6 +309,10 @@ impl Transaction {
         alteration: ColumnAlteration,
     ) -> Result<()> {
         self.definition(table).await?;
+        if alteration.column_type.is_some() {
+            self.range(Kind::TableColumnStats, Some(table.get()))
+                .await?;
+        }
         self.inner.alter_column(table, column, alteration)
     }
     /// Drops a column.
@@ -424,6 +589,54 @@ impl Transaction {
         self.definition(table).await?;
         self.inner.register_data_file(table, file, index_entries)
     }
+    /// Records a delete that matched no rows, which conflicts with a
+    /// concurrent insert into the table.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::NotFound`] if the table is not live.
+    pub async fn note_delete_attempt(&mut self, table: TableId) -> Result<()> {
+        self.definition(table).await?;
+        self.inner.note_delete_attempt(table)
+    }
+
+    /// Creates a name mapping of a table.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::NotFound`] if the table or a target column
+    /// is not live, or [`crate::Error::Constraint`] if `entries` is empty.
+    pub async fn create_name_mapping(
+        &mut self,
+        table: TableId,
+        entries: &[NameMappingDef],
+    ) -> Result<MappingId> {
+        self.definition(table).await?;
+        self.range(Kind::Mapping, Some(table.get())).await?;
+        self.inner.create_name_mapping(table, entries)
+    }
+
+    /// Registers a data file read through one of the table's name mappings.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::register_data_file`]; also [`crate::Error::NotFound`] if
+    /// the mapping is not the table's.
+    pub async fn register_data_file_mapped(
+        &mut self,
+        table: TableId,
+        file: DataFile,
+        mapping: Option<MappingId>,
+        index_entries: &[FileIndexEntry],
+    ) -> Result<DataFileId> {
+        self.definition(table).await?;
+        if mapping.is_some() {
+            self.range(Kind::Mapping, Some(table.get())).await?;
+        }
+        self.inner
+            .register_data_file_mapped(table, file, mapping, index_entries)
+    }
+
     /// Expires a data file, removing it and subtracting its contribution
     /// from the table's statistics.
     ///
@@ -438,7 +651,27 @@ impl Transaction {
         })
         .await?;
         self.range(Kind::DeleteFile, Some(table.get())).await?;
+        self.range(Kind::TableColumnStats, Some(table.get()))
+            .await?;
         self.inner.expire_data_file(table, file)
+    }
+
+    /// Ends a data file a delete emptied, recording a delete of that file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::NotFound`] if the file is not live on the table.
+    pub async fn drop_data_file(&mut self, table: TableId, file: DataFileId) -> Result<()> {
+        self.definition(table).await?;
+        self.point(EntityKey::File {
+            table_id: table.get(),
+            data_file_id: file.get(),
+        })
+        .await?;
+        self.range(Kind::DeleteFile, Some(table.get())).await?;
+        self.range(Kind::TableColumnStats, Some(table.get()))
+            .await?;
+        self.inner.drop_data_file(table, file)
     }
     /// Registers a delete file targeting a live data file's rows, removing
     /// the equality-index entries of the rows it kills. Each removal names
@@ -537,6 +770,193 @@ impl Transaction {
         self.relation(schema, name).await?;
         self.inner.create_view(schema, name, dialect, sql)
     }
+    /// Registers the inlined-data table of `table` at `schema_version` with
+    /// the Arrow schema its rows decode against.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::NotFound`] if the table is not live, or
+    /// [`crate::Error::Constraint`] if `arrow_schema` is empty.
+    pub async fn register_inline_table(
+        &mut self,
+        table: TableId,
+        schema_version: u64,
+        arrow_schema: &[u8],
+    ) -> Result<()> {
+        self.definition(table).await?;
+        self.inner
+            .register_inline_table(table, schema_version, arrow_schema)
+    }
+
+    /// Creates a view under the UUID an external client assigned, with the
+    /// column aliases it recorded verbatim.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Constraint`] if `uuid` is empty, and
+    /// otherwise what [`Self::create_view`] returns.
+    pub async fn create_view_identified(
+        &mut self,
+        schema: SchemaId,
+        name: &str,
+        dialect: &str,
+        sql: &str,
+        column_aliases: Option<&str>,
+        uuid: &str,
+    ) -> Result<ViewId> {
+        self.relation(schema, name).await?;
+        self.inner
+            .create_view_identified(schema, name, dialect, sql, column_aliases, uuid)
+    }
+
+    /// Sets a tag on a column, ending its earlier value into history.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::NotFound`] if the table or column is not
+    /// live, or [`crate::Error::Constraint`] if the key is empty.
+    pub async fn set_column_tag(
+        &mut self,
+        table: TableId,
+        column: ColumnId,
+        key: &str,
+        value: &str,
+    ) -> Result<()> {
+        self.definition(table).await?;
+        self.inner.set_column_tag(table, column, key, value)
+    }
+
+    /// Removes a column's tag, ending its live value into history.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::NotFound`] if the table or column is not
+    /// live, or [`crate::Error::Constraint`] if the key is empty.
+    pub async fn remove_column_tag(
+        &mut self,
+        table: TableId,
+        column: ColumnId,
+        key: &str,
+    ) -> Result<()> {
+        self.definition(table).await?;
+        self.inner.remove_column_tag(table, column, key)
+    }
+
+    /// Registers a delete file dated to the earlier deletions it carries.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::register_delete_file_replacing`]; also
+    /// [`crate::Error::Constraint`] if the dates lie outside the span the
+    /// commit allows.
+    pub async fn register_delete_file_dated(
+        &mut self,
+        table: TableId,
+        file: DeleteFile,
+        begin_snapshot: SnapshotId,
+        partial_max: Option<SnapshotId>,
+        replacing: Option<&ReplacedDeleteFile>,
+        index_entries: &[FileIndexRemoval],
+    ) -> Result<DeleteFileId> {
+        self.definition(table).await?;
+        if replacing.is_some() {
+            self.data_files_of(table).await?;
+        } else {
+            self.point(EntityKey::File {
+                table_id: table.get(),
+                data_file_id: file.data_file_id.get(),
+            })
+            .await?;
+        }
+        self.delete_files_of(table).await?;
+        self.inner.register_delete_file_dated(
+            table,
+            file,
+            begin_snapshot,
+            partial_max,
+            replacing,
+            index_entries,
+        )
+    }
+
+    /// Removes the inline file deletions dated at or below `flush_snapshot`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::NotFound`] if the table is not live, or
+    /// [`crate::Error::Constraint`] if the snapshot is not below the commit's.
+    pub async fn flush_inline_file_deletes_at(
+        &mut self,
+        table: TableId,
+        flush_snapshot: SnapshotId,
+    ) -> Result<()> {
+        self.definition(table).await?;
+        self.inner
+            .flush_inline_file_deletes_at(table, flush_snapshot)
+    }
+
+    /// Sets a tag on a view's column.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::NotFound`] if the view does not exist, or
+    /// [`crate::Error::Constraint`] if the key is empty.
+    pub async fn set_view_column_tag(
+        &mut self,
+        view: ViewId,
+        column_name: &str,
+        key: &str,
+        value: &str,
+    ) -> Result<()> {
+        self.point(EntityKey::View {
+            view_id: view.get(),
+        })
+        .await?;
+        self.inner
+            .set_view_column_tag(view, column_name, key, value)
+    }
+
+    /// Removes a view column's tag.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::NotFound`] if the view does not exist, or
+    /// [`crate::Error::Constraint`] if the key is empty.
+    pub async fn remove_view_column_tag(
+        &mut self,
+        view: ViewId,
+        column_name: &str,
+        key: &str,
+    ) -> Result<()> {
+        self.point(EntityKey::View {
+            view_id: view.get(),
+        })
+        .await?;
+        self.inner.remove_view_column_tag(view, column_name, key)
+    }
+
+    /// Renames a view within its schema.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::NotFound`] if the view does not exist, or
+    /// [`crate::Error::AlreadyExists`] if the name is taken in its schema.
+    pub async fn rename_view(&mut self, view: ViewId, new_name: &str) -> Result<()> {
+        self.point(EntityKey::View {
+            view_id: view.get(),
+        })
+        .await?;
+        let schema = self
+            .inner
+            .state
+            .views
+            .get(&view.get())
+            .map(|value| SchemaId::new(value.schema_id))
+            .ok_or_else(|| crate::Error::NotFound(format!("view {view}")))?;
+        self.relation(schema, new_name).await?;
+        self.inner.rename_view(view, new_name)
+    }
+
     /// Replaces a view's definition as a new version.
     ///
     /// # Errors
@@ -557,6 +977,10 @@ impl Transaction {
     pub async fn drop_view(&mut self, view: ViewId) -> Result<()> {
         self.point(EntityKey::View {
             view_id: view.get(),
+        })
+        .await?;
+        self.point(EntityKey::Tag {
+            object_id: view.get(),
         })
         .await?;
         self.inner.drop_view(view)

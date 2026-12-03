@@ -25,6 +25,7 @@ async fn exact_name_lookup_does_not_decode_unrelated_tables() {
                     nulls_allowed: true,
                     default_value: None,
                     children: Vec::new(),
+                    ..Default::default()
                 }],
             )?;
             Ok(())
@@ -67,6 +68,7 @@ async fn name_entries_follow_create_rename_and_drop_atomically() {
                     nulls_allowed: true,
                     default_value: None,
                     children: Vec::new(),
+                    ..Default::default()
                 }],
             )?;
             Ok(())
@@ -177,8 +179,7 @@ async fn positioning_sources_do_not_decode_unrelated_records() {
                     name: "id".into(),
                     column_type: "BIGINT".into(),
                     nulls_allowed: true,
-                    default_value: None,
-                    children: Vec::new(),
+                    ..Default::default()
                 }],
             )?;
             Ok(())
@@ -281,8 +282,7 @@ async fn positioning_sources_expose_each_named_file_by_id() {
                         name: "id".into(),
                         column_type: "BIGINT".into(),
                         nulls_allowed: true,
-                        default_value: None,
-                        children: Vec::new(),
+                        ..Default::default()
                     }],
                 )
                 .await?;

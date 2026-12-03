@@ -286,6 +286,57 @@ pub unsafe extern "C" fn moraine_commit_request_inline_insert(
     }
 }
 
+/// Registers the inlined-data table of a table at `schema_version` with the
+/// Arrow IPC schema its rows decode against. `table_kind` is `0` for an
+/// existing table (`table_id` its id) or `1` for a created one (`table_id`
+/// its placeholder).
+///
+/// # Safety
+///
+/// `request` as above; `arrow_schema`, when its length is nonzero, must be
+/// readable for that length during the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn moraine_commit_request_inline_table(
+    request: *mut MoraineCommitRequestHandle,
+    table_kind: i32,
+    table_id: u64,
+    schema_version: u64,
+    arrow_schema: *const u8,
+    arrow_schema_len: usize,
+    err: *mut MoraineError,
+) -> i32 {
+    let attempt = || -> Result<(), AbiError> {
+        if request.is_null() {
+            return Err(AbiError::invalid_argument("`request` is null"));
+        }
+        let table = match table_kind {
+            0 => ObjectRef::Existing(TableId::new(table_id)),
+            1 => ObjectRef::Created(Placeholder::new(table_id)),
+            other => {
+                return Err(AbiError::invalid_argument(format!(
+                    "commit request inline_table: unknown table reference kind {other}"
+                )));
+            }
+        };
+        // SAFETY: caller contract for the byte arguments.
+        let arrow_schema = unsafe { copy_bytes(arrow_schema, arrow_schema_len, "arrow_schema") }?;
+        // SAFETY: caller contract for `request`.
+        unsafe { &*request }
+            .operations()?
+            .push(RequestOperation::RegisterInlineTable {
+                table,
+                schema_version,
+                arrow_schema,
+            });
+        Ok(())
+    };
+    // SAFETY: `err` validity is this function's own safety contract.
+    match unsafe { guard(err, attempt) } {
+        Ok(()) => codes::OK,
+        Err(code) => code,
+    }
+}
+
 /// Copies a borrowed byte range.
 ///
 /// # Safety
@@ -344,13 +395,42 @@ pub unsafe extern "C" fn moraine_commit_request_submit(
             baseline: SnapshotId::new(baseline),
             operations,
         };
+        // Writes to indexed tables carry no entries: the core derives them
+        // from the registered files and inline rows.
+        let files = handle_ref.data_files()?;
         // SAFETY: `probe`/`probe_ctx` validity is this function's own
         // safety contract.
         let receipt = unsafe {
             handle_ref.block_on_cancellable(probe, probe_ctx, async {
-                handle_ref.catalog.writer()?.commit_request(&request).await
+                handle_ref
+                    .catalog
+                    .writer()?
+                    .commit_request_deriving(&request, files.store, &files.prefix)
+                    .await
             })
         }?;
+        // Repair runs only when this commit deferred entries, after the data
+        // snapshot is durable; its failure is not a commit failure, and a
+        // repair that fails resumes on the next deferring commit or during
+        // maintenance.
+        if !receipt.deferred_indexes.is_empty()
+            && let Ok(writer) = handle_ref.catalog.writer()
+        {
+            let files = handle_ref.data_files()?;
+            let repair = writer.repair_deferred_indexes(files.store, &files.prefix, None);
+            // SAFETY: `probe`/`probe_ctx` validity is this function's own
+            // safety contract.
+            if let Err(error) = unsafe { handle_ref.block_on_cancellable(probe, probe_ctx, repair) }
+            {
+                tracing::warn!(error = ?error, "deferred index repair will resume later");
+            }
+        }
+        // An armed fault loses the acknowledgement of a commit that landed.
+        if crate::abi::take_dropped_commit_ack() {
+            return Err(AbiError::from(moraine::Error::CommitOutcomeUnknown(
+                "fault-injection: the acknowledgement of a landed commit was dropped".to_owned(),
+            )));
+        }
         export_receipt(receipt)
     };
     // SAFETY: `err` validity is this function's own safety contract.
@@ -382,6 +462,7 @@ fn export_receipt(receipt: moraine::CommitReceipt) -> Result<MoraineCommitReceip
                 CreatedId::Macro(id) => (4, id.get(), Vec::new()),
                 CreatedId::DataFile(id) => (5, id.get(), Vec::new()),
                 CreatedId::DeleteFile(id) => (6, id.get(), Vec::new()),
+                CreatedId::Mapping(id) => (7, id.get(), Vec::new()),
             };
             payload = payload.saturating_add((columns.len() * size_of::<u64>()) as u64);
             let mut columns = columns.into_boxed_slice();

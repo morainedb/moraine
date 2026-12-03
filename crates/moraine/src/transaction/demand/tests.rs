@@ -38,6 +38,7 @@ async fn demand_commit_preserves_staged_reads_and_ignores_unrelated_corruption()
                         nulls_allowed: false,
                         default_value: None,
                         children: Vec::new(),
+                        ..Default::default()
                     }],
                 )
                 .await?;

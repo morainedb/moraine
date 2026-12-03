@@ -234,6 +234,7 @@ fn seed(dir: &Path) {
                                 nulls_allowed: false,
                                 default_value: None,
                                 children: Vec::new(),
+                                ..Default::default()
                             },
                             ColumnDef {
                                 name: "amount".into(),
@@ -241,6 +242,7 @@ fn seed(dir: &Path) {
                                 nulls_allowed: true,
                                 default_value: None,
                                 children: Vec::new(),
+                                ..Default::default()
                             },
                         ],
                     )
@@ -302,6 +304,7 @@ fn seed_composite(dir: &Path) {
                                 nulls_allowed: false,
                                 default_value: None,
                                 children: Vec::new(),
+                                ..Default::default()
                             },
                             ColumnDef {
                                 name: "b".into(),
@@ -309,6 +312,7 @@ fn seed_composite(dir: &Path) {
                                 nulls_allowed: false,
                                 default_value: None,
                                 children: Vec::new(),
+                                ..Default::default()
                             },
                         ],
                     )

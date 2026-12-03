@@ -142,13 +142,21 @@ point. A `CommitRequest` carries the client's `baseline` snapshot and its
 `RequestOperation`s in statement order; each operation mirrors one
 `Transaction` verb, naming objects the request itself creates through
 `Placeholder`s (`ObjectRef::Created`, `ColumnRef::Added`,
-`ColumnRef::Defined`). The request is replayed onto each attempt's premise,
-and a commit between the baseline and that premise that conflicts with the
-replayed change set fails the request with `CommitConflict` before anything is
+`ColumnRef::Defined`, `TagRef`, and `OptionRef` for a tag or option on a
+created entry). A flush names its output files by placeholder so a delete file
+in the same request can target one, and a name mapping names its target
+columns through `ColumnRef`s. The request is replayed onto each attempt's
+premise, and a commit between the baseline and that premise that conflicts
+with the replayed change set fails the request with `CommitConflict` before
+anything is
 staged; benign races replay it. The `CommitReceipt` reports the minted
-snapshot, `None` for an options-only request, and the id every placeholder
-resolved to. Index entries for files a request registers are derived by the
-core, never supplied by the request.
+snapshot, `None` for an options-only request, the id every placeholder
+resolved to, and the deferred-maintenance indexes the commit left for
+`repair_deferred_indexes`. A request supplies no index entries:
+`Catalog::commit_request_deriving(&CommitRequest, Option<DataStore>, &str)`
+derives them, reading the files it registers from the given data store under
+its prefix and the rows it inlines from the request, and removing those of the
+positions it deletes; `commit_request` refuses a write to an indexed table.
 
 ## Errors
 
@@ -183,20 +191,20 @@ Mutation methods on `Transaction` are async.
 
 | Group | Operations |
 |---|---|
-| Schemas | `create_schema`, `drop_schema` |
-| Tables | `create_table`, `rename_table`, `set_table_schema`, `drop_table` |
-| Columns | `add_column`, `rename_column`, `alter_column`, `drop_column` |
-| Views | `create_view`, `alter_view`, `drop_view` |
+| Schemas | `create_schema`, `create_schema_identified` (under the UUID and path an external client assigned), `drop_schema` |
+| Tables | `create_table`, `create_table_identified` (under the UUID and path an external client assigned), `rename_table`, `set_table_schema`, `drop_table` |
+| Columns | `add_column`, `add_field` (beneath a struct column), `rename_column`, `alter_column`, `drop_column`. `ColumnDef` carries the default's type and dialect and an initial default verbatim for an external client; `ColumnAlteration` carries the new default's type and dialect alongside it and a recast initial default, and a type change drops the column's bounds, which were written in the old type. |
+| Views | `create_view`, `create_view_identified` (under the UUID and column aliases an external client assigned), `rename_view`, `alter_view`, `drop_view` |
 | Macros | `create_macro`, `drop_macro` |
-| Partitioning | `set_partitioning`, `clear_partitioning` |
+| Partitioning | `set_partitioning` (an empty spec is a live record of an unpartitioned table, as DuckLake writes a reset), `clear_partitioning` |
 | Sorting | `set_sorting`, `clear_sorting`. A sort change does not advance the schema version. |
 | Indexes | `create_index`, `create_index_ordered`, `create_index_ordered_with_maintenance`, `create_index_staged`, `create_index_staged_ordered`, `create_index_staged_ordered_with_maintenance`, `build_index_step`, `record_index_verification`, `drop_index` |
-| Data files | `register_data_file`, carrying column statistics, partition values, and index entries. `expire_data_file` |
-| Delete files | `register_delete_file`, carrying index removals. `expire_delete_file` |
+| Data files | `register_data_file`, carrying column statistics, partition values, and index entries. `expire_data_file`. `merge_data_files`, which removes the merged sources outright, schedules their files, and registers the outputs backdated under the sources' row ids and snapshots. `rewrite_data_files`, which ends the sources and their delete files with history, registers the outputs at the commit under preserved row ids, moves the bytes, and keeps the gross row count so bounds stay inexact. `expire_data_file` drops the table's column bounds with the file for the same reason. `drop_data_file` ends a file a delete emptied the same way, recording a delete of that file rather than a compaction, so a concurrent insert conflicts as DuckLake's would. `register_data_file_mapped` reads the file's columns through a name mapping; `create_name_mapping` records one, with its id from the data-file counter as DuckLake allocates it. `note_delete_attempt` records a delete that matched no rows, which conflicts with a concurrent insert and stores nothing. |
+| Delete files | `register_delete_file`, carrying index removals; `register_delete_file_replacing`, which removes the data file's superseded delete file outright, schedules its removal, and records the new file from the earliest deletion it carries forward with its own deletions dated to the commit; `register_delete_file_dated`, which records a file of earlier deletions, as a flush of inline file deletions writes them, from the given snapshot and partial up to a given one, replacing the superseded file the same way when asked. `expire_delete_file` |
 | Statistics | `update_table_stats`, `update_column_stats` |
-| Tags | `set_tag`, `remove_tag` on a schema, table, or view. Column tags travel on the column record. |
+| Tags | `set_tag`, `remove_tag` on a schema, table, or view; `set_column_tag`, `remove_column_tag` on a column, whose tags travel on its record; `set_view_column_tag`, `remove_view_column_tag` on a view's column, named rather than numbered, whose tags travel on the view's record without versioning it. A request names a created target through a `TagRef` placeholder. |
 | Options | `set_option`, `unset_option`. An options-only commit mints no snapshot. |
-| Inlined data | `inline_insert`, `inline_insert_at` (rows keep the dense ids from a given start), `inline_delete`, `inline_file_delete` (positions of a data file deleted inline, combining with its delete file), `flush_inlined_data` |
+| Inlined data | `inline_insert`, `inline_insert_at` (rows keep the dense ids from a given start), `inline_delete`, `inline_file_delete` (positions of a data file deleted inline, combining with its delete file), `flush_inlined_data`, `flush_inlined_data_at` (draining only chunks at or below the snapshot the flushed files were read at, which a replay after a benign race needs), `flush_inline_file_deletes_at` (removing the inline file deletions dated at or below the snapshot a flush read, which its dated delete files now carry), `register_inline_table` (registers the inlined-data table of a version with its Arrow schema, deregisters the empty versions it supersedes, and advances the schema version when nothing else does, as DuckLake keys its catalog cache on it). `FileColumnStats` carries the shredded field statistics of a `VARIANT` column. |
 | Commit record | `set_commit_info`: author, message, and extra information on the snapshot. No change-set entry; mints no snapshot by itself. |
 
 Column and name mappings, snapshot expiry, and file cleanup have no verb.

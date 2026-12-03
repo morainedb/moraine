@@ -64,6 +64,18 @@ pub(crate) enum Operation {
         /// The dropped table's id.
         table_id: u64,
     },
+    /// A delete matched no rows; it still conflicts with a concurrent insert
+    /// into the table, as DuckLake's check does, and records nothing.
+    DeleteAttempt {
+        /// The table the delete scanned.
+        table_id: u64,
+    },
+    /// A new inlined-data table version was registered without another
+    /// schema change, which advances the schema version as DuckLake does.
+    RegisterInlineTable {
+        /// The table that gained the inline table.
+        table_id: u64,
+    },
     /// Data was appended to a table.
     RegisterDataFile {
         /// The table rows were inserted into.
@@ -80,6 +92,14 @@ pub(crate) enum Operation {
     ExpireDataFile {
         /// The table whose data files were merged.
         table_id: u64,
+    },
+    /// A delete emptied a data file, which ends with history; conflicts as
+    /// a delete of that file.
+    DropDataFile {
+        /// The table the file belonged to.
+        table_id: u64,
+        /// The emptied file.
+        data_file_id: u64,
     },
     /// Delete marker file(s) became eligible for garbage collection.
     ExpireDeleteFile {
@@ -164,17 +184,20 @@ impl Operation {
             | Operation::AlterView { .. }
             | Operation::DropView { .. }
             | Operation::CreateMacro { .. }
-            | Operation::DropMacro { .. } => true,
+            | Operation::DropMacro { .. }
+            | Operation::RegisterInlineTable { .. } => true,
             Operation::AlterTableSorting { .. }
             | Operation::AdvanceIndexBuild { .. }
             | Operation::FinishIndexMaintenance { .. }
             | Operation::RegisterDataFile { .. }
             | Operation::RegisterDeleteFile { .. }
             | Operation::ExpireDataFile { .. }
+            | Operation::DropDataFile { .. }
             | Operation::ExpireDeleteFile { .. }
             | Operation::UpdateStats { .. }
             | Operation::InlineInsert { .. }
             | Operation::InlineDelete { .. }
+            | Operation::DeleteAttempt { .. }
             | Operation::FlushInlinedData { .. } => false,
         }
     }
@@ -202,11 +225,14 @@ impl Operation {
             | Operation::RegisterDataFile { .. }
             | Operation::RegisterDeleteFile { .. }
             | Operation::ExpireDataFile { .. }
+            | Operation::DropDataFile { .. }
             | Operation::ExpireDeleteFile { .. }
             | Operation::UpdateStats { .. }
             | Operation::InlineInsert { .. }
             | Operation::InlineDelete { .. }
-            | Operation::FlushInlinedData { .. } => None,
+            | Operation::FlushInlinedData { .. }
+            | Operation::DeleteAttempt { .. }
+            | Operation::RegisterInlineTable { .. } => None,
         }
     }
 }
@@ -323,8 +349,16 @@ pub(crate) struct ChangeSet {
     pub(crate) dropped_table_macros: BTreeSet<u64>,
     /// Tables data was appended to.
     pub(crate) inserted_tables: BTreeSet<u64>,
+    /// Tables whose inserts were inlined rows, named `inlined_insert`.
+    pub(crate) inlined_insert_tables: BTreeSet<u64>,
+    /// Tables whose inserts registered files, named `inserted_into_table`.
+    pub(crate) file_insert_tables: BTreeSet<u64>,
     /// Tables delete markers were appended to.
     pub(crate) deleted_from_tables: BTreeSet<u64>,
+    /// Tables whose deletes were inlined, named `inlined_delete`.
+    pub(crate) inlined_delete_tables: BTreeSet<u64>,
+    /// Tables whose deletes wrote delete files, named `deleted_from_table`.
+    pub(crate) file_delete_tables: BTreeSet<u64>,
     /// The data files those delete markers target; ids are global.
     pub(crate) deleted_data_file_ids: BTreeSet<u64>,
     /// Set when this commit deletes without naming the file it deletes
@@ -373,33 +407,21 @@ impl ChangeSet {
                 Operation::DropTable { table_id } => {
                     set.dropped_tables.insert(*table_id);
                 }
-                Operation::RegisterDataFile { table_id }
-                | Operation::InlineInsert { table_id }
-                | Operation::AdvanceIndexBuild { table_id } => {
-                    set.inserted_tables.insert(*table_id);
-                }
-                Operation::RegisterDeleteFile {
-                    table_id,
-                    data_file_id,
-                } => {
-                    set.deleted_from_tables.insert(*table_id);
-                    set.deleted_data_file_ids.insert(*data_file_id);
-                }
-                // An inlined delete names a row, not a file.
-                Operation::InlineDelete { table_id } => {
-                    set.deleted_from_tables.insert(*table_id);
-                    set.deletes_untargeted_files = true;
-                }
-                Operation::ExpireDataFile { table_id }
-                | Operation::FlushInlinedData { table_id } => {
-                    set.merge_adjacent_tables.insert(*table_id);
-                }
-                Operation::ExpireDeleteFile { table_id } => {
-                    set.rewrite_delete_tables.insert(*table_id);
-                }
-                // Neither has a change-set kind; each exists so its commit
-                // mints a snapshot.
-                Operation::UpdateStats { .. } | Operation::AlterSchema { .. } => {}
+                Operation::RegisterDataFile { .. }
+                | Operation::AdvanceIndexBuild { .. }
+                | Operation::InlineInsert { .. }
+                | Operation::RegisterDeleteFile { .. }
+                | Operation::InlineDelete { .. }
+                | Operation::ExpireDataFile { .. }
+                | Operation::DropDataFile { .. }
+                | Operation::FlushInlinedData { .. }
+                | Operation::ExpireDeleteFile { .. }
+                | Operation::DeleteAttempt { .. } => set.record_data_change(op),
+                // None has a change-set kind; each exists so its commit
+                // mints a snapshot, or advances the schema version.
+                Operation::UpdateStats { .. }
+                | Operation::AlterSchema { .. }
+                | Operation::RegisterInlineTable { .. } => {}
                 Operation::CreateView {
                     schema_id,
                     schema_name,
@@ -488,17 +510,65 @@ impl ChangeSet {
             "dropped_table_macro",
             &self.dropped_table_macros,
         );
-        ids(&mut entries, "inserted_into_table", &self.inserted_tables);
         ids(
             &mut entries,
-            "deleted_from_table",
-            &self.deleted_from_tables,
+            "inserted_into_table",
+            &self.file_insert_tables,
         );
+        ids(&mut entries, "inlined_insert", &self.inlined_insert_tables);
+        ids(&mut entries, "deleted_from_table", &self.file_delete_tables);
+        ids(&mut entries, "inlined_delete", &self.inlined_delete_tables);
         ids(&mut entries, "altered_table", &self.altered_tables);
         ids(&mut entries, "altered_view", &self.altered_views);
         ids(&mut entries, "merge_adjacent", &self.merge_adjacent_tables);
         ids(&mut entries, "rewrite_delete", &self.rewrite_delete_tables);
         entries.join(",")
+    }
+
+    /// Records a data operation: which tables it inserts into, deletes
+    /// from, or compacts, and by which means.
+    fn record_data_change(&mut self, op: &Operation) {
+        match op {
+            Operation::RegisterDataFile { table_id }
+            | Operation::AdvanceIndexBuild { table_id } => {
+                self.inserted_tables.insert(*table_id);
+                self.file_insert_tables.insert(*table_id);
+            }
+            Operation::InlineInsert { table_id } => {
+                self.inserted_tables.insert(*table_id);
+                self.inlined_insert_tables.insert(*table_id);
+            }
+            Operation::RegisterDeleteFile {
+                table_id,
+                data_file_id,
+            }
+            | Operation::DropDataFile {
+                table_id,
+                data_file_id,
+            } => {
+                self.deleted_from_tables.insert(*table_id);
+                self.file_delete_tables.insert(*table_id);
+                self.deleted_data_file_ids.insert(*data_file_id);
+            }
+            // An inlined delete names a row, not a file.
+            Operation::InlineDelete { table_id } => {
+                self.deleted_from_tables.insert(*table_id);
+                self.inlined_delete_tables.insert(*table_id);
+                self.deletes_untargeted_files = true;
+            }
+            // Conflicts like a delete; the stored change names nothing.
+            Operation::DeleteAttempt { table_id } => {
+                self.deleted_from_tables.insert(*table_id);
+                self.deletes_untargeted_files = true;
+            }
+            Operation::ExpireDataFile { table_id } | Operation::FlushInlinedData { table_id } => {
+                self.merge_adjacent_tables.insert(*table_id);
+            }
+            Operation::ExpireDeleteFile { table_id } => {
+                self.rewrite_delete_tables.insert(*table_id);
+            }
+            _ => {}
+        }
     }
 
     /// Parses a stored `changes_made` string. Kind matching is
@@ -532,13 +602,22 @@ impl ChangeSet {
                 "dropped_scalar_macro" => id(&mut set.dropped_scalar_macros),
                 "dropped_table_macro" => id(&mut set.dropped_table_macros),
                 // An inlined insert appends to the table like a file does.
-                "inserted_into_table" | "inlined_insert" => id(&mut set.inserted_tables),
+                "inserted_into_table" => {
+                    id(&mut set.file_insert_tables) && id(&mut set.inserted_tables)
+                }
+                "inlined_insert" => {
+                    id(&mut set.inlined_insert_tables) && id(&mut set.inserted_tables)
+                }
                 // The grammar names the table, never the files; the caller
                 // may supply file ids after parsing.
                 // An inlined delete marks rows at table grain.
-                "deleted_from_table" | "inlined_delete" => {
+                "deleted_from_table" => {
                     set.deletes_untargeted_files = true;
-                    id(&mut set.deleted_from_tables)
+                    id(&mut set.file_delete_tables) && id(&mut set.deleted_from_tables)
+                }
+                "inlined_delete" => {
+                    set.deletes_untargeted_files = true;
+                    id(&mut set.inlined_delete_tables) && id(&mut set.deleted_from_tables)
                 }
                 "merge_adjacent" => id(&mut set.merge_adjacent_tables),
                 "rewrite_delete" => id(&mut set.rewrite_delete_tables),
@@ -601,6 +680,8 @@ impl ChangeSet {
             && rest.deleted_data_file_ids.is_empty();
         let compacted = if flush_deletes_are_mechanical {
             rest.deleted_from_tables.clear();
+            rest.file_delete_tables.clear();
+            rest.inlined_delete_tables.clear();
             rest.deletes_untargeted_files = false;
             compacted.into_iter().chain(inline_flushed).collect()
         } else {

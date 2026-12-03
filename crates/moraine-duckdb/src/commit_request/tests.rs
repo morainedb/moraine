@@ -107,6 +107,18 @@ fn seed_table(handle: *mut MoraineCatalogHandle, arena: &mut StrArena) -> u64 {
     table_id
 }
 
+/// Adds one nullable BIGINT column detail to the operation added last.
+fn add_bigint_column(request: *mut MoraineCommitRequestHandle, arena: &mut StrArena, name: &str) {
+    let column = [
+        arena.cell(name),
+        arena.cell("BIGINT"),
+        bool_cell(true),
+        null_cell(),
+        u64_cell(0),
+    ];
+    assert_eq!(add_detail(request, 0, &column), codes::OK);
+}
+
 fn existing(id: u64) -> [MoraineCell; 2] {
     [u64_cell(0), u64_cell(id)]
 }
@@ -533,6 +545,163 @@ fn commit_info_and_inline_file_deletes_cross_the_boundary() {
         vec![(file_id, 2, snapshot), (file_id, 5, snapshot)]
     );
     // SAFETY: freed once each; detached once.
+    unsafe {
+        moraine_commit_receipt_free(&raw mut receipt);
+        moraine_commit_request_free(request);
+        moraine_detach(handle);
+    }
+}
+
+/// A table's identity, a column's initial default, and a file's provisional
+/// column ids cross as trailing cells and a column-reference detail.
+#[test]
+fn identity_initial_default_and_column_refs_cross_the_boundary() {
+    let lake = TempDir::new("commit-request-identity");
+    let handle = attach_ok(lake.path());
+    let mut arena = StrArena::new();
+    let seeded = seed_table(handle, &mut arena);
+
+    let request = new_request();
+    let mut cells = vec![u64_cell(1)];
+    cells.extend(existing(0));
+    cells.extend([
+        arena.cell("events"),
+        arena.cell("0190f5a0-0000-7000-8000-000000000042"),
+        arena.cell("custom/events/"),
+        bool_cell(true),
+    ]);
+    assert_eq!(add(request, 2, &cells), codes::OK);
+    add_bigint_column(request, &mut arena, "id");
+    add_bigint_column(request, &mut arena, "amount");
+    let mut cells = vec![u64_cell(2)];
+    cells.extend(existing(seeded));
+    assert_eq!(add(request, 6, &cells), codes::OK);
+    let column = [
+        arena.cell("c"),
+        arena.cell("BIGINT"),
+        bool_cell(true),
+        arena.cell("7"),
+        u64_cell(0),
+        arena.cell("literal"),
+        null_cell(),
+        arena.cell("7"),
+    ];
+    assert_eq!(add_detail(request, 0, &column), codes::OK);
+    let mut cells = vec![u64_cell(3)];
+    cells.extend(created(1));
+    cells.extend([
+        arena.cell("events-1.parquet"),
+        bool_cell(true),
+        arena.cell("parquet"),
+        u64_cell(10),
+        u64_cell(1_000),
+        u64_cell(100),
+        null_cell(),
+    ]);
+    assert_eq!(add(request, 19, &cells), codes::OK);
+    let stats = [
+        u64_cell(900),
+        u64_cell(10),
+        u64_cell(10),
+        u64_cell(0),
+        arena.cell("1"),
+        arena.cell("9"),
+        null_cell(),
+        null_cell(),
+    ];
+    assert_eq!(add_detail(request, 6, &stats), codes::OK);
+    assert_eq!(
+        add_detail(
+            request,
+            8,
+            &[u64_cell(900), u64_cell(2), u64_cell(1), u64_cell(1)]
+        ),
+        codes::OK
+    );
+
+    let (code, mut receipt, err) = submit(handle, request, head(handle));
+    assert_eq!(code, codes::OK, "{}", message(&err));
+    // SAFETY: written by the submit above.
+    let created_ids = unsafe { std::slice::from_raw_parts(receipt.created, receipt.created_len) };
+    let table = created_ids
+        .iter()
+        .find(|entry| entry.placeholder == 1)
+        .expect("table");
+    assert_eq!(table.columns_len, 2);
+    // SAFETY: the column array was written with the receipt.
+    let amount = unsafe { std::slice::from_raw_parts(table.columns, table.columns_len) }[1];
+    let events = moraine::TableId::new(table.id);
+
+    // SAFETY: attached and not detached.
+    let handle_ref = unsafe { &*handle };
+    handle_ref
+        .block_on(async {
+            let scope = handle_ref.catalog.reads().read_scope().await?;
+            let info = scope.table_by_id(events).await?.expect("events");
+            assert_eq!(info.name, "events");
+            let mut stats = moraine::ffi_support::metadata_cursor::MetadataCursor::open(
+                handle_ref.catalog.reads(),
+                moraine::ffi_support::staged::TableKind::FileColumnStats,
+                Some(events.get()),
+                None,
+            )
+            .await?;
+            let records = stats.file_column_stats().await?.records;
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].column_id, amount);
+            Ok::<_, moraine::Error>(())
+        })
+        .unwrap();
+    // SAFETY: freed once each; detached once.
+    unsafe {
+        moraine_commit_receipt_free(&raw mut receipt);
+        moraine_commit_request_free(request);
+        moraine_detach(handle);
+    }
+}
+
+/// A view's identity cells and a column tag cross the boundary.
+#[test]
+fn view_identity_and_column_tags_cross_the_boundary() {
+    let lake = TempDir::new("commit-request-view-identity");
+    let handle = attach_ok(lake.path());
+    let mut arena = StrArena::new();
+    let seeded = seed_table(handle, &mut arena);
+
+    let request = new_request();
+    let mut cells = vec![u64_cell(1)];
+    cells.extend(existing(0));
+    cells.extend([
+        arena.cell("recent"),
+        arena.cell("duckdb"),
+        arena.cell("SELECT 1 AS x"),
+        arena.cell("0190f5a0-0000-7000-8000-00000000beef"),
+        arena.cell("\"x\""),
+    ]);
+    assert_eq!(add(request, 14, &cells), codes::OK);
+    let mut cells = vec![u64_cell(2)];
+    cells.extend(existing(0));
+    cells.push(arena.cell("items"));
+    assert_eq!(add(request, 2, &cells), codes::OK);
+    add_bigint_column(request, &mut arena, "id");
+    let mut cells = Vec::new();
+    cells.extend(created(2));
+    cells.extend([u64_cell(2), u64_cell(2), u64_cell(0)]);
+    cells.extend([arena.cell("comment"), arena.cell("the id")]);
+    assert_eq!(add(request, 35, &cells), codes::OK);
+    let _ = seeded;
+
+    let (code, mut receipt, err) = submit(handle, request, head(handle));
+    assert_eq!(code, codes::OK, "{}", message(&err));
+    // SAFETY: written by the submit above.
+    let created_ids = unsafe { std::slice::from_raw_parts(receipt.created, receipt.created_len) };
+    assert!(
+        created_ids
+            .iter()
+            .any(|created| created.placeholder == 1 && created.kind == 3),
+        "the view placeholder resolves to a view id"
+    );
+    // SAFETY: freed exactly once; request freed exactly once; detached once.
     unsafe {
         moraine_commit_receipt_free(&raw mut receipt);
         moraine_commit_request_free(request);

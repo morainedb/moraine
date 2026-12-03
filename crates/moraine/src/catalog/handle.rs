@@ -1092,6 +1092,7 @@ impl ReadOnlyCatalog {
     ///                 nulls_allowed: false,
     ///                 default_value: None,
     ///                 children: Vec::new(),
+    ///                 ..Default::default()
     ///             }],
     ///         ).await?;
     ///         // The Arrow bytes are the caller's to produce; moraine stores
@@ -2201,6 +2202,7 @@ impl Catalog {
     ///                 nulls_allowed: false,
     ///                 default_value: None,
     ///                 children: Vec::new(),
+    ///                 ..Default::default()
     ///             }],
     ///         ).await?;
     ///         Ok(())
@@ -2264,7 +2266,35 @@ impl Catalog {
         &self,
         request: &crate::transaction::CommitRequest,
     ) -> Result<crate::transaction::CommitReceipt> {
-        let member = crate::transaction::request::RequestMember::new(request);
+        let member =
+            crate::transaction::request::RequestMember::new(request, self.cache_counters());
+        commit::commit_cycle(&self.store, &member, &self.commits).await?;
+        member.into_receipt()
+    }
+
+    /// As [`Self::commit_request`], deriving the index entries the request
+    /// omits for writes to indexed tables: registered files are read from
+    /// `data_store` under `data_prefix`, inline rows from the request.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::commit_request`]; also [`Error::Constraint`] when a
+    /// registered file on an indexed table cannot be read because no store
+    /// was given.
+    pub async fn commit_request_deriving(
+        &self,
+        request: &crate::transaction::CommitRequest,
+        data_store: Option<crate::data_file::DataStore>,
+        data_prefix: &str,
+    ) -> Result<crate::transaction::CommitReceipt> {
+        let member =
+            crate::transaction::request::RequestMember::new(request, self.cache_counters())
+                .deriving(commit::DeriveContext {
+                    store: data_store,
+                    prefix: data_prefix.to_owned(),
+                    reads: self.data_reads(),
+                    deferred: std::sync::Mutex::new(Vec::new()),
+                });
         commit::commit_cycle(&self.store, &member, &self.commits).await?;
         member.into_receipt()
     }

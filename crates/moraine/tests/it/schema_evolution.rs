@@ -164,6 +164,7 @@ async fn apply_op(
                 nulls_allowed: true,
                 default_value: None,
                 children: Vec::new(),
+                ..Default::default()
             };
             let landed = catalog
                 .commit(async |tx| tx.add_column(table, &def).await.map(|_| ()))
@@ -222,6 +223,7 @@ async fn apply_op(
                             column_type: Some(promoted.clone()),
                             nulls_allowed: None,
                             default_value: None,
+                            ..ColumnAlteration::default()
                         },
                     )
                     .await
@@ -250,6 +252,7 @@ async fn replay_and_compare(ops: &[ColumnOp]) {
             nulls_allowed: true,
             default_value: None,
             children: Vec::new(),
+            ..Default::default()
         })
         .collect();
     let created = std::cell::Cell::new(None);

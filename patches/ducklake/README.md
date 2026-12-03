@@ -1,4 +1,4 @@
-# Patched DuckLake inlined writes and commit cleanup
+# Patched DuckLake scoped reads, cleanup, and ordered copies
 
 This directory carries the downstream DuckLake patches bundled with Moraine.
 `source-pins` pairs each supported DuckDB release with an exact DuckLake commit.
@@ -10,44 +10,26 @@ The patches below apply directly to that source in file-name order. DuckDB's
 patches for its stock DuckLake revision are not applied to this different
 revision. The build and wire-contract tests validate the resulting pair.
 
-1. `0003-feat-share-the-DuckLake-inlined-table-cache.patch` moves the
-   `insert_inlined_table_name_cache` member to `protected`, so a registered
-   metadata manager overriding the inlined-data write reuses the cache
-   DuckLake's own `ClearInlinedTableCaches` invalidates. moraine's
-   `MoraineMetadataManager` overrides that write to append a commit's
-   inlined rows through the Appender API instead of formatting them into an
-   `INSERT ... VALUES` list, whose cost is per row and dominated by binding
-   it; a subclass cache would never be cleared, since the invalidation hook
-   is public but not virtual. Re-measured at DuckDB 2.0, where DuckLake's
-   own path stopped formatting per-row SQL, over 200 commits of 100 inlined
-   rows with the two builds alternated round by round: the Appender is
-   still ~2 ms a commit faster, the bind of one more statement per table,
-   so both it and this patch stay.
-2. `0004-fix-retain-files-after-unknown-commit-outcomes.patch` recognizes the
-   metadata backend's structured `commit_outcome=unknown` error field, with
-   Moraine's fixed message as a fallback when DuckDB's COMMIT wrapper drops
-   extra fields. It stops retries and releases the transaction's file-cleanup
-   ownership before rollback, so an unacknowledged commit cannot lose files it
-   registered. Unregistered files remain eligible for orphan cleanup. Ordinary
-   SQL deletion and unknown commit outcomes are tested by `cargo xtask e2e`. The
-   positional DELETE the optimizer selects when a certified or derived-only
-   index answers the entire equality predicate is `moraine_delete_positions`,
-   registered by the extension over DuckLake's public transaction API rather
-   than patched in. Ordinary `DELETE ... WHERE` selects this path without a
-   caller naming row positions. UPDATE keeps DuckLake's operator, fed by
-   moraine's located scan, which serves each row's file and position as
-   DuckLake's own scan would.
+1. `0012-perf-scope-table-statistics-reads.patch` lets a metadata manager
+   declare that a lookup of one table's statistics loads that table alone, which
+   DuckLake then asks for through its table-scoped statistics read. Other
+   backends keep loading every table.
 
-`0011-perf-stage-snapshots-and-defer-inline-appends.patch` adds optional
-metadata-manager hooks for staging a finalized snapshot without SQL and
-appending inline chunks after the commit batch creates their tables. The
-snapshot hook runs after changes finalize the next-id counters and schema
-version. Both paths remain inside the metadata transaction; rollback clears
-queued appends before retry. Other backends retain their SQL path. Query-log
-regressions and inline roundtrips in `cargo xtask e2e` cover the Moraine path.
+2. `0013-feat-authorize-orphan-deletion-before-removing-files.patch` adds an
+   optional metadata-manager hook immediately before orphan deletion. Moraine
+   commits deletion reservations against a fresh catalog view and returns the
+   approved subset. The function deletes and reports only that subset. Dry runs
+   create no reservations; other metadata backends retain their existing policy.
 
-A later patch edits files an earlier one creates, so the series is applied in
-one `git apply` invocation rather than one per file.
+3. `0014-fix-ordered-copy-for-duckdb-2.0.patch` ports DuckDB's ordered-copy
+   compatibility fix to the selected source. DuckDB carries it in its own
+   patch series for stock DuckLake; DuckLake's history does not have it yet.
+   Sorted writes preserve order through the logical copy operator instead of
+   assuming the physical plan is a `PhysicalCopyToFile`; DuckDB can select its
+   batch writer. The sorting and compaction integration tests cover the
+   resulting plan.
+
+The series is applied in one `git apply` invocation rather than one per file.
 
 The series is pinned to the explicit DuckLake revision paired with each
 supported DuckDB release in `source-pins`. The patched DuckLake is built
@@ -162,28 +144,6 @@ the bundle for the version in `.github/duckdb-versions` on the four native
 platforms, each build running the row-ID statistics and positional-delete
 smoke (`release-smoke.sql`) against itself, through
 `cargo xtask validate-release-artifact`.
-
-`0012-perf-scope-and-stage-append-statistics.patch` lets a metadata manager
-declare that a lookup of one table's statistics loads that table alone, which
-DuckLake then asks for through its table-scoped statistics read. Optional write
-hooks stage append statistics and snapshot changes through the backend's
-existing row contract. Direct statistics writes apply to appends without schema,
-deletion, or maintenance changes; other commits retain SQL ordering. Pending
-statistics flush after successful SQL execution and clear on rollback. Empty SQL
-batches still run the pending writes and commit the metadata transaction.
-Default hooks retain DuckLake's SQL behavior for other metadata backends.
-
-`0013-feat-authorize-orphan-deletion-before-removing-files.patch` adds an
-optional metadata-manager hook immediately before orphan deletion. Moraine
-commits deletion reservations against a fresh catalog view and returns the
-approved subset. The function deletes and reports only that subset. Dry runs
-create no reservations; other metadata backends retain their existing policy.
-
-`0014-fix-ordered-copy-for-duckdb-2.0.patch` ports DuckDB's ordered-copy
-compatibility fix to the selected source. Sorted writes preserve order through
-the logical copy operator instead of assuming the physical plan is a
-`PhysicalCopyToFile`; DuckDB can select its batch writer. The sorting and
-compaction integration tests cover the resulting plan.
 
 Differential tests explicitly create the reference catalog at format 1.0,
 matching Moraine's default. Upstream's default format is 2.0-dev1 and includes

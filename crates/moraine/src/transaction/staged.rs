@@ -60,7 +60,9 @@ mod apply;
 mod decode;
 mod delete_targets;
 pub(crate) mod dependencies;
-mod index_upkeep;
+mod expiry;
+pub use expiry::ExpiryReport;
+pub(crate) mod index_upkeep;
 pub(crate) mod inline;
 mod memory;
 mod overlay;
@@ -1660,19 +1662,19 @@ async fn stage_rows(
     };
     let maintenance = async {
         let phase_started = Instant::now();
-        let entries = reporting_phase(
-            "index-maintenance",
+        let entries = reporting_phase("index-maintenance", async {
+            let inputs = index_upkeep::MaintenanceInputs::from_rows(&ops, rebase)?;
             stage_index_maintenance(
                 db_tx,
                 base,
-                &ops,
+                inputs,
                 store,
                 &context.data_prefix,
                 read_metrics,
                 projections,
-                rebase,
-            ),
-        )
+            )
+            .await
+        })
         .await?;
         Ok::<_, Error>((entries, phase_started.elapsed()))
     };

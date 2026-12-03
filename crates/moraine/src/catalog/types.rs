@@ -189,6 +189,29 @@ pub struct DataFile {
     pub column_stats: Vec<FileColumnStats>,
 }
 
+/// Statistics of one shredded field of a `VARIANT` column in a data file.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FileVariantStats {
+    /// The field's path within the variant.
+    pub variant_path: String,
+    /// The type the field was shredded as.
+    pub shredded_type: String,
+    /// Bytes the field occupies in the file.
+    pub column_size_bytes: u64,
+    /// Non-null values, if known.
+    pub value_count: Option<u64>,
+    /// Null values, if known.
+    pub null_count: Option<u64>,
+    /// Lower bound, if known.
+    pub min_value: Option<String>,
+    /// Upper bound, if known.
+    pub max_value: Option<String>,
+    /// Whether the field holds a NaN, if known.
+    pub contains_nan: Option<bool>,
+    /// Further statistics, verbatim.
+    pub extra_stats: Option<String>,
+}
+
 /// Per-column statistics of one data file. Min/max are opaque strings,
 /// stored verbatim — moraine never interprets or merges them.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -210,6 +233,8 @@ pub struct FileColumnStats {
     pub contains_nan: Option<bool>,
     /// Extra statistics, verbatim.
     pub extra_stats: Option<String>,
+    /// Statistics of the shredded fields of a `VARIANT` column.
+    pub variant_stats: Vec<FileVariantStats>,
 }
 
 /// A delete file to register, targeting one data file's rows.
@@ -423,6 +448,60 @@ pub struct ColumnStats {
     pub min_is_exact: Option<bool>,
     /// Whether `max_value` is the exact maximum rather than a widened bound.
     pub max_is_exact: Option<bool>,
+}
+
+/// A live delete file a new one supersedes: its record is removed outright
+/// and its file scheduled for removal, as DuckLake does when a second delete
+/// file lands on one data file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplacedDeleteFile {
+    /// The superseded delete file.
+    pub id: DeleteFileId,
+    /// The earliest snapshot whose deletions the new file carries forward;
+    /// the new record begins there and dates its own deletions to the
+    /// commit. `None` when the file carries no dated deletions, which
+    /// begins it at the commit.
+    pub deletes_since: Option<SnapshotId>,
+    /// Its path for the removal schedule, relative to the data path when
+    /// `path_is_relative`.
+    pub path: String,
+    /// Whether `path` is relative to the catalog's data path.
+    pub path_is_relative: bool,
+}
+
+/// A data file a merge rewrites away: its records go outright and its file
+/// is scheduled for removal, since the merged output carries its rows under
+/// their original ids and snapshots.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergedSource {
+    /// The source data file.
+    pub id: DataFileId,
+    /// Its path for the removal schedule.
+    pub path: String,
+    /// Whether `path` is relative to the catalog's data path.
+    pub path_is_relative: bool,
+}
+
+/// A data file written by a delete rewrite: the source's live rows under
+/// their original ids, dated to the commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RewrittenFile {
+    /// The file.
+    pub file: DataFile,
+    /// The first row id the file carries, when the rewrite preserved them.
+    pub row_id_start: Option<u64>,
+}
+
+/// The UUID and data path an external client assigned a schema or table
+/// before committing it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathIdentity {
+    /// The object's UUID.
+    pub uuid: String,
+    /// The object's data path.
+    pub path: String,
+    /// Whether `path` is relative to the parent's path.
+    pub path_is_relative: bool,
 }
 
 /// A live schema.
@@ -747,6 +826,14 @@ pub struct ColumnDef {
     /// `LIST`'s single child is conventionally named `element`, as DuckLake
     /// names it.
     pub children: Vec<ColumnDef>,
+    /// What rows written before the column read for it; set by an external
+    /// client adding a column with a default.
+    pub initial_default: Option<String>,
+    /// How `default_value` is interpreted, `literal` or `expression`; the
+    /// client's convention, stored verbatim.
+    pub default_value_type: Option<String>,
+    /// The SQL dialect of an expression default, stored verbatim.
+    pub default_value_dialect: Option<String>,
 }
 
 /// A live column: its definition plus identity and position.
@@ -775,6 +862,15 @@ pub struct ColumnInfo {
 /// (`Some(None)`) is distinct from "leave it" (`None`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ColumnAlteration {
+    /// New initial default, if changing; `Some(None)` clears it. A type
+    /// change recasts it to the new type, as DuckLake does.
+    pub initial_default: Option<Option<String>>,
+    /// The new default's type, when `default_value` changes it; `None`
+    /// clears the recorded type.
+    pub default_value_type: Option<String>,
+    /// The new default's dialect, when `default_value` changes it; `None`
+    /// clears the recorded dialect.
+    pub default_value_dialect: Option<String>,
     /// New column type, if changing.
     pub column_type: Option<String>,
     /// New nullability, if changing.

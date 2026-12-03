@@ -152,10 +152,7 @@ when given.
 | `moraine_cache_auxiliary_percent` | `CatalogOptions::cache_auxiliary_percent`, capped at 50 | one eightieth of the budget |
 | `moraine_working_memory`, `moraine_staging_memory`, `moraine_commit_memory`, `moraine_store_memory`, `moraine_summary_memory`, `moraine_host_memory`, `moraine_host_headroom` | `moraine_configure_memory` → `configure_memory(MemoryBudgets)`, once per process, before the host check | the read path's defaults |
 
-`moraine_summary_scan_threads` and `moraine_typed_commits` are read per
-statement rather than at attach. `moraine_typed_commits` (boolean, default
-false) routes commits through the typed adapter below where that route
-supports them.
+`moraine_summary_scan_threads` is read per statement rather than at attach.
 
 ## Catalog tables
 
@@ -203,14 +200,13 @@ into the `inline/*` keyspace, as specified in
 
 `MoraineMetadataManager` is registered under the `moraine:` metadata prefix and
 opts every DuckLake commit into the server-side route by calling
-`SetRetrialsServerSide(true)`. Inside `FlushChangesServerSide` the shim runs
-DuckLake's own `RunCommitLoop`, which generates the commit's rows and drives
-them through the ordinary DML hooks under DuckLake's retry budget. A data-only
-commit never spends that budget: the core's batch rebases the head-derived
-values DuckLake stamped and re-drives a benign lost race itself, as
-[the commit protocol](0003-commit-protocol.md) specifies. A commit that is not
-data-only cannot be rebased, so a lost race returns `COMMIT_CONFLICT` and
-DuckLake's loop re-drives it.
+`SetRetrialsServerSide(true)`. Inside `FlushChangesServerSide` the shim
+publishes the commit as one `CommitRequest`, described under
+[the typed route](#typed-route); DuckLake's own `RunCommitLoop` never runs
+against a moraine catalog, and no commit writes metadata through SQL. The
+core replays a benign lost race itself and refuses a true conflict before
+staging anything, as [the commit protocol](0003-commit-protocol.md)
+specifies; DuckLake's loop re-drives a refused commit.
 
 The metadata manager reads the latest snapshot through a metadata cursor at the
 transaction's pinned head, avoiding SQL planning and a scan of retained history.
@@ -233,65 +229,81 @@ counter and schema version. A scoped response caches only the requested table,
 including an absent result; other tables remain uncached. Conflict-resolution
 statistics retain DuckLake's existing query.
 
-Append-only commits without schema, deletion, or maintenance changes queue
-DuckLake's calculated statistics for direct staging after the SQL batch. The
-shim uses the existing metadata cell conversion and `moraine_tx_stage`,
-preserving UPDATE's treatment of absent rows, nullable fields, exactness, and
-serialized extra statistics. Schema changes, deletes, and maintenance retain
-their SQL ordering. Rollback clears the queue, and retries calculate fresh
-statistics. Snapshot change records use the same direct row contract while
-DuckLake retains ownership of their grammar and commit information. An empty SQL
-batch still flushes pending rows and commits the metadata transaction.
-
-The metadata manager stages the finalized snapshot through `moraine_tx_stage`
-instead of binding an INSERT. DuckLake calls `TryWriteSnapshot` after generating
-changes, when the schema version and next-id counters are final. The timestamp
-is the metadata transaction's start time, matching SQL `NOW()`. Other metadata
-backends retain the snapshot INSERT through the default hook.
-
-Inline writes queue references to the transaction-owned data and their resolved
-table names. `FlushInlinedAppends` runs after the commit SQL successfully
-creates the inline tables, but before committing the metadata connection. Every
-chunk then goes through the Appender, including tables created by this commit.
-The queue is consumed before appending and cleared on rollback; a retry
-constructs it afresh. An append failure rolls back the snapshot, table
-definitions, and all preceding appends together. The shim only translates rows;
-validation, conflict detection, and publication remain in the core.
-
-`moraine_tx_commit` returns the snapshot id the commit landed. After the loop
-the shim reads the catalog's last committed snapshot and, if it exceeds the id
-DuckLake recorded, calls `SetCommittedSnapshotId` so DuckLake adopts the
-catalog's id.
-
 DuckLake decides retryability by substring match on the lowercased error text.
 Its retry substrings are `conflict`, `concurrent`, `unique`, and `primary key`.
 The `COMMIT_CONFLICT` message always contains `conflict`.
 Every terminal error, including `RETRY_EXHAUSTED`, `FENCED`, `CONSTRAINT`,
 `COMMIT_OUTCOME_UNKNOWN`, the equality-index uniqueness rejection, and the
 standalone data-scan redirect, contains none of the four. The
-`COMMIT_OUTCOME_UNKNOWN` message is a fixed string for this reason, and the shim
-adds the structured DuckDB error field `commit_outcome=unknown`, which the
-bundled DuckLake patch reads to keep the commit's data and delete files through
-rollback.
+`COMMIT_OUTCOME_UNKNOWN` message is a fixed string for this reason. On it the
+shim hands the transaction's files to the client (`SetFilesOwnedByClient`) and
+fails the statement without a retry, so rollback keeps the data and delete
+files an unacknowledged commit may reference.
 
 ### Typed route
 
-With `moraine_typed_commits` on, `FlushChangesServerSide` publishes a commit
-as one `CommitRequest` when the transaction's changes are an append: new data
-files and inline rows with their statistics, and nothing else. Any catalog
-change, delete, inlined-data flush, compaction, rewrite, snapshot expiry, tag,
-name mapping, option change, preserved row id, or table without committed
-statistics keeps the SQL loop above for that commit. The request's baseline is
-the transaction's snapshot, which the manager always fetches while the setting
-is on, and the core's baseline check stands in for DuckLake's conflict check.
-DuckLake computes the statistics: the shim starts from `GetTableStats`, merges
-each file and inline chunk with DuckLake's own `MergeFileStats` and
-`MergeStats`, and sends both the row it read and the row it computed, as
+`FlushChangesServerSide` publishes a commit as one `CommitRequest`, which
+expresses every change DuckLake makes: new
+data files and inline rows with their statistics; delete files, including one
+replacing a data file's earlier delete file, inline deletions, tombstones, and
+data files a delete emptied, which end with history; inlined-data flushes of one
+inline table per table, bounded at the snapshot the flush read, and flushes of
+inline file deletions, whose delete files are dated to the deletions they carry
+and whose inline records at or below the flush snapshot go; adjacent-file
+merges, whose sources go outright with their files scheduled for removal while
+the output keeps their row ids and snapshots; delete rewrites, whose sources and
+their delete files end at the commit while the outputs begin there under the
+preserved row ids; and the catalog changes the manager's hooks capture in
+statement order, which are schema, table, view, and macro creation under the
+identities DuckLake assigned, table, column, and view renames, added and dropped
+columns, nullability, default, and type changes, nested field additions,
+removals, and renames, partitioning and sorting, table, view, column, and view
+column comments, option changes, and drops of committed schemas, tables, views,
+and macros; dropping a schema, table, view, or macro the transaction created
+discards what was captured for it. The request orders dropped files, then the
+captured catalog changes, then appends, then delete files and inline
+deletions, then compaction outputs, so ids land as DuckLake allocates them; a
+table created in the same transaction is a placeholder its files and rows
+reference, and the receipt points DuckLake's local entries at the allocated
+ids. The request is submitted
+with the lake's data store, so a write to an indexed table has its index
+entries derived from the files and rows it publishes, as the staged route's
+maintenance derives them. Snapshot expiry and file cleanup, which DuckLake
+runs as direct metadata statements rather than through this hook, stage their
+rows through `moraine_tx_expire_snapshots` and
+`moraine_tx_remove_scheduled_files`, with the cascade planned as
+[maintenance](0010-maintenance.md) describes. A delete
+file written against a file the same transaction registers or flushes targets
+it by placeholder; flushed files carry one for that. A table defined with
+partitioning, sorting, or options carries them on its placeholder, as a name
+mapping onto it names its columns by position and an option on it names its
+scope by placeholder. A table without a statistics row starts from nothing,
+as a created table does. The first attach of a lake records its data path
+through an options-only request. Nothing falls back to the SQL loop: a shape
+the route cannot express is an error, which is also what snapshot tags and
+nested schemas are, since neither exists below a DuckLake 2.0 catalog or a
+1.1 catalog. The request's
+baseline is the transaction's snapshot, which the manager always fetches while
+the setting is on, and the core's baseline check stands in for DuckLake's
+conflict check. DuckLake computes the statistics: the shim starts from
+`GetTableStats`, merges each file and inline chunk with DuckLake's own
+`MergeFileStats` and `MergeStats`, and sends both the row it read and the row it
+computed, as
 [the commit protocol](0003-commit-protocol.md#typed-adapter-publication)
-requires. A conflict rethrows and rollback removes the files; an unknown
-outcome marks the files client-owned so rollback keeps them; success records
-the committed snapshot id and applies the server-side commit to DuckLake's
-local state.
+requires, with DuckLake's own conventions: a string bound holding a NUL is
+unknown, a column the table has no statistics row for gains none, a column
+added to a table with rows carries its default's statistics, and a table a
+delete dropped files from sends no column bounds, which the core dropped with
+the file. A created or reshaped table that inlines rows registers its
+inlined-data table in the same commit, and the core deregisters the empty
+versions it supersedes, as DuckLake does; a commit that creates an inline
+table without another schema change advances the schema version, which keys
+DuckLake's catalog cache. Data files take their ids before delete files, then
+compaction outputs, in DuckLake's order. A conflict rethrows and rollback
+removes the files; an unknown outcome marks the files client-owned so
+rollback keeps them, reported in DuckLake's words; success records the
+committed snapshot id and applies the server-side commit to DuckLake's local
+state.
 
 ## Typed metadata adapter
 
@@ -334,11 +346,12 @@ also ends an entire data file.
 ### Commits
 
 The manager captures catalog changes in statement order and submits an owned,
-replayable description of the complete transaction. Committed-row deletes
-precede ordered catalog changes; inserts use the table definitions at the end
-of the transaction. References to newly created objects are resolved within the
-same atomic commit. Existing objects are identified by id, not looked up again
-by name after a concurrent rename.
+replayable description of the complete transaction. Catalog changes precede
+inserts, which use the table definitions at the end of the transaction; data
+files take their ids before delete files, as DuckLake allocates them.
+References to newly created objects are resolved within the same atomic
+commit. Existing objects are identified by id, not looked up again by name
+after a concurrent rename.
 
 The core validates against the client's original snapshot and allocates final
 ids during publication. It returns the actual committed snapshot and the
@@ -350,11 +363,12 @@ only core-derived index entries retain derived-only provenance.
 
 One component owns each retry. The core replays only benign races, using the
 same immutable transaction description and the original conflict baseline.
-A rejected commit may release its unregistered files. An unknown outcome
-reports `PUBLICATION_UNKNOWN`, retains file ownership safely through rollback,
-and is never retried automatically. Acknowledged publication is reported as
-`PUBLISHED` before reconciling local DuckLake state, so a subsequent local
-failure cannot delete published files or repeat the commit.
+A rejected commit surfaces as DuckLake's transaction conflict and may release
+its unregistered files. An unknown outcome marks the files client-owned so
+rollback retains them, surfaces in DuckLake's wording, and is never retried
+automatically. The committed snapshot id is recorded before DuckLake's local
+state is reconciled, so a subsequent local failure cannot delete published
+files or repeat the commit.
 
 ### Compatibility boundary
 

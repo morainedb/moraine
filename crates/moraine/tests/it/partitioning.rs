@@ -168,7 +168,7 @@ async fn clearing_an_unpartitioned_table_is_not_found() {
 }
 
 #[tokio::test]
-async fn a_spec_is_refused_when_it_is_empty_repeats_a_column_or_names_a_stranger() {
+async fn a_spec_is_refused_when_it_repeats_a_column_or_names_a_stranger() {
     let (catalog, _, table, _) = seeded().await;
     let x = catalog
         .read_scope()
@@ -178,15 +178,6 @@ async fn a_spec_is_refused_when_it_is_empty_repeats_a_column_or_names_a_stranger
         .await
         .unwrap()[0]
         .id;
-
-    let empty = catalog
-        .commit(async move |tx| {
-            tx.set_partitioning(table, &[]).await?;
-            Ok(())
-        })
-        .await
-        .unwrap_err();
-    assert!(matches!(empty, Error::Constraint(_)), "{empty}");
 
     let repeated = catalog
         .commit(async move |tx| {

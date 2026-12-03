@@ -14,17 +14,20 @@ use crate::{
         CatalogSnapshot, ColumnAlteration, ColumnDef, ColumnId, ColumnOrder, ColumnStats, DataFile,
         DataFileId, DeleteFile, DeleteFileId, FileIndexEntry, FileIndexRemoval, FlushedDataFile,
         IndexDef, IndexEntry, IndexId, IndexMaintenance, IndexState, InlineChunk, MacroId,
-        MacroImplementationDef, OptionScope, PartitionColumnDef, PartitionId, SchemaId, SnapshotId,
-        SortId, SortKeyDef, TableId, TagTarget, ViewId,
+        MacroImplementationDef, MappingId, MergedSource, NameMappingDef, OptionScope,
+        PartitionColumnDef, PartitionId, PathIdentity, ReplacedDeleteFile, RewrittenFile, SchemaId,
+        SnapshotId, SortId, SortKeyDef, TableId, TagTarget, ViewId,
     },
     error::{Error, Result},
     store::{
         index_encoding::{Direction, IndexKeyValue, NullOrder, encode_ordered_index_entry},
+        key::EntityKey,
         proto::{
-            ColumnValue, DataFileValue, DeleteFileValue, FileColumnStatsValue, FilePartitionValue,
-            IndexValue, MacroImplementation, MacroParameter, MacroValue, PartitionColumn,
-            PartitionValue, SchemaValue, SortExpression, SortValue, TableColumnStatsValue,
-            TableStatsValue, TableValue, TagEntry, TagValue, ViewValue,
+            ColumnTag, ColumnValue, DataFileValue, DeleteFileValue, FileColumnStatsValue,
+            FilePartitionValue, FileVariantStats, GcFileValue, IndexValue, MacroImplementation,
+            MacroParameter, MacroValue, MappingValue, NameMapping, PartitionColumn, PartitionValue,
+            SchemaValue, SortExpression, SortValue, TableColumnStatsValue, TableStatsValue,
+            TableValue, TagEntry, TagValue, ViewColumnTag, ViewValue,
         },
     },
     transaction::{
@@ -124,10 +127,14 @@ pub(crate) struct Transaction {
     inherited_row_ids: HashMap<u64, u64>,
     /// Tables whose inline file-deletion marker this commit has written.
     file_delete_tables: HashSet<u64>,
+    /// Versioned records removed without a history mirror.
+    removed_outright: Vec<EntityKey>,
     /// Writes staged as they are, beside the entity diff: records for
     /// files the commit's read scope did not load, which the diff would
     /// otherwise drop as unknown.
     raw_writes: Vec<crate::transaction::commit::StagedWrite>,
+    inline_file_deletes: Vec<(u64, u64, u64)>,
+    derives_index_entries: bool,
     next_catalog_id: u64,
     next_file_id: u64,
     new_snapshot_id: u64,
@@ -147,12 +154,18 @@ pub(crate) struct CommitInfo {
 pub(crate) struct TransactionParts {
     pub(crate) operations: Vec<Operation>,
     pub(crate) commit_info: CommitInfo,
+    pub(crate) removed_outright: Vec<EntityKey>,
     pub(crate) index_entries: Vec<StagedIndexEntry>,
     pub(crate) inline_ops: Vec<InlineStage>,
     pub(crate) raw_writes: Vec<crate::transaction::commit::StagedWrite>,
     pub(crate) state: CatalogSnapshot,
     pub(crate) next_catalog_id: u64,
     pub(crate) next_file_id: u64,
+    /// Inline file deletions as `(table, data file, position)`.
+    pub(crate) inline_file_deletes: Vec<(u64, u64, u64)>,
+    /// Whether the commit derives the index entries the verbs did not
+    /// receive by reading the files and rows they named.
+    pub(crate) derives_index_entries: bool,
 }
 
 impl Deref for Transaction {
@@ -177,11 +190,20 @@ impl Transaction {
             chunk_seqs: HashMap::new(),
             inherited_row_ids: HashMap::new(),
             file_delete_tables: HashSet::new(),
+            removed_outright: Vec::new(),
             raw_writes: Vec::new(),
+            inline_file_deletes: Vec::new(),
+            derives_index_entries: false,
             next_catalog_id,
             next_file_id,
             new_snapshot_id,
         }
+    }
+
+    /// Lets writes to indexed tables omit their index entries: the commit
+    /// derives them by reading the files and rows the verbs name.
+    pub(crate) fn derive_index_entries(&mut self) {
+        self.derives_index_entries = true;
     }
 
     /// The operations recorded so far, in order.
@@ -208,12 +230,15 @@ impl Transaction {
         TransactionParts {
             operations: self.ops,
             commit_info: self.commit_info,
+            removed_outright: self.removed_outright,
             index_entries: self.index_entries,
             inline_ops: self.inline_ops,
             raw_writes: self.raw_writes,
             state: self.state,
             next_catalog_id: self.next_catalog_id,
             next_file_id: self.next_file_id,
+            inline_file_deletes: self.inline_file_deletes,
+            derives_index_entries: self.derives_index_entries,
         }
     }
 
@@ -237,20 +262,71 @@ impl Transaction {
     /// exists, or [`Error::Constraint`] if the name is empty or unsafe in
     /// the storage path derived from it.
     pub fn create_schema(&mut self, name: &str) -> Result<SchemaId> {
+        self.create_schema_rows(name, None, None)
+    }
+
+    /// [`Self::create_schema`] beneath `parent`, under a caller-chosen
+    /// `identity` when given.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::create_schema_identified`]; also [`Error::NotFound`] if
+    /// the parent does not exist.
+    pub fn create_nested_schema(
+        &mut self,
+        name: &str,
+        identity: Option<&PathIdentity>,
+        parent: SchemaId,
+    ) -> Result<SchemaId> {
+        if !self.state.schemas.contains_key(&parent.get()) {
+            return Err(Error::NotFound(format!("schema {parent}")));
+        }
+        self.create_schema_rows(name, identity, Some(parent))
+    }
+
+    /// [`Self::create_schema`] under a caller-chosen `identity`: the UUID
+    /// and data path an external client already assigned the schema.
+    pub fn create_schema_identified(
+        &mut self,
+        name: &str,
+        identity: &PathIdentity,
+    ) -> Result<SchemaId> {
+        self.create_schema_rows(name, Some(identity), None)
+    }
+
+    fn create_schema_rows(
+        &mut self,
+        name: &str,
+        identity: Option<&PathIdentity>,
+        parent: Option<SchemaId>,
+    ) -> Result<SchemaId> {
         path_safe_name("schema", name)?;
+        if identity.is_some_and(|identity| identity.uuid.is_empty() || identity.path.is_empty()) {
+            return Err(Error::Constraint(format!(
+                "schema {name} identity needs a uuid and a path"
+            )));
+        }
         if self.state.schema_names.contains_key(name) {
             return Err(Error::AlreadyExists(format!("schema {name}")));
         }
         let schema_id = self.alloc_catalog_id();
+        let (schema_uuid, path, path_is_relative) = match identity {
+            Some(identity) => (
+                identity.uuid.clone(),
+                identity.path.clone(),
+                identity.path_is_relative,
+            ),
+            None => (Uuid::new_v4().to_string(), format!("{name}/"), true),
+        };
         self.state.put_schema(SchemaValue {
             schema_id,
-            schema_uuid: Uuid::new_v4().to_string(),
+            schema_uuid,
             begin_snapshot: self.new_snapshot_id,
             end_snapshot: None,
             schema_name: name.to_owned(),
-            path: format!("{name}/"),
-            path_is_relative: true,
-            parent_schema_id: None,
+            path,
+            path_is_relative,
+            parent_schema_id: parent.map(SchemaId::get),
         });
         self.ops.push(Operation::CreateSchema {
             schema_id,
@@ -328,6 +404,33 @@ impl Transaction {
         name: &str,
         columns: &[ColumnDef],
     ) -> Result<TableId> {
+        self.create_table_rows(schema, name, columns, None)
+    }
+
+    /// [`Self::create_table`] under a caller-chosen `identity`: the UUID and
+    /// data path an external client already assigned the table.
+    pub fn create_table_identified(
+        &mut self,
+        schema: SchemaId,
+        name: &str,
+        columns: &[ColumnDef],
+        identity: &PathIdentity,
+    ) -> Result<TableId> {
+        if identity.uuid.is_empty() || identity.path.is_empty() {
+            return Err(Error::Constraint(format!(
+                "table {name} identity needs a uuid and a path"
+            )));
+        }
+        self.create_table_rows(schema, name, columns, Some(identity))
+    }
+
+    fn create_table_rows(
+        &mut self,
+        schema: SchemaId,
+        name: &str,
+        columns: &[ColumnDef],
+        identity: Option<&PathIdentity>,
+    ) -> Result<TableId> {
         if !self.state.schemas.contains_key(&schema.get()) {
             return Err(Error::NotFound(format!("schema {schema}")));
         }
@@ -342,15 +445,23 @@ impl Transaction {
         validate_column_defs(columns)?;
 
         let table_id = self.alloc_catalog_id();
+        let (table_uuid, path, path_is_relative) = match identity {
+            Some(identity) => (
+                identity.uuid.clone(),
+                identity.path.clone(),
+                identity.path_is_relative,
+            ),
+            None => (Uuid::new_v4().to_string(), format!("{name}/"), true),
+        };
         self.state.put_table(TableValue {
             table_id,
-            table_uuid: Uuid::new_v4().to_string(),
+            table_uuid,
             begin_snapshot: self.new_snapshot_id,
             end_snapshot: None,
             schema_id: schema.get(),
             table_name: name.to_owned(),
-            path: format!("{name}/"),
-            path_is_relative: true,
+            path,
+            path_is_relative,
             next_column_id: column_node_count(columns) + 1,
         });
         // Field ids and positions are both assigned from 1 in pre-order.
@@ -463,12 +574,25 @@ impl Transaction {
     /// Returns [`Error::NotFound`] if the table does not exist.
     pub fn drop_table(&mut self, table: TableId) -> Result<()> {
         self.live_table(table)?;
+        self.end_object_tags(table.get());
         self.state.delete_table(table.get());
         self.ops.push(Operation::DropTable {
             table_id: table.get(),
         });
 
         Ok(())
+    }
+
+    /// Ends every live tag of a dropped object, as DuckLake does.
+    fn end_object_tags(&mut self, object_id: u64) {
+        let new_snapshot_id = self.new_snapshot_id;
+        if let Some(container) = self.state.tags.get_mut(&object_id) {
+            for entry in &mut Arc::make_mut(container).entries {
+                if entry.end_snapshot.is_none() {
+                    entry.end_snapshot = Some(new_snapshot_id);
+                }
+            }
+        }
     }
 
     /// Adds a column. Field ids and positions are never reused.
@@ -616,6 +740,9 @@ impl Transaction {
             column_type,
             nulls_allowed,
             default_value,
+            default_value_type,
+            default_value_dialect,
+            initial_default,
         } = alteration;
         // The index encoding is type-bound, so a type change on an indexed
         // column would invalidate its entries.
@@ -624,16 +751,95 @@ impl Transaction {
                 "column {column} of table {table} is indexed; drop the index before changing its type"
             )));
         }
+        let (default_value_type, default_value_dialect) = if default_value.is_some() {
+            (default_value_type, default_value_dialect)
+        } else {
+            (value.default_value_type, value.default_value_dialect)
+        };
+        let type_changed = column_type
+            .as_ref()
+            .is_some_and(|new_type| *new_type != value.column_type);
         self.state.put_column(ColumnValue {
             column_type: column_type.unwrap_or(value.column_type),
             nulls_allowed: nulls_allowed.unwrap_or(value.nulls_allowed),
             default_value: default_value.unwrap_or(value.default_value),
+            default_value_type,
+            default_value_dialect,
+            initial_default: initial_default.unwrap_or(value.initial_default),
+            begin_snapshot: self.new_snapshot_id,
+            ..value
+        });
+        if type_changed {
+            // Bounds are written in the old type's text and no longer compare.
+            self.clear_column_bounds(table, column);
+        }
+        self.mark_altered(table.get());
+
+        Ok(())
+    }
+
+    /// Drops a column's table-level bounds, keeping its other statistics.
+    fn clear_column_bounds(&mut self, table: TableId, column: ColumnId) {
+        let Some(stats) = self
+            .state
+            .table_column_stats
+            .get(&table.get())
+            .and_then(|columns| columns.get(&column.get()))
+            .map(|value| (**value).clone())
+        else {
+            return;
+        };
+        self.state.put_table_column_stats(TableColumnStatsValue {
+            min_value: None,
+            max_value: None,
+            min_is_exact: None,
+            max_is_exact: None,
+            ..stats
+        });
+    }
+
+    /// Adds a field beneath a struct column, in DuckLake's model a column
+    /// whose parent is `parent`; `def` may carry fields of its own.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotFound`] if the table or parent is not live,
+    /// [`Error::AlreadyExists`] if the parent has a field of that name, or
+    /// [`Error::Constraint`] for an invalid definition.
+    pub fn add_field(
+        &mut self,
+        table: TableId,
+        parent: ColumnId,
+        def: &ColumnDef,
+    ) -> Result<ColumnId> {
+        validate_column_defs(std::slice::from_ref(def))?;
+        let value = self.live_table(table)?;
+        self.live_column(table, parent)?;
+        self.sibling_name_free(table, Some(parent.get()), &def.name)?;
+        let live_columns = self.state.columns.get(&table.get());
+        let live_max_id = live_columns
+            .and_then(|cols| cols.keys().max())
+            .copied()
+            .unwrap_or(0);
+        let mut next_id = value.next_column_id.max(live_max_id + 1);
+        let mut next_order = live_columns
+            .and_then(|cols| cols.values().map(|c| c.column_order).max())
+            .map_or(1, |max| max + 1);
+        let column_id = self.stage_column_tree(
+            table.get(),
+            def,
+            Some(parent.get()),
+            &mut next_id,
+            &mut next_order,
+        );
+        self.state.put_table(TableValue {
+            next_column_id: next_id,
             begin_snapshot: self.new_snapshot_id,
             ..value
         });
         self.mark_altered(table.get());
 
-        Ok(())
+        Ok(ColumnId::new(column_id))
     }
 
     /// Drops a column.
@@ -706,25 +912,22 @@ impl Transaction {
 
     /// Sets a table's partition spec, replacing any spec already live; the
     /// old spec ends into history and files written under it keep
-    /// referencing it. Transforms are stored verbatim and never parsed.
+    /// referencing it. An empty spec is a live record of an unpartitioned
+    /// table, which is how DuckLake writes a reset;
+    /// [`Self::clear_partitioning`] ends the spec without one. Transforms
+    /// are stored verbatim and never parsed.
     ///
     /// # Errors
     ///
     /// Returns [`Error::NotFound`] if the table or any referenced column is
-    /// not live, or [`Error::Constraint`] if `columns` is empty (use
-    /// [`Self::clear_partitioning`]) or names one column twice.
+    /// not live, or [`Error::Constraint`] if `columns` names one column
+    /// twice.
     pub fn set_partitioning(
         &mut self,
         table: TableId,
         columns: &[PartitionColumnDef],
     ) -> Result<PartitionId> {
         self.live_table(table)?;
-        if columns.is_empty() {
-            return Err(Error::Constraint(format!(
-                "partition spec for table {table} needs at least one column; \
-                 use clear_partitioning to unpartition"
-            )));
-        }
         let mut seen = HashSet::with_capacity(columns.len());
         for key in columns {
             self.live_column(table, key.column)?;
@@ -1498,7 +1701,35 @@ impl Transaction {
         file: DataFile,
         index_entries: &[FileIndexEntry],
     ) -> Result<DataFileId> {
+        self.register_data_file_mapped(table, file, None, index_entries)
+    }
+
+    /// As [`Self::register_data_file`], with the file's columns read through
+    /// a name mapping of the table.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::register_data_file`]; also [`Error::NotFound`] if the
+    /// mapping is not one of the table's.
+    pub fn register_data_file_mapped(
+        &mut self,
+        table: TableId,
+        file: DataFile,
+        mapping: Option<MappingId>,
+        index_entries: &[FileIndexEntry],
+    ) -> Result<DataFileId> {
         self.live_table(table)?;
+        if let Some(mapping) = mapping
+            && !self
+                .state
+                .mappings
+                .get(&table.get())
+                .is_some_and(|mappings| mappings.contains_key(&mapping.get()))
+        {
+            return Err(Error::NotFound(format!(
+                "name mapping {mapping} of table {table}"
+            )));
+        }
         for entry in &file.column_stats {
             self.live_column(table, entry.column_id)?;
         }
@@ -1507,7 +1738,11 @@ impl Transaction {
             .indexes
             .get(&table.get())
             .map_or(0, imbl::OrdMap::len);
-        if live_index_count > 0 && file.record_count > 0 && index_entries.is_empty() {
+        if live_index_count > 0
+            && file.record_count > 0
+            && index_entries.is_empty()
+            && !self.derives_index_entries
+        {
             return Err(Error::Constraint(format!(
                 "register_data_file on indexed table {table} must supply index entries"
             )));
@@ -1548,7 +1783,7 @@ impl Transaction {
             row_id_start: Some(row_id_start),
             partition_id,
             encryption_key: file.encryption_key,
-            mapping_id: None,
+            mapping_id: mapping.map(MappingId::get),
             partial_max: None,
             partition_values: file_partition_values(&file.partition_values),
             row_group_count: None,
@@ -1571,8 +1806,11 @@ impl Transaction {
             });
         }
         self.stage_file_index_entries(table, row_id_start, index_entries)?;
-        // A file registered here is dense, so its bounds need no read.
+        // A file registered with its entries is dense, so its bounds need
+        // no read; a derived commit reads them from the file, which may
+        // carry its own row ids.
         if live_index_count > 0
+            && !self.derives_index_entries
             && let Some(high) = file.record_count.checked_sub(1)
             && let Some(high) = row_id_start.checked_add(high)
         {
@@ -1634,13 +1872,97 @@ impl Transaction {
         Ok(())
     }
 
+    /// Records a delete that matched no rows: it conflicts with a concurrent
+    /// insert into the table, as DuckLake's check does, and stores nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotFound`] if the table is not live.
+    pub fn note_delete_attempt(&mut self, table: TableId) -> Result<()> {
+        self.live_table(table)?;
+        self.ops.push(Operation::DeleteAttempt {
+            table_id: table.get(),
+        });
+        Ok(())
+    }
+
+    /// Creates a name mapping of a table, by which a data file's columns are
+    /// read by name; the id comes from the data-file counter, as DuckLake
+    /// allocates it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotFound`] if the table or a target column is not
+    /// live, or [`Error::Constraint`] if `entries` is empty.
+    pub fn create_name_mapping(
+        &mut self,
+        table: TableId,
+        entries: &[NameMappingDef],
+    ) -> Result<MappingId> {
+        self.live_table(table)?;
+        if entries.is_empty() {
+            return Err(Error::Constraint(format!(
+                "name mapping of table {table} names no columns"
+            )));
+        }
+        for entry in entries {
+            self.live_column(table, ColumnId::new(entry.target_field_id))?;
+        }
+        let mapping_id = self.alloc_file_id();
+        self.state.put_mapping(MappingValue {
+            mapping_id,
+            table_id: table.get(),
+            map_type: "map_by_name".to_owned(),
+            name_mappings: entries
+                .iter()
+                .map(|entry| NameMapping {
+                    column_id: entry.column_id,
+                    source_name: entry.source_name.clone(),
+                    target_field_id: entry.target_field_id,
+                    parent_column: entry.parent_column,
+                    is_partition: entry.is_partition,
+                })
+                .collect(),
+        });
+        Ok(MappingId::new(mapping_id))
+    }
+
     /// Expires a data file, removing it and subtracting its contribution
-    /// from the table's statistics.
+    /// from the table's row count and bytes. The table's column bounds go
+    /// with it: DuckLake serves bounds as exact whenever the row count
+    /// matches the live rows, and bounds that still cover the expired rows
+    /// would then answer queries wrongly.
     ///
     /// # Errors
     ///
     /// Returns [`Error::NotFound`] if the file is not live on the table.
     pub fn expire_data_file(&mut self, table: TableId, file: DataFileId) -> Result<()> {
+        self.end_data_file(table, file)?;
+        self.ops.push(Operation::ExpireDataFile {
+            table_id: table.get(),
+        });
+        Ok(())
+    }
+
+    /// Ends a data file a delete emptied, as [`Self::expire_data_file`]
+    /// does, recording a delete of that file rather than a compaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotFound`] if the file is not live on the table.
+    pub fn drop_data_file(&mut self, table: TableId, file: DataFileId) -> Result<()> {
+        self.end_data_file(table, file)?;
+        self.ops.push(Operation::DropDataFile {
+            table_id: table.get(),
+            data_file_id: file.get(),
+        });
+        Ok(())
+    }
+
+    /// Removes a data file and its delete files from the live state and
+    /// takes its rows, bytes, and the table's column bounds out of the
+    /// statistics.
+    fn end_data_file(&mut self, table: TableId, file: DataFileId) -> Result<()> {
         let data_file = self
             .state
             .data_files
@@ -1668,10 +1990,7 @@ impl Transaction {
                 .saturating_sub(data_file.file_size_bytes),
             ..tstat
         });
-
-        self.ops.push(Operation::ExpireDataFile {
-            table_id: table.get(),
-        });
+        self.state.delete_table_column_stats_of(table.get());
         Ok(())
     }
 
@@ -1698,7 +2017,119 @@ impl Transaction {
         file: DeleteFile,
         index_entries: &[FileIndexRemoval],
     ) -> Result<DeleteFileId> {
+        self.register_delete_file_rows(table, file, index_entries, None, None)
+    }
+
+    /// [`Self::register_delete_file`] for a data file that already has a
+    /// live delete file: `replacing` names it, its record is removed without
+    /// a history mirror, and its file is scheduled for removal. The new file
+    /// carries every deletion the old one did.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::register_delete_file`], and [`Error::Constraint`] when
+    /// `replacing` is not the data file's live delete file.
+    pub fn register_delete_file_replacing(
+        &mut self,
+        table: TableId,
+        file: DeleteFile,
+        replacing: &ReplacedDeleteFile,
+        index_entries: &[FileIndexRemoval],
+    ) -> Result<DeleteFileId> {
+        self.register_delete_file_rows(table, file, index_entries, Some(replacing), None)
+    }
+
+    /// Removes the superseded delete file's record outright and schedules its
+    /// file, after checking it is the data file's live delete file.
+    fn remove_replaced_delete_file(
+        &mut self,
+        table: TableId,
+        data_file: DataFileId,
+        replaced: &ReplacedDeleteFile,
+    ) -> Result<()> {
+        let targets: Vec<u64> = self
+            .state
+            .delete_files_targeting(table.get(), data_file.get())
+            .map(|value| value.delete_file_id)
+            .collect();
+        if targets != [replaced.id.get()] {
+            return Err(Error::Constraint(format!(
+                "delete file {} is not the live delete file of data file {data_file} on table {table}",
+                replaced.id
+            )));
+        }
+        self.state
+            .delete_delete_file(table.get(), replaced.id.get());
+        self.removed_outright.push(EntityKey::DeleteFile {
+            table_id: table.get(),
+            delete_file_id: replaced.id.get(),
+        });
+        self.state.put_gc_file(GcFileValue {
+            data_file_id: replaced.id.get(),
+            path: replaced.path.clone(),
+            path_is_relative: replaced.path_is_relative,
+            schedule_start_micros: crate::transaction::commit::now_micros(),
+        });
+        Ok(())
+    }
+
+    /// Registers a delete file whose deletions were made earlier, as a flush
+    /// of inline file deletions writes them: it begins at the earliest
+    /// deletion's snapshot and is partial up to `partial_max`. With
+    /// `replacing`, the data file's superseded delete file goes as in
+    /// [`Self::register_delete_file_replacing`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::register_delete_file_replacing`]; also
+    /// [`Error::Constraint`] if `begin_snapshot` is not below this commit's
+    /// snapshot or `partial_max` lies outside the span.
+    pub fn register_delete_file_dated(
+        &mut self,
+        table: TableId,
+        file: DeleteFile,
+        begin_snapshot: SnapshotId,
+        partial_max: Option<SnapshotId>,
+        replacing: Option<&ReplacedDeleteFile>,
+        index_entries: &[FileIndexRemoval],
+    ) -> Result<DeleteFileId> {
+        if begin_snapshot.get() >= self.new_snapshot_id {
+            return Err(Error::Constraint(format!(
+                "register_delete_file_dated: file {} begins at snapshot {begin_snapshot}, which is \
+                 not below this commit's {}",
+                file.path, self.new_snapshot_id
+            )));
+        }
+        if let Some(partial_max) = partial_max
+            && !(begin_snapshot.get()..=self.new_snapshot_id).contains(&partial_max.get())
+        {
+            return Err(Error::Constraint(format!(
+                "register_delete_file_dated: file {}'s partial_max {partial_max} is outside \
+                 {begin_snapshot} to {}",
+                file.path, self.new_snapshot_id
+            )));
+        }
+        self.register_delete_file_rows(
+            table,
+            file,
+            index_entries,
+            replacing,
+            Some((begin_snapshot.get(), partial_max.map(SnapshotId::get))),
+        )
+    }
+
+    fn register_delete_file_rows(
+        &mut self,
+        table: TableId,
+        file: DeleteFile,
+        index_entries: &[FileIndexRemoval],
+        replacing: Option<&ReplacedDeleteFile>,
+        dated: Option<(u64, Option<u64>)>,
+    ) -> Result<DeleteFileId> {
         self.live_table(table)?;
+        if let Some(replaced) = replacing {
+            self.remove_replaced_delete_file(table, file.data_file_id, replaced)?;
+        }
         let data_file = self
             .state
             .data_files
@@ -1727,7 +2158,11 @@ impl Transaction {
             .indexes
             .get(&table.get())
             .map_or(0, imbl::OrdMap::len);
-        if live_index_count > 0 && file.delete_count > 0 && index_entries.is_empty() {
+        if live_index_count > 0
+            && file.delete_count > 0
+            && index_entries.is_empty()
+            && !self.derives_index_entries
+        {
             return Err(Error::Constraint(format!(
                 "register_delete_file on indexed table {table} must supply index entries"
             )));
@@ -1754,10 +2189,23 @@ impl Transaction {
             self.mark_index_supplied(entry.index)?;
         }
         let delete_file_id = self.alloc_file_id();
+        // A replacing file carries the superseded deletions with their own
+        // snapshots, so it begins where they did and dates the rest to this
+        // commit.
+        let (begin_snapshot, partial_max) = match (dated, replacing) {
+            (Some((begin, partial_max)), _) => (begin, partial_max),
+            (None, Some(replaced)) => (
+                replaced
+                    .deletes_since
+                    .map_or(self.new_snapshot_id, SnapshotId::get),
+                Some(self.new_snapshot_id),
+            ),
+            (None, None) => (self.new_snapshot_id, None),
+        };
         self.state.put_delete_file(DeleteFileValue {
             delete_file_id,
             table_id: table.get(),
-            begin_snapshot: self.new_snapshot_id,
+            begin_snapshot,
             end_snapshot: None,
             data_file_id: file.data_file_id.get(),
             path: file.path,
@@ -1767,7 +2215,7 @@ impl Transaction {
             file_size_bytes: file.file_size_bytes,
             footer_size: file.footer_size,
             encryption_key: file.encryption_key,
-            partial_max: None,
+            partial_max,
             row_group_count: None,
         });
 
@@ -1958,6 +2406,43 @@ impl Transaction {
         dialect: &str,
         sql: &str,
     ) -> Result<ViewId> {
+        let uuid = Uuid::new_v4().to_string();
+        self.create_view_rows(schema, name, dialect, sql, None, &uuid)
+    }
+
+    /// Creates a view under the UUID an external client assigned, with the
+    /// column aliases it recorded verbatim.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Constraint`] if `uuid` is empty, and otherwise what
+    /// [`Self::create_view`] returns.
+    pub fn create_view_identified(
+        &mut self,
+        schema: SchemaId,
+        name: &str,
+        dialect: &str,
+        sql: &str,
+        column_aliases: Option<&str>,
+        uuid: &str,
+    ) -> Result<ViewId> {
+        if uuid.is_empty() {
+            return Err(Error::Constraint(format!(
+                "view {name} identity needs a uuid"
+            )));
+        }
+        self.create_view_rows(schema, name, dialect, sql, column_aliases, uuid)
+    }
+
+    fn create_view_rows(
+        &mut self,
+        schema: SchemaId,
+        name: &str,
+        dialect: &str,
+        sql: &str,
+        column_aliases: Option<&str>,
+        uuid: &str,
+    ) -> Result<ViewId> {
         path_safe_name("view", name)?;
         let Some(schema_rec) = self.state.schemas.get(&schema.get()) else {
             return Err(Error::NotFound(format!("schema {schema}")));
@@ -1968,14 +2453,14 @@ impl Transaction {
 
         self.state.put_view(ViewValue {
             view_id,
-            view_uuid: Uuid::new_v4().to_string(),
+            view_uuid: uuid.to_owned(),
             begin_snapshot: self.new_snapshot_id,
             end_snapshot: None,
             schema_id: schema.get(),
             view_name: name.to_owned(),
             dialect: dialect.to_owned(),
             sql: sql.to_owned(),
-            column_aliases: None,
+            column_aliases: column_aliases.map(str::to_owned),
             column_tags: Vec::new(),
         });
         self.ops.push(Operation::CreateView {
@@ -1986,6 +2471,128 @@ impl Transaction {
         });
 
         Ok(ViewId::new(view_id))
+    }
+
+    /// Removes the inline file deletions of `table` dated at or below
+    /// `flush_snapshot`, which a delete file the flush wrote now carries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotFound`] if the table is not live, or
+    /// [`Error::Constraint`] if `flush_snapshot` is not below this commit's.
+    pub fn flush_inline_file_deletes_at(
+        &mut self,
+        table: TableId,
+        flush_snapshot: SnapshotId,
+    ) -> Result<()> {
+        self.live_table(table)?;
+        if flush_snapshot.get() >= self.new_snapshot_id {
+            return Err(Error::Constraint(format!(
+                "flush_inline_file_deletes: flush snapshot {flush_snapshot} is not below this \
+                 commit's snapshot {}",
+                self.new_snapshot_id
+            )));
+        }
+        self.inline_ops.push(InlineStage::FileDeleteFlush {
+            table_id: table.get(),
+            flush_snapshot: flush_snapshot.get(),
+        });
+        self.ops.push(Operation::FlushInlinedData {
+            table_id: table.get(),
+        });
+        Ok(())
+    }
+
+    /// Sets a tag on a view's column, ending the key's live value into the
+    /// view's tag history.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotFound`] if the view does not exist, or
+    /// [`Error::Constraint`] if the key is empty.
+    pub fn set_view_column_tag(
+        &mut self,
+        view: ViewId,
+        column_name: &str,
+        key: &str,
+        value: &str,
+    ) -> Result<()> {
+        nonempty_name("tag key", key)?;
+        let mut record = self.live_view(view)?;
+        end_live_view_column_tag(&mut record, column_name, key, self.new_snapshot_id);
+        record.column_tags.push(ViewColumnTag {
+            column_name: column_name.to_owned(),
+            begin_snapshot: self.new_snapshot_id,
+            end_snapshot: None,
+            key: key.to_owned(),
+            value: value.to_owned(),
+        });
+        self.put_tagged_view(record);
+        Ok(())
+    }
+
+    /// Removes a view column's tag, ending its live value into history.
+    /// Removing an absent key is a no-op.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotFound`] if the view does not exist, or
+    /// [`Error::Constraint`] if the key is empty.
+    pub fn remove_view_column_tag(
+        &mut self,
+        view: ViewId,
+        column_name: &str,
+        key: &str,
+    ) -> Result<()> {
+        nonempty_name("tag key", key)?;
+        let mut record = self.live_view(view)?;
+        if end_live_view_column_tag(&mut record, column_name, key, self.new_snapshot_id) {
+            self.put_tagged_view(record);
+        }
+        Ok(())
+    }
+
+    fn live_view(&self, view: ViewId) -> Result<ViewValue> {
+        self.state
+            .views
+            .get(&view.get())
+            .map(|value| (**value).clone())
+            .ok_or_else(|| Error::NotFound(format!("view {view}")))
+    }
+
+    /// Rewrites a view record whose column tags changed; the view's own
+    /// version stands.
+    fn put_tagged_view(&mut self, record: ViewValue) {
+        let view_id = record.view_id;
+        self.state.put_view(record);
+        self.ops.push(Operation::AlterView { view_id });
+    }
+
+    /// Renames a view within its schema as a new version.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotFound`] if the view does not exist, or
+    /// [`Error::AlreadyExists`] if a relation of that name exists in its
+    /// schema.
+    pub fn rename_view(&mut self, view: ViewId, new_name: &str) -> Result<()> {
+        path_safe_name("view", new_name)?;
+        let value = self
+            .state
+            .views
+            .get(&view.get())
+            .cloned()
+            .ok_or_else(|| Error::NotFound(format!("view {view}")))?;
+        self.relation_name_free(value.schema_id, new_name)?;
+        self.state.put_view(ViewValue {
+            view_name: new_name.to_owned(),
+            begin_snapshot: self.new_snapshot_id,
+            ..(*value).clone()
+        });
+        self.ops.push(Operation::AlterView {
+            view_id: view.get(),
+        });
+        Ok(())
     }
 
     /// Replaces a view's definition as a new version.
@@ -2018,9 +2625,8 @@ impl Transaction {
     ///
     /// Returns [`Error::NotFound`] if the view does not exist.
     pub fn drop_view(&mut self, view: ViewId) -> Result<()> {
-        if !self.state.views.contains_key(&view.get()) {
-            return Err(Error::NotFound(format!("view {view}")));
-        }
+        self.live_view(view)?;
+        self.end_object_tags(view.get());
         self.state.delete_view(view.get());
         self.ops.push(Operation::DropView {
             view_id: view.get(),
@@ -2268,9 +2874,55 @@ impl Transaction {
         true
     }
 
+    /// Sets a tag on a column. An existing value for the key ends into the
+    /// column's tag history and the new value begins at this commit's
+    /// snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotFound`] if the table or column is not live, or
+    /// [`Error::Constraint`] if the key is empty.
+    pub fn set_column_tag(
+        &mut self,
+        table: TableId,
+        column: ColumnId,
+        key: &str,
+        value: &str,
+    ) -> Result<()> {
+        nonempty_name("tag key", key)?;
+        let mut record = self.live_column(table, column)?;
+        end_live_column_tag(&mut record, key, self.new_snapshot_id);
+        record.tags.push(ColumnTag {
+            begin_snapshot: self.new_snapshot_id,
+            end_snapshot: None,
+            key: key.to_owned(),
+            value: value.to_owned(),
+        });
+        self.state.put_column(record);
+        self.mark_altered(table.get());
+        Ok(())
+    }
+
+    /// Removes a column's tag: its live value ends into the column's tag
+    /// history. Removing an absent key is a no-op.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotFound`] if the table or column is not live, or
+    /// [`Error::Constraint`] if the key is empty.
+    pub fn remove_column_tag(&mut self, table: TableId, column: ColumnId, key: &str) -> Result<()> {
+        nonempty_name("tag key", key)?;
+        let mut record = self.live_column(table, column)?;
+        if end_live_column_tag(&mut record, key, self.new_snapshot_id) {
+            self.state.put_column(record);
+            self.mark_altered(table.get());
+        }
+        Ok(())
+    }
+
     /// Sets a tag on a schema, table, or view. An existing value for the
     /// key ends into the object's tag history and the new value begins at
-    /// this commit's snapshot. Column tags are not reachable here.
+    /// this commit's snapshot. Column tags go through [`Self::set_column_tag`].
     ///
     /// # Errors
     ///
@@ -2397,7 +3049,7 @@ impl Transaction {
             .indexes
             .get(&table.get())
             .map_or(0, imbl::OrdMap::len);
-        if live_index_count > 0 && index_entries.is_empty() {
+        if live_index_count > 0 && index_entries.is_empty() && !self.derives_index_entries {
             return Err(Error::Constraint(format!(
                 "inline_insert on indexed table {table} must supply index entries"
             )));
@@ -2425,6 +3077,12 @@ impl Transaction {
             record_count: tstat.record_count.saturating_add(chunk.row_count),
             ..tstat
         });
+
+        // DuckLake keys cached table statistics on the snapshot's file
+        // counter, so an inline-only data change moves it as a file would.
+        if self.next_file_id == self.state.snapshot.next_file_id {
+            self.next_file_id += 1;
+        }
 
         let chunk_seq = self
             .chunk_seqs
@@ -2455,6 +3113,39 @@ impl Transaction {
         Ok(row_id_start)
     }
 
+    /// Registers the inlined-data table of `table` at `schema_version`, with
+    /// the Arrow schema its rows decode against, as DuckLake does in the
+    /// commit that creates or reshapes a table. The schema version advances
+    /// when nothing else in the commit moves it, since DuckLake keys its
+    /// catalog cache on it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotFound`] if the table is not live, or
+    /// [`Error::Constraint`] if `arrow_schema` is empty.
+    pub fn register_inline_table(
+        &mut self,
+        table: TableId,
+        schema_version: u64,
+        arrow_schema: &[u8],
+    ) -> Result<()> {
+        self.live_table(table)?;
+        if arrow_schema.is_empty() {
+            return Err(Error::Constraint(format!(
+                "register_inline_table on table {table} carries no Arrow schema"
+            )));
+        }
+        self.inline_ops.push(InlineStage::Schema {
+            table_id: table.get(),
+            schema_version,
+            arrow_schema: arrow_schema.to_vec(),
+        });
+        self.ops.push(Operation::RegisterInlineTable {
+            table_id: table.get(),
+        });
+        Ok(())
+    }
+
     /// Tombstones one inlined row: the row stays visible to reads below
     /// this commit's snapshot and disappears from here on. Table
     /// statistics are unchanged.
@@ -2481,7 +3172,7 @@ impl Transaction {
             .indexes
             .get(&table.get())
             .map_or(0, imbl::OrdMap::len);
-        if live_index_count > 0 && index_entries.is_empty() {
+        if live_index_count > 0 && index_entries.is_empty() && !self.derives_index_entries {
             return Err(Error::Constraint(format!(
                 "inline_delete on indexed table {table} must supply index entries"
             )));
@@ -2556,7 +3247,7 @@ impl Transaction {
             .indexes
             .get(&table.get())
             .map_or(0, imbl::OrdMap::len);
-        if live_index_count > 0 && index_entries.is_empty() {
+        if live_index_count > 0 && index_entries.is_empty() && !self.derives_index_entries {
             return Err(Error::Constraint(format!(
                 "inline_file_delete on indexed table {table} must supply index entries"
             )));
@@ -2586,6 +3277,8 @@ impl Transaction {
                     *row_id,
                     self.new_snapshot_id,
                 ));
+            self.inline_file_deletes
+                .push((table.get(), data_file.get(), *row_id));
         }
         self.stage_delete_file_index_entries(table, index_entries)?;
         self.ops.push(Operation::RegisterDeleteFile {
@@ -2594,6 +3287,256 @@ impl Transaction {
         });
 
         Ok(())
+    }
+
+    /// Merges live data files into files the caller already wrote. Each
+    /// source's records go outright, with its statistics and delete files,
+    /// and its file is scheduled for removal; the outputs are registered
+    /// backdated as flushed files are, keeping the sources' row ids and
+    /// snapshots so time travel reads them in place of the sources. Row
+    /// counts are unchanged; the table's bytes move from sources to outputs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotFound`] if the table or a source is not live.
+    /// Returns [`Error::Constraint`] if no source is named, or an output
+    /// fails the checks a flushed file must pass.
+    pub fn merge_data_files(
+        &mut self,
+        table: TableId,
+        sources: &[MergedSource],
+        outputs: &[FlushedDataFile],
+    ) -> Result<Vec<DataFileId>> {
+        self.live_table(table)?;
+        if sources.is_empty() {
+            return Err(Error::Constraint(format!(
+                "merge_data_files on table {table} names no sources"
+            )));
+        }
+        let mut removed_bytes = 0u64;
+        for source in sources {
+            let value = self
+                .state
+                .data_files
+                .get(&table.get())
+                .and_then(|files| files.get(&source.id.get()))
+                .map(|value| (**value).clone())
+                .ok_or_else(|| {
+                    Error::NotFound(format!("data file {} of table {table}", source.id))
+                })?;
+            removed_bytes = removed_bytes.saturating_add(value.file_size_bytes);
+            self.remove_data_file_outright(table, source.id);
+            self.state.put_gc_file(GcFileValue {
+                data_file_id: source.id.get(),
+                path: source.path.clone(),
+                path_is_relative: source.path_is_relative,
+                schedule_start_micros: crate::transaction::commit::now_micros(),
+            });
+        }
+
+        let tstat = self.live_table_stats(table)?;
+        self.state.put_table_stats(TableStatsValue {
+            file_size_bytes: tstat.file_size_bytes.saturating_sub(removed_bytes),
+            ..tstat
+        });
+        let tstat = self.live_table_stats(table)?;
+        let ceiling = self.inherited_row_ids(table, &tstat);
+        let ids = outputs
+            .iter()
+            .map(|output| self.register_flushed_file(table, output, ceiling))
+            .collect::<Result<Vec<_>>>()?;
+        self.ops.push(Operation::ExpireDataFile {
+            table_id: table.get(),
+        });
+        Ok(ids)
+    }
+
+    /// Rewrites live data files without their deleted rows: each source and
+    /// the delete files targeting it end at this commit, with history, and
+    /// the outputs begin here under the row ids the rewrite preserved. The
+    /// table's bytes move from the sources to the outputs. Its row count
+    /// keeps the sources' gross count: DuckLake serves column bounds as
+    /// exact whenever the row count matches the live rows, and the bounds
+    /// still cover the rewritten-away rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotFound`] if the table or a source is not live, or
+    /// an output's statistics name a column that is not.
+    /// Returns [`Error::Constraint`] if no source is named or an output's
+    /// row ids run past the ids the table had allocated when this commit
+    /// began.
+    pub fn rewrite_data_files(
+        &mut self,
+        table: TableId,
+        sources: &[DataFileId],
+        outputs: &[RewrittenFile],
+    ) -> Result<Vec<DataFileId>> {
+        self.live_table(table)?;
+        if sources.is_empty() {
+            return Err(Error::Constraint(format!(
+                "rewrite_data_files on table {table} names no sources"
+            )));
+        }
+        let mut removed_bytes = 0u64;
+        for source in sources {
+            let value = self
+                .state
+                .data_files
+                .get(&table.get())
+                .and_then(|files| files.get(&source.get()))
+                .map(|value| (**value).clone())
+                .ok_or_else(|| Error::NotFound(format!("data file {source} of table {table}")))?;
+            removed_bytes = removed_bytes.saturating_add(value.file_size_bytes);
+            let cascaded: Vec<u64> = self
+                .state
+                .delete_files_targeting(table.get(), source.get())
+                .map(|delete| delete.delete_file_id)
+                .collect();
+            for delete_file_id in cascaded {
+                self.state.delete_delete_file(table.get(), delete_file_id);
+            }
+            self.state.delete_data_file(table.get(), source.get());
+        }
+        let tstat = self.live_table_stats(table)?;
+        self.state.put_table_stats(TableStatsValue {
+            file_size_bytes: tstat.file_size_bytes.saturating_sub(removed_bytes),
+            ..tstat
+        });
+        let tstat = self.live_table_stats(table)?;
+        let ceiling = self.inherited_row_ids(table, &tstat);
+        let ids = outputs
+            .iter()
+            .map(|output| self.register_rewritten_file(table, output, ceiling))
+            .collect::<Result<Vec<_>>>()?;
+        self.ops.push(Operation::ExpireDeleteFile {
+            table_id: table.get(),
+        });
+        Ok(ids)
+    }
+
+    /// Stores a registered file's per-column statistics.
+    fn put_file_column_stats_of(
+        &mut self,
+        table: TableId,
+        data_file_id: u64,
+        stats: &[crate::catalog::FileColumnStats],
+    ) {
+        for entry in stats {
+            self.state.put_file_column_stats(FileColumnStatsValue {
+                data_file_id,
+                table_id: table.get(),
+                column_id: entry.column_id.get(),
+                column_size_bytes: entry.column_size_bytes,
+                value_count: entry.value_count,
+                null_count: entry.null_count,
+                min_value: entry.min_value.clone(),
+                max_value: entry.max_value.clone(),
+                contains_nan: entry.contains_nan,
+                extra_stats: entry.extra_stats.clone(),
+                variant_stats: variant_stats_values(&entry.variant_stats),
+                min_is_exact: None,
+                max_is_exact: None,
+            });
+        }
+    }
+
+    /// Registers one rewritten file at this commit's snapshot: row ids
+    /// preserved when given, only its bytes folded into the table's
+    /// statistics.
+    fn register_rewritten_file(
+        &mut self,
+        table: TableId,
+        output: &RewrittenFile,
+        inherited_row_ids: u64,
+    ) -> Result<DataFileId> {
+        if let Some(start) = output.row_id_start {
+            let end = start.checked_add(output.file.record_count).ok_or_else(|| {
+                Error::Constraint(format!(
+                    "rewrite_data_files: file {}'s row-id range overflows u64",
+                    output.file.path
+                ))
+            })?;
+            if end > inherited_row_ids {
+                return Err(Error::Constraint(format!(
+                    "rewrite_data_files: file {} covers row ids up to {end}, past the \
+                     {inherited_row_ids} table {table} had allocated when this commit began",
+                    output.file.path
+                )));
+            }
+        }
+        for entry in &output.file.column_stats {
+            self.live_column(table, entry.column_id)?;
+        }
+        let partition_id = self.resolve_file_partition(table, &output.file.partition_values)?;
+        let data_file_id = self.alloc_file_id();
+        let tstat = self.live_table_stats(table)?;
+        self.state.put_table_stats(TableStatsValue {
+            file_size_bytes: tstat
+                .file_size_bytes
+                .saturating_add(output.file.file_size_bytes),
+            ..tstat
+        });
+        self.state.put_data_file(DataFileValue {
+            data_file_id,
+            table_id: table.get(),
+            begin_snapshot: self.new_snapshot_id,
+            end_snapshot: None,
+            file_order: None,
+            path: output.file.path.clone(),
+            path_is_relative: output.file.path_is_relative,
+            file_format: output.file.file_format.clone(),
+            record_count: output.file.record_count,
+            file_size_bytes: output.file.file_size_bytes,
+            footer_size: output.file.footer_size,
+            row_id_start: output.row_id_start,
+            partition_id,
+            encryption_key: output.file.encryption_key.clone(),
+            mapping_id: None,
+            partial_max: None,
+            partition_values: file_partition_values(&output.file.partition_values),
+            row_group_count: None,
+        });
+        self.put_file_column_stats_of(table, data_file_id, &output.file.column_stats);
+        Ok(DataFileId::new(data_file_id))
+    }
+
+    /// Removes a data file's record, statistics, and delete files without
+    /// history mirrors.
+    fn remove_data_file_outright(&mut self, table: TableId, file: DataFileId) {
+        let cascaded: Vec<u64> = self
+            .state
+            .delete_files_targeting(table.get(), file.get())
+            .map(|value| value.delete_file_id)
+            .collect();
+        for delete_file_id in cascaded {
+            self.state.delete_delete_file(table.get(), delete_file_id);
+            self.removed_outright.push(EntityKey::DeleteFile {
+                table_id: table.get(),
+                delete_file_id,
+            });
+        }
+        let columns: Vec<u64> = self
+            .state
+            .file_column_stats
+            .get(&table.get())
+            .map(|stats| {
+                stats
+                    .keys()
+                    .filter(|(data_file_id, _)| *data_file_id == file.get())
+                    .map(|(_, column_id)| *column_id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for column_id in columns {
+            self.state
+                .remove_file_column_stats(table.get(), file.get(), column_id);
+        }
+        self.state.delete_data_file(table.get(), file.get());
+        self.removed_outright.push(EntityKey::File {
+            table_id: table.get(),
+            data_file_id: file.get(),
+        });
     }
 
     /// Drains a table's inlined rows into data files the caller already
@@ -2615,15 +3558,41 @@ impl Transaction {
     /// Returns [`Error::NotFound`] if the table is not live or a file's
     /// column statistics name a column that is not.
     /// Returns [`Error::Constraint`] if a file's backdated snapshot is not
-    /// below this commit's, or if a file's row-id range runs past the ids
-    /// the table had allocated when this commit began.
+    /// below this commit's, or if a file starts at a row id the table had
+    /// not allocated when this commit began.
     pub fn flush_inlined_data(
         &mut self,
         table: TableId,
         schema_version: u64,
         flushed: &[FlushedDataFile],
     ) -> Result<Vec<DataFileId>> {
+        let flush_snapshot = SnapshotId::new(self.new_snapshot_id);
+        self.flush_inlined_data_at(table, schema_version, flush_snapshot, flushed)
+    }
+
+    /// [`Self::flush_inlined_data`] draining only the chunks committed at or
+    /// below `flush_snapshot`, the snapshot the flushed files were read at.
+    /// Chunks a concurrent commit inlined above it stay, so a replay after a
+    /// benign race loses no rows.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::flush_inlined_data`]; also [`Error::Constraint`] when
+    /// `flush_snapshot` is not below this commit's snapshot.
+    pub fn flush_inlined_data_at(
+        &mut self,
+        table: TableId,
+        schema_version: u64,
+        flush_snapshot: SnapshotId,
+        flushed: &[FlushedDataFile],
+    ) -> Result<Vec<DataFileId>> {
         self.live_table(table)?;
+        if flush_snapshot.get() > self.new_snapshot_id {
+            return Err(Error::Constraint(format!(
+                "flush_inlined_data: flush snapshot {flush_snapshot} is above this commit's snapshot {}",
+                self.new_snapshot_id
+            )));
+        }
 
         let tstat = self.live_table_stats(table)?;
         let ceiling = self.inherited_row_ids(table, &tstat);
@@ -2635,7 +3604,7 @@ impl Transaction {
         self.inline_ops.push(InlineStage::Flush {
             table_id: table.get(),
             schema_version,
-            flush_snapshot: self.new_snapshot_id,
+            flush_snapshot: flush_snapshot.get(),
         });
         self.ops.push(Operation::FlushInlinedData {
             table_id: table.get(),
@@ -2646,7 +3615,7 @@ impl Transaction {
 
     /// Registers one flushed file: row ids preserved, record backdated, and
     /// only the file's bytes folded into the table's statistics.
-    /// `inherited_row_ids` is the ceiling its rows must stay under.
+    /// `inherited_row_ids` is the ceiling its first row id must stay under.
     fn register_flushed_file(
         &mut self,
         table: TableId,
@@ -2669,20 +3638,13 @@ impl Transaction {
                 flush.file.path, flush.begin_snapshot, self.new_snapshot_id
             )));
         }
-        let end = flush
-            .row_id_start
-            .checked_add(flush.file.record_count)
-            .ok_or_else(|| {
-                Error::Constraint(format!(
-                    "flush_inlined_data: file {}'s row-id range overflows u64",
-                    flush.file.path
-                ))
-            })?;
-        if end > inherited_row_ids {
+        // Only the start is checked: a flushed file holds every version of
+        // its rows, so its count exceeds its id span.
+        if flush.row_id_start >= inherited_row_ids {
             return Err(Error::Constraint(format!(
-                "flush_inlined_data: file {} covers row ids up to {end}, past the \
-                 {inherited_row_ids} table {table} had allocated when this commit began",
-                flush.file.path
+                "flush_inlined_data: file {} starts at row id {}, past the {inherited_row_ids} \
+                 table {table} had allocated when this commit began",
+                flush.file.path, flush.row_id_start
             )));
         }
         for entry in &flush.file.column_stats {
@@ -2718,23 +3680,7 @@ impl Transaction {
             partition_values: file_partition_values(&flush.file.partition_values),
             row_group_count: None,
         });
-        for entry in &flush.file.column_stats {
-            self.state.put_file_column_stats(FileColumnStatsValue {
-                data_file_id,
-                table_id: table.get(),
-                column_id: entry.column_id.get(),
-                column_size_bytes: entry.column_size_bytes,
-                value_count: entry.value_count,
-                null_count: entry.null_count,
-                min_value: entry.min_value.clone(),
-                max_value: entry.max_value.clone(),
-                contains_nan: entry.contains_nan,
-                extra_stats: entry.extra_stats.clone(),
-                variant_stats: vec![],
-                min_is_exact: None,
-                max_is_exact: None,
-            });
-        }
+        self.put_file_column_stats_of(table, data_file_id, &flush.file.column_stats);
 
         Ok(DataFileId::new(data_file_id))
     }
@@ -2784,6 +3730,60 @@ fn path_safe_name(what: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// The stored rows of a file column's shredded variant field statistics.
+fn variant_stats_values(stats: &[crate::catalog::FileVariantStats]) -> Vec<FileVariantStats> {
+    stats
+        .iter()
+        .map(|field| FileVariantStats {
+            variant_path: field.variant_path.clone(),
+            shredded_type: field.shredded_type.clone(),
+            column_size_bytes: field.column_size_bytes,
+            value_count: field.value_count,
+            null_count: field.null_count,
+            min_value: field.min_value.clone(),
+            max_value: field.max_value.clone(),
+            contains_nan: field.contains_nan,
+            extra_stats: field.extra_stats.clone(),
+        })
+        .collect()
+}
+
+/// Ends the live entry for `key` on `column_name` among a view's column
+/// tags; false if none was live.
+fn end_live_view_column_tag(
+    view: &mut ViewValue,
+    column_name: &str,
+    key: &str,
+    new_snapshot_id: u64,
+) -> bool {
+    match view
+        .column_tags
+        .iter_mut()
+        .find(|tag| tag.column_name == column_name && tag.key == key && tag.end_snapshot.is_none())
+    {
+        Some(live) => {
+            live.end_snapshot = Some(new_snapshot_id);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Ends the live entry for `key` among a column's tags; false if none was live.
+fn end_live_column_tag(column: &mut ColumnValue, key: &str, new_snapshot_id: u64) -> bool {
+    match column
+        .tags
+        .iter_mut()
+        .find(|tag| tag.key == key && tag.end_snapshot.is_none())
+    {
+        Some(live) => {
+            live.end_snapshot = Some(new_snapshot_id);
+            true
+        }
+        None => false,
+    }
+}
+
 /// A file's partition values as stored records, indexed by key position.
 fn file_partition_values(values: &[String]) -> Vec<FilePartitionValue> {
     values
@@ -2812,12 +3812,12 @@ fn new_column(
         column_order,
         column_name: def.name.clone(),
         column_type: def.column_type.clone(),
-        initial_default: None,
+        initial_default: def.initial_default.clone(),
         default_value: def.default_value.clone(),
         nulls_allowed: def.nulls_allowed,
         parent_column,
-        default_value_type: None,
-        default_value_dialect: None,
+        default_value_type: def.default_value_type.clone(),
+        default_value_dialect: def.default_value_dialect.clone(),
         tags: vec![],
     }
 }
@@ -2882,6 +3882,7 @@ mod tests {
             nulls_allowed: true,
             default_value: None,
             children: fields.to_vec(),
+            ..Default::default()
         }
     }
 
@@ -2912,6 +3913,7 @@ mod tests {
             nulls_allowed: true,
             default_value: None,
             children: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -3152,6 +4154,7 @@ mod tests {
                     nulls_allowed: true,
                     default_value: None,
                     children: Vec::new(),
+                    ..Default::default()
                 }],
             )
             .unwrap();
@@ -3321,6 +4324,7 @@ mod tests {
                     column_type: Some("VARCHAR".into()),
                     nulls_allowed: Some(false),
                     default_value: Some(Some("''".into())),
+                    ..ColumnAlteration::default()
                 },
             )
             .unwrap();
@@ -3492,6 +4496,7 @@ mod tests {
             max_value: None,
             contains_nan: None,
             extra_stats: None,
+            variant_stats: Vec::new(),
         }];
         assert!(matches!(
             transaction.register_data_file(t, datafile(1, bad_stats), &[]),

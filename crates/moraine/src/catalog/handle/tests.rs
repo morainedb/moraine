@@ -371,6 +371,7 @@ async fn index_queries_observe_later_commits_without_retaining_views() {
                     nulls_allowed: true,
                     default_value: None,
                     children: Vec::new(),
+                    ..Default::default()
                 }],
             )?;
             let column = tx.columns_of(table)[0].id;

@@ -2,15 +2,19 @@
 //! transaction, replayed through the verb path against the batch premise
 //! and refused when a commit after the caller's baseline conflicts with it.
 
-use std::{collections::HashMap, sync::Mutex};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 
 use crate::{
     Error, Result,
     catalog::{
         ColumnAlteration, ColumnDef, ColumnId, ColumnStats, DataFile, DataFileId, DeleteFile,
-        DeleteFileId, FlushedDataFile, InlineChunk, MacroId, MacroImplementationDef, OptionScope,
-        PartitionColumnDef, SchemaId, SnapshotId, SortKeyDef, Store, TableId, TagTarget, ViewId,
-        projection::ProjectionCache,
+        DeleteFileId, FlushedDataFile, IndexId, InlineChunk, MacroId, MacroImplementationDef,
+        MappingId, MergedSource, NameMappingDef, OptionScope, PartitionColumnDef, PathIdentity,
+        ReplacedDeleteFile, RewrittenFile, SchemaId, SnapshotId, SortKeyDef, Store, TableId,
+        TagTarget, ViewId, projection::ProjectionCache,
     },
     transaction::{
         commit::{self, Batch, StageOnto, Staging},
@@ -65,24 +69,55 @@ pub enum ColumnRef {
     },
 }
 
+/// A tag's target: a committed object, or one the request creates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TagRef {
+    /// A committed schema, table, or view.
+    Existing(TagTarget),
+    /// The schema a [`RequestOperation::CreateSchema`] creates.
+    CreatedSchema(Placeholder),
+    /// The table a [`RequestOperation::CreateTable`] creates.
+    CreatedTable(Placeholder),
+    /// The view a [`RequestOperation::CreateView`] creates.
+    CreatedView(Placeholder),
+}
+
+/// The scope an option operation names: committed, or a schema or table the
+/// request itself creates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OptionRef {
+    /// The catalog, or a committed schema or table.
+    Existing(OptionScope),
+    /// The schema a [`RequestOperation::CreateSchema`] creates.
+    CreatedSchema(Placeholder),
+    /// The table a [`RequestOperation::CreateTable`] creates.
+    CreatedTable(Placeholder),
+}
+
 /// One operation of a [`CommitRequest`], mirroring a [`Transaction`] verb.
 /// Variants carry the verb's arguments, with placeholders where the verb
 /// takes an id the request itself creates.
 #[derive(Debug, Clone, PartialEq)]
 #[allow(missing_docs)]
 pub enum RequestOperation {
+    /// `identity`, when given, is the UUID and path the client assigned.
+    /// `parent`, when given, nests the schema beneath another.
     CreateSchema {
         placeholder: Placeholder,
         name: String,
+        identity: Option<PathIdentity>,
+        parent: Option<ObjectRef<SchemaId>>,
     },
     DropSchema {
         schema: SchemaId,
     },
+    /// `identity`, when given, is the UUID and path the client assigned.
     CreateTable {
         placeholder: Placeholder,
         schema: ObjectRef<SchemaId>,
         name: String,
         columns: Vec<ColumnDef>,
+        identity: Option<PathIdentity>,
     },
     RenameTable {
         table: TableId,
@@ -135,6 +170,10 @@ pub enum RequestOperation {
         name: String,
         dialect: String,
         sql: String,
+        /// The UUID an external client assigned; `None` mints one.
+        uuid: Option<String>,
+        /// The column aliases an external client recorded, verbatim.
+        column_aliases: Option<String>,
     },
     AlterView {
         view: ViewId,
@@ -153,22 +192,32 @@ pub enum RequestOperation {
     DropMacro {
         macro_id: MacroId,
     },
+    /// `column_refs` maps a provisional column id in the file's statistics
+    /// to the column it stands for, so statistics of a table the request
+    /// creates resolve to the ids the commit allocates.
     RegisterDataFile {
         placeholder: Placeholder,
         table: ObjectRef<TableId>,
         file: DataFile,
+        /// The name mapping the file's columns are read through, if any.
+        mapping: Option<ObjectRef<MappingId>>,
+        column_refs: Vec<(ColumnId, ColumnRef)>,
     },
-    ExpireDataFile {
+    /// [`Transaction::drop_data_file`].
+    DropDataFile {
         table: TableId,
         file: DataFileId,
     },
     /// `data_file` overrides `file.data_file_id`, so a delete file can
     /// target a data file the same request registers.
+    /// `replacing`, when given, names the data file's live delete file the
+    /// new one supersedes.
     RegisterDeleteFile {
         placeholder: Placeholder,
         table: ObjectRef<TableId>,
         data_file: ObjectRef<DataFileId>,
         file: DeleteFile,
+        replacing: Option<ReplacedDeleteFile>,
     },
     ExpireDeleteFile {
         table: TableId,
@@ -192,21 +241,94 @@ pub enum RequestOperation {
         baseline: Option<ColumnStats>,
     },
     SetTag {
-        target: TagTarget,
+        target: TagRef,
         key: String,
         value: String,
     },
     RemoveTag {
-        target: TagTarget,
+        target: TagRef,
         key: String,
     },
+    /// [`Transaction::set_column_tag`].
+    SetColumnTag {
+        table: ObjectRef<TableId>,
+        column: ColumnRef,
+        key: String,
+        value: String,
+    },
+    /// [`Transaction::remove_column_tag`].
+    RemoveColumnTag {
+        table: ObjectRef<TableId>,
+        column: ColumnRef,
+        key: String,
+    },
+    /// [`Transaction::rename_view`].
+    RenameView {
+        view: ViewId,
+        new_name: String,
+    },
+    /// [`Transaction::add_field`].
+    AddField {
+        placeholder: Placeholder,
+        table: ObjectRef<TableId>,
+        parent: ColumnRef,
+        def: ColumnDef,
+    },
+    /// [`Transaction::register_delete_file_dated`].
+    RegisterDeleteFileDated {
+        placeholder: Placeholder,
+        table: ObjectRef<TableId>,
+        data_file: ObjectRef<DataFileId>,
+        file: DeleteFile,
+        begin_snapshot: SnapshotId,
+        partial_max: Option<SnapshotId>,
+        replacing: Option<ReplacedDeleteFile>,
+    },
+    /// [`Transaction::flush_inline_file_deletes_at`].
+    FlushInlineFileDeletes {
+        table: TableId,
+        flush_snapshot: SnapshotId,
+    },
+    /// [`Transaction::set_view_column_tag`].
+    SetViewColumnTag {
+        view: ObjectRef<ViewId>,
+        column_name: String,
+        key: String,
+        value: String,
+    },
+    /// [`Transaction::remove_view_column_tag`].
+    RemoveViewColumnTag {
+        view: ObjectRef<ViewId>,
+        column_name: String,
+        key: String,
+    },
+    /// [`Transaction::note_delete_attempt`].
+    NoteDeleteAttempt {
+        table: ObjectRef<TableId>,
+    },
+    /// [`Transaction::create_name_mapping`].
+    /// `targets` names each entry's target field in order, one per entry,
+    /// and may name a column of a table the request creates; each entry's
+    /// own `target_field_id` is ignored.
+    CreateNameMapping {
+        placeholder: Placeholder,
+        table: ObjectRef<TableId>,
+        entries: Vec<NameMappingDef>,
+        targets: Vec<ColumnRef>,
+    },
+    /// [`Transaction::register_inline_table`].
+    RegisterInlineTable {
+        table: ObjectRef<TableId>,
+        schema_version: u64,
+        arrow_schema: Vec<u8>,
+    },
     SetOption {
-        scope: OptionScope,
+        scope: OptionRef,
         key: String,
         value: String,
     },
     UnsetOption {
-        scope: OptionScope,
+        scope: OptionRef,
         key: String,
     },
     /// `row_id_start` keeps the rows' ids as [`Transaction::inline_insert_at`]
@@ -225,15 +347,33 @@ pub enum RequestOperation {
         table: ObjectRef<TableId>,
         row_id: u64,
     },
+    /// `flush_snapshot` is the snapshot the flushed rows were read at; chunks
+    /// inlined above it are left in place.
+    /// `placeholders` names the flushed files in order, one per file or
+    /// none, so a delete file in the same request can target one.
     FlushInlinedData {
         table: TableId,
         schema_version: u64,
+        flush_snapshot: SnapshotId,
         flushed: Vec<FlushedDataFile>,
+        placeholders: Vec<Placeholder>,
     },
     SetCommitInfo {
         author: Option<String>,
         commit_message: Option<String>,
         commit_extra_info: Option<String>,
+    },
+    /// [`Transaction::merge_data_files`].
+    MergeDataFiles {
+        table: TableId,
+        sources: Vec<MergedSource>,
+        outputs: Vec<FlushedDataFile>,
+    },
+    /// [`Transaction::rewrite_data_files`].
+    RewriteDataFiles {
+        table: TableId,
+        sources: Vec<DataFileId>,
+        outputs: Vec<RewrittenFile>,
     },
 }
 
@@ -275,6 +415,8 @@ pub enum CreatedId {
     View(ViewId),
     /// A created macro.
     Macro(MacroId),
+    /// A name mapping of a table.
+    Mapping(MappingId),
     /// A registered data file.
     DataFile(DataFileId),
     /// A registered delete file.
@@ -288,6 +430,10 @@ pub struct CommitReceipt {
     pub snapshot: Option<SnapshotId>,
     /// Every placeholder and the id it resolved to.
     pub created: Vec<(Placeholder, CreatedId)>,
+    /// Deferred-maintenance indexes the commit left awaiting repair, which
+    /// [`Catalog::repair_deferred_indexes`](crate::Catalog::repair_deferred_indexes)
+    /// catches up.
+    pub deferred_indexes: Vec<IndexId>,
 }
 
 /// Placeholder resolutions accumulated while replaying one attempt.
@@ -349,6 +495,58 @@ impl Resolved {
         }
     }
 
+    fn view(&self, view: ObjectRef<ViewId>) -> Result<ViewId> {
+        match view {
+            ObjectRef::Existing(id) => Ok(id),
+            ObjectRef::Created(placeholder) => match self.lookup(placeholder)? {
+                CreatedId::View(id) => Ok(*id),
+                _ => Err(Self::mismatch(placeholder, "view")),
+            },
+        }
+    }
+
+    fn mapping(&self, mapping: ObjectRef<MappingId>) -> Result<MappingId> {
+        match mapping {
+            ObjectRef::Existing(id) => Ok(id),
+            ObjectRef::Created(placeholder) => match self.lookup(placeholder)? {
+                CreatedId::Mapping(id) => Ok(*id),
+                _ => Err(Self::mismatch(placeholder, "name mapping")),
+            },
+        }
+    }
+
+    fn option_scope(&self, scope: OptionRef) -> Result<OptionScope> {
+        Ok(match scope {
+            OptionRef::Existing(scope) => scope,
+            OptionRef::CreatedSchema(placeholder) => match self.lookup(placeholder)? {
+                CreatedId::Schema(id) => OptionScope::Schema(*id),
+                _ => return Err(Self::mismatch(placeholder, "schema")),
+            },
+            OptionRef::CreatedTable(placeholder) => match self.lookup(placeholder)? {
+                CreatedId::Table { id, .. } => OptionScope::Table(*id),
+                _ => return Err(Self::mismatch(placeholder, "table")),
+            },
+        })
+    }
+
+    fn tag_target(&self, target: TagRef) -> Result<TagTarget> {
+        Ok(match target {
+            TagRef::Existing(target) => target,
+            TagRef::CreatedSchema(placeholder) => match self.lookup(placeholder)? {
+                CreatedId::Schema(id) => TagTarget::Schema(*id),
+                _ => return Err(Self::mismatch(placeholder, "schema")),
+            },
+            TagRef::CreatedTable(placeholder) => match self.lookup(placeholder)? {
+                CreatedId::Table { id, .. } => TagTarget::Table(*id),
+                _ => return Err(Self::mismatch(placeholder, "table")),
+            },
+            TagRef::CreatedView(placeholder) => match self.lookup(placeholder)? {
+                CreatedId::View(id) => TagTarget::View(*id),
+                _ => return Err(Self::mismatch(placeholder, "view")),
+            },
+        })
+    }
+
     fn data_file(&self, file: ObjectRef<DataFileId>) -> Result<DataFileId> {
         match file {
             ObjectRef::Existing(id) => Ok(id),
@@ -395,6 +593,7 @@ async fn replay(
         if !replay_definition(operation, tx, resolved).await?
             && !replay_table_shape(operation, tx, resolved).await?
             && !replay_inline(operation, tx, resolved).await?
+            && !replay_annotations(operation, tx, resolved).await?
         {
             replay_data(operation, tx, resolved).await?;
         }
@@ -411,8 +610,20 @@ async fn replay_definition(
 ) -> Result<bool> {
     use RequestOperation as Op;
     match operation {
-        Op::CreateSchema { placeholder, name } => {
-            let id = tx.create_schema(name).await?;
+        Op::CreateSchema {
+            placeholder,
+            name,
+            identity,
+            parent,
+        } => {
+            let id = match (identity, parent) {
+                (identity, Some(parent)) => {
+                    tx.create_nested_schema(name, identity.as_ref(), resolved.schema(*parent)?)
+                        .await?
+                }
+                (Some(identity), None) => tx.create_schema_identified(name, identity).await?,
+                (None, None) => tx.create_schema(name).await?,
+            };
             resolved.record(*placeholder, CreatedId::Schema(id))?;
         }
         Op::DropSchema { schema } => tx.drop_schema(*schema).await?,
@@ -421,9 +632,16 @@ async fn replay_definition(
             schema,
             name,
             columns,
+            identity,
         } => {
             let schema = resolved.schema(*schema)?;
-            let id = tx.create_table(schema, name, columns).await?;
+            let id = match identity {
+                Some(identity) => {
+                    tx.create_table_identified(schema, name, columns, identity)
+                        .await?
+                }
+                None => tx.create_table(schema, name, columns).await?,
+            };
             let columns = tx
                 .columns_of(id)
                 .await?
@@ -444,13 +662,28 @@ async fn replay_definition(
             name,
             dialect,
             sql,
+            uuid,
+            column_aliases,
         } => {
-            let id = tx
-                .create_view(resolved.schema(*schema)?, name, dialect, sql)
-                .await?;
+            let schema = resolved.schema(*schema)?;
+            let id = match uuid {
+                Some(uuid) => {
+                    tx.create_view_identified(
+                        schema,
+                        name,
+                        dialect,
+                        sql,
+                        column_aliases.as_deref(),
+                        uuid,
+                    )
+                    .await?
+                }
+                None => tx.create_view(schema, name, dialect, sql).await?,
+            };
             resolved.record(*placeholder, CreatedId::View(id))?;
         }
         Op::AlterView { view, dialect, sql } => tx.alter_view(*view, dialect, sql).await?,
+        Op::RenameView { view, new_name } => tx.rename_view(*view, new_name).await?,
         Op::DropView { view } => tx.drop_view(*view).await?,
         Op::CreateMacro {
             placeholder,
@@ -484,6 +717,17 @@ async fn replay_table_shape(
             def,
         } => {
             let id = tx.add_column(resolved.table(*table)?, def).await?;
+            resolved.record(*placeholder, CreatedId::Column(id))?;
+        }
+        Op::AddField {
+            placeholder,
+            table,
+            parent,
+            def,
+        } => {
+            let id = tx
+                .add_field(resolved.table(*table)?, resolved.column(*parent)?, def)
+                .await?;
             resolved.record(*placeholder, CreatedId::Column(id))?;
         }
         Op::RenameColumn {
@@ -584,9 +828,44 @@ async fn replay_inline(
         Op::FlushInlinedData {
             table,
             schema_version,
+            flush_snapshot,
             flushed,
+            placeholders,
         } => {
-            tx.flush_inlined_data(*table, *schema_version, flushed)
+            if !placeholders.is_empty() && placeholders.len() != flushed.len() {
+                return Err(Error::Constraint(format!(
+                    "flush of table {table} names {} placeholders for {} files",
+                    placeholders.len(),
+                    flushed.len()
+                )));
+            }
+            let ids = tx
+                .flush_inlined_data_at(*table, *schema_version, *flush_snapshot, flushed)
+                .await?;
+            for (placeholder, id) in placeholders.iter().zip(ids) {
+                resolved.record(*placeholder, CreatedId::DataFile(id))?;
+            }
+        }
+        Op::MergeDataFiles {
+            table,
+            sources,
+            outputs,
+        } => {
+            tx.merge_data_files(*table, sources, outputs).await?;
+        }
+        Op::RewriteDataFiles {
+            table,
+            sources,
+            outputs,
+        } => {
+            tx.rewrite_data_files(*table, sources, outputs).await?;
+        }
+        Op::RegisterInlineTable {
+            table,
+            schema_version,
+            arrow_schema,
+        } => {
+            tx.register_inline_table(resolved.table(*table)?, *schema_version, arrow_schema)
                 .await?;
         }
         _ => return Ok(false),
@@ -606,24 +885,43 @@ async fn replay_data(
             placeholder,
             table,
             file,
+            mapping,
+            column_refs,
         } => {
+            let mut file = file.clone();
+            for stats in &mut file.column_stats {
+                if let Some((_, column)) = column_refs.iter().find(|(id, _)| *id == stats.column_id)
+                {
+                    stats.column_id = resolved.column(*column)?;
+                }
+            }
+            let mapping = match mapping {
+                Some(mapping) => Some(resolved.mapping(*mapping)?),
+                None => None,
+            };
             let id = tx
-                .register_data_file(resolved.table(*table)?, file.clone(), &[])
+                .register_data_file_mapped(resolved.table(*table)?, file, mapping, &[])
                 .await?;
             resolved.record(*placeholder, CreatedId::DataFile(id))?;
         }
-        Op::ExpireDataFile { table, file } => tx.expire_data_file(*table, *file).await?,
+        Op::DropDataFile { table, file } => tx.drop_data_file(*table, *file).await?,
         Op::RegisterDeleteFile {
             placeholder,
             table,
             data_file,
             file,
+            replacing,
         } => {
             let mut file = file.clone();
             file.data_file_id = resolved.data_file(*data_file)?;
-            let id = tx
-                .register_delete_file(resolved.table(*table)?, file, &[])
-                .await?;
+            let table = resolved.table(*table)?;
+            let id = match replacing {
+                Some(replaced) => {
+                    tx.register_delete_file_replacing(table, file, replaced, &[])
+                        .await?
+                }
+                None => tx.register_delete_file(table, file, &[]).await?,
+            };
             resolved.record(*placeholder, CreatedId::DeleteFile(id))?;
         }
         Op::ExpireDeleteFile { table, file } => tx.expire_delete_file(*table, *file).await?,
@@ -648,10 +946,6 @@ async fn replay_data(
             let stats = rebased_column_stats(tx, table, column, stats, baseline.as_ref()).await?;
             tx.update_column_stats(table, column, stats).await?;
         }
-        Op::SetTag { target, key, value } => tx.set_tag(*target, key, value).await?,
-        Op::RemoveTag { target, key } => tx.remove_tag(*target, key).await?,
-        Op::SetOption { scope, key, value } => tx.set_option(*scope, key, value).await?,
-        Op::UnsetOption { scope, key } => tx.unset_option(*scope, key).await?,
         _ => {
             return Err(Error::Constraint(
                 "commit request operation is not a data operation".into(),
@@ -659,6 +953,136 @@ async fn replay_data(
         }
     }
     Ok(())
+}
+
+/// The mapping's entries with their targets resolved.
+fn mapping_entries(
+    entries: &[NameMappingDef],
+    targets: &[ColumnRef],
+    resolved: &Resolved,
+) -> Result<Vec<NameMappingDef>> {
+    if targets.len() != entries.len() {
+        return Err(Error::Constraint(format!(
+            "name mapping names {} targets for {} entries",
+            targets.len(),
+            entries.len()
+        )));
+    }
+    entries
+        .iter()
+        .zip(targets)
+        .map(|(entry, target)| {
+            Ok(NameMappingDef {
+                target_field_id: resolved.column(*target)?.get(),
+                ..entry.clone()
+            })
+        })
+        .collect()
+}
+
+/// Tags, options, name mappings, and delete attempts.
+async fn replay_annotations(
+    operation: &RequestOperation,
+    tx: &mut Transaction,
+    resolved: &mut Resolved,
+) -> Result<bool> {
+    use RequestOperation as Op;
+    match operation {
+        Op::SetTag { target, key, value } => {
+            tx.set_tag(resolved.tag_target(*target)?, key, value)
+                .await?;
+        }
+        Op::RemoveTag { target, key } => {
+            tx.remove_tag(resolved.tag_target(*target)?, key).await?;
+        }
+        Op::NoteDeleteAttempt { table } => tx.note_delete_attempt(resolved.table(*table)?).await?,
+        Op::RegisterDeleteFileDated {
+            placeholder,
+            table,
+            data_file,
+            file,
+            begin_snapshot,
+            partial_max,
+            replacing,
+        } => {
+            let mut file = file.clone();
+            file.data_file_id = resolved.data_file(*data_file)?;
+            let id = tx
+                .register_delete_file_dated(
+                    resolved.table(*table)?,
+                    file,
+                    *begin_snapshot,
+                    *partial_max,
+                    replacing.as_ref(),
+                    &[],
+                )
+                .await?;
+            resolved.record(*placeholder, CreatedId::DeleteFile(id))?;
+        }
+        Op::FlushInlineFileDeletes {
+            table,
+            flush_snapshot,
+        } => {
+            tx.flush_inline_file_deletes_at(*table, *flush_snapshot)
+                .await?;
+        }
+        Op::SetViewColumnTag {
+            view,
+            column_name,
+            key,
+            value,
+        } => {
+            tx.set_view_column_tag(resolved.view(*view)?, column_name, key, value)
+                .await?;
+        }
+        Op::RemoveViewColumnTag {
+            view,
+            column_name,
+            key,
+        } => {
+            tx.remove_view_column_tag(resolved.view(*view)?, column_name, key)
+                .await?;
+        }
+        Op::CreateNameMapping {
+            placeholder,
+            table,
+            entries,
+            targets,
+        } => {
+            let entries = mapping_entries(entries, targets, resolved)?;
+            let id = tx
+                .create_name_mapping(resolved.table(*table)?, &entries)
+                .await?;
+            resolved.record(*placeholder, CreatedId::Mapping(id))?;
+        }
+        Op::SetColumnTag {
+            table,
+            column,
+            key,
+            value,
+        } => {
+            tx.set_column_tag(
+                resolved.table(*table)?,
+                resolved.column(*column)?,
+                key,
+                value,
+            )
+            .await?;
+        }
+        Op::RemoveColumnTag { table, column, key } => {
+            tx.remove_column_tag(resolved.table(*table)?, resolved.column(*column)?, key)
+                .await?;
+        }
+        Op::SetOption { scope, key, value } => {
+            tx.set_option(resolved.option_scope(*scope)?, key, value)
+                .await?;
+        }
+        Op::UnsetOption { scope, key } => {
+            tx.unset_option(resolved.option_scope(*scope)?, key).await?;
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
 }
 
 /// The client's counts carried onto the premise: verbatim when the premise
@@ -714,15 +1138,16 @@ async fn rebased_column_stats(
     baseline: Option<&ColumnStats>,
 ) -> Result<ColumnStats> {
     use crate::transaction::staged::rebase::{Bound, merge_bound, merge_exact, merge_flag};
-    let Some(baseline) = baseline else {
-        return Ok(stats.clone());
-    };
     // Loads the row into the base view, which is the premise before this
     // request's own operations.
     tx.column_stats(table, column).await?;
     let Some(premise) = tx.base.column_stats(table, column) else {
         return Ok(stats.clone());
     };
+    // A request that read no row was computed from nothing; a premise that
+    // exists now came from a concurrent commit and merges like any other.
+    let absent = ColumnStats::default();
+    let baseline = baseline.unwrap_or(&absent);
     if premise == *baseline {
         return Ok(stats.clone());
     }
@@ -762,14 +1187,29 @@ async fn rebased_column_stats(
 pub(crate) struct RequestMember<'a> {
     request: &'a CommitRequest,
     receipt: Mutex<Option<CommitReceipt>>,
+    context: commit::RequestContext,
 }
 
 impl<'a> RequestMember<'a> {
-    pub(crate) fn new(request: &'a CommitRequest) -> Self {
+    pub(crate) fn new(
+        request: &'a CommitRequest,
+        counters: Arc<crate::store::cache::CacheCounters>,
+    ) -> Self {
         Self {
             request,
             receipt: Mutex::new(None),
+            context: commit::RequestContext {
+                counters,
+                derive: None,
+            },
         }
+    }
+
+    /// Derives index entries for the request's writes by reading the files
+    /// and rows they name through `derive`.
+    pub(crate) fn deriving(mut self, derive: commit::DeriveContext) -> Self {
+        self.context.derive = Some(derive);
+        self
     }
 
     /// The receipt of the attempt that landed.
@@ -797,6 +1237,9 @@ impl StageOnto for RequestMember<'_> {
         }
 
         let (mut transaction, observed) = batch.begin_demand().await?;
+        if self.context.derive.is_some() {
+            transaction.inner.derive_index_entries();
+        }
         let mut resolved = Resolved::default();
         let result = replay(self.request, &mut transaction, &mut resolved).await;
         if result.is_ok() && baseline < head_before {
@@ -812,13 +1255,36 @@ impl StageOnto for RequestMember<'_> {
         }
 
         let staging = batch
-            .finish_demand(transaction, observed, result, projections)
+            .finish_demand(
+                transaction,
+                observed,
+                result,
+                projections,
+                Some(&self.context),
+            )
             .await?;
         if let Staging::Staged { ids, .. } = &staging {
             let snapshot = ids.first().copied().filter(|id| id.get() > head_before);
+            let deferred_indexes = self
+                .context
+                .derive
+                .as_ref()
+                .map(|derive| {
+                    std::mem::take(
+                        &mut *derive
+                            .deferred
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner),
+                    )
+                })
+                .unwrap_or_default()
+                .into_iter()
+                .map(IndexId::new)
+                .collect();
             let receipt = CommitReceipt {
                 snapshot,
                 created: resolved.created,
+                deferred_indexes,
             };
             *self
                 .receipt
