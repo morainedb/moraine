@@ -5392,3 +5392,46 @@ async fn store_census_of_reads_the_manifest_leg_without_opening() {
     assert!(unopened.subspaces.iter().any(|subspace| subspace.bytes > 0));
     catalog.close().await.unwrap();
 }
+
+/// An open leaves every written segment's SST metadata resident, so a
+/// reader's first read of a subspace outside the three every statement
+/// reads issues no object-store request.
+#[tokio::test]
+async fn an_open_leaves_every_written_segment_resident() {
+    let object_store: Arc<InMemory> = Arc::new(InMemory::new());
+    let (db, _, _, _) = open_initialized(
+        StoreBuilder::new("warm/open", object_store.clone()),
+        false,
+        None,
+        None,
+        std::time::Duration::from_millis(1),
+        false,
+    )
+    .await
+    .unwrap();
+    let inline = Key::Inline(key::InlineKey::FileDeleteTable { table_id: 7 }).encode();
+    let schema_version = Key::SchemaVersion {
+        table_id: 7,
+        begin_snapshot: 3,
+    }
+    .encode();
+    db.put(&inline, b"inline").await.unwrap();
+    db.put(&schema_version, b"version").await.unwrap();
+    flush_memtable(&db).await.unwrap();
+    db.close().await.unwrap();
+
+    let (reader, counters, _) =
+        open_reader_initialized(StoreBuilder::new("warm/open", object_store), None, false)
+            .await
+            .unwrap();
+    let before = counters.object_store_tally().main_gets;
+    let handle = ReadHandle::Reader(&reader);
+    assert!(handle.get(&inline).await.unwrap().is_some());
+    assert!(handle.get(&schema_version).await.unwrap().is_some());
+    assert_eq!(
+        counters.object_store_tally().main_gets,
+        before,
+        "the open left the inline and schema-version segments resident"
+    );
+    reader.close().await.unwrap();
+}

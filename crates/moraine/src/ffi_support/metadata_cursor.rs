@@ -639,6 +639,8 @@ mod tests {
 
     /// A table-scoped cursor admits the blocks it reads, so the next one
     /// over the same table misses nothing; an unscoped walk admits none.
+    /// The segment outgrows what an open brings in whole, so the open
+    /// leaves the blocks for the cursors to admit.
     #[tokio::test]
     async fn table_scoped_cursors_admit_what_they_read_and_unscoped_ones_do_not() {
         let objects = Arc::new(object_store::memory::InMemory::new());
@@ -651,7 +653,7 @@ mod tests {
             .unwrap();
         let write = writer.begin_write_tx().unwrap();
         for table_id in 1..=2 {
-            for id in 1..=256 {
+            for id in 1..=16384 {
                 write
                     .put(
                         Key::current(EntityKey::File {
@@ -687,9 +689,14 @@ mod tests {
                 rows += page.records.len();
             }
         };
-        for (pass, (table_id, rows)) in [(None, 512), (None, 512), (Some(1), 256), (Some(1), 256)]
-            .into_iter()
-            .enumerate()
+        for (pass, (table_id, rows)) in [
+            (None, 32768),
+            (None, 32768),
+            (Some(1), 16384),
+            (Some(1), 16384),
+        ]
+        .into_iter()
+        .enumerate()
         {
             let before = reader.cache_tally();
             assert_eq!(read_all(table_id).await, rows);

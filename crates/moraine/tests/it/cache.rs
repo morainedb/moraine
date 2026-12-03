@@ -163,8 +163,9 @@ async fn a_read_only_handle_scans_once_for_many_dumps() {
                 .unwrap()
                 .expect("bootstrap")
                 .id;
+            // Past what an open brings in whole, so the first dump is cold.
             let table = tx.create_table(schema, "t", &[col("a")]).await?;
-            for _ in 0..2_000 {
+            for _ in 0..20_000 {
                 tx.register_data_file(table, datafile(100), &[]).await?;
             }
             Ok(())
@@ -844,7 +845,9 @@ async fn a_handle_does_not_retain_decoded_catalogs() {
 /// Warming a table reads its index and inline probe ranges, and an index
 /// lookup on the warmed handle still answers. Whether those blocks stay
 /// resident is a property of the shared cache under load, measured by the
-/// object-storage benchmark rather than pinned here.
+/// object-storage benchmark rather than pinned here. A first index fills the
+/// segment past what an open brings in whole, so the warmed table's ranges
+/// start cold.
 #[tokio::test]
 async fn warming_a_table_reads_its_probe_ranges() {
     use moraine::{IndexDef, IndexEntry, IndexKeyValue, IntWidth};
@@ -870,13 +873,27 @@ async fn warming_a_table_reads_its_probe_ranges() {
                     .unwrap()
                     .expect("bootstrap")
                     .id;
+                let entries_up_to = |count: u64| {
+                    (0..count)
+                        .map(|row_id| IndexEntry {
+                            row_id,
+                            values: vec![Some(key(i128::from(row_id)))],
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let filler = tx.create_table(schema, "filler", &[col("value")]).await?;
+                tx.create_index(
+                    filler,
+                    &IndexDef {
+                        name: "filler_by_value".to_owned(),
+                        columns: vec![moraine::ColumnId::new(1)],
+                        unique: false,
+                    },
+                    &entries_up_to(40_000),
+                )
+                .await?;
                 let table = tx.create_table(schema, "items", &[col("value")]).await?;
-                let entries = (0..2_000_u64)
-                    .map(|row_id| IndexEntry {
-                        row_id,
-                        values: vec![Some(key(i128::from(row_id)))],
-                    })
-                    .collect::<Vec<_>>();
+                let entries = entries_up_to(2_000);
                 let index = tx
                     .create_index(
                         table,
@@ -962,10 +979,11 @@ async fn readers_opened_after_the_attach_report_to_its_tally() {
     reader.close().await.unwrap();
 }
 
-/// A store warm after the open consults the cache, and a warm that follows
-/// one re-fetches nothing but what the shared cache evicted meanwhile.
+/// An open consults the cache for every written segment, and a second open
+/// in the same process re-fetches nothing but what the shared cache evicted
+/// meanwhile.
 #[tokio::test]
-async fn a_store_warm_after_the_open_leaves_its_reads_resident() {
+async fn an_open_leaves_its_reads_resident_for_the_next() {
     let object_store = Arc::new(InMemory::new()) as Arc<dyn object_store::ObjectStore>;
     let writer = Catalog::open(Arc::clone(&object_store), CatalogOptions::default())
         .await
@@ -988,45 +1006,44 @@ async fn a_store_warm_after_the_open_leaves_its_reads_resident() {
         .unwrap();
     writer.close().await.unwrap();
 
-    // A warm looks up whatever the reader's view names, so a rotation
-    // between two warms changes what it reads: hold one view for the test.
+    // Two opens share a cache only under one identity; without it each
+    // open gets a cache location of its own.
     let mut options = CatalogOptions::default();
     options.reader_poll_interval = std::time::Duration::from_hours(1);
-    let reader = Catalog::open_read_only(object_store, options)
+    options.cache_identity = Some(moraine::CacheIdentity::new("warm-at-open"));
+    let reader = Catalog::open_read_only(Arc::clone(&object_store), options.clone())
         .await
         .unwrap();
     let after_open = reader.cache_tally();
-    reader.warm_store().await.unwrap();
-    let after_warm = reader.cache_tally();
     let lookups = |tally: &moraine::CacheTally| {
         tally.metadata_hits + tally.metadata_misses + tally.block_hits + tally.block_misses
     };
     assert!(
-        lookups(&after_warm) > lookups(&after_open),
-        "the warm consulted the cache not at all: {after_warm:?}"
+        lookups(&after_open) > 0,
+        "the open consulted the cache not at all: {after_open:?}"
     );
 
-    // The first warm is best-effort, so the settled baseline is a warm that
-    // follows one. What that leaves resident is then only as durable as a
+    // What the first open leaves resident is only as durable as a
     // process-shared cache allows: an eviction is the one thing that
-    // entitles the next warm to read through.
-    reader.warm_store().await.unwrap();
-    let baseline = reader.cache_tally();
+    // entitles the next open to read through.
     let evicted = || {
         let status = moraine::cache_status();
         status.metadata_evictions + status.block_evictions
     };
     let evicted_before = evicted();
-
-    reader.warm_store().await.unwrap();
-    let after_third = reader.cache_tally();
-    let refetched = (after_third.metadata_misses - baseline.metadata_misses)
-        + (after_third.block_misses - baseline.block_misses);
+    let baseline = moraine::cache_tally();
+    let second = Catalog::open_read_only(object_store, options)
+        .await
+        .unwrap();
+    let after_second = moraine::cache_tally();
+    let refetched = (after_second.metadata_misses - baseline.metadata_misses)
+        + (after_second.block_misses - baseline.block_misses);
     let evictions = evicted().saturating_sub(evicted_before);
     assert!(
         refetched <= evictions,
-        "a warm re-read {refetched} entries the one before it admitted, \
-         with {evictions} evicted between them: {baseline:?} then {after_third:?}"
+        "a second open re-read {refetched} entries the first admitted, \
+         with {evictions} evicted between them: {baseline:?} then {after_second:?}"
     );
+    second.close().await.unwrap();
     reader.close().await.unwrap();
 }

@@ -190,10 +190,9 @@ impl MoraineCatalogHandle {
         }
     }
 
-    /// Warms the store's shared reads after the attach has returned. A
-    /// writer with a data store also publishes missing row summaries;
-    /// existing summaries cost one header read.
-    pub(crate) fn spawn_warm_at_attach(&self) {
+    /// Publishes missing row summaries after the attach has returned, for a
+    /// writer with a data store; existing summaries cost one header read.
+    pub(crate) fn spawn_backfill_at_attach(&self) {
         self.enqueue_pass(Pass::attach());
     }
 

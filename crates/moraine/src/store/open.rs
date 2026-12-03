@@ -21,7 +21,7 @@ use crate::{
     error::{Error, Result},
     store::{
         cache, census, counted,
-        handle::{ReadHandle, SCAN_READ_AHEAD_BYTES, ScanShape},
+        handle::{ReadHandle, ScanShape},
         key, retry,
         segment::TagSegmentExtractor,
     },
@@ -584,32 +584,17 @@ impl<'a> StoreBuilder<'a> {
     }
 }
 
-/// The shape that reaches one entry of a subspace whose segment holds
-/// `bytes`: probe when the whole segment fits one read-ahead, so the one
-/// request each SST costs anyway brings the segment in and admits it; seek
-/// otherwise, and when the size is unknown.
-pub(crate) fn warm_shape(bytes: Option<u64>) -> ScanShape {
-    let read_ahead = u64::try_from(SCAN_READ_AHEAD_BYTES).unwrap_or(u64::MAX);
-    match bytes {
-        Some(bytes) if bytes <= read_ahead => ScanShape::wide().retain(),
-        _ => ScanShape::seek().retain(),
-    }
-}
+/// The largest segment an open brings in whole. One request either way;
+/// below this the request carries the segment, above it the SST metadata
+/// and one block, so an open never waits on a catalog's bulk.
+pub(crate) const WARM_WHOLE_SEGMENT_BYTES: u64 = 1024 * 1024;
 
-/// The subspaces every statement reads: the system keys, the live catalog,
-/// and the snapshot records. Only these are worth bringing in whole.
-const EVERY_STATEMENT: [key::Subspace; 3] = [
-    key::Subspace::System,
-    key::Subspace::Current,
-    key::Subspace::Snapshot,
-];
-
-/// The warm shape for one segment: [`warm_shape`] for a subspace every
-/// statement reads, one seek for any other, so a rarely read subspace costs
-/// its SST metadata and one block, never the segment.
-fn warm_shape_for(subspace: key::Subspace, bytes: Option<u64>) -> ScanShape {
-    if EVERY_STATEMENT.contains(&subspace) {
-        warm_shape(bytes)
+/// The shape that reaches one entry of a segment holding `bytes`: wide when
+/// the segment fits [`WARM_WHOLE_SEGMENT_BYTES`], so the one request brings
+/// it in and admits it; seek otherwise.
+pub(crate) fn warm_shape(bytes: u64) -> ScanShape {
+    if bytes <= WARM_WHOLE_SEGMENT_BYTES {
+        ScanShape::wide().retain()
     } else {
         ScanShape::seek().retain()
     }
@@ -625,13 +610,7 @@ pub(crate) async fn warm_written_segments(
     let written: Vec<(Vec<u8>, ScanShape)> = segments
         .iter()
         .filter(|segment| !segment.prefix.is_empty())
-        .map(|segment| {
-            let shape = match key::Subspace::of_prefix(&segment.prefix) {
-                Some(subspace) => warm_shape_for(subspace, Some(segment.bytes)),
-                None => ScanShape::seek().retain(),
-            };
-            (segment.prefix.clone(), shape)
-        })
+        .map(|segment| (segment.prefix.clone(), warm_shape(segment.bytes)))
         .collect();
 
     let (warmed, failed) = stream::iter(written.into_iter().map(|(prefix, shape)| async move {
@@ -726,40 +705,19 @@ mod tests {
         reader.close().await.unwrap();
     }
 
-    /// A segment outside the three every statement reads warms in seek
-    /// shape whatever its size: one block, not the segment.
-    #[test]
-    fn only_the_statement_subspaces_warm_whole() {
-        let small = Some(4 * 1024);
-        assert_eq!(
-            warm_shape_for(key::Subspace::Current, small),
-            ScanShape::wide().retain()
-        );
-        assert_eq!(
-            warm_shape_for(key::Subspace::Inline, small),
-            ScanShape::seek().retain()
-        );
-        assert_eq!(
-            warm_shape_for(key::Subspace::History, small),
-            ScanShape::seek().retain()
-        );
-    }
-
-    /// A subspace whose segment fits one read-ahead warms in probe shape,
-    /// which brings the segment in for one request; a larger or unknown
-    /// segment warms in seek shape.
+    /// A segment within the whole-segment budget warms in wide shape, which
+    /// brings it in for one request; a larger one warms in seek shape.
     #[test]
     fn the_warm_shape_follows_the_segments_size() {
-        assert_eq!(warm_shape(Some(4 * 1024)), ScanShape::wide().retain());
+        assert_eq!(warm_shape(4 * 1024), ScanShape::wide().retain());
         assert_eq!(
-            warm_shape(Some(u64::try_from(SCAN_READ_AHEAD_BYTES).unwrap())),
+            warm_shape(WARM_WHOLE_SEGMENT_BYTES),
             ScanShape::wide().retain()
         );
         assert_eq!(
-            warm_shape(Some(u64::try_from(SCAN_READ_AHEAD_BYTES).unwrap() + 1)),
+            warm_shape(WARM_WHOLE_SEGMENT_BYTES + 1),
             ScanShape::seek().retain()
         );
-        assert_eq!(warm_shape(None), ScanShape::seek().retain());
     }
 
     #[test]
