@@ -240,6 +240,8 @@ async fn column_stats_round_trip_verbatim() {
                     min_value: Some("9".into()),
                     max_value: Some("10".into()),
                     extra_stats: None,
+                    min_is_exact: None,
+                    max_is_exact: None,
                 },
             )
             .await

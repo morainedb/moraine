@@ -149,10 +149,9 @@ pub(crate) mod test_support {
                         column,
                         ColumnStats {
                             contains_null: Some(false),
-                            contains_nan: None,
                             min_value: Some("1".into()),
                             max_value: Some("10".into()),
-                            extra_stats: None,
+                            ..ColumnStats::default()
                         },
                     )
                     .await?;

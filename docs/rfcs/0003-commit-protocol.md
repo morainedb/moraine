@@ -520,6 +520,12 @@ snapshot, including conflicts committed before its publication attempt starts.
 A re-drive may update allocation and statistics premises, but cannot replace
 that baseline with the latest head and thereby erase an intervening conflict.
 
+Statistics in a request carry the row the client read at its baseline beside
+the row it computed. Publication stores the computed row when the premise still
+shows the baseline; otherwise it applies the client's difference to the
+premise's counts and widens the premise's bounds by column type, as the
+staged-row rebase does.
+
 All changes of one client transaction publish atomically. The existing group
 commit contract still assigns each member its own snapshot; adopting the REST
 manager interface does not adopt the REST group endpoint's shared snapshot.

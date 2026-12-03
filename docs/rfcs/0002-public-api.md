@@ -137,6 +137,19 @@ staged path's conflict validation when replacing it. Successful publication
 returns that transaction's snapshot and final created-object identities;
 a concurrently advanced catalog head is not a substitute for its result.
 
+`Catalog::commit_request(&CommitRequest) -> CommitReceipt` is that entry
+point. A `CommitRequest` carries the client's `baseline` snapshot and its
+`RequestOperation`s in statement order; each operation mirrors one
+`Transaction` verb, naming objects the request itself creates through
+`Placeholder`s (`ObjectRef::Created`, `ColumnRef::Added`,
+`ColumnRef::Defined`). The request is replayed onto each attempt's premise,
+and a commit between the baseline and that premise that conflicts with the
+replayed change set fails the request with `CommitConflict` before anything is
+staged; benign races replay it. The `CommitReceipt` reports the minted
+snapshot, `None` for an options-only request, and the id every placeholder
+resolved to. Index entries for files a request registers are derived by the
+core, never supplied by the request.
+
 ## Errors
 
 `Error` is `#[non_exhaustive]`. Only `CommitConflict` renders a message
@@ -183,7 +196,8 @@ Mutation methods on `Transaction` are async.
 | Statistics | `update_table_stats`, `update_column_stats` |
 | Tags | `set_tag`, `remove_tag` on a schema, table, or view. Column tags travel on the column record. |
 | Options | `set_option`, `unset_option`. An options-only commit mints no snapshot. |
-| Inlined data | `inline_insert`, `inline_delete`, `flush_inlined_data` |
+| Inlined data | `inline_insert`, `inline_insert_at` (rows keep the dense ids from a given start), `inline_delete`, `inline_file_delete` (positions of a data file deleted inline, combining with its delete file), `flush_inlined_data` |
+| Commit record | `set_commit_info`: author, message, and extra information on the snapshot. No change-set entry; mints no snapshot by itself. |
 
 Column and name mappings, snapshot expiry, and file cleanup have no verb.
 `register_data_file` leaves `mapping_id` unset, and the `expire_*` verbs write

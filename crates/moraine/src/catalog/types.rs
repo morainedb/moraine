@@ -419,6 +419,10 @@ pub struct ColumnStats {
     pub max_value: Option<String>,
     /// Extra statistics, verbatim.
     pub extra_stats: Option<String>,
+    /// Whether `min_value` is the exact minimum rather than a widened bound.
+    pub min_is_exact: Option<bool>,
+    /// Whether `max_value` is the exact maximum rather than a widened bound.
+    pub max_is_exact: Option<bool>,
 }
 
 /// A live schema.

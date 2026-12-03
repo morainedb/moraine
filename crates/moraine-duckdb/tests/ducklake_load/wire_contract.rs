@@ -1183,3 +1183,132 @@ fn table_sizes_avoid_metadata_sql() {
         ]
     );
 }
+
+/// With typed commits enabled, an append-only commit publishes its files,
+/// inline rows, statistics, and snapshot without metadata SQL writes.
+#[test]
+#[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
+fn typed_commits_route_appends_without_metadata_sql() {
+    let store = TempDir::new("typed-commit-appends");
+    let data = TempDir::new("typed-commit-appends-data");
+    run_ducklake_sql(
+        store.path(),
+        data.path(),
+        "CREATE TABLE lake.main.items(id BIGINT, name VARCHAR);
+         CALL lake.set_option('data_inlining_row_limit', 10);
+         INSERT INTO lake.main.items VALUES (1, 'seed');",
+    );
+    let queries = query_log(
+        store.path(),
+        data.path(),
+        "lake",
+        &[
+            "SET moraine_typed_commits = true;",
+            "INSERT INTO lake.main.items VALUES (2, 'inline'), (3, 'inline');",
+            "INSERT INTO lake.main.items SELECT range, 'file' FROM range(10, 110);",
+        ],
+    );
+    let writes: Vec<&String> = queries
+        .iter()
+        .filter(|query| {
+            let statement = query.trim_start().to_ascii_uppercase();
+            (statement.starts_with("INSERT") || statement.starts_with("UPDATE"))
+                && query.contains("__ducklake_metadata_lake")
+        })
+        .collect();
+    assert!(
+        writes.is_empty(),
+        "typed commits still write metadata through SQL: {writes:#?}"
+    );
+    assert_eq!(
+        csv_rows(&run_ducklake_sql(
+            store.path(),
+            data.path(),
+            "SELECT count(*), min(id), max(id) FROM lake.main.items;"
+        )),
+        vec![vec!["103", "1", "109"]]
+    );
+    assert_eq!(
+        csv_rows(&run_ducklake_sql(
+            store.path(),
+            data.path(),
+            "SELECT file_count, delete_file_count FROM ducklake_table_info('lake') WHERE table_name = 'items';"
+        )),
+        vec![vec!["1", "0"]]
+    );
+    assert_eq!(
+        csv_rows(&run_ducklake_sql(
+            store.path(),
+            data.path(),
+            "SELECT record_count FROM __ducklake_metadata_lake.ducklake_table_stats;"
+        )),
+        vec![vec!["103"]]
+    );
+}
+
+/// With typed commits enabled, deletes publish their delete files, inline
+/// deletions, and tombstones without metadata SQL writes.
+#[test]
+#[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
+fn typed_commits_route_deletes_without_metadata_sql() {
+    let store = TempDir::new("typed-commit-deletes");
+    let data = TempDir::new("typed-commit-deletes-data");
+    run_ducklake_sql(
+        store.path(),
+        data.path(),
+        "CREATE TABLE lake.main.items(id BIGINT);
+         CALL lake.set_option('data_inlining_row_limit', 10);
+         INSERT INTO lake.main.items SELECT range FROM range(100);
+         INSERT INTO lake.main.items VALUES (100), (101), (102);",
+    );
+    let queries = query_log(
+        store.path(),
+        data.path(),
+        "lake",
+        &[
+            "SET moraine_typed_commits = true;",
+            "DELETE FROM lake.main.items WHERE id = 5;",
+            "DELETE FROM lake.main.items WHERE id = 101;",
+            "DELETE FROM lake.main.items WHERE id BETWEEN 10 AND 59;",
+        ],
+    );
+    let writes: Vec<&String> = queries
+        .iter()
+        .filter(|query| {
+            let statement = query.trim_start().to_ascii_uppercase();
+            (statement.starts_with("INSERT")
+                || statement.starts_with("UPDATE")
+                || statement.starts_with("DELETE"))
+                && query.contains("__ducklake_metadata_lake")
+        })
+        .collect();
+    assert!(
+        writes.is_empty(),
+        "typed commits still write metadata through SQL: {writes:#?}"
+    );
+    assert_eq!(
+        csv_rows(&run_ducklake_sql(
+            store.path(),
+            data.path(),
+            "SELECT count(*), min(id), max(id) FROM lake.main.items;"
+        )),
+        vec![vec!["51", "0", "102"]]
+    );
+    assert_eq!(
+        csv_rows(&run_ducklake_sql(
+            store.path(),
+            data.path(),
+            "SELECT count(*) FROM lake.main.items WHERE id IN (5, 101, 10, 59);"
+        )),
+        vec![vec!["0"]]
+    );
+    assert_eq!(
+        csv_rows(&run_ducklake_sql(
+            store.path(),
+            data.path(),
+            "SELECT (SELECT count(*) FROM __ducklake_metadata_lake.ducklake_delete_file),
+                    (SELECT count(*) FROM __ducklake_metadata_lake.ducklake_inlined_delete_1);"
+        )),
+        vec![vec!["1", "1"]]
+    );
+}

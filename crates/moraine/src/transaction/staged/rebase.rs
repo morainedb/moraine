@@ -388,7 +388,7 @@ pub(super) fn joinable(ops: &[RowOperation]) -> bool {
 
 /// Which end of a column's range a bound is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Bound {
+pub(crate) enum Bound {
     Lower,
     Upper,
 }
@@ -396,7 +396,7 @@ pub(super) enum Bound {
 /// Widens one bound over another by the column's type. `None` — unknown —
 /// when either side is unknown, when a value does not parse as its type,
 /// or when the type has no order this can read.
-pub(super) fn merge_bound(
+pub(crate) fn merge_bound(
     column_type: &str,
     premise: Option<&str>,
     member: Option<&str>,
@@ -499,7 +499,7 @@ fn compare_decimal(left: &str, right: &str) -> Option<std::cmp::Ordering> {
 
 /// A presence flag over two sides: known true if either is, known false
 /// only if both are, else unknown.
-fn merge_flag(premise: Option<bool>, member: Option<bool>) -> Option<bool> {
+pub(crate) fn merge_flag(premise: Option<bool>, member: Option<bool>) -> Option<bool> {
     match (premise, member) {
         (Some(true), _) | (_, Some(true)) => Some(true),
         (Some(false), Some(false)) => Some(false),
@@ -508,7 +508,7 @@ fn merge_flag(premise: Option<bool>, member: Option<bool>) -> Option<bool> {
 }
 
 /// Exactness survives a merge only when both sides had it.
-fn merge_exact(premise: Option<bool>, member: Option<bool>) -> Option<bool> {
+pub(crate) fn merge_exact(premise: Option<bool>, member: Option<bool>) -> Option<bool> {
     match (premise, member) {
         (Some(left), Some(right)) => Some(left && right),
         _ => None,

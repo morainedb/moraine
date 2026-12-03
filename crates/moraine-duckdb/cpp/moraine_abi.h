@@ -79,6 +79,9 @@ typedef struct MoraineArrowSchema MoraineArrowSchema;
 // [`moraine_detach`](crate::abi::moraine_detach).
 typedef struct MoraineCatalogHandle MoraineCatalogHandle;
 
+// A request under construction; opaque to C.
+typedef struct MoraineCommitRequestHandle MoraineCommitRequestHandle;
+
 // A change-feed scan over a pinned metadata cursor.
 typedef struct MoraineFileChangeCursor MoraineFileChangeCursor;
 
@@ -700,6 +703,51 @@ typedef struct MoraineInlineChunk {
   // Opaque owner of `body`, consumed by Arrow decode or scan cleanup.
   void *owner;
 } MoraineInlineChunk;
+
+// One value in a staged row. Mirrors [`Cell`] as a tagged struct across
+// the C boundary; `str_value` is borrowed, valid only for the duration of
+// the [`moraine_tx_stage`] call that reads it.
+typedef struct MoraineCell {
+  // `0` = NULL, `1` = u64, `2` = i64, `3` = bool, `4` = string.
+  int32_t kind;
+  // Valid iff `kind == 1`.
+  uint64_t u64_value;
+  // Valid iff `kind == 2`.
+  int64_t i64_value;
+  // Valid iff `kind == 3`.
+  bool bool_value;
+  // Valid iff `kind == 4`: a borrowed, NUL-terminated UTF-8 string.
+  const char *str_value;
+} MoraineCell;
+
+// One placeholder's resolution in a [`MoraineCommitReceipt`].
+typedef struct MoraineCreatedId {
+  // The placeholder the request named.
+  uint64_t placeholder;
+  // `0` schema, `1` table, `2` column, `3` view, `4` macro, `5` data
+  // file, `6` delete file.
+  int32_t kind;
+  // The allocated id.
+  uint64_t id;
+  // For a table, its column ids in definition order; else null.
+  uint64_t *columns;
+  // `columns`' length.
+  size_t columns_len;
+} MoraineCreatedId;
+
+// What a submitted request produced. Owned arrays are released by
+// [`moraine_commit_receipt_free`].
+typedef struct MoraineCommitReceipt {
+  // Whether the commit minted a snapshot; false for an options-only
+  // request.
+  bool has_snapshot;
+  // The minted snapshot id, valid iff `has_snapshot`.
+  uint64_t snapshot_id;
+  // Every placeholder's resolution.
+  struct MoraineCreatedId *created;
+  // `created`'s length.
+  size_t created_len;
+} MoraineCommitReceipt;
 
 // One `ducklake_schema` row, as the metadata cursors page it.
 typedef struct MoraineSchemaRow {
@@ -1398,22 +1446,6 @@ typedef struct MoraineFileChangeRow {
   // Number of inline masks.
   size_t inlined_len;
 } MoraineFileChangeRow;
-
-// One value in a staged row. Mirrors [`Cell`] as a tagged struct across
-// the C boundary; `str_value` is borrowed, valid only for the duration of
-// the [`moraine_tx_stage`] call that reads it.
-typedef struct MoraineCell {
-  // `0` = NULL, `1` = u64, `2` = i64, `3` = bool, `4` = string.
-  int32_t kind;
-  // Valid iff `kind == 1`.
-  uint64_t u64_value;
-  // Valid iff `kind == 2`.
-  int64_t i64_value;
-  // Valid iff `kind == 3`.
-  bool bool_value;
-  // Valid iff `kind == 4`: a borrowed, NUL-terminated UTF-8 string.
-  const char *str_value;
-} MoraineCell;
 
 // One physical inline version selected for deletion.
 typedef struct MoraineInlineRowVersion {
@@ -2832,6 +2864,103 @@ int32_t moraine_arrow_decode_stream(const uint8_t *body,
                                     ArrowSchema *out_schema,
                                     ArrowArray *out_array,
                                     struct MoraineError *err);
+
+// Opens an empty request and writes its handle to `*out`.
+//
+// # Safety
+//
+// `out` must be a valid, writable slot; `err`, if non-null, a valid,
+// writable [`MoraineError`].
+int32_t moraine_commit_request_new(struct MoraineCommitRequestHandle **out,
+                                   struct MoraineError *err);
+
+// Appends one operation, decoded from `cells` by `kind` as the `decode`
+// module documents. A malformed record is refused and leaves the request as it
+// was.
+//
+// # Safety
+//
+// `request` must be a live handle from [`moraine_commit_request_new`];
+// `cells`/`cells_len` must point to `cells_len` readable cells whose
+// strings are NUL-terminated UTF-8, valid for the call; `err` as above.
+int32_t moraine_commit_request_add(struct MoraineCommitRequestHandle *request,
+                                   int32_t kind,
+                                   const struct MoraineCell *cells,
+                                   size_t cells_len,
+                                   struct MoraineError *err);
+
+// Attaches one detail record (a column, partition column, sort key, macro
+// implementation or parameter, partition value, column statistics, or
+// flushed file) to the operation added last.
+//
+// # Safety
+//
+// As [`moraine_commit_request_add`].
+int32_t moraine_commit_request_add_detail(struct MoraineCommitRequestHandle *request,
+                                          int32_t kind,
+                                          const struct MoraineCell *cells,
+                                          size_t cells_len,
+                                          struct MoraineError *err);
+
+// Appends an inline insert of `row_count` rows: `arrow_schema` and `body`
+// are Arrow IPC bytes, copied. With `has_row_id_start`, the rows keep the
+// dense ids from `row_id_start`. `table_kind` is `0` for an existing table
+// (`table_id` its id) or `1` for a created one (`table_id` its placeholder).
+//
+// # Safety
+//
+// `request` as above; `arrow_schema`/`body`, when their lengths are
+// nonzero, must be readable for those lengths during the call.
+int32_t moraine_commit_request_inline_insert(struct MoraineCommitRequestHandle *request,
+                                             int32_t table_kind,
+                                             uint64_t table_id,
+                                             uint64_t schema_version,
+                                             const uint8_t *arrow_schema,
+                                             size_t arrow_schema_len,
+                                             const uint8_t *body,
+                                             size_t body_len,
+                                             uint64_t row_count,
+                                             bool has_row_id_start,
+                                             uint64_t row_id_start,
+                                             struct MoraineError *err);
+
+// Commits the request against `baseline`, the snapshot the client
+// validated its changes against, and writes the outcome to `*out`. The
+// request stays intact, so a caller re-validating at a newer snapshot can
+// submit it again. A conflict returns `MORAINE_COMMIT_CONFLICT`; an
+// unacknowledged write returns `MORAINE_COMMIT_OUTCOME_UNKNOWN`.
+//
+// # Safety
+//
+// `handle` must be a live catalog handle; `request` a live request
+// handle; `out` a valid, writable [`MoraineCommitReceipt`] whose arrays
+// the caller frees with [`moraine_commit_receipt_free`]; `probe`, if
+// non-null, callable with `probe_ctx` from any thread; `err` as above.
+int32_t moraine_commit_request_submit(struct MoraineCatalogHandle *handle,
+                                      struct MoraineCommitRequestHandle *request,
+                                      uint64_t baseline,
+                                      struct MoraineCommitReceipt *out,
+                                      MoraineInterruptProbe probe,
+                                      void *probe_ctx,
+                                      struct MoraineError *err);
+
+// Releases the arrays a [`moraine_commit_request_submit`] call wrote into
+// `receipt`, leaving it empty. Safe to call on a receipt that was never
+// written.
+//
+// # Safety
+//
+// `receipt` must be null or point to a receipt whose arrays were written
+// by `moraine_commit_request_submit` and not yet freed.
+void moraine_commit_receipt_free(struct MoraineCommitReceipt *receipt);
+
+// Frees a request handle.
+//
+// # Safety
+//
+// `request` must be null or a handle from [`moraine_commit_request_new`]
+// not yet freed.
+void moraine_commit_request_free(struct MoraineCommitRequestHandle *request);
 
 // Frees a page of rows a metadata cursor returned.
 //

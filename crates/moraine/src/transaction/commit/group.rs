@@ -261,7 +261,7 @@ impl Batch {
             .await
     }
 
-    async fn begin_demand(
+    pub(crate) async fn begin_demand(
         &mut self,
     ) -> Result<(
         crate::transaction::demand::Transaction,
@@ -286,7 +286,7 @@ impl Batch {
         Ok((transaction, observed))
     }
 
-    async fn finish_demand(
+    pub(crate) async fn finish_demand(
         &mut self,
         transaction: crate::transaction::demand::Transaction,
         observed: crate::store::proto::HeadValue,
@@ -403,6 +403,11 @@ impl Batch {
     }
 
     /// Counts a member against the batch's ceiling.
+    /// The head snapshot id the batch's premise was read at.
+    pub(crate) fn head_before(&self) -> u64 {
+        self.head_before
+    }
+
     pub(crate) fn count_member(&mut self) {
         self.members += 1;
     }

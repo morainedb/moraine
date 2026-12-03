@@ -57,6 +57,13 @@
 //!
 //! # Inlined data
 //!
+//! A client that validated its changes against an older snapshot, as the
+//! DuckDB extension does, commits them as a [`CommitRequest`] through
+//! [`Catalog::commit_request`]: the same verbs as an owned, replayable
+//! description, refused when a commit above the client's baseline conflicts
+//! with it, and answered with a [`CommitReceipt`] mapping each
+//! [`Placeholder`] to the id the commit allocated.
+//!
 //! A small insert need not cost a Parquet file. [`Transaction::inline_insert`]
 //! stores a chunk of rows in the catalog itself — Arrow IPC bytes the caller
 //! encodes, carried by the same single write the commit already performs —
@@ -356,7 +363,10 @@ pub use store::{
     index_encoding::{Direction, IndexKeyValue, IntWidth, NullOrder},
     wal_store::WalStore,
 };
-pub use transaction::{MigrationReport, Transaction, WalStoreMove};
+pub use transaction::{
+    ColumnRef, CommitReceipt, CommitRequest, CreatedId, MigrationReport, ObjectRef, Placeholder,
+    RequestOperation, TableCounts, Transaction, WalStoreMove,
+};
 
 mod maintenance_schedule;
 pub use maintenance_schedule::{MaintenanceDue, MaintenancePolicy, maintenance_definition};

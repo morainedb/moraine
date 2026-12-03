@@ -152,8 +152,10 @@ when given.
 | `moraine_cache_auxiliary_percent` | `CatalogOptions::cache_auxiliary_percent`, capped at 50 | one eightieth of the budget |
 | `moraine_working_memory`, `moraine_staging_memory`, `moraine_commit_memory`, `moraine_store_memory`, `moraine_summary_memory`, `moraine_host_memory`, `moraine_host_headroom` | `moraine_configure_memory` → `configure_memory(MemoryBudgets)`, once per process, before the host check | the read path's defaults |
 
-`moraine_summary_scan_threads` is the one setting read per statement rather
-than at attach.
+`moraine_summary_scan_threads` and `moraine_typed_commits` are read per
+statement rather than at attach. `moraine_typed_commits` (boolean, default
+false) routes commits through the typed adapter below where that route
+supports them.
 
 ## Catalog tables
 
@@ -271,6 +273,25 @@ standalone data-scan redirect, contains none of the four. The
 adds the structured DuckDB error field `commit_outcome=unknown`, which the
 bundled DuckLake patch reads to keep the commit's data and delete files through
 rollback.
+
+### Typed route
+
+With `moraine_typed_commits` on, `FlushChangesServerSide` publishes a commit
+as one `CommitRequest` when the transaction's changes are an append: new data
+files and inline rows with their statistics, and nothing else. Any catalog
+change, delete, inlined-data flush, compaction, rewrite, snapshot expiry, tag,
+name mapping, option change, preserved row id, or table without committed
+statistics keeps the SQL loop above for that commit. The request's baseline is
+the transaction's snapshot, which the manager always fetches while the setting
+is on, and the core's baseline check stands in for DuckLake's conflict check.
+DuckLake computes the statistics: the shim starts from `GetTableStats`, merges
+each file and inline chunk with DuckLake's own `MergeFileStats` and
+`MergeStats`, and sends both the row it read and the row it computed, as
+[the commit protocol](0003-commit-protocol.md#typed-adapter-publication)
+requires. A conflict rethrows and rollback removes the files; an unknown
+outcome marks the files client-owned so rollback keeps them; success records
+the committed snapshot id and applies the server-side commit to DuckLake's
+local state.
 
 ## Typed metadata adapter
 

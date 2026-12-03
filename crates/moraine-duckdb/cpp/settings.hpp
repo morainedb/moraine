@@ -20,6 +20,9 @@ std::optional<uint64_t> SettingBytes(duckdb::ClientContext &context, const char 
 
 std::string SettingString(duckdb::ClientContext &context, const char *name);
 
+// A boolean setting; false when unset.
+bool SettingEnabled(duckdb::ClientContext &context, const char *name);
+
 uint64_t SettingUnsigned(duckdb::ClientContext &context, const char *name);
 
 // The memory budgets the session's settings name; zero where a setting is

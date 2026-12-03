@@ -77,6 +77,13 @@ public:
 	                            const duckdb::TransactionChangeInformation &transaction_changes,
 	                            const duckdb::DuckLakeRetryConfig &retry_config) override;
 
+	//! False while typed commits are enabled: the typed route needs the
+	//! transaction's snapshot as its conflict baseline.
+	bool CanSkipSnapshotFetch(const duckdb::TransactionChangeInformation &changes) const override;
+	//! Note option changes, which the typed route leaves to the SQL loop.
+	duckdb::idx_t SetConfigOption(const duckdb::DuckLakeConfigOption &option) override;
+	bool ResetConfigOption(const duckdb::DuckLakeConfigOption &option) override;
+
 	using duckdb::DuckLakeMetadataManager::GetColumnMappings;
 	duckdb::vector<duckdb::DuckLakeColumnMappingInfo> GetColumnMappings(duckdb::optional_idx start_from) override;
 
@@ -198,6 +205,22 @@ private:
 
 	//! Registers [`ParentContextState`] on the metadata connection, once.
 	void RecordDrivingContext();
+
+	//! Whether this transaction set or reset a catalog option.
+	bool options_changed = false;
+
+	//! Whether `moraine_typed_commits` is on for the driving connection.
+	bool TypedCommitsEnabled() const;
+	//! Whether the transaction's changes are data changes the typed route
+	//! publishes: new data files, inline rows, delete files, and inline
+	//! deletions, with no catalog or maintenance change.
+	bool TypedRouteSupports(duckdb::DuckLakeTransaction &flush_transaction,
+	                        const duckdb::TransactionChangeInformation &transaction_changes) const;
+	//! Publishes an append-only commit as one typed request against the
+	//! transaction's snapshot, then reconciles DuckLake's local state.
+	void FlushChangesTyped(duckdb::DuckLakeTransaction &flush_transaction,
+	                       duckdb::DuckLakeSnapshot transaction_snapshot,
+	                       const duckdb::TransactionChangeInformation &transaction_changes);
 };
 
 //! Registers the manager under the prefix DuckLake extracts from a metadata

@@ -1448,6 +1448,8 @@ fn column_stats_from_proto(value: &TableColumnStatsValue) -> ColumnStats {
         min_value: value.min_value.clone(),
         max_value: value.max_value.clone(),
         extra_stats: value.extra_stats.clone(),
+        min_is_exact: value.min_is_exact,
+        max_is_exact: value.max_is_exact,
     }
 }
 

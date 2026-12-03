@@ -65,7 +65,7 @@ pub(crate) mod inline;
 mod memory;
 mod overlay;
 pub(crate) mod paging;
-mod rebase;
+pub(crate) mod rebase;
 use rebase::Rebase;
 
 use crate::transaction::operations::ChangeSet;
