@@ -368,19 +368,18 @@ suffix. A writer polls the manifest every five seconds. These are
 implementation constants and have no attach option.
 
 **Warming.** Every open validates the store and primes what its first
-statement reads in one concurrent batch: the format stamp and migration marker
-in `system`, the recorded log store in `current`, and the newest snapshot
-record, so the first statement owes no table open for any of them.
-`ReadOnlyCatalog::warm_store` then reads one entry of every segment the
-manifest lists, in retaining shape, so each written subspace's SST index and
-filter are resident for the first statement that opens it and, through the
-disk tier, for every later process. The three subspaces every statement
-reads, `system`, `current`, and `snapshot`, are brought in whole when their
-segment fits one read-ahead; every other subspace is one seek, its SST
-metadata and one block, so a cold scan's first read of inlined data or a
-schema version is served from the cache rather than three dependent round
-trips. The extension runs it on the handle's worker once the attach has
-returned, so the attach does not wait on it, and it is not configurable.
+statement reads in one concurrent batch: the format stamp and migration
+marker in `system`, the recorded log store in `current`, the newest snapshot
+record, and one entry of every other segment the manifest lists, in
+retaining shape, so each written subspace's SST index and filter are
+resident before the first statement opens it and, through the disk tier,
+for every later process. A segment of a megabyte or less is brought in
+whole, one request either way; a larger one is one seek, its SST metadata
+and one block, so an open never waits on a catalog's bulk. The batch runs
+inside the open, alongside
+the reads the open does anyway, so a cold scan's first read of inlined data
+or a schema version is served from the cache rather than racing a warm that
+starts after the attach returns; it is not configurable.
 `ReadOnlyCatalog::warm_tables` reads, in `seek().retain()` shape, the first
 entry of each named table's index and inline ranges, eight ranges at a time
 process-wide. The extension runs it after a commit for the tables the commit

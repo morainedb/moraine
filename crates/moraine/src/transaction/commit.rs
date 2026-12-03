@@ -258,18 +258,22 @@ pub(crate) async fn recorded_wal_store(tx: ReadHandle<'_>) -> Result<Option<Stri
 
 /// Validates the store an open found and primes what its first statement
 /// reads, in one batch: the format stamp and migration marker, the
-/// recorded log store, and the newest snapshot record. Each sits in a
-/// different subspace, so one round of table opens serves all three.
-/// Returns the format, or `None` for a store no writer has initialized.
+/// recorded log store, the newest snapshot record, and one entry of every
+/// other segment `manifest` lists. Each sits in a different subspace, so one
+/// round of table opens serves them all. Returns the format, or `None` for
+/// a store no writer has initialized.
 pub(crate) async fn validate_and_prime(
     tx: ReadHandle<'_>,
     wal_path: Option<&str>,
     log_resident: bool,
+    manifest: &slatedb::manifest::VersionedManifest,
 ) -> Result<Option<proto::FormatValue>> {
-    let (format, recorded, ()) = futures::try_join!(
+    let segments = crate::store::census::manifest_bytes(manifest).segments;
+    let (format, recorded, (), ()) = futures::try_join!(
         validate_format(tx, log_resident),
         recorded_wal_store(tx),
         prime_newest_snapshot(tx),
+        warm_written_segments(tx, &segments),
     )?;
     let Some(format) = format else {
         return Ok(None);
@@ -297,6 +301,16 @@ async fn prime_newest_snapshot(tx: ReadHandle<'_>) -> Result<()> {
     if let Err(error) = primed.await {
         debug!(%error, "could not prime the newest snapshot; the first statement reads it");
     }
+    Ok(())
+}
+
+/// Reads one entry of every written segment, best-effort, so the first
+/// statement's reads of any subspace find their SST metadata resident.
+async fn warm_written_segments(
+    tx: ReadHandle<'_>,
+    segments: &[crate::store::census::SegmentSize],
+) -> Result<()> {
+    let _ = crate::store::open::warm_written_segments(tx, segments).await;
     Ok(())
 }
 
@@ -530,7 +544,8 @@ async fn open_attempt(
     );
     let tx = begin_snapshot(&db)?;
 
-    match validate_and_prime(ReadHandle::Tx(&tx), wal_path, log_resident).await {
+    let manifest = db.status().current_manifest;
+    match validate_and_prime(ReadHandle::Tx(&tx), wal_path, log_resident, &manifest).await {
         Ok(Some(format)) => {
             tx.rollback();
             return Ok((db, counters, format.format_version, pacer));
@@ -570,7 +585,9 @@ async fn open_attempt(
         Err(err) if err.kind() == slatedb::ErrorKind::Transaction => {
             // Lost the bootstrap race: someone initialized concurrently.
             let tx = begin_snapshot(&db)?;
-            let validated = validate_and_prime(ReadHandle::Tx(&tx), wal_path, log_resident).await;
+            let manifest = db.status().current_manifest;
+            let validated =
+                validate_and_prime(ReadHandle::Tx(&tx), wal_path, log_resident, &manifest).await;
             tx.rollback();
             match validated {
                 Ok(Some(format)) => Ok((db, counters, format.format_version, pacer)),
@@ -777,7 +794,15 @@ pub(crate) async fn validate_reader(
     wal_path: Option<&str>,
     log_resident: bool,
 ) -> Result<u64> {
-    match validate_and_prime(ReadHandle::Reader(reader), wal_path, log_resident).await? {
+    let manifest = reader.status().current_manifest;
+    match validate_and_prime(
+        ReadHandle::Reader(reader),
+        wal_path,
+        log_resident,
+        &manifest,
+    )
+    .await?
+    {
         Some(format) => Ok(format.format_version),
         None => Err(Error::Corruption(
             "store is not an initialized moraine catalog; a read-only attach \

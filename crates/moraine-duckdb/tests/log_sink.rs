@@ -36,22 +36,22 @@ fn take_received() -> Vec<(usize, String)> {
     std::mem::take(&mut *received().lock().unwrap())
 }
 
-/// Drains events until the attach's background warming reports completion,
-/// so a later assertion is not reading that handle's stragglers.
-fn take_received_through_warming() -> Vec<(usize, String)> {
+/// Drains events until the attach's background publication reports
+/// completion, so a later assertion is not reading that handle's stragglers.
+fn take_received_through_publication() -> Vec<(usize, String)> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let mut events = Vec::new();
     loop {
         events.append(&mut take_received());
         if events
             .iter()
-            .any(|(_, message)| message.contains("background warming completed"))
+            .any(|(_, message)| message.contains("background publication completed"))
         {
             return events;
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "the attach's warming never reported completion: {events:?}"
+            "the attach's publication never reported completion: {events:?}"
         );
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
@@ -104,8 +104,8 @@ fn each_handles_events_reach_only_its_own_sink() {
 
     // Registration flushes the attach's own buffered events — emitted on
     // this thread and on the handle's worker threads — through the sink,
-    // and the attach's warming finishes on the worker after it.
-    let backlog = take_received_through_warming();
+    // and the attach's publication finishes on the worker after it.
+    let backlog = take_received_through_publication();
     assert!(
         backlog
             .iter()
@@ -131,7 +131,7 @@ fn each_handles_events_reach_only_its_own_sink() {
     unsafe {
         moraine_register_log_sink(second, Some(collect), std::ptr::without_provenance_mut(2));
     };
-    let second_backlog = take_received_through_warming();
+    let second_backlog = take_received_through_publication();
     assert!(
         second_backlog
             .iter()
