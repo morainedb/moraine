@@ -261,7 +261,7 @@ pub fn run_session_with_env(
             meta_dir,
             data_path,
         } => format!(
-            "ATTACH 'ducklake:{}' AS lake (DATA_PATH '{}');",
+            "ATTACH 'ducklake:{}' AS lake (DATA_PATH '{}', DUCKLAKE_VERSION '1.0');",
             meta_dir.join("meta.ducklake").display(),
             data_path.display()
         ),

@@ -210,7 +210,7 @@ the bundle's.
 The bundled source is the DuckLake commit the pinned DuckDB's own build-time pin
 selects (`.github/config/extensions/ducklake.cmake` in the `duckdb/duckdb`
 source tree names `GIT_URL https://github.com/duckdb/ducklake` at
-`GIT_TAG 08089b16dc8a18ce04abb6efd87e25cb4d64803a`), so the bundle tracks
+`GIT_TAG 32721f5b28cb0353db6645d345094a6d81809fe7`), so the bundle tracks
 exactly what `INSTALL ducklake` would install against this DuckDB: that commit,
 then DuckDB's own DuckLake patches, then the series on top.
 `patches/ducklake/source-pins` records that commit per supported DuckDB release;

@@ -1,8 +1,8 @@
 diff --git a/src/storage/ducklake_transaction_state.cpp b/src/storage/ducklake_transaction_state.cpp
-index e91f14b1..13d419cc 100644
+index 1a726ef8..8bfcb1d7 100644
 --- a/src/storage/ducklake_transaction_state.cpp
 +++ b/src/storage/ducklake_transaction_state.cpp
-@@ -2776,7 +2776,18 @@ void DuckLakeTransactionState::Commit(DuckLakeSnapshot transaction_snapshot,
+@@ -2986,7 +2986,18 @@ void DuckLakeTransactionState::Commit(DuckLakeSnapshot transaction_snapshot,
  			break;
  		} catch (std::exception &ex) {
  			ErrorData error(ex);

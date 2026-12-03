@@ -27,26 +27,10 @@ else()
         message(FATAL_ERROR "No patched DuckLake source pin for DuckDB ${DUCKDB_VERSION}")
     endif()
 
-    # DuckDB patches DuckLake itself before building it, and those patches are
-    # what make the pinned commit compile against this DuckDB at all. The
-    # series here targets that patched source, so theirs go on first — three-way,
-    # as DuckDB applies them with `patch`, which tolerates the same drift.
-    if(NOT DEFINED DUCKDB_MODULE_BASE_DIR)
-        message(FATAL_ERROR "DUCKDB_MODULE_BASE_DIR is unset: this file is included by DuckDB's build")
-    endif()
-    file(GLOB DUCKLAKE_UPSTREAM_PATCHES
-        "${DUCKDB_MODULE_BASE_DIR}/.github/patches/extensions/ducklake/*.patch")
-    if(DUCKLAKE_UPSTREAM_PATCHES STREQUAL "")
-        message(FATAL_ERROR "DuckDB ships no DuckLake patches; the series targets the patched source")
-    endif()
-    list(SORT DUCKLAKE_UPSTREAM_PATCHES)
-
     FetchContent_Declare(moraine_patched_ducklake
         GIT_REPOSITORY https://github.com/duckdb/ducklake.git
         GIT_TAG ${DUCKLAKE_SOURCE_COMMIT}
         PATCH_COMMAND
-            ${GIT_EXECUTABLE} apply --3way ${DUCKLAKE_UPSTREAM_PATCHES}
-        COMMAND
             ${GIT_EXECUTABLE} apply
             ${CMAKE_CURRENT_LIST_DIR}/0003-feat-share-the-DuckLake-inlined-table-cache.patch
             ${CMAKE_CURRENT_LIST_DIR}/0004-fix-retain-files-after-unknown-commit-outcomes.patch
@@ -54,6 +38,7 @@ else()
             ${CMAKE_CURRENT_LIST_DIR}/0011-perf-stage-snapshots-and-defer-inline-appends.patch
             ${CMAKE_CURRENT_LIST_DIR}/0012-perf-scope-and-stage-append-statistics.patch
             ${CMAKE_CURRENT_LIST_DIR}/0013-feat-authorize-orphan-deletion-before-removing-files.patch
+            ${CMAKE_CURRENT_LIST_DIR}/0014-fix-ordered-copy-for-duckdb-2.0.patch
     )
     FetchContent_GetProperties(moraine_patched_ducklake)
     if(NOT moraine_patched_ducklake_POPULATED)

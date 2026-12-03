@@ -1,8 +1,8 @@
 diff --git a/src/include/storage/ducklake_metadata_manager.hpp b/src/include/storage/ducklake_metadata_manager.hpp
-index 3689deb2..7c89c5e6 100644
+index 650ebef4..5c797ef5 100644
 --- a/src/include/storage/ducklake_metadata_manager.hpp
 +++ b/src/include/storage/ducklake_metadata_manager.hpp
-@@ -547,6 +547,16 @@ public:
+@@ -622,6 +622,16 @@ public:
  	//! SQL templates with {METADATA_CATALOG} / {SNAPSHOT_ID} placeholders, shared with the
  	//! server-side commit path.
  	static string InsertSnapshotSql();
@@ -20,10 +20,10 @@ index 3689deb2..7c89c5e6 100644
  	                                      const DuckLakeSnapshotCommit &commit_info);
  	static string UpdateGlobalTableStatsSql(const DuckLakeGlobalStatsInfo &stats, bool write_stats_exactness);
 diff --git a/src/include/storage/ducklake_transaction_state.hpp b/src/include/storage/ducklake_transaction_state.hpp
-index f6b19758..c047e1c8 100644
+index 3d975044..72d8b42e 100644
 --- a/src/include/storage/ducklake_transaction_state.hpp
 +++ b/src/include/storage/ducklake_transaction_state.hpp
-@@ -35,6 +35,8 @@ struct DuckLakeCommitContext {
+@@ -48,6 +48,8 @@ struct DuckLakeCommitContext {
  	//! Rewrites the delete files whose new deletes are not dated to the commit snapshot.
  	std::function<void(idx_t)> set_delete_commit_snapshot = [](idx_t) {
  	};
@@ -33,30 +33,30 @@ index f6b19758..c047e1c8 100644
  	std::function<unique_ptr<QueryResult>(DuckLakeSnapshot, string &)> execute_commit_batch;
  	//! Classifies metadata-catalog errors that are safe to retry.
 diff --git a/src/storage/ducklake_transaction.cpp b/src/storage/ducklake_transaction.cpp
-index c6f9fe92..7f93f88d 100644
+index 7f11c412..cbbc7f1a 100644
 --- a/src/storage/ducklake_transaction.cpp
 +++ b/src/storage/ducklake_transaction.cpp
-@@ -1623,6 +1623,9 @@ void DuckLakeTransaction::RunCommitLoop(DuckLakeSnapshot transaction_snapshot,
- 		// the client context has no active transaction during the commit
- 		state->local_changes.SetDeleteCommitSnapshot(*GetConnection().context, *this, commit_snapshot);
- 	};
+@@ -1692,6 +1692,9 @@ void DuckLakeTransaction::RunCommitLoop(DuckLakeSnapshot transaction_snapshot,
+ 	auto config_option_lock = ConfigOptionLockSql();
+ 	context.locks_config_options = !config_option_lock.empty();
+ 	bool option_lock_failed = false;
 +	context.try_write_snapshot = [&](DuckLakeSnapshot snapshot) {
 +		return metadata_manager->TryWriteSnapshot(snapshot);
 +	};
  	context.execute_commit_batch = [&](DuckLakeSnapshot snapshot, string &query) {
- 		auto result = metadata_manager->Execute(snapshot, query);
- 		for (auto &insert : inlined_inserts) {
-@@ -1633,6 +1636,9 @@ void DuckLakeTransaction::RunCommitLoop(DuckLakeSnapshot transaction_snapshot,
+ 		option_lock_failed = false;
+ 		unique_ptr<QueryResult> result;
+@@ -1706,6 +1709,9 @@ void DuckLakeTransaction::RunCommitLoop(DuckLakeSnapshot transaction_snapshot,
  			result = ExecuteStatement(std::move(insert));
  		}
  		inlined_inserts.clear();
-+		if (!result->HasError()) {
++		if (!result || !result->HasError()) {
 +			metadata_manager->FlushInlinedAppends(snapshot);
 +		}
- 		return result;
- 	};
- 	context.is_retryable_metadata_error = [&](const string &message) {
-@@ -1653,6 +1659,7 @@ void DuckLakeTransaction::RunCommitLoop(DuckLakeSnapshot transaction_snapshot,
+ 		if ((!result || !result->HasError()) && !config_option_lock.empty()) {
+ 			// the lock is taken last, so that it is only held until the commit
+ 			auto lock = config_option_lock;
+@@ -1746,6 +1752,7 @@ void DuckLakeTransaction::RunCommitLoop(DuckLakeSnapshot transaction_snapshot,
  		connection->Commit();
  	};
  	context.try_rollback = [&]() {
@@ -65,22 +65,24 @@ index c6f9fe92..7f93f88d 100644
  			connection->Rollback();
  		}
 diff --git a/src/storage/ducklake_transaction_state.cpp b/src/storage/ducklake_transaction_state.cpp
-index 01a741b6..fb60f1b5 100644
+index 75dc3bf5..dc38db4c 100644
 --- a/src/storage/ducklake_transaction_state.cpp
 +++ b/src/storage/ducklake_transaction_state.cpp
-@@ -2766,10 +2766,12 @@ void DuckLakeTransactionState::Commit(DuckLakeSnapshot transaction_snapshot,
+@@ -2965,7 +2965,6 @@ void DuckLakeTransactionState::Commit(DuckLakeSnapshot transaction_snapshot,
+ 			string batch_queries;
+ 			if (wrote_snapshot) {
+ 				// write the new snapshot
+-				batch_queries = DuckLakeMetadataManager::InsertSnapshotSql();
+ 				if (!expired_snapshots.empty()) {
+ 					batch_queries += DuckLakeMetadataManager::DeleteSnapshotsSql(expired_snapshots);
+ 				}
+@@ -2975,6 +2974,9 @@ void DuckLakeTransactionState::Commit(DuckLakeSnapshot transaction_snapshot,
+ 				batch_queries +=
+ 				    CommitChanges(commit_state, attempt_changes, stats, context, attempt_dropped_file_stats);
+ 				batch_queries += WriteSnapshotChanges(commit_state, attempt_changes, context.commit_info);
++				if (!context.try_write_snapshot(commit_snapshot)) {
++					batch_queries = DuckLakeMetadataManager::InsertSnapshotSql() + batch_queries;
++				}
  			}
- 			context.set_delete_commit_snapshot(commit_snapshot.snapshot_id);
- 			DuckLakeCommitState commit_state(commit_snapshot);
--			// write the new snapshot
--			string batch_queries = DuckLakeMetadataManager::InsertSnapshotSql();
--			batch_queries += CommitChanges(commit_state, attempt_changes, stats, context, attempt_dropped_file_stats);
-+			string batch_queries = CommitChanges(commit_state, attempt_changes, stats, context, attempt_dropped_file_stats);
- 			batch_queries += WriteSnapshotChanges(commit_state, attempt_changes, context.commit_info);
-+			// Changes finalize the snapshot's schema version and next-id counters.
-+			if (!context.try_write_snapshot(commit_snapshot)) {
-+				batch_queries = DuckLakeMetadataManager::InsertSnapshotSql() + batch_queries;
-+			}
  			auto res = context.execute_commit_batch(commit_snapshot, batch_queries);
  			if (res->HasError()) {
- 				auto &commit_error = res->GetErrorObject();

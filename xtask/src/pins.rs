@@ -1,6 +1,6 @@
 //! The `check-pins` task: every place that names a DuckDB version must
 //! name the one `.github/duckdb-versions` calls primary, and every place
-//! that names a DuckLake commit must name the one DuckDB declares.
+//! that names a DuckLake commit must match the explicit bundled source.
 //!
 //! A C++-ABI extension is refused by any DuckDB whose version string
 //! differs from the one in its metadata footer, so the pin is not a
@@ -12,9 +12,9 @@
 //! failure instead. The workflows that publish name no version at all:
 //! they build and prove whatever the manifest lists.
 //!
-//! The DuckLake commit rides along because it is not moraine's to pick:
-//! DuckDB hard-codes it, so a DuckDB bump moves it silently. Left
-//! unchecked it surfaces only in `e2e`, a whole extension build later.
+//! The bundled DuckLake source is selected independently in `source-pins`.
+//! The wire-contract suite validates that exact source against the supported
+//! DuckDB release; stock DuckLake must not be loaded alongside the bundle.
 
 use std::process::Command;
 
@@ -199,7 +199,9 @@ pub fn check_pins() -> anyhow::Result<()> {
     );
     println!("ok: every DuckDB version reference matches .github/duckdb-versions");
     if let Ok(commit) = &ducklake {
-        println!("ok: every DuckLake commit reference matches the one {pin} declares ({commit})");
+        println!(
+            "ok: every DuckLake commit reference matches the source paired with {pin} ({commit})"
+        );
     }
     Ok(())
 }
@@ -396,15 +398,30 @@ fn ducklake_release_problems(
     Ok(problems)
 }
 
-/// The DuckLake commit the pinned DuckDB declares, or the problem that
-/// stopped it being read.
+/// The explicit DuckLake source paired with the primary DuckDB release.
 fn pinned_ducklake_commit() -> Result<String, String> {
-    let config = read(DUCKLAKE_CONFIG).map_err(|error| {
-        format!("could not read {DUCKLAKE_CONFIG}: {error} (run `git submodule update --init`)")
-    })?;
-    declared_ducklake_commit(&config)
-        .map(str::to_owned)
-        .ok_or_else(|| format!("{DUCKLAKE_CONFIG} names no `GIT_TAG` commit"))
+    let pins = read(DUCKLAKE_RELEASE_PINS).map_err(|error| error.to_string())?;
+    bundled_ducklake_commit(&pins, duckdb_pin()).map(str::to_owned)
+}
+
+fn bundled_ducklake_commit<'a>(contents: &'a str, version: &str) -> Result<&'a str, String> {
+    let matching: Vec<_> = parse_source_pins(contents)
+        .into_iter()
+        .filter(|(release, _)| *release == version)
+        .collect();
+    let [(_, commit)] = matching.as_slice() else {
+        return Err(format!("expected one DuckLake source for {version}"));
+    };
+    if commit.len() != 40
+        || !commit
+            .chars()
+            .all(|character| character.is_ascii_hexdigit())
+    {
+        return Err(format!(
+            "DuckLake source for {version} must be a full commit"
+        ));
+    }
+    Ok(commit)
 }
 
 /// The DuckLake commit DuckDB's extension config declares — the one
@@ -458,7 +475,7 @@ fn ducklake_problems(commit: &str) -> anyhow::Result<Vec<String>> {
     match string_constant(&read(DUCKLAKE_PATCH_TASK)?, "DUCKLAKE_REVISION") {
         Some(revision) if revision == commit => {}
         Some(revision) => problems.push(format!(
-            "{DUCKLAKE_PATCH_TASK} fetches DuckLake `{revision}`, but {DUCKLAKE_CONFIG} \
+            "{DUCKLAKE_PATCH_TASK} fetches DuckLake `{revision}`, but {DUCKLAKE_RELEASE_PINS} \
              declares `{commit}`"
         )),
         None => problems.push(format!(
@@ -469,7 +486,7 @@ fn ducklake_problems(commit: &str) -> anyhow::Result<Vec<String>> {
     match string_constant(&read(WIRE_CONTRACT)?, "DUCKLAKE_SOURCE_COMMIT") {
         Some(pinned) if ducklake_commit_matches(commit, pinned) => {}
         Some(pinned) => problems.push(format!(
-            "{WIRE_CONTRACT} pins DuckLake `{pinned}`, but {DUCKLAKE_CONFIG} declares \
+            "{WIRE_CONTRACT} pins DuckLake `{pinned}`, but {DUCKLAKE_RELEASE_PINS} declares \
              `{commit}` — re-verify every pin in that file against the new DuckLake"
         )),
         None => problems.push(format!(
@@ -480,7 +497,7 @@ fn ducklake_problems(commit: &str) -> anyhow::Result<Vec<String>> {
     for file in DUCKLAKE_PROSE {
         if !read(file)?.contains(short) {
             problems.push(format!(
-                "{file} never names the DuckLake commit `{short}` that {DUCKLAKE_CONFIG} declares"
+                "{file} never names the DuckLake commit `{short}` that {DUCKLAKE_RELEASE_PINS} declares"
             ));
         }
     }
@@ -699,19 +716,24 @@ mod tests {
         );
     }
 
-    /// The checked-in tree agrees with the submodule it is pinned to —
-    /// the same assertion `check-pins` makes, run without the submodule
-    /// present being a hard requirement.
+    /// Bundled source selection is exact and independent of stock DuckLake.
     #[test]
-    fn every_pinned_ducklake_commit_is_the_one_duckdb_declares() {
-        let Ok(config) = read(DUCKLAKE_CONFIG) else {
-            return;
-        };
-        let Some(commit) = declared_ducklake_commit(&config) else {
-            panic!("{DUCKLAKE_CONFIG} names no GIT_TAG commit");
-        };
+    fn bundled_source_can_differ_from_stock_ducklake() {
+        let pins = "v2.0.1 32721f5b28cb0353db6645d345094a6d81809fe7\n";
         assert_eq!(
-            ducklake_problems(commit).expect("reading the pinned files"),
+            bundled_ducklake_commit(pins, "v2.0.1").expect("explicit source"),
+            "32721f5b28cb0353db6645d345094a6d81809fe7"
+        );
+        assert!(bundled_ducklake_commit(pins, "v2.0.0").is_err());
+        assert!(bundled_ducklake_commit(&format!("{pins}{pins}"), "v2.0.1").is_err());
+        assert!(bundled_ducklake_commit("v2.0.1 main", "v2.0.1").is_err());
+    }
+
+    #[test]
+    fn every_pinned_ducklake_commit_matches_the_bundled_source() {
+        let commit = pinned_ducklake_commit().expect("explicit bundled source");
+        assert_eq!(
+            ducklake_problems(&commit).expect("reading the pinned files"),
             Vec::<String>::new()
         );
     }
