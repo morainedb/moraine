@@ -176,5 +176,19 @@ runs:
         if ! git diff --quiet -- description.yml; then
           git add description.yml
           git commit -m "docs: pin community descriptor to ${{ inputs.tag }} [skip ci]"
-          git push origin HEAD:main
+          # Main moves while the matrix builds, and a push from the job's
+          # checkout is then rejected as non-fast-forward with the release
+          # already revealed. Replay the pin onto whatever main holds now.
+          for attempt in 1 2 3; do
+            git fetch origin main
+            git rebase origin/main
+            if git push origin HEAD:main; then
+              break
+            fi
+            if [ "$attempt" = 3 ]; then
+              echo "::error::could not push the descriptor pin after three attempts" >&2
+              exit 1
+            fi
+            sleep $((attempt * 10))
+          done
         fi
