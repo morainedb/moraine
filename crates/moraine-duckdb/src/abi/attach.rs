@@ -18,6 +18,7 @@ use super::{
     wal_store::{MoraineWalStore, borrow_wal_store, refuse_wal_store_in_data_path},
 };
 use crate::{
+    abi::guard_into,
     error::{AbiError, MoraineError, codes},
     runtime::{
         AttachedCatalog, CANCELLED_ATTACH_SHUTDOWN, DataFiles, DataSlot, MoraineCatalogHandle,
@@ -749,9 +750,6 @@ pub unsafe extern "C" fn moraine_attach_with_options(
         // Before anything that could emit an event.
         crate::logging::install();
         crate::memory::install();
-        if out.is_null() {
-            return Err(AbiError::invalid_argument("`out` is null"));
-        }
         // SAFETY: `path` validity is this function's own safety contract.
         let path_str = unsafe { borrow_str(path, "path") }?;
         // SAFETY: `cache_dir` validity is this function's own safety contract.
@@ -860,17 +858,8 @@ pub unsafe extern "C" fn moraine_attach_with_options(
         )
     };
 
-    // SAFETY: `err` validity is this function's own safety contract.
-    match unsafe { guard(err, attempt) } {
-        Ok(handle) => {
-            // SAFETY: checked non-null above; caller contract.
-            unsafe {
-                *out = Box::into_raw(handle);
-            }
-            codes::OK
-        }
-        Err(code) => code,
-    }
+    // SAFETY: `err` and `out` validity is this function's own safety contract.
+    unsafe { guard_into(err, out, || attempt().map(Box::into_raw)) }
 }
 
 /// Opens a catalog with the default reader publication interval.
@@ -953,12 +942,6 @@ pub unsafe extern "C" fn moraine_data_path(
     err: *mut MoraineError,
 ) -> i32 {
     let attempt = || -> Result<(), AbiError> {
-        if handle.is_null() {
-            return Err(AbiError::invalid_argument("`handle` is null"));
-        }
-        if out.is_null() {
-            return Err(AbiError::invalid_argument("`out` is null"));
-        }
         // SAFETY: caller contract for `handle`.
         let handle_ref = unsafe { &*handle };
         // SAFETY: caller contract for `probe`/`probe_ctx`.
@@ -1003,12 +986,6 @@ pub unsafe extern "C" fn moraine_catalog_version(
     err: *mut MoraineError,
 ) -> i32 {
     let attempt = || -> Result<(), AbiError> {
-        if handle.is_null() {
-            return Err(AbiError::invalid_argument("`handle` is null"));
-        }
-        if out.is_null() {
-            return Err(AbiError::invalid_argument("`out` is null"));
-        }
         // SAFETY: caller contract for `handle`.
         let handle_ref = unsafe { &*handle };
         // SAFETY: caller contract for `probe`/`probe_ctx`.
@@ -1058,9 +1035,6 @@ pub unsafe extern "C" fn moraine_raise_catalog_version(
     err: *mut MoraineError,
 ) -> i32 {
     let attempt = || -> Result<(), AbiError> {
-        if handle.is_null() {
-            return Err(AbiError::invalid_argument("`handle` is null"));
-        }
         if out_from.is_null() || out_to.is_null() {
             return Err(AbiError::invalid_argument("`out_from`/`out_to` is null"));
         }
@@ -1151,9 +1125,6 @@ pub unsafe extern "C" fn moraine_migrate_with_wal_store(
         // Before anything that could emit an event.
         crate::logging::install();
         crate::memory::install();
-        if out.is_null() {
-            return Err(AbiError::invalid_argument("`out` is null"));
-        }
         // SAFETY: `path` validity is this function's own safety contract.
         let path_str = unsafe { borrow_str(path, "path") }?;
         // SAFETY: `cache_dir` validity is this function's own safety contract.
@@ -1246,9 +1217,6 @@ pub unsafe extern "C" fn moraine_raise_format(
     err: *mut MoraineError,
 ) -> i32 {
     let attempt = || -> Result<(), AbiError> {
-        if handle.is_null() {
-            return Err(AbiError::invalid_argument("`handle` is null"));
-        }
         if out_from.is_null() || out_to.is_null() {
             return Err(AbiError::invalid_argument("output pointer is null"));
         }
@@ -1309,9 +1277,6 @@ pub unsafe extern "C" fn moraine_catalog_encrypted(
     err: *mut MoraineError,
 ) -> i32 {
     let attempt = || -> Result<bool, AbiError> {
-        if handle.is_null() {
-            return Err(AbiError::invalid_argument("`handle` is null"));
-        }
         if out_encrypted.is_null() {
             return Err(AbiError::invalid_argument("`out_encrypted` is null"));
         }

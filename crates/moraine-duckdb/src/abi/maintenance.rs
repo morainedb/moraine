@@ -9,6 +9,7 @@ use std::{
 
 use super::{borrow_str, free_array, free_c_string, guard, handle_list, to_c_string};
 use crate::{
+    abi::{borrow, borrow_slice},
     error::{AbiError, MoraineError, codes},
     runtime::{MoraineCatalogHandle, MoraineInterruptProbe},
 };
@@ -41,11 +42,8 @@ pub unsafe extern "C" fn moraine_maintain(
     err: *mut MoraineError,
 ) -> i32 {
     let attempt = || -> Result<(), AbiError> {
-        if handle.is_null() {
-            return Err(AbiError::invalid_argument("`handle` is null"));
-        }
         // SAFETY: caller contract for `handle`.
-        let handle_ref = unsafe { &*handle };
+        let handle_ref = unsafe { borrow(handle, "handle") }?;
 
         // Deferred index additions finish before dead ranges are reclaimed.
         let files = handle_ref.data_files()?;
@@ -159,7 +157,7 @@ pub unsafe extern "C" fn moraine_maintenance_boundary(
             ));
         }
         // SAFETY: caller contract for the live handle and writable outputs.
-        let handle = unsafe { &*handle };
+        let handle = unsafe { borrow(handle, "handle") }?;
         let state = handle.block_on(handle.catalog.reads().maintenance_state())?;
         // SAFETY: validated non-null outputs are writable by caller contract.
         unsafe {
@@ -269,22 +267,10 @@ pub unsafe extern "C" fn moraine_maintenance_status_record(
     err: *mut MoraineError,
 ) -> i32 {
     let attempt = || -> Result<(), AbiError> {
-        if handle.is_null() {
-            return Err(AbiError::invalid_argument("`handle` is null"));
-        }
         // SAFETY: caller contract.
         let trigger = unsafe { borrow_str(trigger, "trigger") }?.to_owned();
-        let raw_steps = if steps.is_null() {
-            if steps_len != 0 {
-                return Err(AbiError::invalid_argument(
-                    "`steps` is null but its length is nonzero",
-                ));
-            }
-            &[]
-        } else {
-            // SAFETY: caller contract.
-            unsafe { std::slice::from_raw_parts(steps, steps_len) }
-        };
+        // SAFETY: caller contract for `steps`.
+        let raw_steps = unsafe { borrow_slice(steps, steps_len, "steps") }?;
         let status_steps = raw_steps
             .iter()
             .map(|input| {
@@ -319,7 +305,7 @@ pub unsafe extern "C" fn moraine_maintenance_status_record(
         }
 
         // SAFETY: caller contract for `handle`.
-        let handle_ref = unsafe { &*handle };
+        let handle_ref = unsafe { borrow(handle, "handle") }?;
         handle_ref.block_on(handle_ref.catalog.writer()?.record_maintenance_pass(pass))?;
         Ok(())
     };
@@ -1217,14 +1203,11 @@ pub unsafe extern "C" fn moraine_head_stamp(
     err: *mut MoraineError,
 ) -> i32 {
     let attempt = || -> Result<Option<(u64, u64)>, AbiError> {
-        if handle.is_null() {
-            return Err(AbiError::invalid_argument("`handle` is null"));
-        }
         if out_snapshot_id.is_null() || out_batch_seq.is_null() || out_present.is_null() {
             return Err(AbiError::invalid_argument("output pointer is null"));
         }
         // SAFETY: caller contract for `handle`.
-        let handle_ref = unsafe { &*handle };
+        let handle_ref = unsafe { borrow(handle, "handle") }?;
         // SAFETY: `probe`/`probe_ctx` validity is the caller's contract.
         let head = unsafe {
             handle_ref.block_on_cancellable(
@@ -1320,11 +1303,8 @@ pub unsafe extern "C" fn moraine_sweep_row_summaries(
     err: *mut MoraineError,
 ) -> i32 {
     let attempt = || -> Result<(), AbiError> {
-        if handle.is_null() {
-            return Err(AbiError::invalid_argument("`handle` is null"));
-        }
         // SAFETY: caller contract for `handle`.
-        let handle_ref = unsafe { &*handle };
+        let handle_ref = unsafe { borrow(handle, "handle") }?;
 
         let files = handle_ref.data_files()?;
         let Some(data_store) = files.store else {

@@ -21,7 +21,7 @@ use bytes::Bytes;
 use moraine::ffi_support::inline::{InlineBodies, InlineScanCursor, InlineScanKind};
 
 use crate::{
-    abi::{free_array, guard, write_reserved_array},
+    abi::{borrow, free_array, guard, guard_into, write_reserved_array},
     error::{AbiError, MoraineError, codes},
     runtime::{MoraineCatalogHandle, MoraineInterruptProbe},
 };
@@ -215,15 +215,9 @@ pub unsafe extern "C" fn moraine_inline_scan_open(
     err: *mut MoraineError,
 ) -> i32 {
     let attempt = || -> Result<Box<MoraineInlineScanCursor>, AbiError> {
-        if handle.is_null() {
-            return Err(AbiError::invalid_argument("`handle` is null"));
-        }
-        if out_cursor.is_null() {
-            return Err(AbiError::invalid_argument("output pointer is null"));
-        }
         let kind = decode_scan_kind(scan_kind)?;
         // SAFETY: caller contract for `handle`.
-        let handle_ref = unsafe { &*handle };
+        let handle_ref = unsafe { borrow(handle, "handle") }?;
         // SAFETY: `probe`/`probe_ctx` validity is this function's own
         // safety contract.
         let cursor = unsafe {
@@ -248,17 +242,9 @@ pub unsafe extern "C" fn moraine_inline_scan_open(
         }))
     };
 
-    // SAFETY: `err` validity is this function's own safety contract.
-    match unsafe { guard(err, attempt) } {
-        Ok(cursor) => {
-            // SAFETY: checked non-null above; caller contract.
-            unsafe {
-                *out_cursor = Box::into_raw(cursor);
-            }
-            codes::OK
-        }
-        Err(code) => code,
-    }
+    // SAFETY: `err` and `out_cursor` validity is this function's own safety
+    // contract.
+    unsafe { guard_into(err, out_cursor, || attempt().map(Box::into_raw)) }
 }
 
 /// Serves `cursor`'s next window: at most `max_rows` rows in scan order,
@@ -291,9 +277,6 @@ pub unsafe extern "C" fn moraine_inline_scan_next(
     err: *mut MoraineError,
 ) -> i32 {
     let attempt = || -> Result<(Vec<MoraineInlineRow>, Vec<MoraineInlineChunk>, moraine::MemoryReservation, moraine::MemoryReservation), AbiError> {
-        if cursor.is_null() {
-            return Err(AbiError::invalid_argument("`cursor` is null"));
-        }
         if out_items.is_null()
             || out_len.is_null()
             || out_chunks.is_null()
@@ -302,7 +285,7 @@ pub unsafe extern "C" fn moraine_inline_scan_next(
             return Err(AbiError::invalid_argument("output pointer is null"));
         }
         // SAFETY: caller contract above.
-        let cursor_ref = unsafe { &*cursor };
+        let cursor_ref = unsafe { borrow(cursor, "cursor") }?;
         // SAFETY: `catalog` outlives `cursor` per `moraine_inline_scan_open`'s
         // contract.
         let catalog_ref = unsafe { &*cursor_ref.catalog };
@@ -435,14 +418,11 @@ pub unsafe extern "C" fn moraine_inline_schemas(
 ) -> i32 {
     let attempt =
         || -> Result<(Vec<MoraineInlineSchemaRow>, moraine::MemoryReservation), AbiError> {
-            if handle.is_null() {
-                return Err(AbiError::invalid_argument("`handle` is null"));
-            }
             if out_items.is_null() || out_len.is_null() {
                 return Err(AbiError::invalid_argument("output pointer is null"));
             }
             // SAFETY: caller contract for `handle`.
-            let handle_ref = unsafe { &*handle };
+            let handle_ref = unsafe { borrow(handle, "handle") }?;
             // SAFETY: `probe`/`probe_ctx` validity is this function's own
             // safety contract.
             let schemas = unsafe {
@@ -531,14 +511,11 @@ pub unsafe extern "C" fn moraine_inline_table_registered(
     err: *mut MoraineError,
 ) -> i32 {
     let attempt = || -> Result<bool, AbiError> {
-        if handle.is_null() {
-            return Err(AbiError::invalid_argument("`handle` is null"));
-        }
         if out_registered.is_null() {
             return Err(AbiError::invalid_argument("`out_registered` is null"));
         }
         // SAFETY: caller contract for `handle`.
-        let handle_ref = unsafe { &*handle };
+        let handle_ref = unsafe { borrow(handle, "handle") }?;
         // SAFETY: `probe`/`probe_ctx` validity is this function's own
         // safety contract.
         unsafe {
@@ -584,14 +561,11 @@ pub unsafe extern "C" fn moraine_inline_net_row_count(
     err: *mut MoraineError,
 ) -> i32 {
     let attempt = || -> Result<u64, AbiError> {
-        if handle.is_null() {
-            return Err(AbiError::invalid_argument("`handle` is null"));
-        }
         if out_count.is_null() {
             return Err(AbiError::invalid_argument("`out_count` is null"));
         }
         // SAFETY: caller contract for `handle`.
-        let handle_ref = unsafe { &*handle };
+        let handle_ref = unsafe { borrow(handle, "handle") }?;
         // SAFETY: `probe`/`probe_ctx` validity is this function's own
         // safety contract.
         unsafe {
@@ -639,11 +613,8 @@ pub unsafe extern "C" fn moraine_inline_reregister_stranded(
     err: *mut MoraineError,
 ) -> i32 {
     let attempt = || -> Result<u64, AbiError> {
-        if handle.is_null() {
-            return Err(AbiError::invalid_argument("`handle` is null"));
-        }
         // SAFETY: caller contract for `handle`.
-        let handle_ref = unsafe { &*handle };
+        let handle_ref = unsafe { borrow(handle, "handle") }?;
         // SAFETY: `probe`/`probe_ctx` validity is this function's own
         // safety contract.
         let repaired = unsafe {
@@ -700,14 +671,11 @@ pub unsafe extern "C" fn moraine_inline_registered_tables(
 ) -> i32 {
     let attempt =
         || -> Result<(Vec<MoraineInlineTableRow>, moraine::MemoryReservation), AbiError> {
-            if handle.is_null() {
-                return Err(AbiError::invalid_argument("`handle` is null"));
-            }
             if out_items.is_null() || out_len.is_null() {
                 return Err(AbiError::invalid_argument("output pointer is null"));
             }
             // SAFETY: caller contract for `handle`.
-            let handle_ref = unsafe { &*handle };
+            let handle_ref = unsafe { borrow(handle, "handle") }?;
             // SAFETY: `probe`/`probe_ctx` validity is this function's own
             // safety contract.
             let tables = unsafe {
@@ -782,14 +750,11 @@ pub unsafe extern "C" fn moraine_inline_file_delete_table_exists(
     err: *mut MoraineError,
 ) -> i32 {
     let attempt = || -> Result<bool, AbiError> {
-        if handle.is_null() {
-            return Err(AbiError::invalid_argument("`handle` is null"));
-        }
         if out_exists.is_null() {
             return Err(AbiError::invalid_argument("`out_exists` is null"));
         }
         // SAFETY: caller contract for `handle`.
-        let handle_ref = unsafe { &*handle };
+        let handle_ref = unsafe { borrow(handle, "handle") }?;
         // SAFETY: `probe`/`probe_ctx` validity is this function's own
         // safety contract.
         unsafe {
@@ -912,14 +877,11 @@ unsafe fn file_deletions(
 ) -> i32 {
     let attempt =
         || -> Result<(Vec<MoraineInlineFileDeleteRow>, moraine::MemoryReservation), AbiError> {
-            if handle.is_null() {
-                return Err(AbiError::invalid_argument("`handle` is null"));
-            }
             if out_items.is_null() || out_len.is_null() {
                 return Err(AbiError::invalid_argument("output pointer is null"));
             }
             // SAFETY: caller contract for `handle`.
-            let handle_ref = unsafe { &*handle };
+            let handle_ref = unsafe { borrow(handle, "handle") }?;
             // SAFETY: `probe`/`probe_ctx` validity is this function's own
             // safety contract.
             let file_deletes = unsafe {

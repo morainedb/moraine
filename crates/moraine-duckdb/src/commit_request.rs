@@ -17,7 +17,7 @@ use moraine::{
 };
 
 use crate::{
-    abi::{borrow_str, free_array, guard, reserve_array, write_reserved_array},
+    abi::{borrow, borrow_str, free_array, guard, reserve_array, write_reserved_array},
     error::{AbiError, MoraineError, codes},
     runtime::{MoraineCatalogHandle, MoraineInterruptProbe},
     staged::MoraineCell,
@@ -168,14 +168,13 @@ pub unsafe extern "C" fn moraine_commit_request_add(
     err: *mut MoraineError,
 ) -> i32 {
     let attempt = || -> Result<(), AbiError> {
-        if request.is_null() {
-            return Err(AbiError::invalid_argument("`request` is null"));
-        }
         // SAFETY: caller contract for `cells`.
         let cells = unsafe { decode_cells(cells, cells_len) }?;
         let operation = decode::operation(kind, &cells)?;
         // SAFETY: caller contract for `request`.
-        unsafe { &*request }.operations()?.push(operation);
+        unsafe { borrow(request, "request") }?
+            .operations()?
+            .push(operation);
         Ok(())
     };
     // SAFETY: `err` validity is this function's own safety contract.
@@ -201,13 +200,10 @@ pub unsafe extern "C" fn moraine_commit_request_add_detail(
     err: *mut MoraineError,
 ) -> i32 {
     let attempt = || -> Result<(), AbiError> {
-        if request.is_null() {
-            return Err(AbiError::invalid_argument("`request` is null"));
-        }
         // SAFETY: caller contract for `cells`.
         let cells = unsafe { decode_cells(cells, cells_len) }?;
         // SAFETY: caller contract for `request`.
-        let mut operations = unsafe { &*request }.operations()?;
+        let mut operations = unsafe { borrow(request, "request") }?.operations()?;
         let last = operations.last_mut().ok_or_else(|| {
             AbiError::invalid_argument(
                 "commit request: a detail must follow the operation it belongs to",
@@ -247,9 +243,6 @@ pub unsafe extern "C" fn moraine_commit_request_inline_insert(
     err: *mut MoraineError,
 ) -> i32 {
     let attempt = || -> Result<(), AbiError> {
-        if request.is_null() {
-            return Err(AbiError::invalid_argument("`request` is null"));
-        }
         let table = match table_kind {
             0 => ObjectRef::Existing(TableId::new(table_id)),
             1 => ObjectRef::Created(Placeholder::new(table_id)),
@@ -270,7 +263,7 @@ pub unsafe extern "C" fn moraine_commit_request_inline_insert(
             row_count,
         };
         // SAFETY: caller contract for `request`.
-        unsafe { &*request }
+        unsafe { borrow(request, "request") }?
             .operations()?
             .push(RequestOperation::InlineInsert {
                 table,
@@ -306,9 +299,6 @@ pub unsafe extern "C" fn moraine_commit_request_inline_table(
     err: *mut MoraineError,
 ) -> i32 {
     let attempt = || -> Result<(), AbiError> {
-        if request.is_null() {
-            return Err(AbiError::invalid_argument("`request` is null"));
-        }
         let table = match table_kind {
             0 => ObjectRef::Existing(TableId::new(table_id)),
             1 => ObjectRef::Created(Placeholder::new(table_id)),
@@ -321,13 +311,13 @@ pub unsafe extern "C" fn moraine_commit_request_inline_table(
         // SAFETY: caller contract for the byte arguments.
         let arrow_schema = unsafe { copy_bytes(arrow_schema, arrow_schema_len, "arrow_schema") }?;
         // SAFETY: caller contract for `request`.
-        unsafe { &*request }
-            .operations()?
-            .push(RequestOperation::RegisterInlineTable {
+        unsafe { borrow(request, "request") }?.operations()?.push(
+            RequestOperation::RegisterInlineTable {
                 table,
                 schema_version,
                 arrow_schema,
-            });
+            },
+        );
         Ok(())
     };
     // SAFETY: `err` validity is this function's own safety contract.
@@ -378,9 +368,6 @@ pub unsafe extern "C" fn moraine_commit_request_submit(
     err: *mut MoraineError,
 ) -> i32 {
     let attempt = || -> Result<MoraineCommitReceipt, AbiError> {
-        if handle.is_null() {
-            return Err(AbiError::invalid_argument("`handle` is null"));
-        }
         if request.is_null() {
             return Err(AbiError::invalid_argument("`request` is null"));
         }
@@ -388,9 +375,9 @@ pub unsafe extern "C" fn moraine_commit_request_submit(
             return Err(AbiError::invalid_argument("`out` is null"));
         }
         // SAFETY: caller contract for `handle`.
-        let handle_ref = unsafe { &*handle };
+        let handle_ref = unsafe { borrow(handle, "handle") }?;
         // SAFETY: caller contract for `request`.
-        let operations = unsafe { &*request }.operations()?.clone();
+        let operations = unsafe { borrow(request, "request") }?.operations()?.clone();
         let request = CommitRequest {
             baseline: SnapshotId::new(baseline),
             operations,

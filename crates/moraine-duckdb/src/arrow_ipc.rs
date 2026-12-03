@@ -33,7 +33,7 @@ use arrow::{
 use bytes::Bytes;
 
 use crate::{
-    abi::guard,
+    abi::{borrow, guard},
     error::{AbiError, MoraineError, codes},
     inline::MoraineInlineChunk,
 };
@@ -406,7 +406,7 @@ pub unsafe extern "C" fn moraine_arrow_decode_inline_chunk_with_schema(
             return Err(AbiError::invalid_argument("null schema or inline chunk"));
         }
         // SAFETY: caller guarantees `schema` is a live handle.
-        let schema = unsafe { &*schema }.schema.clone();
+        let schema = unsafe { borrow(schema, "schema") }?.schema.clone();
         // SAFETY: caller guarantees `chunk` is one live, unconsumed value.
         let body = unsafe { (&mut *chunk).take_bytes() }?;
         decode_inline_body(schema, body)
