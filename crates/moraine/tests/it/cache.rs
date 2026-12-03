@@ -1030,19 +1030,19 @@ async fn an_open_leaves_its_reads_resident_for_the_next() {
         let status = moraine::cache_status();
         status.metadata_evictions + status.block_evictions
     };
+    // The second open's own counters: the process-wide tally also moves
+    // for every other catalog this test binary has open.
     let evicted_before = evicted();
-    let baseline = moraine::cache_tally();
     let second = Catalog::open_read_only(object_store, options)
         .await
         .unwrap();
-    let after_second = moraine::cache_tally();
-    let refetched = (after_second.metadata_misses - baseline.metadata_misses)
-        + (after_second.block_misses - baseline.block_misses);
+    let after_second = second.cache_tally();
+    let refetched = after_second.metadata_misses + after_second.block_misses;
     let evictions = evicted().saturating_sub(evicted_before);
     assert!(
         refetched <= evictions,
         "a second open re-read {refetched} entries the first admitted, \
-         with {evictions} evicted between them: {baseline:?} then {after_second:?}"
+         with {evictions} evicted between them: {after_second:?}"
     );
     second.close().await.unwrap();
     reader.close().await.unwrap();
