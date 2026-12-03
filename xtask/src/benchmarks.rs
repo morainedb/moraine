@@ -363,7 +363,7 @@ fn core_steps(output: &Path) -> Vec<Step> {
                 "--",
                 "--include-ignored",
                 "--nocapture",
-                "measure_staged_conflict_check_by_retained_snapshots",
+                "measure_conflict_check_by_retained_snapshots",
             ],
         )
         // It drives a real CLI, so both the CLI and the packaged

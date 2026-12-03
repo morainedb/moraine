@@ -117,10 +117,13 @@ fn report_sql() -> &'static str {
          FROM duckdb_logs_parsed('DuckLakeMetadata') WHERE catalog = 'lake'\n\
      ), core AS (\n\
          SELECT count(*) AS commits,\n\
-                coalesce(sum(try_cast(regexp_extract(message, 'elapsed_ms=([0-9]+)', 1) AS UBIGINT)), 0) AS elapsed_ms,\n\
-                coalesce(sum(try_cast(regexp_extract(message, 'staged_bytes=([0-9]+)', 1) AS UBIGINT)), 0) AS staged_bytes\n\
+                coalesce(sum(try_cast(regexp_extract(message, 'elapsed_ms=([0-9]+)', 1) AS UBIGINT)), 0) AS elapsed_ms\n\
          FROM duckdb_logs\n\
-         WHERE type = 'moraine' AND contains(message, 'staged commit landed')\n\
+         WHERE type = 'moraine' AND contains(message, ': commit landed')\n\
+     ), staged AS (\n\
+         SELECT coalesce(sum(try_cast(regexp_extract(message, 'staged_bytes=([0-9]+)', 1) AS UBIGINT)), 0) AS staged_bytes\n\
+         FROM duckdb_logs\n\
+         WHERE type = 'moraine' AND contains(message, ': commit staged')\n\
      ), durable AS (\n\
          SELECT count(*) AS commits,\n\
                 coalesce(sum(try_cast(regexp_extract(message, 'elapsed_ms=([0-9]+\\.?[0-9]*)', 1) AS DOUBLE)), 0) AS elapsed_ms\n\
@@ -135,14 +138,14 @@ fn report_sql() -> &'static str {
      ), after AS (SELECT * FROM moraine_object_store_tally('lake'))\n\
      SELECT '__MORAINE_COMMIT_BENCH__', metadata.statements, metadata.elapsed_ms,\n\
             committed_scan.scans, committed_scan.elapsed_ms,\n\
-            core.commits, core.elapsed_ms, core.staged_bytes,\n\
+            core.commits, core.elapsed_ms, staged.staged_bytes,\n\
             durable.commits, durable.elapsed_ms,\n\
             after.main_gets - before.main_gets, after.main_get_ms - before.main_get_ms,\n\
             after.main_puts - before.main_puts, after.main_put_ms - before.main_put_ms,\n\
             after.wal_gets - before.wal_gets, after.wal_get_ms - before.wal_get_ms,\n\
             after.wal_puts - before.wal_puts, after.wal_put_ms - before.wal_put_ms,\n\
             after.errors - before.errors\n\
-     FROM metadata, committed_scan, core, durable, after, io_before AS before;"
+     FROM metadata, committed_scan, core, staged, durable, after, io_before AS before;"
 }
 
 fn run_once(
