@@ -36,9 +36,10 @@
 //!   what the build and validation matrices are generated from.
 //! - `bump-duckdb <version>` moves the primary pin to a new DuckDB release,
 //!   writing every place `check-pins` checks (see `bump.rs`).
-//! - `pin-descriptor <tag> <sha>` stamps `description.yml` with a release;
-//!   `community-pr` opens the pull request carrying it to DuckDB's community
-//!   extension repository (see `community.rs`).
+//! - `community-pr <tag>` pins `description.yml` to a published release and
+//!   opens the pull request carrying it to DuckDB's community extension
+//!   repository; `pin-descriptor <tag> <sha>` is the pin alone (see
+//!   `community.rs`).
 
 use anyhow::bail;
 

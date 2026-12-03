@@ -1,6 +1,7 @@
-//! The community descriptor: `pin-descriptor` stamps the root
-//! `description.yml` with a release, and `community-pr` carries that file
-//! into a pull request against DuckDB's community extension repository.
+//! The community descriptor: `community-pr <tag>` pins the root
+//! `description.yml` to a published release and carries it into a pull
+//! request against DuckDB's community extension repository;
+//! `pin-descriptor` is the pin alone.
 
 use std::{fs, process::Command};
 
@@ -9,6 +10,7 @@ use anyhow::{Context, bail, ensure};
 use crate::duckdb::{run, workspace_root};
 
 const DESCRIPTOR: &str = "description.yml";
+const ORIGIN: &str = "morainedb/moraine";
 const UPSTREAM: &str = "duckdb/community-extensions";
 const UPSTREAM_PATH: &str = "extensions/moraine/description.yml";
 const TAG_PREFIX: &str = "ext-v";
@@ -32,31 +34,27 @@ pub fn pin_descriptor(arguments: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Opens, or refreshes, the pull request that moves the community
-/// repository's copy of the descriptor to the release the root one names.
-/// Needs `git` and an authenticated `gh` for the account that owns the fork.
+/// Pins the root descriptor to the published release `tag` names, then
+/// opens, or refreshes, the pull request that moves the community
+/// repository's copy to it. The root pin is left uncommitted for the
+/// maintainer to land. Needs `git` and an authenticated `gh` for the
+/// account that owns the fork.
 pub fn community_pr(arguments: &[String]) -> anyhow::Result<()> {
-    ensure!(
-        arguments.is_empty(),
-        "usage: cargo xtask community-pr (takes no arguments)"
-    );
+    let [tag] = arguments else {
+        bail!("usage: cargo xtask community-pr <ext-v<version>[-build.N]>");
+    };
+    let version = version_from_tag(tag)?;
+    let sha = published_release_commit(tag)?;
 
     let root = workspace_root();
-    let descriptor = fs::read_to_string(root.join(DESCRIPTOR))
-        .with_context(|| format!("reading {DESCRIPTOR}"))?;
-    let version = field(&descriptor, "version")?;
-    let sha = field(&descriptor, "ref")?;
-    let tag = format!("{TAG_PREFIX}{version}");
-    let tagged = capture(
-        Command::new("git")
-            .args(["ls-remote", "--tags", "origin", &tag])
-            .current_dir(&root),
+    let path = root.join(DESCRIPTOR);
+    let descriptor = pinned(
+        &fs::read_to_string(&path).with_context(|| format!("reading {DESCRIPTOR}"))?,
+        version,
+        &sha,
     )?;
-    ensure!(
-        tagged.starts_with(sha),
-        "{DESCRIPTOR} names version {version} at {sha}, but `{tag}` is at {}; release first, or pull main",
-        tagged.split_whitespace().next().unwrap_or("no commit")
-    );
+    fs::write(&path, &descriptor).with_context(|| format!("writing {DESCRIPTOR}"))?;
+    println!("pinned {DESCRIPTOR} to {tag} at {sha}; commit it on main");
 
     let login = capture(Command::new("gh").args(["api", "user", "--jq", ".login"]))?
         .trim()
@@ -112,9 +110,35 @@ pub fn community_pr(arguments: &[String]) -> anyhow::Result<()> {
         .args([
             "pr", "create", "--repo", UPSTREAM, "--head", &head, "--title", &title, "--body",
         ])
-        .arg(pr_body(first, version, sha))
+        .arg(pr_body(first, version, &sha))
         .current_dir(&checkout))?;
     Ok(())
+}
+
+/// The commit a published `ext-v*` release points at. A draft or a bare
+/// tag is refused: the community repository builds what the release ships.
+fn published_release_commit(tag: &str) -> anyhow::Result<String> {
+    let draft = capture(Command::new("gh").args([
+        "release", "view", tag, "--repo", ORIGIN, "--json", "isDraft", "--jq", ".isDraft",
+    ]))
+    .with_context(|| format!("`{tag}` has no release on {ORIGIN}; publish it first"))?;
+    ensure!(
+        draft.trim() == "false",
+        "`{tag}` is still a draft release; the community repository builds what a release ships"
+    );
+    let sha = capture(Command::new("gh").args([
+        "api",
+        &format!("repos/{ORIGIN}/commits/{tag}"),
+        "--jq",
+        ".sha",
+    ]))?
+    .trim()
+    .to_owned();
+    ensure!(
+        sha.len() == 40 && sha.chars().all(|c| c.is_ascii_hexdigit()),
+        "`{tag}` resolved to `{sha}`, not a commit"
+    );
+    Ok(sha)
 }
 
 /// The release version an `ext-v<version>[-build.N]` tag names.
@@ -162,16 +186,6 @@ fn pinned(contents: &str, version: &str, sha: &str) -> anyhow::Result<String> {
 
 fn line_ending(rest: &str) -> &str {
     if rest.ends_with('\n') { "\n" } else { "" }
-}
-
-/// The value of the first `key:` line in `contents`.
-fn field<'a>(contents: &'a str, key: &str) -> anyhow::Result<&'a str> {
-    contents
-        .lines()
-        .find_map(|line| line.trim_start().strip_prefix(key)?.strip_prefix(':'))
-        .map(|value| value.trim().trim_matches(|c| c == '\'' || c == '"'))
-        .filter(|value| !value.is_empty())
-        .with_context(|| format!("{DESCRIPTOR} has no `{key}:` value"))
 }
 
 fn pr_title(first: bool, version: &str) -> String {
@@ -236,17 +250,6 @@ mod tests {
         assert!(version_from_tag("v0.9.3").is_err());
         assert!(version_from_tag("ext-v").is_err());
         assert!(version_from_tag("ext-vmain").is_err());
-    }
-
-    #[test]
-    fn fields_read_the_values_the_pin_wrote() {
-        let pinned = pinned(SAMPLE, "0.9.3", "0123456789abcdef0123456789abcdef01234567").unwrap();
-        assert_eq!(field(&pinned, "version").unwrap(), "0.9.3");
-        assert_eq!(
-            field(&pinned, "ref").unwrap(),
-            "0123456789abcdef0123456789abcdef01234567"
-        );
-        assert!(field(&pinned, "andium").is_err());
     }
 
     #[test]

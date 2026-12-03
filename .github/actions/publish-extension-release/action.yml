@@ -1,5 +1,5 @@
 name: Publish extension release
-description: Attach built per-DuckDB-version, per-arch extensions to a draft ext-v* release once every supported combination is present, reveal it, and pin the descriptor ref.
+description: Attach built per-DuckDB-version, per-arch extensions to a draft ext-v* release once every supported combination is present, and reveal it.
 inputs:
   tag:
     description: The ext-v<version>[-build.N] release/tag name.
@@ -8,7 +8,7 @@ inputs:
     description: Commit SHA the tag points at.
     required: true
   token:
-    description: Token with contents:write (release + push to main).
+    description: Token with contents:write for the release.
     required: true
   signing_key:
     description: PEM private key that signs builds for the extension repository the site serves; empty publishes unsigned builds only.
@@ -165,16 +165,3 @@ runs:
       env:
         GH_TOKEN: ${{ github.token }}
       run: gh workflow run site.yml --ref main
-    - name: Pin the descriptor to this release
-      shell: bash
-      env:
-        GH_TOKEN: ${{ inputs.token }}
-      run: |
-        cargo run -q -p xtask -- pin-descriptor "${{ inputs.tag }}" "${{ inputs.target }}"
-        git config user.name "github-actions[bot]"
-        git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-        if ! git diff --quiet -- description.yml; then
-          git add description.yml
-          git commit -m "docs: pin community descriptor to ${{ inputs.tag }} [skip ci]"
-          git push origin HEAD:main
-        fi

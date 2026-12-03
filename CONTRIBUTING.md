@@ -86,22 +86,26 @@ gh workflow run extension.yml --repo morainedb/moraine --ref main \
 
 Tags use `ext-v<version>` or `ext-v<version>-build.<number>`. After every
 platform builds and passes validation, the workflow publishes the binaries
-to that GitHub release and pins the community descriptor to the built
-commit. This does not bump the crate version or publish to crates.io.
+to that GitHub release. This does not bump the crate version or publish to
+crates.io, and it does not touch `description.yml`: which build the
+community repository ships is a maintainer's decision, made below.
 
-The community extension repository holds its own copy of that descriptor
-and takes changes by pull request from a maintainer's fork. After a release
-lands on `main`, pull it and run
+The community extension repository holds its own copy of the descriptor
+and takes changes by pull request from a maintainer's fork. For the release
+that should ship there, run
 
 ```bash
-cargo xtask community-pr
+cargo xtask community-pr ext-v<version>[-build.<number>]
 ```
 
-which checks that the descriptor's `ref` carries the `ext-v<version>` tag,
-forks or reuses your fork of `duckdb/community-extensions`, pushes the
-descriptor on a `moraine-v<version>` branch, and opens the pull request, or
-refreshes the branch when one is already open. It needs `git` and `gh`
-logged in as the account listed under `maintainers`.
+which resolves the published release's commit, pins the root
+`description.yml` to it, forks or reuses your fork of
+`duckdb/community-extensions`, pushes the descriptor on a
+`moraine-v<version>` branch, and opens the pull request, or refreshes the
+branch when one is already open. It refuses a draft or an unreleased tag.
+The root pin is left uncommitted: land it on `main` as
+`docs: pin community descriptor to ext-v<version>`. It needs `git` and
+`gh` logged in as the account listed under `maintainers`.
 
 A tag publishes once. Downstreams pin a release by the SHA-256 of its
 assets, so replacing those bytes changes what the tag means while its name
