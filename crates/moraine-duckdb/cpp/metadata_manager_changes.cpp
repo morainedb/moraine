@@ -71,9 +71,9 @@ void MoraineMetadataManager::VisitFileChanges(duckdb::DuckLakeTableEntry &table,
 	MoraineMetadataCursor *input = nullptr;
 	MoraineError error {};
 	auto code =
-	    staged ? moraine_tx_metadata_cursor_open(staged, spec.write_table_kind, table_id.index, kEveryVersion, &input,
+	    staged ? moraine_tx_metadata_cursor_open(staged, spec.table_kind, table_id.index, kEveryVersion, &input,
 	                                             moraine_shim_is_interrupted, &context, &error)
-	           : moraine_metadata_cursor_open(metadata_transaction.ReadHandle(), spec.write_table_kind, table_id.index,
+	           : moraine_metadata_cursor_open(metadata_transaction.ReadHandle(), spec.table_kind, table_id.index,
 	                                          kEveryVersion, &input, moraine_shim_is_interrupted, &context, &error);
 	if (code != MORAINE_OK) {
 		ThrowMoraineError(error);

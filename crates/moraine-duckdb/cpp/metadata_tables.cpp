@@ -52,17 +52,10 @@ struct MetadataScanGlobalState : public duckdb::GlobalTableFunctionState {
 	std::vector<duckdb::column_t> column_ids;
 	// Operation-owned rows for a deferred, non-streaming scan.
 	std::shared_ptr<const MetadataRows> rows;
-	// First registered row ID; zero for scans without row IDs and inline tables.
-	uint64_t row_id_base = 0;
-
 	idx_t MaxThreads() const override {
 		return cursor != nullptr ? 1 : std::max<idx_t>(1, row_count / STANDARD_VECTOR_SIZE);
 	}
 };
-
-bool EmitsRowIds(const std::vector<duckdb::column_t> &column_ids) {
-	return std::find(column_ids.begin(), column_ids.end(), duckdb::COLUMN_IDENTIFIER_ROW_ID) != column_ids.end();
-}
 
 using OwnedMetadataCursor = std::unique_ptr<MoraineMetadataCursor, decltype(&moraine_metadata_cursor_free)>;
 
@@ -70,54 +63,15 @@ OwnedMetadataCursor OpenMetadataCursor(MoraineCatalogHandle *handle, const Metad
                                        uint64_t live_bound, duckdb::ClientContext &context, MoraineTxHandle *staged) {
 	MoraineMetadataCursor *cursor = nullptr;
 	MoraineError err {};
-	auto code = staged == nullptr
-	                ? moraine_metadata_cursor_open(handle, spec.write_table_kind, scope, live_bound, &cursor,
-	                                               moraine_shim_is_interrupted, &context, &err)
-	                : moraine_tx_metadata_cursor_open(staged, spec.write_table_kind, scope, live_bound, &cursor,
-	                                                  moraine_shim_is_interrupted, &context, &err);
+	auto code = staged == nullptr ? moraine_metadata_cursor_open(handle, spec.table_kind, scope, live_bound, &cursor,
+	                                                             moraine_shim_is_interrupted, &context, &err)
+	                              : moraine_tx_metadata_cursor_open(staged, spec.table_kind, scope, live_bound, &cursor,
+	                                                                moraine_shim_is_interrupted, &context, &err);
 	if (code != MORAINE_OK) {
 		ThrowMoraineError(err);
 	}
 	return OwnedMetadataCursor(cursor, moraine_metadata_cursor_free);
 }
-
-OwnedMetadataCursor ForkMetadataCursor(MoraineMetadataCursor *source, duckdb::ClientContext &context) {
-	MoraineMetadataCursor *cursor = nullptr;
-	MoraineError err {};
-	if (moraine_metadata_cursor_fork(source, &cursor, moraine_shim_is_interrupted, &context, &err) != MORAINE_OK) {
-		ThrowMoraineError(err);
-	}
-	return OwnedMetadataCursor(cursor, moraine_metadata_cursor_free);
-}
-
-// Replays one fixed scan only when a mutation resolves its row IDs. At most one
-// page is retained; an out-of-order request restarts the same immutable cursor.
-struct MetadataRowResolver {
-	MoraineCatalogHandle *handle;
-	const MetadataTableSpec &spec;
-	duckdb::ClientContext &context;
-	OwnedMetadataCursor cursor;
-	uint64_t offset = 0;
-	MetadataRows page;
-
-	const std::vector<duckdb::Value> *Resolve(uint64_t index) {
-		if (index < offset) {
-			cursor = ForkMetadataCursor(cursor.get(), context);
-			offset = 0;
-			page = spec.fixed_page_provider == nullptr
-			           ? MetadataRows {}
-			           : spec.fixed_page_provider(handle, moraine_shim_is_interrupted, &context);
-		}
-		while (index >= offset + page.size()) {
-			offset += page.size();
-			page = spec.page_provider(cursor.get(), moraine_shim_is_interrupted, &context);
-			if (page.empty()) {
-				return nullptr;
-			}
-		}
-		return &page[index - offset];
-	}
-};
 
 duckdb::unique_ptr<duckdb::GlobalTableFunctionState> MetadataScanInitGlobal(duckdb::ClientContext &context,
                                                                             duckdb::TableFunctionInitInput &input) {
@@ -148,22 +102,12 @@ duckdb::unique_ptr<duckdb::GlobalTableFunctionState> MetadataScanInitGlobal(duck
 		if (bind_data.spec->fixed_page_provider != nullptr) {
 			state->page = bind_data.spec->fixed_page_provider(handle, moraine_shim_is_interrupted, &context);
 		}
-		if (EmitsRowIds(state->column_ids)) {
-			auto resolver = std::make_shared<MetadataRowResolver>(MetadataRowResolver {
-			    handle, *bind_data.spec, context, ForkMetadataCursor(state->cursor.get(), context), 0, state->page});
-			state->row_id_base = transaction.RegisterScannedCursor(
-			    *bind_data.spec, [resolver](uint64_t index) { return resolver->Resolve(index); });
-		}
 		state->page_provider = bind_data.spec->page_provider;
 		return state;
 	}
 
 	if (bind_data.rows == nullptr) {
 		state->rows = MetadataRowsFor(context, catalog, *bind_data.spec);
-	}
-	if (EmitsRowIds(state->column_ids)) {
-		state->row_id_base =
-		    transaction.RegisterScannedRows(*bind_data.spec, state->rows != nullptr ? state->rows : bind_data.rows);
 	}
 	auto &materialized = state->rows != nullptr ? state->rows : bind_data.rows;
 	state->row_count = materialized == nullptr ? 0 : materialized->size();
@@ -263,7 +207,7 @@ duckdb::optional_idx LiveBoundOf(const duckdb::Expression &filter, const duckdb:
 // `ducklake_snapshot` and `ducklake_snapshot_changes`, whose first column is
 // `snapshot_id`.
 bool IsSnapshotTable(const MetadataTableSpec &spec) {
-	return spec.write_table_kind == 0 || spec.write_table_kind == 1;
+	return spec.table_kind == 0 || spec.table_kind == 1;
 }
 
 // Recognizes `snapshot_id > S`, `snapshot_id >= S`, and `snapshot_id = S`,
@@ -457,14 +401,11 @@ void MetadataScanFunctionImpl(duckdb::ClientContext &context, duckdb::TableFunct
 		}
 		auto count = std::min<duckdb::idx_t>(STANDARD_VECTOR_SIZE, state.page.size() - state.page_offset);
 		auto start = state.offset.fetch_add(count);
-		if (start + count > MoraineTransaction::kScannedRunCapacity) {
-			throw duckdb::InvalidInputException("moraine: metadata scan exhausted its row identities");
-		}
 		for (duckdb::idx_t column = 0; column < state.column_ids.size(); column++) {
 			if (state.column_ids[column] == duckdb::COLUMN_IDENTIFIER_ROW_ID) {
 				auto ids = duckdb::FlatVector::GetDataMutable<int64_t>(output.data[column]);
 				for (duckdb::idx_t row = 0; row < count; row++) {
-					ids[row] = static_cast<int64_t>(state.row_id_base + start + row);
+					ids[row] = static_cast<int64_t>(start + row);
 				}
 			} else {
 				EmitMetadataColumn(state.page, state.page_offset, count, state.column_ids[column], output.data[column]);
@@ -492,14 +433,9 @@ void MetadataScanFunctionImpl(duckdb::ClientContext &context, duckdb::TableFunct
 		auto col_id = state.column_ids[out_col];
 		auto &target = output.data[out_col];
 		if (col_id == duckdb::COLUMN_IDENTIFIER_ROW_ID) {
-			// An id in the transaction's run registry, which the
-			// staged-write Sink (staged_write.cpp) resolves back to this
-			// very row — never to the same position in a second
-			// materialization, which a narrowed scan and a commit
-			// landing under it can each make a different list.
 			auto ids = duckdb::FlatVector::GetDataMutable<int64_t>(target);
 			for (duckdb::idx_t out_row = 0; out_row < count; out_row++) {
-				ids[out_row] = static_cast<int64_t>(state.row_id_base + start + out_row);
+				ids[out_row] = static_cast<int64_t>(start + out_row);
 			}
 			continue;
 		}

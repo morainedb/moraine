@@ -280,23 +280,37 @@ static void CheckExpiryBatches(const std::string &extension, const std::filesyst
 	                      " AS lake (DATA_PATH " + SQLString::ToString((directory / "data").string()) +
 	                      ", META_MAINTENANCE_CLEANUP_OLD_FILES true, META_MAINTENANCE_PROGRESS true, "
 	                      "META_MAINTENANCE_EXPIRE_SNAPSHOTS" +
-	                      (selected ? "_VERSIONS '[2,3,4]'" : "_OLDER_THAN INTERVAL '0 seconds'") + ")");
-	Query(connection, "CREATE TABLE lake.history(value BIGINT); INSERT INTO lake.history VALUES (99); "
-	                  "INSERT INTO lake.history VALUES (99); INSERT INTO lake.history VALUES (99); "
-	                  "INSERT INTO lake.history VALUES (99)");
-	// Populate real versioned metadata in separate legal commits. Expiring
-	// all three generations together exceeds the core's 100,000-op cap.
-	for (unsigned snapshot = 2; snapshot < 5; ++snapshot) {
-		Query(connection,
-		      "BEGIN; INSERT INTO __ducklake_metadata_lake.ducklake_snapshot "
-		      "SELECT * REPLACE (snapshot_id + 1 AS snapshot_id) FROM __ducklake_metadata_lake.ducklake_snapshot "
-		      "ORDER BY snapshot_id DESC LIMIT 1; INSERT INTO __ducklake_metadata_lake.ducklake_tag "
-		      "SELECT 1, " +
-		          std::to_string(indivisible ? 2 : snapshot) + ", " + std::to_string(indivisible ? 3 : snapshot + 1) +
-		          ", 'tag-" + std::to_string(snapshot) +
-		          "-' || i::VARCHAR, 'value' FROM range(40000) t(i); "
-		          "INSERT INTO __ducklake_metadata_lake.ducklake_snapshot_changes(snapshot_id, changes_made) "
-		          "SELECT max(snapshot_id) + 1, '' FROM __ducklake_metadata_lake.ducklake_snapshot; COMMIT");
+	                      (selected ? "_VERSIONS '[6,7,8,9]'" : "_OLDER_THAN INTERVAL '0 seconds'") + ")");
+	// A hundred columns, so every registered file carries a hundred
+	// statistics rows.
+	std::string columns;
+	std::string values;
+	for (unsigned column = 0; column < 99; ++column) {
+		columns += ", c" + std::to_string(column) + " BIGINT";
+		values += ", " + std::to_string(column) + " AS c" + std::to_string(column);
+	}
+	Query(connection, "CREATE TABLE lake.history(value BIGINT" + columns +
+	                      "); "
+	                      "INSERT INTO lake.history (value) VALUES (99); INSERT INTO lake.history (value) VALUES (99); "
+	                      "INSERT INTO lake.history (value) VALUES (99); INSERT INTO lake.history (value) VALUES (99)");
+	// Each generation registers hundreds of one-row files in one snapshot
+	// and empties them in the next, leaving that many dead file rows and a
+	// hundred times as many dead statistics rows. Expiring all three
+	// generations together exceeds the core's 100,000-op cap; the single
+	// generation of the indivisible case exceeds it alone.
+	const unsigned generations = indivisible ? 1 : 3;
+	const unsigned files_per_generation = indivisible ? 1100 : 400;
+	for (unsigned generation = 0; generation < generations; ++generation) {
+		auto files = directory / ("generation-" + std::to_string(generation));
+		std::filesystem::create_directories(files);
+		for (unsigned file = 0; file < files_per_generation; ++file) {
+			Query(connection, "COPY (SELECT 1000 AS value" + values + ") TO " +
+			                      SQLString::ToString((files / ("f" + std::to_string(file) + ".parquet")).string()) +
+			                      " (FORMAT parquet)");
+		}
+		Query(connection, "CALL ducklake_add_data_files('lake', 'history', " +
+		                      SQLString::ToString((files / "*.parquet").string()) + ")");
+		Query(connection, "DELETE FROM lake.history WHERE value = 1000");
 	}
 	auto refused = connection.Query("CALL ducklake_expire_snapshots('lake', older_than => now())");
 	Require(refused->HasError() && refused->GetError().find("single commit allows") != std::string::npos,
@@ -325,18 +339,23 @@ static void CheckExpiryBatches(const std::string &extension, const std::filesyst
 	            rows->GetValue(2, 0).GetValue<int64_t>() == 99,
 	        "expiry changed live rows");
 	auto snapshots = Query(connection, "SELECT count(*) FROM ducklake_snapshots('lake')")->Fetch();
-	Require(snapshots->GetValue(0, 0).GetValue<int64_t>() == (indivisible ? 7
-	                                                          : selected  ? 6
+	// The cheap snapshots before an oversized one still expire; the
+	// oversized generation and its delete stay.
+	Require(snapshots->GetValue(0, 0).GetValue<int64_t>() == (indivisible ? 2
+	                                                          : selected  ? 8
 	                                                                      : 1),
 	        "expiry removed the wrong snapshots or lost completed batch progress");
-	auto tags = Query(connection, "SELECT count(*) FROM __ducklake_metadata_lake.ducklake_tag")->Fetch();
-	Require(tags->GetValue(0, 0).GetValue<int64_t>() == (indivisible ? 120000 : 0),
+	auto files = Query(connection, "SELECT count(*) FROM __ducklake_metadata_lake.ducklake_data_file")->Fetch();
+	Require(files->GetValue(0, 0).GetValue<int64_t>() == (indivisible ? 1100
+	                                                      : selected  ? 400
+	                                                                  : 0),
 	        "expiry left obsolete metadata or failed to roll back an oversized batch");
 	if (selected) {
 		auto protected_snapshots =
-		    Query(connection, "SELECT count(*) FROM ducklake_snapshots('lake') WHERE snapshot_id IN (0,1,5,6,7,8)")
+		    Query(connection,
+		          "SELECT count(*) FROM ducklake_snapshots('lake') WHERE snapshot_id IN (0,1,2,3,4,5,10,11)")
 		        ->Fetch();
-		Require(protected_snapshots->GetValue(0, 0).GetValue<int64_t>() == 6,
+		Require(protected_snapshots->GetValue(0, 0).GetValue<int64_t>() == 8,
 		        "expiry crossed its selected version set");
 	}
 }

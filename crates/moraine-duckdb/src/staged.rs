@@ -1,11 +1,7 @@
-//! Staged DuckLake writes over the C ABI.
-//!
-//! Calls decode [`MoraineCell`]s into core [`Cell`]s and accumulate operations
-//! until [`moraine_tx_commit`] or [`moraine_tx_rollback`] consumes the
-//! transaction. Commit conflicts surface without internal retry. The owning
-//! catalog and its runtime must outlive every [`MoraineTxHandle`].
-
-mod inline;
+//! The metadata transaction over the C ABI: pinned reads, maintenance
+//! staging, and the commit or rollback that consumes it. Commit conflicts
+//! surface without internal retry. The owning catalog and its runtime must
+//! outlive every [`MoraineTxHandle`].
 
 use std::{
     ffi::{c_char, c_void},
@@ -13,21 +9,20 @@ use std::{
     sync::{Mutex, MutexGuard},
 };
 
-pub use inline::*;
 use moraine::ffi_support::staged::{
-    Cell, RowOperation, StagedTransaction, TableKind, staged_begin, staged_begin_scoped,
+    StagedTransaction, TableKind, staged_begin, staged_begin_scoped,
 };
 use tracing::warn;
 
 use crate::{
-    abi::{borrow_str, guard},
+    abi::guard,
     error::{AbiError, MoraineError, codes},
     runtime::{MoraineCatalogHandle, MoraineInterruptProbe},
 };
 
-/// One value in a staged row. Mirrors [`Cell`] as a tagged struct across
-/// the C boundary; `str_value` is borrowed, valid only for the duration of
-/// the [`moraine_tx_stage`] call that reads it.
+/// One value in a request row, as a tagged struct across the C boundary;
+/// `str_value` is borrowed, valid only for the duration of the call that
+/// reads it.
 #[repr(C)]
 pub struct MoraineCell {
     /// `0` = NULL, `1` = u64, `2` = i64, `3` = bool, `4` = string.
@@ -57,7 +52,7 @@ impl MoraineTxHandle {
     /// The staged transaction, exclusively. A poisoned lock (a panic in an
     /// earlier call, already contained) makes the staged state suspect, so
     /// it is refused rather than served.
-    fn lock(&self) -> Result<MutexGuard<'_, StagedTransaction>, AbiError> {
+    pub(crate) fn lock(&self) -> Result<MutexGuard<'_, StagedTransaction>, AbiError> {
         self.tx.lock().map_err(|_| {
             AbiError::new(
                 codes::INTERNAL,
@@ -131,65 +126,6 @@ fn decode_table_kind(v: i32) -> Result<TableKind, AbiError> {
     TableKind::try_from(v).map_err(|other| {
         AbiError::invalid_argument(format!("moraine_tx_stage: unknown table_kind {other}"))
     })
-}
-
-/// The four [`RowOperation`] shapes, decoded from `operation_kind`.
-enum OperationKind {
-    Insert,
-    Delete,
-    UpdateSetEnd,
-    UpdateSetBegin,
-}
-
-fn decode_operation_kind(v: i32) -> Result<OperationKind, AbiError> {
-    match v {
-        0 => Ok(OperationKind::Insert),
-        1 => Ok(OperationKind::Delete),
-        2 => Ok(OperationKind::UpdateSetEnd),
-        3 => Ok(OperationKind::UpdateSetBegin),
-        other => Err(AbiError::invalid_argument(format!(
-            "moraine_tx_stage: unknown operation_kind {other}"
-        ))),
-    }
-}
-
-/// Decodes a borrowed `MoraineCell` array into owned [`Cell`]s. A null
-/// `cells` pointer is valid only when `len` is `0`.
-///
-/// # Safety
-///
-/// `cells`, if non-null, must point to `len` valid, readable
-/// [`MoraineCell`]s; every non-null `str_value` inside must be a valid
-/// NUL-terminated UTF-8 C string, valid for reads for the duration of
-/// this call.
-unsafe fn decode_cells(cells: *const MoraineCell, len: usize) -> Result<Vec<Cell>, AbiError> {
-    if cells.is_null() && len == 0 {
-        Ok(Vec::new())
-    } else if cells.is_null() {
-        Err(AbiError::invalid_argument(
-            "moraine_tx_stage: `cells` is null but `cells_len` is nonzero",
-        ))
-    } else {
-        // SAFETY: caller contract above.
-        let slice = unsafe { std::slice::from_raw_parts(cells, len) };
-        slice
-            .iter()
-            .map(|c| match c.kind {
-                0 => Ok(Cell::Null),
-                1 => Ok(Cell::U64(c.u64_value)),
-                2 => Ok(Cell::I64(c.i64_value)),
-                3 => Ok(Cell::Bool(c.bool_value)),
-                4 => {
-                    // SAFETY: caller contract above.
-                    let s = unsafe { borrow_str(c.str_value, "cell.str_value") }?;
-                    Ok(Cell::Str(s.to_string()))
-                }
-                other => Err(AbiError::invalid_argument(format!(
-                    "moraine_tx_stage: unknown cell kind {other}"
-                ))),
-            })
-            .collect()
-    }
 }
 
 /// Opens a staged-row transaction at the current head and writes the
@@ -275,77 +211,6 @@ pub unsafe extern "C" fn moraine_tx_begin(
             }
             codes::OK
         }
-        Err(code) => code,
-    }
-}
-
-/// Accumulates one staged row mutation. Nothing touches the store until
-/// [`moraine_tx_commit`]. `table_kind` is [`TableKind`]'s discriminant
-/// order (`0` = `Snapshot`, `1` = `SnapshotChanges`, `2` = `Schema`, `3` =
-/// `Table`, `4` = `View`, `5` = `Column`, `6` = `DataFile`, `7` =
-/// `DeleteFile`, `8` = `TableStats`, `9` = `TableColumnStats`, `10` =
-/// `FileColumnStats`, `11` = `SchemaVersions`, `12` = `PartitionInfo`,
-/// `13` = `PartitionColumn`, `14` = `FilePartitionValue`, `15` =
-/// `SortInfo`, `16` = `SortExpression`, `17` = `Tag`, `18` =
-/// `ColumnTag`, `19` = `FilesScheduledForDeletion`); `operation_kind` is
-/// `0` = insert, `1` = delete, `2` = update-sets-`end_snapshot`, `3` =
-/// update-sets-`begin_snapshot`. `cells` are positional
-/// in the column order the shim declares for `table_kind`'s table (a delete
-/// or update-set-end row carries only the key columns, per [`RowOperation`]'s
-/// variants).
-///
-/// # Safety
-///
-/// `tx` must be a pointer previously returned by [`moraine_tx_begin`]
-/// and not yet committed or rolled back. `cells`, if `cells_len` is
-/// nonzero, must point to `cells_len` valid [`MoraineCell`]s (every
-/// non-null `str_value` inside a valid NUL-terminated UTF-8 C string).
-/// `err`, if non-null, must be a valid, writable [`MoraineError`]. All
-/// for the duration of this call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn moraine_tx_stage(
-    tx: *mut MoraineTxHandle,
-    table_kind: i32,
-    operation_kind: i32,
-    cells: *const MoraineCell,
-    cells_len: usize,
-    err: *mut MoraineError,
-) -> i32 {
-    let attempt = || -> Result<(), AbiError> {
-        if tx.is_null() {
-            return Err(AbiError::invalid_argument("`tx` is null"));
-        }
-        let table = decode_table_kind(table_kind)?;
-        let kind = decode_operation_kind(operation_kind)?;
-        // SAFETY: caller contract above.
-        let row_cells = unsafe { decode_cells(cells, cells_len) }?;
-        let op = match kind {
-            OperationKind::Insert => RowOperation::Insert {
-                table,
-                cells: row_cells,
-            },
-            OperationKind::Delete => RowOperation::Delete {
-                table,
-                cells: row_cells,
-            },
-            OperationKind::UpdateSetEnd => RowOperation::UpdateSetEnd {
-                table,
-                cells: row_cells,
-            },
-            OperationKind::UpdateSetBegin => RowOperation::UpdateSetBegin {
-                table,
-                cells: row_cells,
-            },
-        };
-        // SAFETY: caller contract for `tx`.
-        let tx_ref = unsafe { &*tx };
-        tx_ref.lock()?.try_stage(op)?;
-        Ok(())
-    };
-
-    // SAFETY: `err` validity is this function's own safety contract.
-    match unsafe { guard(err, attempt) } {
-        Ok(()) => codes::OK,
         Err(code) => code,
     }
 }

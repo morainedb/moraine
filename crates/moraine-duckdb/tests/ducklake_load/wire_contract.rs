@@ -509,11 +509,31 @@ fn snapshot_lookup_avoids_metadata_select_sql() {
 fn snapshot_lookup_checks_catalog_version() {
     let store = TempDir::new("snapshot-lookup-version");
     let data = TempDir::new("snapshot-lookup-version-data");
-    let output = run_session(&Attach::Moraine {
-        store_dir: store.path(), data_path: data.path(), options: "", read_only: false,
-    }, "CREATE TABLE lake.main.t(i BIGINT);
-        INSERT INTO __ducklake_metadata_lake.ducklake_metadata VALUES ('version', '9.9', 'table', 1);
-        INSERT INTO lake.main.t VALUES (1);");
+    run_ducklake_sql(
+        store.path(),
+        data.path(),
+        "CREATE TABLE lake.main.t(i BIGINT);",
+    );
+    with_catalog(store.path(), async |catalog| {
+        catalog
+            .commit(async |tx| {
+                let main = tx.schema_by_name("main").await?.expect("main").id;
+                let table = tx.table_by_name(main, "t").await?.expect("t").id;
+                tx.set_option(moraine::OptionScope::Table(table), "version", "9.9")
+                    .await
+            })
+            .await
+            .unwrap();
+    });
+    let output = run_session(
+        &Attach::Moraine {
+            store_dir: store.path(),
+            data_path: data.path(),
+            options: "",
+            read_only: false,
+        },
+        "INSERT INTO lake.main.t VALUES (1);",
+    );
     assert!(!output.status.success(), "{}", combined_output(&output));
     assert!(
         combined_output(&output)
@@ -654,15 +674,38 @@ fn append_statistics_avoid_metadata_sql() {
 fn append_statistics_are_table_scoped() {
     let store = TempDir::new("statistics-scope");
     let data = TempDir::new("statistics-scope-data");
-    run_ducklake_sql(store.path(), data.path(),
+    run_ducklake_sql(
+        store.path(),
+        data.path(),
         "CREATE TABLE lake.main.t(i BIGINT);
          CREATE TABLE lake.main.unrelated(g GEOMETRY);
          INSERT INTO lake.main.t VALUES (1);
-         INSERT INTO lake.main.unrelated VALUES ('POINT(1 2)'::GEOMETRY);
-         BEGIN;
-         INSERT INTO __ducklake_metadata_lake.ducklake_snapshot SELECT snapshot_id + 1, now(), schema_version, next_catalog_id, next_file_id FROM __ducklake_metadata_lake.ducklake_snapshot ORDER BY snapshot_id DESC LIMIT 1;
-         INSERT INTO __ducklake_metadata_lake.ducklake_snapshot_changes SELECT max(snapshot_id) + 1, 'inserted_into_table:2', NULL, NULL, NULL FROM __ducklake_metadata_lake.ducklake_snapshot;
-         UPDATE __ducklake_metadata_lake.ducklake_table_column_stats SET extra_stats = 'invalid-json' WHERE table_id = (SELECT table_id FROM __ducklake_metadata_lake.ducklake_table WHERE table_name = 'unrelated'); COMMIT;");
+         INSERT INTO lake.main.unrelated VALUES ('POINT(1 2)'::GEOMETRY);",
+    );
+    // The unrelated table's statistics are made undeserializable.
+    with_catalog(store.path(), async |catalog| {
+        catalog
+            .commit(async |tx| {
+                let main = tx.schema_by_name("main").await?.expect("main").id;
+                let table = tx
+                    .table_by_name(main, "unrelated")
+                    .await?
+                    .expect("unrelated")
+                    .id;
+                let column = tx.columns_of(table).await?[0].id;
+                tx.update_column_stats(
+                    table,
+                    column,
+                    moraine::ColumnStats {
+                        extra_stats: Some("invalid-json".into()),
+                        ..Default::default()
+                    },
+                )
+                .await
+            })
+            .await
+            .unwrap();
+    });
     assert_eq!(
         csv_rows(&run_ducklake_sql(
             store.path(),
@@ -1461,6 +1504,43 @@ fn typed_commits_merge_added_column_defaults_with_appends() {
 }
 
 /// Fails if any logged query writes a metadata table through SQL.
+/// The metadata catalog is read-only: DML and DDL against its tables, the
+/// inline tables included, are refused before any row is staged.
+#[test]
+#[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
+fn the_metadata_catalog_is_read_only() {
+    let store = TempDir::new("read-only-metadata");
+    let data = TempDir::new("read-only-metadata-data");
+    run_ducklake_sql(
+        store.path(),
+        data.path(),
+        "CREATE TABLE lake.main.t(i BIGINT); INSERT INTO lake.main.t VALUES (1), (2);",
+    );
+    for statement in [
+        "INSERT INTO __ducklake_metadata_lake.ducklake_tag VALUES (1, 1, NULL, 'k', 'v');",
+        "UPDATE __ducklake_metadata_lake.ducklake_table SET end_snapshot = 2;",
+        "DELETE FROM __ducklake_metadata_lake.ducklake_data_file;",
+        "DELETE FROM __ducklake_metadata_lake.ducklake_inlined_data_1_1 WHERE i = 1;",
+        "CREATE TABLE __ducklake_metadata_lake.ducklake_inlined_data_1_2(row_id BIGINT, begin_snapshot BIGINT, \
+         end_snapshot BIGINT, i BIGINT);",
+        "DROP TABLE __ducklake_metadata_lake.ducklake_inlined_data_1_1;",
+    ] {
+        let error = run_ducklake_sql_expect_err(store.path(), data.path(), statement);
+        assert!(
+            error.contains("moraine: the metadata catalog is read-only"),
+            "{statement} must be refused as read-only: {error}"
+        );
+    }
+    assert_eq!(
+        csv_rows(&run_ducklake_sql(
+            store.path(),
+            data.path(),
+            "SELECT count(*) FROM lake.main.t;"
+        )),
+        vec![vec!["2"]]
+    );
+}
+
 fn assert_no_metadata_writes(queries: &[String]) {
     let writes: Vec<&String> = queries
         .iter()

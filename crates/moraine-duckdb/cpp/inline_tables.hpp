@@ -39,11 +39,7 @@
 
 #include "moraine_abi.h"
 
-namespace duckdb {
-class LogicalDelete;
-class LogicalInsert;
-class LogicalUpdate;
-} // namespace duckdb
+namespace duckdb {} // namespace duckdb
 
 namespace moraine_duckdb {
 
@@ -225,47 +221,5 @@ duckdb::unique_ptr<duckdb::CatalogEntry> LookupInlineTableEntry(duckdb::ClientCo
                                                                 duckdb::Catalog &catalog,
                                                                 duckdb::SchemaCatalogEntry &schema,
                                                                 MoraineCatalogHandle *handle, const std::string &name);
-
-// Handles `CREATE TABLE [IF NOT EXISTS] ducklake_inlined_data_<t>_<v>(...)`:
-// stages `inline/schema` from `info`'s bound columns (skipping the three
-// system columns) and returns the new entry. Returns null if `(t, v)` is
-// still registered and `on_conflict == IGNORE_ON_CONFLICT`; throws
-// CatalogException if still registered and `ERROR_ON_CONFLICT`. A
-// deregistered version is not "already there".
-duckdb::unique_ptr<duckdb::CatalogEntry> CreateInlineDataTable(duckdb::ClientContext &context, duckdb::Catalog &catalog,
-                                                               duckdb::SchemaCatalogEntry &schema,
-                                                               MoraineCatalogHandle *handle, MoraineTxHandle *tx,
-                                                               duckdb::BoundCreateTableInfo &info, uint64_t table_id,
-                                                               uint64_t schema_version);
-
-// Physical operator builders: a translate-only Sink feeding the inline
-// staged-write ABI, dual-rooted as a Source emitting the one-row `Count`
-// result.
-duckdb::PhysicalOperator &PlanInlineDataInsert(duckdb::PhysicalPlanGenerator &planner, duckdb::LogicalInsert &op,
-                                               MoraineInlineDataTableEntry &table_entry);
-
-// The only translatable UPDATE shape: `SET end_snapshot = <v> WHERE
-// row_id = r`. Throws NotImplementedException at plan time for any other
-// SET target.
-duckdb::PhysicalOperator &PlanInlineDataUpdate(duckdb::PhysicalPlanGenerator &planner, duckdb::LogicalUpdate &op,
-                                               MoraineInlineDataTableEntry &table_entry);
-
-// `DELETE FROM ducklake_inlined_data_<t>_<v> WHERE begin_snapshot <=
-// {flush_snap}` — the flush's chunk-removal step. One
-// `stage_inline_flush_delete` call at the maximum `begin_snapshot` among the
-// deleted rows.
-duckdb::PhysicalOperator &PlanInlineDataDelete(duckdb::PhysicalPlanGenerator &planner, duckdb::LogicalDelete &op,
-                                               MoraineInlineDataTableEntry &table_entry);
-
-// `INSERT INTO ducklake_inlined_delete_<t> VALUES (file_id, row_id,
-// {snap}), ...` — one `stage_inline_fdel` call per row.
-duckdb::PhysicalOperator &PlanInlineDeleteInsert(duckdb::PhysicalPlanGenerator &planner, duckdb::LogicalInsert &op,
-                                                 MoraineInlineDeleteTableEntry &table_entry);
-
-// `DELETE FROM ducklake_inlined_delete_<t>` — the flush's clean-up step,
-// once those inlined deletions have been written out as a real delete
-// file. One `stage_inline_file_delete_remove` call per matched row.
-duckdb::PhysicalOperator &PlanInlineDeleteDelete(duckdb::PhysicalPlanGenerator &planner, duckdb::LogicalDelete &op,
-                                                 MoraineInlineDeleteTableEntry &table_entry);
 
 } // namespace moraine_duckdb

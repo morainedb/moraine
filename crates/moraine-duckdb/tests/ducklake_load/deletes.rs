@@ -531,19 +531,15 @@ fn ducklake_compaction_writes_file_column_stats() {
     );
 }
 
-/// A statement that narrows the file-statistics scan still sees, and
-/// still writes, the right rows.
+/// A statement that narrows the file-statistics scan sees the right rows.
 ///
 /// The metadata scan materializes one table's run of
-/// `ducklake_file_column_stats` when an equality on `table_id` reaches it,
-/// and a row's rowid counts from the start of the *whole* dump rather than
-/// the run. Two tables are needed for that to bite: with one, every offset
-/// is zero and a positional mistake looks correct. The delete is what a
-/// wrong base would corrupt silently — it resolves rowids back to key cells
-/// against the unscoped list.
+/// `ducklake_file_column_stats` when an equality on `table_id` reaches it.
+/// Two tables are needed for that to bite: with one, every offset is zero
+/// and a positional mistake looks correct.
 #[test]
 #[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
-fn ducklake_narrowed_file_column_stats_scan_reads_and_writes_the_right_rows() {
+fn ducklake_narrowed_file_column_stats_scan_reads_the_right_rows() {
     let dir = TempDir::new("scope-stats-store");
     let data_dir = TempDir::new("scope-stats-data");
     let store = dir.path();
@@ -617,15 +613,6 @@ fn ducklake_narrowed_file_column_stats_scan_reads_and_writes_the_right_rows() {
         (first.len() as u64, (first.len() * 2) as u64),
         "the narrowed scan must emit one table's run, the unfiltered one the whole dump"
     );
-
-    // The write: deleting one table's statistics must remove that table's
-    // rows and leave the other's, which is what a wrong row-id base breaks.
-    run_standalone_sql(
-        store,
-        &format!("DELETE FROM m.ducklake_file_column_stats WHERE table_id = {second_table_id};"),
-    );
-    assert!(per_table("second").is_empty(), "second's statistics went");
-    assert_eq!(per_table("first"), first, "first's statistics stayed");
 }
 
 /// Narrowing the file-statistics scan never changes what a query returns,
@@ -691,53 +678,6 @@ fn ducklake_narrowing_the_statistics_scan_changes_no_answer() {
     probe(&format!(
         "{stats} WHERE value_count > 0 ORDER BY table_id, column_id;"
     ));
-}
-
-/// A clear that matches every inlined deletion is staged as one operation
-/// and a partial one is still staged per record — the distinction the
-/// flush's unqualified `DELETE` rests on. A filtered clear that took the
-/// table-wide path would drop deletions that should have survived, and
-/// the rows they killed would come back.
-#[test]
-#[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
-fn a_filtered_clear_of_inlined_deletions_removes_only_what_it_matched() {
-    let dir = TempDir::new("delete-partial-store");
-    let data_dir = TempDir::new("delete-partial-data");
-    let store = dir.path();
-    let data_path = data_dir.path();
-
-    run_ducklake_sql(
-        store,
-        data_path,
-        "CREATE TABLE lake.main.child (parent_id BIGINT, line BIGINT);",
-    );
-    seed_flushed_rows(store, data_path, 3);
-    run_ducklake_sql(
-        store,
-        data_path,
-        "DELETE FROM lake.main.child WHERE parent_id = 1 AND line < 8;",
-    );
-    assert_eq!(
-        count(store, "SELECT count(*) FROM m.ducklake_inlined_delete_1;"),
-        "8"
-    );
-
-    run_standalone_sql(
-        store,
-        "DELETE FROM m.ducklake_inlined_delete_1 WHERE row_id < 3;",
-    );
-    assert_eq!(
-        count(store, "SELECT count(*) FROM m.ducklake_inlined_delete_1;"),
-        "5",
-        "a filtered clear removes exactly what it matched"
-    );
-
-    run_standalone_sql(store, "DELETE FROM m.ducklake_inlined_delete_1;");
-    assert_eq!(
-        count(store, "SELECT count(*) FROM m.ducklake_inlined_delete_1;"),
-        "0",
-        "an unqualified clear removes the rest"
-    );
 }
 
 /// `moraine_delete_positions` stages a located delete in the caller's

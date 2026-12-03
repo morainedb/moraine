@@ -40,11 +40,10 @@ duckdb::unique_ptr<duckdb::DuckLakeSnapshot> MoraineMetadataManager::GetSnapshot
 	MoraineMetadataCursor *cursor = nullptr;
 	MoraineError error {};
 	const auto &spec = MetadataSpec("ducklake_snapshot");
-	auto code =
-	    staged ? moraine_tx_metadata_cursor_open(staged, spec.write_table_kind, kEveryVersion, version, &cursor,
-	                                             moraine_shim_is_interrupted, &context, &error)
-	           : moraine_metadata_cursor_open(metadata_transaction.ReadHandle(), spec.write_table_kind, kEveryVersion,
-	                                          version, &cursor, moraine_shim_is_interrupted, &context, &error);
+	auto code = staged ? moraine_tx_metadata_cursor_open(staged, spec.table_kind, kEveryVersion, version, &cursor,
+	                                                     moraine_shim_is_interrupted, &context, &error)
+	                   : moraine_metadata_cursor_open(metadata_transaction.ReadHandle(), spec.table_kind, kEveryVersion,
+	                                                  version, &cursor, moraine_shim_is_interrupted, &context, &error);
 	if (code != MORAINE_OK) {
 		ThrowMoraineError(error);
 	}

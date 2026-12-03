@@ -620,7 +620,6 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 	        0,
 	        {},
 	        0,
-	        /* delete key: snapshot_id */ {0},
 	    },
 	    {
 	        "ducklake_snapshot_changes",
@@ -635,7 +634,6 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 	        1,
 	        {},
 	        0,
-	        /* delete key: snapshot_id */ {0},
 	    },
 	    {
 	        "ducklake_schema",
@@ -654,7 +652,6 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 	        2,
 	        /* end key: schema_id */ {0},
 	        /* end_snapshot col */ 3,
-	        /* delete key: schema_id, end_snapshot */ {0, 3},
 	    },
 	    {
 	        "ducklake_table",
@@ -672,8 +669,6 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 	        3,
 	        /* end key: table_id */ {0},
 	        /* end_snapshot col */ 3,
-	        /* delete key: table_id, end_snapshot */ {0, 3},
-	        /* overlay_updatable */ false,
 	        /* scope_column */ -1,
 	        /* live_narrowable */ true,
 	    },
@@ -694,8 +689,6 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 	        4,
 	        /* end key: view_id */ {0},
 	        /* end_snapshot col */ 3,
-	        /* delete key: view_id, end_snapshot */ {0, 3},
-	        /* overlay_updatable */ false,
 	        /* scope_column */ -1,
 	        /* live_narrowable */ true,
 	    },
@@ -720,8 +713,6 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 	        5,
 	        /* end key: table_id, column_id (decoder order) */ {3, 0},
 	        /* end_snapshot col */ 2,
-	        /* delete key: table_id, column_id, end_snapshot */ {3, 0, 2},
-	        /* overlay_updatable */ false,
 	        /* scope_column */ -1,
 	        /* live_narrowable */ true,
 	    },
@@ -751,8 +742,6 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 	        6,
 	        /* end key: table_id, data_file_id (decoder order) */ {1, 0},
 	        /* end_snapshot col */ 3,
-	        /* delete key: table_id, data_file_id, end_snapshot */ {1, 0, 3},
-	        /* overlay_updatable */ false,
 	        /* scope column: table_id */ 1,
 	        /* live_narrowable */ true,
 	    },
@@ -779,8 +768,6 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 	        7,
 	        /* end key: table_id, delete_file_id (decoder order) */ {1, 0},
 	        /* end_snapshot col */ 3,
-	        /* delete key: table_id, delete_file_id, end_snapshot */ {1, 0, 3},
-	        /* overlay_updatable */ false,
 	        /* scope column: table_id */ 1,
 	        /* live_narrowable */ true,
 	    },
@@ -796,8 +783,6 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 	        8,
 	        {},
 	        0,
-	        /* delete key: table_id */ {0},
-	        /* overlay updates */ true,
 	    },
 	    {
 	        "ducklake_table_column_stats",
@@ -816,8 +801,6 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 	        9,
 	        {},
 	        0,
-	        /* delete key: table_id, column_id */ {0, 1},
-	        /* overlay updates */ true,
 	    },
 	    {
 	        "ducklake_file_column_stats",
@@ -839,8 +822,6 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 	        10,
 	        {},
 	        0,
-	        /* delete key: data_file_id, table_id, column_id (decoder order) */ {0, 1, 2},
-	        /* overlay updates */ true,
 	        /* scope column: table_id */ 1,
 	        /* live_narrowable */ false,
 	    },
@@ -856,7 +837,6 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 	        11,
 	        {},
 	        0,
-	        /* delete key: begin_snapshot, schema_version, table_id */ {0, 1, 2},
 	    },
 	    {
 	        "ducklake_tag",
@@ -871,7 +851,6 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 	        17,
 	        /* end key: object_id, key (decoder order) */ {0, 3},
 	        /* end_snapshot col */ 2,
-	        /* delete key: object_id, key, begin_snapshot */ {0, 3, 1},
 	    },
 	    {
 	        "ducklake_column_tag",
@@ -887,7 +866,6 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 	        18,
 	        /* end key: table_id, column_id, key (decoder order) */ {0, 1, 4},
 	        /* end_snapshot col */ 3,
-	        /* delete key: table_id, column_id, key, begin_snapshot */ {0, 1, 4, 2},
 	    },
 	    {
 	        "ducklake_inlined_data_tables",
@@ -897,7 +875,7 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 	            {"schema_version", "BIGINT", false},
 	        },
 	        ProvideInlinedDataTables,
-	        kVoidInsertable,
+	        kNoTableKind,
 	    },
 	    {
 	        "ducklake_macro",
@@ -912,7 +890,6 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 	        20,
 	        /* end key: macro_id */ {1},
 	        /* end_snapshot col */ 4,
-	        /* delete key: macro_id, end_snapshot */ {1, 4},
 	    },
 	    {
 	        "ducklake_macro_impl",
@@ -927,7 +904,6 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 	        21,
 	        {},
 	        0,
-	        /* delete key: macro_id */ {0},
 	    },
 	    {
 	        "ducklake_macro_parameters",
@@ -944,7 +920,6 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 	        22,
 	        {},
 	        0,
-	        /* delete key: macro_id */ {0},
 	    },
 	    {
 	        "ducklake_partition_info",
@@ -958,8 +933,6 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 	        12,
 	        /* end key: table_id, partition_id (decoder order) */ {1, 0},
 	        /* end_snapshot col */ 3,
-	        /* delete key: table_id, partition_id, end_snapshot */ {1, 0, 3},
-	        /* overlay_updatable */ false,
 	        /* scope_column */ -1,
 	        /* live_narrowable */ true,
 	    },
@@ -976,7 +949,6 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 	        13,
 	        {},
 	        0,
-	        /* delete key: partition_id, table_id */ {0, 1},
 	    },
 	    {
 	        "ducklake_file_partition_value",
@@ -990,7 +962,6 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 	        14,
 	        {},
 	        0,
-	        /* delete key: data_file_id, table_id */ {0, 1},
 	    },
 	    {
 	        "ducklake_file_variant_stats",
@@ -1012,8 +983,6 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 	        27,
 	        {},
 	        0,
-	        /* delete key: data_file_id, table_id */ {0, 1},
-	        /* overlay updates */ false,
 	        /* scope column: table_id */ 1,
 	        /* live_narrowable */ false,
 	    },
@@ -1029,7 +998,6 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 	        19,
 	        {},
 	        0,
-	        /* delete key: data_file_id */ {0},
 	    },
 	    {
 	        "ducklake_column_mapping",
@@ -1042,7 +1010,6 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 	        23,
 	        {},
 	        0,
-	        /* delete key: mapping_id, table_id */ {0, 1},
 	    },
 	    {
 	        "ducklake_name_mapping",
@@ -1058,7 +1025,6 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 	        24,
 	        {},
 	        0,
-	        /* delete key: mapping_id */ {0},
 	    },
 	    {
 	        "ducklake_sort_info",
@@ -1072,8 +1038,6 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 	        15,
 	        /* end key: table_id, sort_id (decoder order) */ {1, 0},
 	        /* end_snapshot col */ 3,
-	        /* delete key: table_id, sort_id, end_snapshot */ {1, 0, 3},
-	        /* overlay_updatable */ false,
 	        /* scope_column */ -1,
 	        /* live_narrowable */ true,
 	    },
@@ -1092,7 +1056,6 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 	        16,
 	        {},
 	        0,
-	        /* delete key: sort_id, table_id */ {0, 1},
 	    },
 	    {
 	        "ducklake_metadata",
@@ -1107,8 +1070,6 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 	        25,
 	        {},
 	        0,
-	        /* delete key: key, scope, scope_id */ {0, 2, 3},
-	        /* overlay_updatable */ true,
 	    },
 	};
 	if constexpr (EXTENDED) {
@@ -1126,11 +1087,10 @@ std::vector<MetadataTableSpec> MetadataTableSpecsImpl() {
 		    26,
 		    /* end key: view_id, column_name, key (decoder order) */ {0, 1, 4},
 		    /* end_snapshot col */ 3,
-		    /* delete key: view_id, column_name, key, begin_snapshot */ {0, 1, 4, 2},
 		});
 	}
 	for (auto &spec : specs) {
-		switch (spec.write_table_kind) {
+		switch (spec.table_kind) {
 		case 25:
 			spec.page_provider = ProvideStoredOptionPage;
 			spec.fixed_page_provider = ProvideFixedMetadata<EXTENDED>;

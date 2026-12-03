@@ -665,25 +665,6 @@ fn rollback_on_null_tx_is_a_no_op() {
     unsafe { moraine_tx_rollback(ptr::null_mut()) };
 }
 
-#[test]
-fn stage_rejects_unknown_table_kind() {
-    let dir = TempDir::new("bad-kind");
-    let handle = attach_ok(dir.path());
-    let tx = begin(handle);
-
-    let mut err = MoraineError::default();
-    // SAFETY: `tx` is live; empty cells slice; outputs are valid.
-    let code = unsafe { moraine_tx_stage(tx, 99, 0, ptr::null(), 0, &raw mut err) };
-    assert_eq!(code, codes::INVALID_ARGUMENT);
-
-    // SAFETY: `err.message`/`tx`/`handle` came from the calls above.
-    unsafe {
-        crate::abi::moraine_error_free(err.message);
-        moraine_tx_rollback(tx);
-        moraine_detach(handle);
-    }
-}
-
 /// The transaction's snapshot cursor observes its own staged snapshot
 /// deletes; a committed cursor keeps serving committed state.
 #[test]

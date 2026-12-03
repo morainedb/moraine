@@ -8,16 +8,9 @@
 #include "duckdb/common/arrow/arrow_converter.hpp"
 #include "duckdb/common/arrow/arrow_wrapper.hpp"
 #include "duckdb/common/types/column/column_data_collection.hpp"
-#include "duckdb/execution/operator/scan/physical_table_scan.hpp"
-#include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/function/table/arrow.hpp"
 #include "duckdb/function/table/arrow/arrow_duck_schema.hpp"
 #include "duckdb/main/client_context.hpp"
-#include "duckdb/planner/expression/bound_reference_expression.hpp"
-#include "duckdb/planner/operator/logical_delete.hpp"
-#include "duckdb/planner/operator/logical_insert.hpp"
-#include "duckdb/planner/operator/logical_update.hpp"
-#include "duckdb/planner/parsed_data/bound_create_table_info.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -329,20 +322,6 @@ struct InlineDataRow {
 	duckdb::idx_t row_in_piece;
 };
 
-// What a physical rowid resolves back to.
-struct InlineLedgerRow {
-	uint64_t row_id;
-	uint64_t begin_snapshot;
-};
-
-// The rows a statement's scan has emitted, indexed by physical rowid.
-// Shared between that scan and the DML operator resolving its rowids, so
-// both agree on what position `n` was, and filled only when the plan asked
-// for rowids — UPDATE and DELETE do, the flush's read does not.
-struct InlineRowLedger {
-	std::vector<InlineLedgerRow> rows;
-};
-
 // `row_id`, `begin_snapshot`, `end_snapshot` precede the user columns in
 // `ducklake_inlined_data_<t>_<v>`.
 constexpr duckdb::column_t kInlineUserColumnStart = 3;
@@ -354,7 +333,7 @@ constexpr duckdb::column_t kInlineUserColumnStart = 3;
 constexpr duckdb::idx_t kInlineScanWindowRows = 8 * STANDARD_VECTOR_SIZE;
 
 // What one bound `ducklake_inlined_data_<t>_<v>` statement needs: where to
-// open its scan, and the ledger its own DML resolves rowids against.
+// open its scan.
 struct InlineDataScanBindData : public duckdb::FunctionData {
 	MoraineCatalogHandle *handle = nullptr;
 	std::string catalog_name;
@@ -362,12 +341,8 @@ struct InlineDataScanBindData : public duckdb::FunctionData {
 	uint64_t schema_version = 0;
 	// This entry's user columns, in order — what a chunk body decodes to.
 	std::vector<duckdb::LogicalType> user_types;
-	// Shared rather than deep-copied: `Copy` is called per plan, and a DML
-	// must resolve rowids against what its own plan's scan emitted.
-	std::shared_ptr<InlineRowLedger> ledger;
 	// Exposed through `get_bind_info` so `LogicalGet::GetTable()` resolves
-	// this entry: the binder's UPDATE/DELETE paths require a resolvable base
-	// table.
+	// this entry.
 	duckdb::optional_ptr<duckdb::TableCatalogEntry> table_entry;
 
 	duckdb::unique_ptr<duckdb::FunctionData> Copy() const override {
@@ -377,14 +352,13 @@ struct InlineDataScanBindData : public duckdb::FunctionData {
 		result->table_id = table_id;
 		result->schema_version = schema_version;
 		result->user_types = user_types;
-		result->ledger = ledger;
 		result->table_entry = table_entry;
 		return result;
 	}
 
 	bool Equals(const duckdb::FunctionData &other) const override {
 		auto &that = other.Cast<InlineDataScanBindData>();
-		return ledger == that.ledger && table_entry.get() == that.table_entry.get();
+		return table_entry.get() == that.table_entry.get();
 	}
 };
 
@@ -652,19 +626,6 @@ void InlineDataScanImpl(duckdb::ClientContext &context, duckdb::TableFunctionInp
 		EmitUserColumn(state, state.offset, count, col_id - kInlineUserColumnStart, target);
 	}
 
-	// A rowid this scan hands out must resolve back to its row for the
-	// length of the statement, whatever window it came from.
-	if (state.wants_row_ids && bind_data.ledger) {
-		auto &ledger = bind_data.ledger->rows;
-		if (ledger.size() < state.emitted + count) {
-			ledger.resize(state.emitted + count);
-		}
-		for (duckdb::idx_t out_row = 0; out_row < count; out_row++) {
-			auto &row = state.rows[state.offset + out_row];
-			ledger[state.emitted + out_row] = InlineLedgerRow {row.row_id, row.begin_snapshot};
-		}
-	}
-
 	state.offset += count;
 	state.emitted += count;
 	output.SetChildCardinality(count);
@@ -765,7 +726,6 @@ MoraineInlineDataTableEntry::GetScanFunction(duckdb::ClientContext &,
 	scan_bind_data->table_id = table_id_;
 	scan_bind_data->schema_version = schema_version_;
 	scan_bind_data->user_types = UserColumnTypes();
-	scan_bind_data->ledger = std::make_shared<InlineRowLedger>();
 	scan_bind_data->table_entry = this;
 	bind_data = std::move(scan_bind_data);
 
@@ -775,8 +735,6 @@ MoraineInlineDataTableEntry::GetScanFunction(duckdb::ClientContext &,
 	// pushdown falls out of the same mechanism — which matters more here than
 	// for a metadata table: an unasked-for user column is never copied.
 	function.projection_pushdown = true;
-	// Resolves `LogicalGet::GetTable()` so UPDATE/DELETE bind against this
-	// entry.
 	function.get_table_entry = InlineDataScanTableEntry;
 	return function;
 }
@@ -898,489 +856,6 @@ duckdb::unique_ptr<duckdb::CatalogEntry> LookupInlineTableEntry(duckdb::ClientCo
 		return MakeInlineDeleteTableEntry(catalog, schema, handle, *table_id);
 	}
 	return nullptr;
-}
-
-duckdb::unique_ptr<duckdb::CatalogEntry> CreateInlineDataTable(duckdb::ClientContext &context, duckdb::Catalog &catalog,
-                                                               duckdb::SchemaCatalogEntry &schema,
-                                                               MoraineCatalogHandle *handle, MoraineTxHandle *tx,
-                                                               duckdb::BoundCreateTableInfo &info, uint64_t table_id,
-                                                               uint64_t schema_version) {
-	// Registration, not the retained record, is what "already exists" means:
-	// a flush deregisters an emptied version while its record stays so the
-	// name resolves. Re-creating it is the only thing that registers it again.
-	bool registered = false;
-	MoraineError lookup_err {};
-	auto lookup_code = moraine_inline_table_registered(handle, table_id, schema_version, &registered,
-	                                                   moraine_shim_is_interrupted, &context, &lookup_err);
-	if (lookup_code != MORAINE_OK) {
-		ThrowMoraineError(lookup_err);
-	}
-	if (registered) {
-		if (info.Base().on_conflict == duckdb::OnCreateConflict::IGNORE_ON_CONFLICT) {
-			return nullptr;
-		}
-		throw duckdb::CatalogException("moraine: \"%s\" already exists", info.Base().GetTableName());
-	}
-
-	std::vector<DecodedInlineColumn> user_columns;
-	duckdb::idx_t index = 0;
-	for (auto &col : info.Base().columns.Logical()) {
-		if (index >= 3) {
-			user_columns.push_back(DecodedInlineColumn {col.Name().GetIdentifierName(), col.Type()});
-		}
-		index++;
-	}
-	auto schema_bytes = EncodeInlineSchema(context, user_columns);
-	MoraineError stage_err {};
-	auto stage_code = moraine_tx_stage_inline_schema_owned(tx, table_id, schema_version, schema_bytes, &stage_err);
-	if (stage_code != MORAINE_OK) {
-		ThrowMoraineError(stage_err);
-	}
-	return MakeInlineDataTableEntry(catalog, schema, handle, table_id, schema_version, user_columns);
-}
-
-namespace {
-
-// The ledger of the statement's own source scan, so physical rowids
-// resolve without store I/O.
-std::shared_ptr<InlineRowLedger> FindInlineRowLedger(const duckdb::PhysicalOperator &op, MoraineCatalogHandle *handle,
-                                                     uint64_t table_id, uint64_t schema_version) {
-	if (auto *table_scan = dynamic_cast<const duckdb::PhysicalTableScan *>(&op)) {
-		auto *data = dynamic_cast<const InlineDataScanBindData *>(table_scan->bind_data.get());
-		if (data && data->handle == handle && data->table_id == table_id && data->schema_version == schema_version) {
-			return data->ledger;
-		}
-	}
-	for (auto &child : op.children) {
-		auto ledger = FindInlineRowLedger(child.get(), handle, table_id, schema_version);
-		if (ledger) {
-			return ledger;
-		}
-	}
-	return nullptr;
-}
-
-struct InlineDmlState : public duckdb::GlobalSinkState {
-	duckdb::idx_t affected_count = 0;
-	bool emitted = false;
-	std::shared_ptr<InlineRowLedger> old_rows;
-	// The delete table's own rows, whose rowids resolve against a different
-	// materialization entirely (`ProvideInlineFileDeleteRows`).
-	bool old_delete_rows_loaded = false;
-	std::vector<std::vector<duckdb::Value>> old_delete_rows;
-	// Delete-table DELETE only: the `(file_id, row_id)` pairs the statement
-	// matched, staged at the end rather than as they arrive. A clear that
-	// matched every record the table carries is one operation instead of
-	// one per record, which is what the flush's unqualified DELETE always
-	// is and what made its cost grow with the backlog it drains.
-	std::vector<std::pair<uint64_t, uint64_t>> matched_file_deletes;
-	// DELETE only: the maximum `begin_snapshot` among matched rows, standing
-	// in for the flush-snapshot threshold.
-	std::optional<uint64_t> max_begin_snapshot;
-	// Source-scan rowids matched by a data-table DELETE. A prefix drain is
-	// valid only when every row it would remove was actually selected.
-	std::vector<bool> matched_inline_rows;
-};
-
-class MoraineInlineDml : public duckdb::PhysicalOperator {
-public:
-	static constexpr const duckdb::PhysicalOperatorType TYPE = duckdb::PhysicalOperatorType::EXTENSION;
-
-	MoraineInlineDml(duckdb::PhysicalPlan &physical_plan, std::vector<duckdb::LogicalType> types,
-	                 duckdb::Catalog &catalog, duckdb::idx_t estimated_cardinality)
-	    : duckdb::PhysicalOperator(physical_plan, TYPE, std::move(types), estimated_cardinality), catalog_(catalog) {
-	}
-
-	duckdb::Catalog &catalog_;
-
-	duckdb::unique_ptr<duckdb::GlobalSinkState> GetGlobalSinkState(duckdb::ClientContext &) const override {
-		return duckdb::make_uniq<InlineDmlState>();
-	}
-	bool IsSink() const override {
-		return true;
-	}
-	bool IsSource() const override {
-		return true;
-	}
-
-protected:
-	MoraineTxHandle *StagedTx(duckdb::ClientContext &client) const {
-		auto catalog_transaction = catalog_.GetCatalogTransaction(client);
-		auto &moraine_tx = catalog_transaction.transaction->Cast<MoraineTransaction>();
-		return moraine_tx.StagedTx();
-	}
-
-	// Physical rowids index the rows the source scan emitted, in order.
-	InlineLedgerRow ResolveRow(InlineDmlState &state, MoraineCatalogHandle *handle, uint64_t table_id,
-	                           uint64_t schema_version, const duckdb::Value &row_id) const {
-		if (!state.old_rows) {
-			state.old_rows = FindInlineRowLedger(*this, handle, table_id, schema_version);
-			if (!state.old_rows) {
-				throw duckdb::InternalException("moraine: staged write has no inline source scan");
-			}
-		}
-		if (row_id.IsNull()) {
-			throw duckdb::InternalException("moraine: staged write received a NULL rowid");
-		}
-		auto wanted = static_cast<uint64_t>(row_id.GetValue<int64_t>());
-		if (wanted >= state.old_rows->rows.size()) {
-			throw duckdb::InternalException("moraine: staged write rowid is outside its source scan");
-		}
-		return state.old_rows->rows[wanted];
-	}
-
-public:
-	duckdb::SourceResultType GetDataInternal(duckdb::ExecutionContext &, duckdb::DataChunk &chunk,
-	                                         duckdb::OperatorSourceInput &) const override {
-		auto &state = sink_state->Cast<InlineDmlState>();
-		if (state.emitted) {
-			chunk.SetChildCardinality(0);
-			return duckdb::SourceResultType::FINISHED;
-		}
-		chunk.SetValue(0, 0, duckdb::Value::BIGINT(static_cast<int64_t>(state.affected_count)));
-		chunk.SetChildCardinality(1);
-		state.emitted = true;
-		return duckdb::SourceResultType::FINISHED;
-	}
-};
-
-class MoraineInlineDataInsertOp : public MoraineInlineDml {
-public:
-	MoraineInlineDataInsertOp(duckdb::PhysicalPlan &physical_plan, std::vector<duckdb::LogicalType> types,
-	                          duckdb::Catalog &catalog, duckdb::idx_t estimated_cardinality, uint64_t table_id,
-	                          uint64_t schema_version)
-	    : MoraineInlineDml(physical_plan, std::move(types), catalog, estimated_cardinality), table_id_(table_id),
-	      schema_version_(schema_version) {
-	}
-
-	uint64_t table_id_;
-	uint64_t schema_version_;
-
-	duckdb::SinkResultType Sink(duckdb::ExecutionContext &context, duckdb::DataChunk &chunk,
-	                            duckdb::OperatorSinkInput &input) const override {
-		auto &state = input.global_state.Cast<InlineDmlState>();
-		if (chunk.size() == 0) {
-			return duckdb::SinkResultType::NEED_MORE_INPUT;
-		}
-		auto *tx = StagedTx(context.client);
-		// Columns 0/1 are `row_id`/`begin_snapshot`; every row of one chunk
-		// shares one `begin_snapshot`, so the first row's value is enough.
-		// A chunk records only its first row id and a count, so its rows must
-		// be contiguous — which an UPDATE's preserved row ids are not, since
-		// DuckLake emits each row's own id and mints fresh ones only for the
-		// rest. Stage one chunk per contiguous run.
-		auto begin_snapshot = CellAsU64(chunk.GetValue(1, 0));
-
-		// Flattened once: the run scan reads every row, and a `Value` apiece
-		// would price an ordinary insert by its chunk size.
-		duckdb::UnifiedVectorFormat row_ids;
-		chunk.data[0].ToUnifiedFormat(chunk.size(), row_ids);
-		auto ids = duckdb::UnifiedVectorFormat::GetData<int64_t>(row_ids);
-		auto id_at = [&](duckdb::idx_t row) {
-			return static_cast<uint64_t>(ids[row_ids.sel->get_index(row)]);
-		};
-
-		duckdb::idx_t run_start = 0;
-		while (run_start < chunk.size()) {
-			auto run_first_id = id_at(run_start);
-			duckdb::idx_t run_end = run_start + 1;
-			while (run_end < chunk.size() && id_at(run_end) == run_first_id + (run_end - run_start)) {
-				run_end++;
-			}
-			auto run_count = run_end - run_start;
-			auto body = EncodeInlineChunkRows(context.client, chunk, /* user_col_start */ 3, run_start, run_count);
-			MoraineError err {};
-			auto code = moraine_tx_stage_inline_insert_owned(tx, table_id_, schema_version_, begin_snapshot,
-			                                                 run_first_id, run_count, body, &err);
-			if (code != MORAINE_OK) {
-				ThrowMoraineError(err);
-			}
-			run_start = run_end;
-		}
-		state.affected_count += chunk.size();
-		return duckdb::SinkResultType::NEED_MORE_INPUT;
-	}
-};
-
-class MoraineInlineDataUpdateOp : public MoraineInlineDml {
-public:
-	MoraineInlineDataUpdateOp(duckdb::PhysicalPlan &physical_plan, std::vector<duckdb::LogicalType> types,
-	                          duckdb::Catalog &catalog, duckdb::idx_t estimated_cardinality,
-	                          MoraineCatalogHandle *handle, uint64_t table_id, uint64_t schema_version,
-	                          duckdb::idx_t set_ref)
-	    : MoraineInlineDml(physical_plan, std::move(types), catalog, estimated_cardinality), handle_(handle),
-	      table_id_(table_id), schema_version_(schema_version), set_ref_(set_ref) {
-	}
-
-	MoraineCatalogHandle *handle_;
-	uint64_t table_id_;
-	uint64_t schema_version_;
-	duckdb::idx_t set_ref_;
-
-	duckdb::SinkResultType Sink(duckdb::ExecutionContext &context, duckdb::DataChunk &chunk,
-	                            duckdb::OperatorSinkInput &input) const override {
-		auto &state = input.global_state.Cast<InlineDmlState>();
-		auto *tx = StagedTx(context.client);
-		// The appended physical rowid identifies the version being ended.
-		auto row_id_col = chunk.ColumnCount() - 1;
-		for (duckdb::idx_t row = 0; row < chunk.size(); row++) {
-			auto old_row = ResolveRow(state, handle_, table_id_, schema_version_, chunk.GetValue(row_id_col, row));
-			auto end_snapshot = CellAsU64(chunk.GetValue(set_ref_, row));
-			MoraineError err {};
-			auto code = moraine_tx_stage_inline_inline_delete(tx, table_id_, old_row.row_id, end_snapshot, &err);
-			if (code != MORAINE_OK) {
-				ThrowMoraineError(err);
-			}
-			state.affected_count++;
-		}
-		return duckdb::SinkResultType::NEED_MORE_INPUT;
-	}
-};
-
-class MoraineInlineDataDeleteOp : public MoraineInlineDml {
-public:
-	MoraineInlineDataDeleteOp(duckdb::PhysicalPlan &physical_plan, std::vector<duckdb::LogicalType> types,
-	                          duckdb::Catalog &catalog, duckdb::idx_t estimated_cardinality,
-	                          MoraineCatalogHandle *handle, uint64_t table_id, uint64_t schema_version,
-	                          duckdb::idx_t row_id_chunk_index)
-	    : MoraineInlineDml(physical_plan, std::move(types), catalog, estimated_cardinality), handle_(handle),
-	      table_id_(table_id), schema_version_(schema_version), row_id_chunk_index_(row_id_chunk_index) {
-	}
-
-	MoraineCatalogHandle *handle_;
-	uint64_t table_id_;
-	uint64_t schema_version_;
-	duckdb::idx_t row_id_chunk_index_;
-
-	duckdb::SinkResultType Sink(duckdb::ExecutionContext &context, duckdb::DataChunk &chunk,
-	                            duckdb::OperatorSinkInput &input) const override {
-		auto &state = input.global_state.Cast<InlineDmlState>();
-		for (duckdb::idx_t row = 0; row < chunk.size(); row++) {
-			auto row_id_value = chunk.GetValue(row_id_chunk_index_, row);
-			auto old_row = ResolveRow(state, handle_, table_id_, schema_version_, row_id_value);
-			auto row_id = static_cast<duckdb::idx_t>(row_id_value.GetValue<int64_t>());
-			if (row_id >= state.matched_inline_rows.size()) {
-				state.matched_inline_rows.resize(row_id + 1, false);
-			}
-			state.matched_inline_rows[row_id] = true;
-			auto begin_snapshot = old_row.begin_snapshot;
-			if (!state.max_begin_snapshot.has_value() || begin_snapshot > *state.max_begin_snapshot) {
-				state.max_begin_snapshot = begin_snapshot;
-			}
-			state.affected_count++;
-		}
-		return duckdb::SinkResultType::NEED_MORE_INPUT;
-	}
-
-	duckdb::SourceResultType GetDataInternal(duckdb::ExecutionContext &context, duckdb::DataChunk &chunk,
-	                                         duckdb::OperatorSourceInput &input) const override {
-		auto &state = sink_state->Cast<InlineDmlState>();
-		if (!state.emitted && state.max_begin_snapshot.has_value()) {
-			bool complete_prefix = true;
-			for (duckdb::idx_t row = 0; row < state.old_rows->rows.size(); row++) {
-				if (state.old_rows->rows[row].begin_snapshot <= *state.max_begin_snapshot &&
-				    (row >= state.matched_inline_rows.size() || !state.matched_inline_rows[row])) {
-					complete_prefix = false;
-					break;
-				}
-			}
-			auto *tx = StagedTx(context.client);
-			MoraineError err {};
-			int32_t code;
-			if (complete_prefix) {
-				code = moraine_tx_stage_inline_flush_delete(tx, table_id_, schema_version_, *state.max_begin_snapshot,
-				                                            &err);
-			} else {
-				std::vector<MoraineInlineRowVersion> selected;
-				for (duckdb::idx_t row = 0; row < state.matched_inline_rows.size(); row++) {
-					if (state.matched_inline_rows[row]) {
-						auto &old_row = state.old_rows->rows[row];
-						selected.push_back({old_row.row_id, old_row.begin_snapshot});
-					}
-				}
-				code = moraine_tx_stage_inline_rows_delete(tx, table_id_, schema_version_, selected.data(),
-				                                           selected.size(), &err);
-			}
-			if (code != MORAINE_OK) {
-				ThrowMoraineError(err);
-			}
-		}
-		return MoraineInlineDml::GetDataInternal(context, chunk, input);
-	}
-};
-
-class MoraineInlineDeleteInsertOp : public MoraineInlineDml {
-public:
-	MoraineInlineDeleteInsertOp(duckdb::PhysicalPlan &physical_plan, std::vector<duckdb::LogicalType> types,
-	                            duckdb::Catalog &catalog, duckdb::idx_t estimated_cardinality, uint64_t table_id)
-	    : MoraineInlineDml(physical_plan, std::move(types), catalog, estimated_cardinality), table_id_(table_id) {
-	}
-
-	uint64_t table_id_;
-
-	duckdb::SinkResultType Sink(duckdb::ExecutionContext &context, duckdb::DataChunk &chunk,
-	                            duckdb::OperatorSinkInput &input) const override {
-		auto &state = input.global_state.Cast<InlineDmlState>();
-		auto *tx = StagedTx(context.client);
-		for (duckdb::idx_t row = 0; row < chunk.size(); row++) {
-			auto file_id = CellAsU64(chunk.GetValue(0, row));
-			auto row_id = CellAsU64(chunk.GetValue(1, row));
-			auto begin_snapshot = CellAsU64(chunk.GetValue(2, row));
-			MoraineError err {};
-			auto code = moraine_tx_stage_inline_file_delete(tx, table_id_, file_id, row_id, begin_snapshot, &err);
-			if (code != MORAINE_OK) {
-				ThrowMoraineError(err);
-			}
-			state.affected_count++;
-		}
-		return duckdb::SinkResultType::NEED_MORE_INPUT;
-	}
-};
-
-// Translates every row of its input into one
-// `stage_inline_file_delete_remove` call. Row-grain rather than a
-// table-wide clear: DuckLake's flush happens to delete the whole table,
-// but what it issues is an ordinary SQL DELETE, and resolving each rowid
-// means a filtered one removes exactly what it matched.
-class MoraineInlineDeleteDeleteOp : public MoraineInlineDml {
-public:
-	MoraineInlineDeleteDeleteOp(duckdb::PhysicalPlan &physical_plan, std::vector<duckdb::LogicalType> types,
-	                            duckdb::Catalog &catalog, duckdb::idx_t estimated_cardinality,
-	                            MoraineCatalogHandle *handle, uint64_t table_id, duckdb::idx_t row_id_chunk_index)
-	    : MoraineInlineDml(physical_plan, std::move(types), catalog, estimated_cardinality), handle_(handle),
-	      table_id_(table_id), row_id_chunk_index_(row_id_chunk_index) {
-	}
-
-	MoraineCatalogHandle *handle_;
-	uint64_t table_id_;
-	duckdb::idx_t row_id_chunk_index_;
-
-	duckdb::SinkResultType Sink(duckdb::ExecutionContext &context, duckdb::DataChunk &chunk,
-	                            duckdb::OperatorSinkInput &input) const override {
-		auto &state = input.global_state.Cast<InlineDmlState>();
-		auto *tx = StagedTx(context.client);
-		for (duckdb::idx_t row = 0; row < chunk.size(); row++) {
-			if (!state.old_delete_rows_loaded) {
-				state.old_delete_rows = ProvideInlineFileDeleteRows(context.client, handle_, table_id_);
-				state.old_delete_rows_loaded = true;
-			}
-			auto row_id_value = chunk.GetValue(row_id_chunk_index_, row);
-			if (row_id_value.IsNull()) {
-				throw duckdb::InternalException("moraine: staged write received a NULL rowid");
-			}
-			auto index = static_cast<duckdb::idx_t>(row_id_value.GetValue<int64_t>());
-			if (index >= state.old_delete_rows.size()) {
-				throw duckdb::InternalException(
-				    "moraine: staged write rowid is out of range — the committed head moved between this "
-				    "statement's scan and its write, which the supported topology excludes");
-			}
-			// Columns 0/1 of the scan are `file_id`/`row_id`.
-			auto &old_row = state.old_delete_rows[index];
-			state.matched_file_deletes.emplace_back(CellAsU64(old_row[0]), CellAsU64(old_row[1]));
-			state.affected_count++;
-		}
-		return duckdb::SinkResultType::NEED_MORE_INPUT;
-	}
-
-	// Staged here rather than in `Sink`, because whether this statement
-	// matched every record is only known once its last row has arrived.
-	duckdb::SourceResultType GetDataInternal(duckdb::ExecutionContext &context, duckdb::DataChunk &chunk,
-	                                         duckdb::OperatorSourceInput &input) const override {
-		auto &state = sink_state->Cast<InlineDmlState>();
-		if (!state.emitted && !state.matched_file_deletes.empty()) {
-			auto *tx = StagedTx(context.client);
-			MoraineError err {};
-			int32_t code = MORAINE_OK;
-			if (state.matched_file_deletes.size() == state.old_delete_rows.size()) {
-				code = moraine_tx_stage_inline_file_delete_clear(tx, table_id_, &err);
-			} else {
-				for (auto &matched : state.matched_file_deletes) {
-					code =
-					    moraine_tx_stage_inline_file_delete_remove(tx, table_id_, matched.first, matched.second, &err);
-					if (code != MORAINE_OK) {
-						break;
-					}
-				}
-			}
-			if (code != MORAINE_OK) {
-				ThrowMoraineError(err);
-			}
-		}
-		return MoraineInlineDml::GetDataInternal(context, chunk, input);
-	}
-};
-
-} // namespace
-
-duckdb::PhysicalOperator &PlanInlineDataInsert(duckdb::PhysicalPlanGenerator &planner, duckdb::LogicalInsert &op,
-                                               MoraineInlineDataTableEntry &table_entry) {
-	return planner.Make<MoraineInlineDataInsertOp>(op.types, op.table.catalog, op.estimated_cardinality,
-	                                               table_entry.TableId(), table_entry.SchemaVersion());
-}
-
-duckdb::PhysicalOperator &PlanInlineDataUpdate(duckdb::PhysicalPlanGenerator &planner, duckdb::LogicalUpdate &op,
-                                               MoraineInlineDataTableEntry &table_entry) {
-	if (op.return_chunk) {
-		throw duckdb::NotImplementedException("moraine: UPDATE ... RETURNING is not supported on \"%s\"",
-		                                      op.table.name);
-	}
-	// Catalog version 1.0 declares `end_snapshot`, 1.1 the prefixed
-	// name; a table carries one or the other, never both.
-	const auto is_end_snapshot = [&](const duckdb::Identifier &name) {
-		return name == "end_snapshot" ||
-		       name == duckdb::Identifier(std::string(InlinedColumnNames::PREFIX) + "end_snapshot");
-	};
-	if (op.columns.size() != 1 || !is_end_snapshot(table_entry.GetColumns().GetColumn(op.columns[0]).GetName())) {
-		throw duckdb::NotImplementedException(
-		    "moraine: the only UPDATE supported on \"%s\" is SET end_snapshot (the staged-row lifecycle "
-		    "convention)",
-		    op.table.name);
-	}
-	if (op.expressions.size() != 1 || op.expressions[0]->GetExpressionClass() != duckdb::ExpressionClass::BOUND_REF) {
-		throw duckdb::NotImplementedException(
-		    "moraine: UPDATE with a non-column SET expression is not supported on \"%s\"", op.table.name);
-	}
-	auto set_ref = op.expressions[0]->Cast<duckdb::BoundReferenceExpression>().Index();
-	return planner.Make<MoraineInlineDataUpdateOp>(op.types, op.table.catalog, op.estimated_cardinality,
-	                                               table_entry.Handle(), table_entry.TableId(),
-	                                               table_entry.SchemaVersion(), set_ref);
-}
-
-duckdb::PhysicalOperator &PlanInlineDataDelete(duckdb::PhysicalPlanGenerator &planner, duckdb::LogicalDelete &op,
-                                               MoraineInlineDataTableEntry &table_entry) {
-	if (op.return_chunk) {
-		throw duckdb::NotImplementedException("moraine: DELETE ... RETURNING is not supported on \"%s\"",
-		                                      op.table.name);
-	}
-	if (op.expressions.size() != 1) {
-		throw duckdb::InternalException("moraine: expected exactly one row-id expression for DELETE on \"%s\"",
-		                                op.table.name);
-	}
-	auto &bound_ref = op.expressions[0]->Cast<duckdb::BoundReferenceExpression>();
-	return planner.Make<MoraineInlineDataDeleteOp>(op.types, op.table.catalog, op.estimated_cardinality,
-	                                               table_entry.Handle(), table_entry.TableId(),
-	                                               table_entry.SchemaVersion(), bound_ref.Index());
-}
-
-duckdb::PhysicalOperator &PlanInlineDeleteInsert(duckdb::PhysicalPlanGenerator &planner, duckdb::LogicalInsert &op,
-                                                 MoraineInlineDeleteTableEntry &table_entry) {
-	return planner.Make<MoraineInlineDeleteInsertOp>(op.types, op.table.catalog, op.estimated_cardinality,
-	                                                 table_entry.TableId());
-}
-
-duckdb::PhysicalOperator &PlanInlineDeleteDelete(duckdb::PhysicalPlanGenerator &planner, duckdb::LogicalDelete &op,
-                                                 MoraineInlineDeleteTableEntry &table_entry) {
-	if (op.return_chunk) {
-		throw duckdb::NotImplementedException("moraine: DELETE ... RETURNING is not supported on \"%s\"",
-		                                      op.table.name);
-	}
-	if (op.expressions.size() != 1) {
-		throw duckdb::InternalException("moraine: expected exactly one row-id expression for DELETE on \"%s\"",
-		                                op.table.name);
-	}
-	auto &bound_ref = op.expressions[0]->Cast<duckdb::BoundReferenceExpression>();
-	return planner.Make<MoraineInlineDeleteDeleteOp>(op.types, op.table.catalog, op.estimated_cardinality,
-	                                                 table_entry.Handle(), table_entry.TableId(), bound_ref.Index());
 }
 
 } // namespace moraine_duckdb

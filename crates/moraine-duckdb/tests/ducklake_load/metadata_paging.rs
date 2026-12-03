@@ -76,92 +76,80 @@ fn options_stream_with_fixed_facts_under_a_small_memory_budget() {
     assert!(!stdout.contains("stored-shadow"), "{stdout}");
 }
 
-#[test]
-#[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
-fn staged_statistics_scan_stays_bounded_after_a_delete() {
-    let directory = TempDir::new("paged-staged-statistics");
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let first_file = std::cell::Cell::new(None);
-    runtime.block_on(async {
-        let catalog = Catalog::open(
-            Arc::new(LocalFileSystem::new_with_prefix(directory.path()).unwrap()),
-            CatalogOptions::default(),
-        )
-        .await
-        .unwrap();
+/// A registered Parquet file carrying `payload` as both bounds of `column`.
+fn statistics_file(id: u64, column: Option<moraine::ColumnId>, payload: &str) -> moraine::DataFile {
+    moraine::DataFile {
+        path: format!("file_{id}.parquet"),
+        path_is_relative: true,
+        file_format: "parquet".into(),
+        record_count: 1,
+        file_size_bytes: 1024,
+        footer_size: 128,
+        encryption_key: None,
+        partition_values: Vec::new(),
+        column_stats: column
+            .map(|column_id| moraine::FileColumnStats {
+                column_id,
+                column_size_bytes: 1024,
+                value_count: Some(1),
+                null_count: Some(0),
+                min_value: Some(payload.to_owned()),
+                max_value: Some(payload.to_owned()),
+                contains_nan: None,
+                extra_stats: None,
+                variant_stats: Vec::new(),
+            })
+            .into_iter()
+            .collect(),
+    }
+}
+
+/// Seeds 2048 files of 4 KiB statistics each in `files`.
+fn seed_heavy_statistics(directory: &std::path::Path) {
+    let one_column = [ColumnDef {
+        name: "i".into(),
+        column_type: "VARCHAR".into(),
+        nulls_allowed: true,
+        default_value: None,
+        children: Vec::new(),
+        ..Default::default()
+    }];
+    with_catalog(directory, async |catalog| {
         let payload = "x".repeat(4096);
         catalog
             .commit(async |tx| {
-                let schema = tx.schema_by_name("main").await.unwrap().unwrap().id;
-                let table = tx
-                    .create_table(
-                        schema,
-                        "files",
-                        &[ColumnDef {
-                            name: "i".into(),
-                            column_type: "VARCHAR".into(),
-                            nulls_allowed: true,
-                            default_value: None,
-                            children: Vec::new(),
-                            ..Default::default()
-                        }],
-                    )
-                    .await?;
-                let column = tx.columns_of(table).await.unwrap()[0].id;
+                let schema = tx.schema_by_name("main").await?.unwrap().id;
+                let table = tx.create_table(schema, "files", &one_column).await?;
+                let column = tx.columns_of(table).await?[0].id;
                 for id in 0..2048 {
-                    let file = tx
-                        .register_data_file(
-                            table,
-                            moraine::DataFile {
-                                path: format!("file_{id}.parquet"),
-                                path_is_relative: true,
-                                file_format: "parquet".into(),
-                                record_count: 1,
-                                file_size_bytes: 1024,
-                                footer_size: 128,
-                                encryption_key: None,
-                                partition_values: Vec::new(),
-                                column_stats: vec![moraine::FileColumnStats {
-                                    column_id: column,
-                                    column_size_bytes: 1024,
-                                    value_count: Some(1),
-                                    null_count: Some(0),
-                                    min_value: Some(payload.clone()),
-                                    max_value: Some(payload.clone()),
-                                    contains_nan: None,
-                                    extra_stats: None,
-                                    variant_stats: Vec::new(),
-                                }],
-                            },
-                            &[],
-                        )
+                    tx.register_data_file(table, statistics_file(id, Some(column), &payload), &[])
                         .await?;
-                    if id == 0 {
-                        first_file.set(Some(file.get()));
-                    }
                 }
                 Ok(())
             })
             .await
             .unwrap();
-        catalog.close().await.unwrap();
     });
+}
+
+#[test]
+#[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
+fn statistics_scan_stays_bounded_under_a_small_budget() {
+    let directory = TempDir::new("paged-staged-statistics");
+    let data = TempDir::new("paged-staged-statistics-data");
+    seed_heavy_statistics(directory.path());
     let output = run_session_with_env(
-        &Attach::Standalone {
+        &Attach::Moraine {
             store_dir: directory.path(),
+            data_path: data.path(),
+            options: "",
             read_only: false,
         },
-        &format!(
-            "BEGIN; DELETE FROM m.ducklake_file_column_stats WHERE data_file_id = {}; SELECT count(*) FROM m.ducklake_file_column_stats; ROLLBACK;",
-            first_file.get().unwrap()
-        ),
+        "SELECT count(*) FROM __ducklake_metadata_lake.ducklake_file_column_stats;",
         &[("MORAINE_WORKING_MEMORY_BYTES", "16777216")],
     );
     assert!(output.status.success(), "{}", combined_output(&output));
-    assert!(String::from_utf8(output.stdout).unwrap().contains("2047"));
+    assert!(String::from_utf8(output.stdout).unwrap().contains("2048"));
 }
 
 /// Seeds `count` DuckLake commits whose snapshot rows each carry `extra_bytes`
@@ -206,70 +194,67 @@ fn seed_heavy_snapshots(
     assert!(output.status.success(), "{}", combined_output(&output));
 }
 
-/// The two snapshot tables page from the pushed `snapshot_id` bound inside a
-/// transaction that has staged a write, so the commit-time conflict check
-/// reads the few snapshots since the transaction began rather than dumping
-/// every retained one.
+/// The two snapshot tables page from the pushed `snapshot_id` bound, so a
+/// conflict check reads the few snapshots since a transaction began rather
+/// than dumping every retained one.
 #[test]
 #[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
-fn staged_snapshot_scans_page_from_the_bound_under_a_small_budget() {
+fn snapshot_scans_page_from_the_bound_under_a_small_budget() {
     let directory = TempDir::new("paged-staged-snapshots");
     let data = TempDir::new("paged-staged-snapshots-data");
     // 256 snapshots of 128 KiB each: a dump of them all is twice the budget.
     seed_heavy_snapshots(directory.path(), data.path(), 256, 128 * 1024);
 
-    let queries = "SELECT count(*) FROM m.ducklake_snapshot_changes WHERE snapshot_id > 250; \
-                   SELECT count(*) FROM m.ducklake_snapshot WHERE snapshot_id >= 255; \
-                   SELECT string_agg(changes_made, ',') FROM m.ducklake_snapshot_changes WHERE snapshot_id > 250;";
-    let committed = run_standalone_sql(directory.path(), queries);
-    let staged = run_session_with_env(
-        &Attach::Standalone {
+    let queries = "SELECT count(*) FROM __ducklake_metadata_lake.ducklake_snapshot_changes WHERE snapshot_id > 250; \
+                   SELECT count(*) FROM __ducklake_metadata_lake.ducklake_snapshot WHERE snapshot_id >= 255; \
+                   SELECT string_agg(changes_made, ',') FROM __ducklake_metadata_lake.ducklake_snapshot_changes WHERE snapshot_id > 250;";
+    let unbounded = run_ducklake_sql(directory.path(), data.path(), queries);
+    let bounded = run_session_with_env(
+        &Attach::Moraine {
             store_dir: directory.path(),
+            data_path: data.path(),
+            options: "",
             read_only: false,
         },
-        &format!(
-            "BEGIN; INSERT INTO m.ducklake_tag (object_id, begin_snapshot, end_snapshot, key, value) \
-             VALUES (1, 1, NULL, 'probe', 'staged'); {queries} ROLLBACK;"
-        ),
+        queries,
         &[("MORAINE_WORKING_MEMORY_BYTES", "16777216")],
     );
-    assert!(staged.status.success(), "{}", combined_output(&staged));
-    let staged = String::from_utf8(staged.stdout).unwrap();
-    assert_eq!(csv_rows(&staged), csv_rows(&committed));
+    assert!(bounded.status.success(), "{}", combined_output(&bounded));
+    let bounded = String::from_utf8(bounded.stdout).unwrap();
+    assert_eq!(csv_rows(&bounded), csv_rows(&unbounded));
     // The table's creation took snapshot 1 and the 256 inserts 2 through 257.
-    assert_eq!(csv_rows(&committed)[0], vec!["7".to_string()]);
+    assert_eq!(csv_rows(&unbounded)[0], vec!["7".to_string()]);
 }
 
 /// What a commit-time conflict check costs against the retained snapshot
-/// count, inside a transaction that has staged a write. Prints the check's
-/// time, amortized over twenty repeats against a session that runs none,
-/// and the object-store GETs the repeats issued.
+/// count. Prints the check's time, amortized over twenty repeats against a
+/// session that runs none, and the object-store GETs the repeats issued.
 #[test]
 #[ignore = "a measurement, not an assertion; needs the built DuckDB CLI and packaged Moraine extension"]
-fn measure_staged_conflict_check_by_retained_snapshots() {
+fn measure_conflict_check_by_retained_snapshots() {
     const REPEATS: u32 = 20;
-    println!("\n# staged conflict check by retained snapshots, 4 KiB of commit info each");
+    println!("\n# conflict check by retained snapshots, 4 KiB of commit info each");
     println!("{:>9} {:>12} {:>8}", "retained", "ms_per_check", "gets");
     for retained in [128_usize, 512, 2048] {
         let directory = TempDir::new("measure-staged-snapshots");
         let data = TempDir::new("measure-staged-snapshots-data");
         seed_heavy_snapshots(directory.path(), data.path(), retained, 4096);
         let check = format!(
-            "SELECT COALESCE((SELECT string_agg(changes_made, ',') FROM m.ducklake_snapshot_changes c \
+            "SELECT COALESCE((SELECT string_agg(changes_made, ',') FROM __ducklake_metadata_lake.ducklake_snapshot_changes c \
              WHERE c.snapshot_id > {retained}), '');"
         );
         let session = |checks: u32| {
             let sql = format!(
-                "BEGIN; INSERT INTO m.ducklake_tag (object_id, begin_snapshot, end_snapshot, key, value) \
-                 VALUES (1, 1, NULL, 'probe', 'staged'); \
-                 SELECT main_gets FROM moraine_object_store_tally('m'); {} \
-                 SELECT main_gets FROM moraine_object_store_tally('m'); ROLLBACK;",
+                "SELECT main_gets FROM moraine_object_store_tally('lake'); {} \
+                 SELECT main_gets FROM moraine_object_store_tally('lake');",
                 check.repeat(usize::try_from(checks).unwrap())
             );
             let started = std::time::Instant::now();
             let output = run_session(
-                &Attach::Standalone {
+                &Attach::Moraine {
                     store_dir: directory.path(),
+                    data_path: data.path(),
+                    options: "",
                     read_only: false,
                 },
                 &sql,

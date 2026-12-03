@@ -11,7 +11,6 @@
 #include "owned_array.hpp"
 #include "scan.hpp"
 #include "s3_secret.hpp"
-#include "staged_write.hpp"
 #include "transaction_manager.hpp"
 
 #include "duckdb/planner/operator/logical_delete.hpp"
@@ -607,50 +606,9 @@ duckdb::optional_ptr<duckdb::CatalogEntry> MoraineSchemaEntry::CreateFunction(du
 	throw duckdb::NotImplementedException("moraine: creating a function is not supported (read-only catalog)");
 }
 
-duckdb::optional_ptr<duckdb::CatalogEntry> MoraineSchemaEntry::CreateTable(duckdb::CatalogTransaction transaction,
-                                                                           duckdb::BoundCreateTableInfo &info) {
-	auto &table_name = info.Base().GetTableName();
-	auto &moraine_catalog = ParentCatalog().Cast<MoraineCatalog>();
-
-	if (auto parsed = ParseInlinedDataTableName(table_name.GetIdentifierName())) {
-		if (!transaction.transaction) {
-			throw duckdb::InternalException("moraine: CREATE TABLE without an active transaction");
-		}
-		if (!transaction.context) {
-			throw duckdb::InternalException("moraine: CREATE TABLE without a client context");
-		}
-		auto &moraine_tx = transaction.transaction->Cast<MoraineTransaction>();
-		auto entry = CreateInlineDataTable(*transaction.context, catalog, *this, moraine_catalog.Handle(),
-		                                   moraine_tx.StagedTx(), info, parsed->table_id, parsed->schema_version);
-		if (!entry) {
-			// IF NOT EXISTS against an already-registered schema version.
-			return nullptr;
-		}
-		auto *entry_ptr = entry.get();
-		tables_.emplace(table_name, std::move(entry));
-		return entry_ptr;
-	}
-
-	if (auto delete_table_id = ParseInlinedDeleteTableName(table_name.GetIdentifierName())) {
-		// Fixed shape, no store-side schema to stage — the store records the
-		// table's existence when the first `inline/fdel` is staged against it
-		// (see inline_tables.hpp), so CREATE only builds and caches the entry
-		// for the rest of this transaction. The find below is a defensive
-		// re-check; DuckLake de-duplicates its own CREATE-per-batch.
-		auto found = tables_.find(table_name.GetIdentifierName());
-		if (found != tables_.end()) {
-			if (info.Base().on_conflict == duckdb::OnCreateConflict::IGNORE_ON_CONFLICT) {
-				return nullptr;
-			}
-			throw duckdb::CatalogException("moraine: \"%s\" already exists", table_name);
-		}
-		auto entry = MakeInlineDeleteTableEntry(catalog, *this, moraine_catalog.Handle(), *delete_table_id);
-		auto *entry_ptr = entry.get();
-		tables_.emplace(table_name, std::move(entry));
-		return entry_ptr;
-	}
-
-	throw duckdb::NotImplementedException("moraine: creating a table is not supported (read-only catalog)");
+duckdb::optional_ptr<duckdb::CatalogEntry> MoraineSchemaEntry::CreateTable(duckdb::CatalogTransaction,
+                                                                           duckdb::BoundCreateTableInfo &) {
+	throw duckdb::NotImplementedException("moraine: the metadata catalog is read-only");
 }
 
 duckdb::optional_ptr<duckdb::CatalogEntry> MoraineSchemaEntry::CreateView(duckdb::CatalogTransaction transaction,
@@ -689,43 +647,8 @@ duckdb::optional_ptr<duckdb::CatalogEntry> MoraineSchemaEntry::CreateType(duckdb
 	throw duckdb::NotImplementedException("moraine: creating a type is not supported (read-only catalog)");
 }
 
-void MoraineSchemaEntry::DropEntry(duckdb::ClientContext &context, duckdb::DropInfo &info) {
-	// Only the two synthesized inline families reach here. An inlined-data
-	// drop deregisters that schema version alone, retaining its Arrow
-	// schema so the name still binds and scans empty. An inlined-delete
-	// drop, which only the expiry cleanup of a departed table issues, takes
-	// the table's inline/file_delete records and existence marker together.
-	//
-	// Dropping the user table reaches no moraine entry point — DuckLake ends
-	// the `ducklake_table` row itself, and the maintenance sweep reclaims
-	// those inline/* records once the table leaves live state and history.
-	if (info.type == duckdb::CatalogType::TABLE_ENTRY) {
-		auto name = info.GetQualifiedName().Name().GetIdentifierName();
-		if (auto parsed = ParseInlinedDataTableName(name)) {
-			auto catalog_transaction = catalog.GetCatalogTransaction(context);
-			auto &moraine_tx = catalog_transaction.transaction->Cast<MoraineTransaction>();
-			MoraineError err {};
-			auto code = moraine_tx_stage_inline_schema_drop(moraine_tx.StagedTx(), parsed->table_id,
-			                                                parsed->schema_version, &err);
-			if (code != MORAINE_OK) {
-				ThrowMoraineError(err);
-			}
-			tables_.erase(name);
-			return;
-		}
-		if (auto delete_table_id = ParseInlinedDeleteTableName(name)) {
-			auto catalog_transaction = catalog.GetCatalogTransaction(context);
-			auto &moraine_tx = catalog_transaction.transaction->Cast<MoraineTransaction>();
-			MoraineError err {};
-			auto code = moraine_tx_stage_inline_file_delete_table_drop(moraine_tx.StagedTx(), *delete_table_id, &err);
-			if (code != MORAINE_OK) {
-				ThrowMoraineError(err);
-			}
-			tables_.erase(name);
-			return;
-		}
-	}
-	throw duckdb::NotImplementedException("moraine: dropping an entry is not supported (read-only catalog)");
+void MoraineSchemaEntry::DropEntry(duckdb::ClientContext &, duckdb::DropInfo &) {
+	throw duckdb::NotImplementedException("moraine: the metadata catalog is read-only");
 }
 
 void MoraineSchemaEntry::Alter(duckdb::CatalogTransaction transaction, duckdb::AlterInfo &info) {
@@ -1070,90 +993,23 @@ duckdb::PhysicalOperator &MoraineCatalog::PlanCreateTableAs(duckdb::ClientContex
 	throw duckdb::NotImplementedException("moraine: CREATE TABLE AS is not supported (read-only catalog)");
 }
 
-duckdb::PhysicalOperator &MoraineCatalog::PlanInsert(duckdb::ClientContext &, duckdb::PhysicalPlanGenerator &planner,
+duckdb::PhysicalOperator &MoraineCatalog::PlanInsert(duckdb::ClientContext &, duckdb::PhysicalPlanGenerator &,
                                                      duckdb::LogicalInsert &op,
-                                                     duckdb::optional_ptr<duckdb::PhysicalOperator> plan) {
-	// A writable ducklake_* metadata table (a MoraineMetadataTableEntry
-	// whose spec names a moraine_tx_stage table_kind) or either dynamic
-	// inline-table family accepts INSERT; every other table stays
-	// read-only.
-	if (auto *inline_data_table = dynamic_cast<MoraineInlineDataTableEntry *>(&op.table)) {
-		auto &insert_op = PlanInlineDataInsert(planner, op, *inline_data_table);
-		if (plan) {
-			insert_op.children.push_back(*plan);
-		}
-		return insert_op;
-	}
-	if (auto *inline_delete_table = dynamic_cast<MoraineInlineDeleteTableEntry *>(&op.table)) {
-		auto &insert_op = PlanInlineDeleteInsert(planner, op, *inline_delete_table);
-		if (plan) {
-			insert_op.children.push_back(*plan);
-		}
-		return insert_op;
-	}
-	auto *metadata_table = dynamic_cast<MoraineMetadataTableEntry *>(&op.table);
-	if (metadata_table == nullptr) {
-		throw duckdb::NotImplementedException("moraine: INSERT is not supported on \"%s\" (read-only catalog)",
-		                                      op.table.name);
-	}
-	const auto &spec = metadata_table->Spec();
-	if (spec.write_table_kind == kNotWritable) {
-		throw duckdb::NotImplementedException("moraine: INSERT into \"%s\" is not supported this slice", spec.name);
-	}
-	auto &insert_op = PlanMetadataInsert(planner, op, spec);
-	if (plan) {
-		insert_op.children.push_back(*plan);
-	}
-	return insert_op;
+                                                     duckdb::optional_ptr<duckdb::PhysicalOperator>) {
+	throw duckdb::NotImplementedException("moraine: the metadata catalog is read-only; INSERT into \"%s\" is refused",
+	                                      op.table.name);
 }
 
-duckdb::PhysicalOperator &MoraineCatalog::PlanDelete(duckdb::ClientContext &, duckdb::PhysicalPlanGenerator &planner,
-                                                     duckdb::LogicalDelete &op, duckdb::PhysicalOperator &plan) {
-	// Same target discipline as PlanInsert, but does not reject a
-	// `kNotWritable` target outright: the expiry cascade issues DELETEs
-	// against always-empty stand-ins unconditionally, which
-	// PlanMetadataDelete plans as void-deletes (throwing only if a row
-	// ever actually matches). Which DELETE forms translate for real is
-	// decided in PlanMetadataDelete/PlanInlineDataDelete.
-	if (auto *inline_data_table = dynamic_cast<MoraineInlineDataTableEntry *>(&op.table)) {
-		auto &delete_op = PlanInlineDataDelete(planner, op, *inline_data_table);
-		delete_op.children.push_back(plan);
-		return delete_op;
-	}
-	if (auto *inline_delete_table = dynamic_cast<MoraineInlineDeleteTableEntry *>(&op.table)) {
-		auto &delete_op = PlanInlineDeleteDelete(planner, op, *inline_delete_table);
-		delete_op.children.push_back(plan);
-		return delete_op;
-	}
-	auto *metadata_table = dynamic_cast<MoraineMetadataTableEntry *>(&op.table);
-	if (metadata_table == nullptr) {
-		throw duckdb::NotImplementedException("moraine: DELETE is not supported on \"%s\"", op.table.name);
-	}
-	auto &delete_op = PlanMetadataDelete(planner, op, metadata_table->Spec());
-	delete_op.children.push_back(plan);
-	return delete_op;
+duckdb::PhysicalOperator &MoraineCatalog::PlanDelete(duckdb::ClientContext &, duckdb::PhysicalPlanGenerator &,
+                                                     duckdb::LogicalDelete &op, duckdb::PhysicalOperator &) {
+	throw duckdb::NotImplementedException("moraine: the metadata catalog is read-only; DELETE from \"%s\" is refused",
+	                                      op.table.name);
 }
 
-duckdb::PhysicalOperator &MoraineCatalog::PlanUpdate(duckdb::ClientContext &, duckdb::PhysicalPlanGenerator &planner,
-                                                     duckdb::LogicalUpdate &op, duckdb::PhysicalOperator &plan) {
-	// Same target discipline as PlanInsert, but does not reject a
-	// `kNotWritable` target outright: DuckLake's DROP/RENAME batch issues `SET
-	// end_snapshot` against unmodeled (always-empty) tables, which
-	// PlanMetadataUpdate translates as a no-op. Every other UPDATE shape
-	// against a `kNotWritable` table still throws, from within
-	// PlanMetadataUpdate itself.
-	if (auto *inline_data_table = dynamic_cast<MoraineInlineDataTableEntry *>(&op.table)) {
-		auto &update_op = PlanInlineDataUpdate(planner, op, *inline_data_table);
-		update_op.children.push_back(plan);
-		return update_op;
-	}
-	auto *metadata_table = dynamic_cast<MoraineMetadataTableEntry *>(&op.table);
-	if (metadata_table == nullptr) {
-		throw duckdb::NotImplementedException("moraine: UPDATE is not supported on \"%s\"", op.table.name);
-	}
-	auto &update_op = PlanMetadataUpdate(planner, op, metadata_table->Spec());
-	update_op.children.push_back(plan);
-	return update_op;
+duckdb::PhysicalOperator &MoraineCatalog::PlanUpdate(duckdb::ClientContext &, duckdb::PhysicalPlanGenerator &,
+                                                     duckdb::LogicalUpdate &op, duckdb::PhysicalOperator &) {
+	throw duckdb::NotImplementedException("moraine: the metadata catalog is read-only; UPDATE of \"%s\" is refused",
+	                                      op.table.name);
 }
 
 duckdb::DatabaseSize MoraineCatalog::GetDatabaseSize(duckdb::ClientContext &) {

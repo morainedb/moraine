@@ -79,53 +79,7 @@ MoraineTxHandle *MoraineTransaction::TakeStagedTx() {
 		result = staged_tx_;
 		staged_tx_ = nullptr;
 	}
-	// Retried statements register new runs.
-	{
-		std::lock_guard<std::mutex> guard(scanned_runs_lock_);
-		scanned_runs_.clear();
-	}
 	return result;
-}
-
-uint64_t MoraineTransaction::RegisterScannedRows(const MetadataTableSpec &spec,
-                                                 std::shared_ptr<const MetadataRows> rows) {
-	std::lock_guard<std::mutex> guard(scanned_runs_lock_);
-	auto base = next_scanned_row_id_;
-	next_scanned_row_id_ += rows == nullptr ? 0 : rows->size();
-	scanned_runs_.push_back(ScannedRun {&spec, base, std::move(rows), {}});
-	return base;
-}
-
-uint64_t MoraineTransaction::RegisterScannedCursor(const MetadataTableSpec &spec, ScannedRowResolver resolver) {
-	std::lock_guard<std::mutex> guard(scanned_runs_lock_);
-	if (next_scanned_row_id_ > uint64_t(INT64_MAX) - kScannedRunCapacity) {
-		throw duckdb::InvalidInputException("moraine: transaction exhausted metadata scan identities");
-	}
-	auto base = next_scanned_row_id_;
-	next_scanned_row_id_ += kScannedRunCapacity;
-	scanned_runs_.push_back(ScannedRun {&spec, base, nullptr, std::move(resolver)});
-	return base;
-}
-
-const std::vector<duckdb::Value> *MoraineTransaction::ScannedRow(const MetadataTableSpec &spec, uint64_t row_id) const {
-	std::lock_guard<std::mutex> guard(scanned_runs_lock_);
-	// Newest first: a statement resolves against the scan it just ran.
-	for (auto run = scanned_runs_.rbegin(); run != scanned_runs_.rend(); ++run) {
-		if (run->spec != &spec || row_id < run->base) {
-			continue;
-		}
-		auto index = row_id - run->base;
-		if (run->resolver) {
-			if (index < kScannedRunCapacity) {
-				return run->resolver(index);
-			}
-			continue;
-		}
-		if (run->rows != nullptr && index < run->rows->size()) {
-			return &(*run->rows)[index];
-		}
-	}
-	return nullptr;
 }
 
 duckdb::optional_ptr<duckdb::SchemaCatalogEntry> MoraineTransaction::GetCachedSchema(uint64_t schema_id) const {
