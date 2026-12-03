@@ -5,6 +5,8 @@
 
 #include "duckdb/main/client_context_state.hpp"
 
+struct MoraineFileChangeRow;
+
 namespace moraine_duckdb {
 
 struct MetadataTableSpec;
@@ -32,9 +34,8 @@ public:
 
 	using duckdb::DuckLakeMetadataManager::Query;
 
-	//! Records the driving context before the base runs anything on the
-	//! metadata connection. Every metadata read reaches `Query`, including
-	//! the commit batch; the nested attach is the one that does not.
+	//! Records the driving context for compatibility metadata SQL, including
+	//! the commit batch. Direct reads record it before opening their cursors.
 	duckdb::unique_ptr<duckdb::QueryResult> Query(duckdb::string &query) override;
 	duckdb::unique_ptr<duckdb::QueryResult> AttachMetadata(const duckdb::string &attach_query) override;
 
@@ -44,7 +45,17 @@ public:
 	//! A read-only attach records nothing.
 	duckdb::DuckLakeMetadata LoadDuckLake() override;
 
-	using duckdb::DuckLakeMetadataManager::GetSnapshot;
+	duckdb::DuckLakeCatalogInfo GetCatalogForSnapshot(duckdb::DuckLakeSnapshot snapshot) override;
+	duckdb::idx_t GetBeginSnapshotForTable(duckdb::TableIndex table_id) override;
+	duckdb::idx_t GetBeginSnapshotForSchemaVersion(duckdb::TableIndex table_id, duckdb::idx_t schema_version) override;
+	duckdb::DuckLakeTableSchemaVersions GetTableSchemaVersions(duckdb::TableIndex table_id,
+	                                                           duckdb::DuckLakeSnapshot snapshot) override;
+	duckdb::vector<duckdb::DuckLakeInlinedTableInfo> GetInlinedDataTables(const duckdb::DuckLakeTableEntry &table,
+	                                                                      duckdb::DuckLakeSnapshot snapshot) override;
+
+	duckdb::unique_ptr<duckdb::DuckLakeSnapshot> GetSnapshot(duckdb::BoundAtClause &at_clause,
+	                                                         duckdb::SnapshotBound bound,
+	                                                         duckdb::idx_t newest_snapshot_id) override;
 
 	//! Reads the pinned head and catalog version without planning metadata SQL.
 	duckdb::unique_ptr<duckdb::DuckLakeSnapshot> GetSnapshot() override;
@@ -66,15 +77,54 @@ public:
 	                            const duckdb::TransactionChangeInformation &transaction_changes,
 	                            const duckdb::DuckLakeRetryConfig &retry_config) override;
 
+	using duckdb::DuckLakeMetadataManager::GetColumnMappings;
+	duckdb::vector<duckdb::DuckLakeColumnMappingInfo> GetColumnMappings(duckdb::optional_idx start_from) override;
+
+	duckdb::unique_ptr<duckdb::QueryResult> ReadInlinedData(duckdb::DuckLakeSnapshot snapshot,
+	                                                        const duckdb::Identifier &table_name,
+	                                                        const duckdb::vector<duckdb::string> &columns) override;
+	duckdb::unique_ptr<duckdb::QueryResult>
+	ReadInlinedDataInsertions(duckdb::DuckLakeSnapshot start, duckdb::DuckLakeSnapshot snapshot,
+	                          const duckdb::Identifier &table_name,
+	                          const duckdb::vector<duckdb::string> &columns) override;
+	duckdb::unique_ptr<duckdb::QueryResult>
+	ReadInlinedDataDeletions(duckdb::DuckLakeSnapshot start, duckdb::DuckLakeSnapshot snapshot,
+	                         const duckdb::Identifier &table_name,
+	                         const duckdb::vector<duckdb::string> &columns) override;
+
+	duckdb::vector<duckdb::DuckLakeFileListEntry>
+	GetFilesForTable(duckdb::DuckLakeTableEntry &table, duckdb::DuckLakeSnapshot snapshot,
+	                 const duckdb::FilterPushdownInfo *filter_info, bool include_local_changes,
+	                 duckdb::optional_ptr<const duckdb::vector<duckdb::DuckLakeProjectedColumn>> projection) override;
+	duckdb::vector<duckdb::DuckLakeFileListExtendedEntry> GetExtendedFilesForTable(
+	    duckdb::DuckLakeTableEntry &table, duckdb::DuckLakeSnapshot snapshot,
+	    const duckdb::FilterPushdownInfo *filter_info,
+	    duckdb::optional_ptr<const duckdb::vector<duckdb::DuckLakeProjectedColumn>> projection) override;
+
+	duckdb::vector<duckdb::DuckLakeFileListEntry>
+	GetTableInsertions(duckdb::DuckLakeTableEntry &table, duckdb::DuckLakeSnapshot start, duckdb::DuckLakeSnapshot end,
+	                   duckdb::optional_ptr<const duckdb::vector<duckdb::DuckLakeProjectedColumn>> projection) override;
+	duckdb::vector<duckdb::DuckLakeDeleteScanEntry>
+	GetTableDeletions(duckdb::DuckLakeTableEntry &table, duckdb::DuckLakeSnapshot start, duckdb::DuckLakeSnapshot end,
+	                  bool include_local_changes,
+	                  duckdb::optional_ptr<const duckdb::vector<duckdb::DuckLakeProjectedColumn>> projection) override;
+
 	bool ScopesTableStats() const override {
 		return true;
 	}
 	//! Reads the named tables' statistics alone, through the catalog's row
-	//! contract; an unscoped request or a table without a recorded size
-	//! takes DuckLake's query.
+	//! contract; a table without a recorded size uses DuckLake's recovery query.
 	duckdb::vector<duckdb::DuckLakeGlobalStatsInfo>
 	GetGlobalTableStats(duckdb::DuckLakeSnapshot snapshot,
 	                    const duckdb::vector<duckdb::TableIndex> &table_ids = {}) override;
+	duckdb::map<duckdb::TableIndex, duckdb::idx_t> GetTableRecordCounts(duckdb::DuckLakeSnapshot snapshot) override;
+	duckdb::idx_t GetNetDataFileRowCount(duckdb::TableIndex table_id, duckdb::DuckLakeSnapshot snapshot) override;
+	duckdb::optional_idx GetNetDataFileRowCountForStats(duckdb::TableIndex table_id,
+	                                                    duckdb::DuckLakeSnapshot snapshot) override;
+	duckdb::idx_t GetNetInlinedRowCount(const duckdb::Identifier &inlined_table_name,
+	                                    duckdb::DuckLakeSnapshot snapshot) override;
+	duckdb::vector<duckdb::DuckLakeTableSizeInfo> GetTableSizes(duckdb::DuckLakeSnapshot snapshot) override;
+	duckdb::idx_t GetNextColumnId(duckdb::TableIndex table_id) override;
 	bool TryWriteAppendStats(const duckdb::DuckLakeGlobalStatsInfo &stats) override;
 	void FlushAppendStats() override;
 	void ClearAppendStats() override;
@@ -101,8 +151,35 @@ public:
 	duckdb::string DataFilePath(const duckdb::DuckLakeTableEntry &table, const duckdb::DuckLakePath &path);
 
 private:
+	void VisitFileChanges(duckdb::DuckLakeTableEntry &table, duckdb::DuckLakeSnapshot start,
+	                      duckdb::DuckLakeSnapshot end, int32_t kind, bool include_local_changes,
+	                      const std::function<void(const MoraineFileChangeRow &)> &visit);
+
+	duckdb::unique_ptr<duckdb::QueryResult> ReadInlineRows(int32_t scan_kind, uint64_t start, uint64_t snapshot,
+	                                                       const duckdb::Identifier &table_name,
+	                                                       const duckdb::vector<duckdb::string> &columns);
 	const MetadataTableSpec &MetadataSpec(const char *name);
+	void VisitMetadata(const char *name, duckdb::optional_idx snapshot, uint64_t scope,
+	                   const std::function<void(const std::vector<duckdb::Value> &)> &visit,
+	                   bool schema_history = false);
+	void VisitCatalogMetadata(const char *name, duckdb::idx_t snapshot, uint64_t scope,
+	                          const std::function<void(const std::vector<duckdb::Value> &)> &visit);
+	void
+	VisitFiles(duckdb::DuckLakeTableEntry &table, duckdb::DuckLakeSnapshot snapshot,
+	           const duckdb::FilterPushdownInfo *filters,
+	           const std::function<void(const std::vector<duckdb::Value> &, const std::vector<duckdb::Value> &,
+	                                    const duckdb::unordered_map<duckdb::idx_t, duckdb::DuckLakeFileColumnStats> &)>
+	               &visit);
+	duckdb::map<duckdb::idx_t, duckdb::map<duckdb::idx_t, duckdb::idx_t>>
+	FileDeletionRows(duckdb::TableIndex table_id, duckdb::idx_t start, duckdb::idx_t end, bool include_local_changes);
+	duckdb::DuckLakeFileData FileData(duckdb::DuckLakeTableEntry &table, const std::vector<duckdb::Value> &row,
+	                                  bool deletion);
+
 	std::vector<std::vector<duckdb::Value>> TableStatisticsRows(const char *name, duckdb::TableIndex table_id);
+	//! Visible data-file rows minus visible delete-file and inline deletions.
+	//! Unset when `require_exact` and a partially visible file hides the count.
+	duckdb::optional_idx NetDataFileRowCount(duckdb::TableIndex table_id, duckdb::DuckLakeSnapshot snapshot,
+	                                         bool require_exact, bool exclude_new_files);
 	duckdb::vector<duckdb::DuckLakeGlobalStatsInfo> pending_statistics;
 
 	struct PendingInlineAppend {

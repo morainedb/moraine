@@ -215,16 +215,21 @@ transaction's pinned head, avoiding SQL planning and a scan of retained history.
 It checks the served catalog version using the same metadata rows as the SQL
 path, including scoped version options and the attach-pinned table shape. A
 transaction with staged writes, or without a pinned head, retains DuckLake's
-SQL path. Time-travel snapshot lookup continues through DuckLake. Inline writes
-resolve the highest registered schema version through the same pinned registry
+SQL path. Explicit version and timestamp lookups use the pinned snapshot
+cursor and preserve DuckLake's bound semantics. Inline writes resolve the
+highest registered schema version through the same pinned registry
 provider as the metadata table, without executing the aggregate lookup SQL.
 
-On a table-statistics cache miss, the manager reads the table and column rows
-through table-scoped metadata cursors at the same pinned read point, including
-staged writes. DuckLake still converts the rows into optimizer statistics and
-keys its cache by the file counter and schema version. A scoped response
-caches only the requested table, including an absent result; other tables remain
-uncached. Conflict-resolution statistics retain DuckLake's existing query.
+The manager loads catalog options directly from the pinned metadata rows,
+preserving global, schema, and table scopes. On a table-statistics cache miss,
+it reads table and column rows through metadata cursors at the same pinned read
+point, including staged writes. An unscoped request enumerates the table
+statistics once and reads each table's column statistics through a scoped
+cursor. Record-count requests use those same table-statistics rows. DuckLake
+still converts the rows into optimizer statistics and keys its cache by the file
+counter and schema version. A scoped response caches only the requested table,
+including an absent result; other tables remain uncached. Conflict-resolution
+statistics retain DuckLake's existing query.
 
 Append-only commits without schema, deletion, or maintenance changes queue
 DuckLake's calculated statistics for direct staging after the SQL batch. The
@@ -285,8 +290,10 @@ not become dependencies of the core's public API.
 A transaction retains one read scope for its metadata. Catalog definitions,
 file lists, delete information, column mappings, statistics, and inline rows
 must describe that same snapshot and include its staged changes where the
-caller requests them. Historical reads validate retention before returning
-rows. File-list filters are conservative pruning hints; DuckDB retains the
+caller requests them. User time travel validates retention before returning
+rows. Internal schema reconstruction may read definitions from an expired
+snapshot to decode surviving files; that exception never admits expired data
+snapshots. File-list filters are conservative pruning hints; DuckDB retains the
 predicate needed to evaluate the query. Projection preserves field identities,
 including nested fields and renamed columns.
 
@@ -294,6 +301,14 @@ Results cross the existing bounded cursor and Arrow interfaces. A typed method
 must not replace a scoped cursor with a whole-catalog dump. Cache entries retain
 the snapshot, schema, and projection distinctions required by their results.
 Cancellation uses the driving client context even when no metadata SQL runs.
+Table-scoped schema history merges stored versions, legacy snapshot changes,
+and the oldest retained file boundary, including staged changes. Table
+definition fallbacks read only the requested table's current and ended versions.
+
+Parquet change-feed pages carry the selected data file, current and previous
+delete masks, inline deletion snapshots, and embedded-snapshot bounds. The core
+excludes rewrite-only events and assigns inline masks once when the interval
+also ends an entire data file.
 
 ### Commits
 

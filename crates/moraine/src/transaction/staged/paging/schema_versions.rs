@@ -46,9 +46,12 @@ impl Changes {
         })
     }
 
-    pub(crate) fn file_floors(&self) -> BTreeMap<u64, u64> {
+    pub(crate) fn file_floors(&self, table: Option<u64>) -> BTreeMap<u64, u64> {
         let mut floors = BTreeMap::new();
         for file in &self.files.inserted {
+            if table.is_some_and(|table| table != file.table_id) {
+                continue;
+            }
             floors
                 .entry(file.table_id)
                 .and_modify(|begin: &mut u64| *begin = (*begin).min(file.begin_snapshot))

@@ -167,8 +167,28 @@ duckdb::unique_ptr<duckdb::QueryResult> MoraineMetadataManager::AttachMetadata(c
 }
 
 duckdb::DuckLakeMetadata MoraineMetadataManager::LoadDuckLake() {
-	auto metadata = duckdb::DuckLakeMetadataManager::LoadDuckLake();
+	RecordDrivingContext();
+	auto &context = *transaction.GetConnection().context;
 	auto &lake = transaction.GetCatalog();
+	auto &catalog = ResolveMoraineCatalog(context, lake.MetadataDatabaseName());
+	auto rows = MetadataRowsFor(context, catalog, MetadataSpec("ducklake_metadata"));
+	duckdb::DuckLakeMetadata metadata;
+	for (const auto &row : *rows) {
+		duckdb::DuckLakeTag tag {row[0].GetValue<duckdb::string>(), row[1].GetValue<duckdb::string>()};
+		if (row[2].IsNull()) {
+			metadata.tags.push_back(std::move(tag));
+			continue;
+		}
+		auto scope = row[2].GetValue<duckdb::string>();
+		if (scope == "schema") {
+			metadata.schema_settings.push_back({duckdb::SchemaIndex(row[3].GetValue<duckdb::idx_t>()), std::move(tag)});
+		} else if (scope == "table") {
+			metadata.table_settings.push_back({duckdb::TableIndex(row[3].GetValue<duckdb::idx_t>()), std::move(tag)});
+		} else {
+			throw duckdb::InvalidInputException("Unsupported setting scope %s - only schema/table are supported",
+			                                    scope);
+		}
+	}
 	bool recorded = std::any_of(metadata.tags.begin(), metadata.tags.end(),
 	                            [](const duckdb::DuckLakeTag &tag) { return tag.key == "data_path"; });
 	if (recorded || lake.DataPath().empty() || lake.GetAttached().IsReadOnly()) {

@@ -141,6 +141,12 @@ public:
 	// columns).
 	std::vector<duckdb::LogicalType> UserColumnTypes() const;
 
+	// Reads a projection through the core's snapshot-scoped inline cursor.
+	duckdb::unique_ptr<duckdb::ColumnDataCollection>
+	ReadProjectedRows(duckdb::ClientContext &context, MoraineCatalogHandle *read_handle, int32_t scan_kind,
+	                  uint64_t snapshot, uint64_t start, const duckdb::vector<duckdb::column_t> &column_ids,
+	                  const duckdb::vector<duckdb::LogicalType> &types) const;
+
 private:
 	MoraineCatalogHandle *handle_;
 	uint64_t table_id_;

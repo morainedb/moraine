@@ -148,7 +148,9 @@ impl Rows {
                 }
                 Rows::Snapshots(deleted)
             }
-            TableKind::Table => Rows::Tables(tables::rows(operations, handle.clone()).await?),
+            TableKind::Table => {
+                Rows::Tables(tables::rows(operations, handle.clone(), scope).await?)
+            }
             TableKind::DataFile => Rows::Files(VersionedRows::<proto::DataFileValue>::new(
                 operations,
                 |row| scope.is_none_or(|table| row.table_id == table),

@@ -297,3 +297,33 @@ fn ducklake_sort_specs_round_trip_and_reset() {
     // DROP TABLE with historical sort specs is clean.
     run_ducklake_sql(store, data, "DROP TABLE lake.main.items;");
 }
+
+/// Bucket equality pruning survives the typed file-list path.
+#[test]
+#[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
+fn bucket_file_lists_prune_before_opening_parquet() {
+    let store = TempDir::new("typed-bucket-files");
+    let data = TempDir::new("typed-bucket-data");
+    run_ducklake_sql(
+        store.path(),
+        data.path(),
+        "CALL lake.set_option('data_inlining_row_limit', 0);
+         CREATE TABLE lake.main.items(id BIGINT);
+         ALTER TABLE lake.main.items SET PARTITIONED BY (bucket(8, id));
+         INSERT INTO lake.main.items SELECT range FROM range(1000);",
+    );
+    let plan = run_ducklake_sql(
+        store.path(),
+        data.path(),
+        "EXPLAIN ANALYZE SELECT id FROM lake.main.items WHERE id = 500;",
+    );
+    assert!(plan.contains("Total Files Read: 1"), "not pruned:\n{plan}");
+    assert_eq!(
+        csv_rows(&run_ducklake_sql(
+            store.path(),
+            data.path(),
+            "SELECT id FROM lake.main.items WHERE id = 500;"
+        )),
+        vec![vec!["500"]]
+    );
+}

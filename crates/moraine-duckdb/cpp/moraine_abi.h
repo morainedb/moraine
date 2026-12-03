@@ -79,6 +79,9 @@ typedef struct MoraineArrowSchema MoraineArrowSchema;
 // [`moraine_detach`](crate::abi::moraine_detach).
 typedef struct MoraineCatalogHandle MoraineCatalogHandle;
 
+// A change-feed scan over a pinned metadata cursor.
+typedef struct MoraineFileChangeCursor MoraineFileChangeCursor;
+
 // An open inline scan, opaque to C: the selected rows and the read
 // session they were selected under, served a window at a time by
 // [`moraine_inline_scan_next`] until [`moraine_inline_scan_close`].
@@ -1365,6 +1368,36 @@ typedef struct MoraineInlineFileDeleteRow {
 // Receives one buffered log record: its DuckDB `LogLevel` value and a
 // UTF-8, NUL-terminated message valid only for the duration of the call.
 typedef void (*MoraineLogSink)(void *ctx, int32_t level, const char *message);
+
+// One file-level change and its independently owned masks.
+typedef struct MoraineFileChangeRow {
+  // Registered data file; non-null in a successful result.
+  struct MoraineDataFileRow *data;
+  // Applied delete file, or null.
+  struct MoraineDeleteFileRow *delete_file;
+  // Previous delete file, or null.
+  struct MoraineDeleteFileRow *previous_delete;
+  // Snapshot attributed to the event.
+  uint64_t snapshot_id;
+  // The event ends the entire data file.
+  bool file_deleted;
+  // Whether an embedded insertion lower bound is present.
+  bool has_snapshot_filter_min;
+  // Inclusive embedded insertion lower bound.
+  uint64_t snapshot_filter_min;
+  // Whether an embedded insertion upper bound is present.
+  bool has_snapshot_filter_max;
+  // Inclusive embedded insertion upper bound.
+  uint64_t snapshot_filter_max;
+  // Owned excluded rewrite snapshots.
+  uint64_t *excluded;
+  // Number of excluded snapshots.
+  size_t excluded_len;
+  // Owned inline row deletion masks.
+  struct MoraineInlineFileDeleteRow *inlined;
+  // Number of inline masks.
+  size_t inlined_len;
+} MoraineFileChangeRow;
 
 // One value in a staged row. Mirrors [`Cell`] as a tagged struct across
 // the C boundary; `str_value` is borrowed, valid only for the duration of
@@ -3142,6 +3175,22 @@ int32_t moraine_inline_table_registered(struct MoraineCatalogHandle *handle,
                                         void *probe_ctx,
                                         struct MoraineError *err);
 
+// Writes to `*out_count` how many live rows `table_id` holds at
+// `snapshot` under `schema_version`: the count behind DuckLake's
+// `SELECT COUNT(*) FROM ducklake_inlined_data_<t>_<v>` at a snapshot.
+//
+// # Safety
+//
+// Same pointer contract as [`moraine_inline_scan_open`].
+int32_t moraine_inline_net_row_count(struct MoraineCatalogHandle *handle,
+                                     uint64_t table_id,
+                                     uint64_t schema_version,
+                                     uint64_t snapshot,
+                                     uint64_t *out_count,
+                                     MoraineInterruptProbe probe,
+                                     void *probe_ctx,
+                                     struct MoraineError *err);
+
 // Re-registers every inlined schema version left deregistered while it
 // still holds rows, writing how many were re-listed to `*out_repaired`.
 //
@@ -3211,6 +3260,20 @@ int32_t moraine_inline_file_deletes(struct MoraineCatalogHandle *handle,
                                     void *probe_ctx,
                                     struct MoraineError *err);
 
+// Reads inline file deletion masks in an inclusive snapshot interval.
+//
+// # Safety
+// Same pointer contract as [`moraine_inline_file_deletes`].
+int32_t moraine_inline_file_deletes_in_range(struct MoraineCatalogHandle *handle,
+                                             uint64_t table_id,
+                                             uint64_t start,
+                                             uint64_t end,
+                                             struct MoraineInlineFileDeleteRow **out_items,
+                                             size_t *out_len,
+                                             MoraineInterruptProbe probe,
+                                             void *probe_ctx,
+                                             struct MoraineError *err);
+
 // Frees an array returned by [`moraine_inline_file_deletes`]. No owned
 // buffers inside — releases only the backing allocation.
 //
@@ -3264,6 +3327,18 @@ int32_t moraine_metadata_cursor_fork(struct MoraineMetadataCursor *cursor,
                                      MoraineInterruptProbe probe,
                                      void *probe_ctx,
                                      struct MoraineError *err);
+
+// Restarts an entity cursor at a snapshot within its pinned revision.
+// `schema_history` allows expired snapshots for catalog definitions only.
+//
+// # Safety
+// The cursor must be live; error and probe follow the cursor-open contract.
+int32_t moraine_metadata_cursor_at_snapshot(struct MoraineMetadataCursor *cursor,
+                                            uint64_t snapshot,
+                                            bool schema_history,
+                                            MoraineInterruptProbe probe,
+                                            void *probe_ctx,
+                                            struct MoraineError *err);
 
 // Opens a fixed metadata scan; `u64::MAX` means no table or live bound. For
 // the snapshot kinds the bound is the first snapshot id read.
@@ -3556,6 +3631,23 @@ int32_t moraine_metadata_cursor_options(struct MoraineMetadataCursor *cursor,
                                         void *probe_ctx,
                                         struct MoraineError *err);
 
+// Resolves one snapshot; kind 0 selects `version`, 1 selects at/before
+// `timestamp_micros`, and 2 selects at/after it. Results never exceed
+// `newest`.
+//
+// # Safety
+// The cursor, outputs, probe, and error follow the cursor-open contract.
+int32_t moraine_metadata_cursor_select_snapshot(struct MoraineMetadataCursor *cursor,
+                                                int32_t kind,
+                                                uint64_t version,
+                                                int64_t timestamp_micros,
+                                                uint64_t newest,
+                                                struct MoraineSnapshotRow **out_items,
+                                                size_t *out_len,
+                                                MoraineInterruptProbe probe,
+                                                void *probe_ctx,
+                                                struct MoraineError *err);
+
 // Reads a page of snapshots; the snapshot dump free function releases it.
 //
 // # Safety
@@ -3600,6 +3692,48 @@ int32_t moraine_metadata_cursor_schema_versions(struct MoraineMetadataCursor *cu
                                                 MoraineInterruptProbe probe,
                                                 void *probe_ctx,
                                                 struct MoraineError *err);
+
+// Converts a metadata cursor into a change scan; the input remains freeable
+// but unreadable. `kind` is 0 for insertions and 1 for deletions.
+//
+// # Safety
+// The cursor must be live; output, probe, and error follow the metadata cursor
+// contract.
+int32_t moraine_file_changes_open(struct MoraineMetadataCursor *cursor,
+                                  int32_t kind,
+                                  uint64_t start,
+                                  uint64_t end,
+                                  bool include_inline,
+                                  struct MoraineFileChangeCursor **out,
+                                  MoraineInterruptProbe probe,
+                                  void *probe_ctx,
+                                  struct MoraineError *err);
+
+// Returns a bounded page of owned file changes; cancellation makes the cursor
+// unreadable.
+//
+// # Safety
+// The cursor must be live; outputs, probe, and error follow the metadata
+// cursor contract.
+int32_t moraine_file_changes_next(struct MoraineFileChangeCursor *cursor,
+                                  struct MoraineFileChangeRow **out_items,
+                                  size_t *out_len,
+                                  MoraineInterruptProbe probe,
+                                  void *probe_ctx,
+                                  struct MoraineError *err);
+
+// Releases an owned file-change page; null is a no-op.
+//
+// # Safety
+// The pointer and length must be an unreleased result from
+// `moraine_file_changes_next`.
+void moraine_file_changes_free(struct MoraineFileChangeRow *items, size_t len);
+
+// Releases a change cursor; null is a no-op.
+//
+// # Safety
+// The pointer must be an unreleased result from `moraine_file_changes_open`.
+void moraine_file_changes_close(struct MoraineFileChangeCursor *cursor);
 
 // Freezes the transaction's authored rows for a paged metadata scan. For the
 // snapshot kinds `live_bound` is the first snapshot id read.

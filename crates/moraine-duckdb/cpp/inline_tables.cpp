@@ -7,6 +7,7 @@
 
 #include "duckdb/common/arrow/arrow_converter.hpp"
 #include "duckdb/common/arrow/arrow_wrapper.hpp"
+#include "duckdb/common/types/column/column_data_collection.hpp"
 #include "duckdb/execution/operator/scan/physical_table_scan.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/function/table/arrow.hpp"
@@ -693,6 +694,63 @@ std::vector<duckdb::LogicalType> MoraineInlineDataTableEntry::UserColumnTypes() 
 		index++;
 	}
 	return types;
+}
+
+duckdb::unique_ptr<duckdb::ColumnDataCollection>
+MoraineInlineDataTableEntry::ReadProjectedRows(duckdb::ClientContext &context, MoraineCatalogHandle *read_handle,
+                                               int32_t scan_kind, uint64_t snapshot, uint64_t start,
+                                               const duckdb::vector<duckdb::column_t> &column_ids,
+                                               const duckdb::vector<duckdb::LogicalType> &types) const {
+	InlineDataScanBindData bind_data;
+	bind_data.table_id = table_id_;
+	bind_data.schema_version = schema_version_;
+	bind_data.user_types = UserColumnTypes();
+	InlineDataScanGlobalState state;
+	state.read_handle = read_handle;
+	duckdb::vector<duckdb::LogicalType> source_types;
+	for (auto column : column_ids) {
+		source_types.push_back(column < kInlineUserColumnStart
+		                           ? duckdb::LogicalType::BIGINT
+		                           : bind_data.user_types.at(column - kInlineUserColumnStart));
+		state.wants_user_columns |= column >= kInlineUserColumnStart;
+	}
+	MoraineError error {};
+	if (moraine_inline_scan_open(read_handle, table_id_, scan_kind, snapshot, start, schema_version_,
+	                             state.wants_user_columns, &state.cursor, moraine_shim_is_interrupted, &context,
+	                             &error) != MORAINE_OK) {
+		ThrowMoraineError(error);
+	}
+	auto result = duckdb::make_uniq<duckdb::ColumnDataCollection>(context, types);
+	duckdb::ColumnDataAppendState append;
+	result->InitializeAppend(append);
+	duckdb::DataChunk source;
+	duckdb::DataChunk projected;
+	source.Initialize(context, source_types);
+	projected.Initialize(context, types);
+	while (RefillInlineWindow(context, bind_data, state)) {
+		while (state.offset < state.rows.size()) {
+			auto count = std::min<duckdb::idx_t>(STANDARD_VECTOR_SIZE, state.rows.size() - state.offset);
+			source.Reset();
+			projected.Reset();
+			for (duckdb::idx_t index = 0; index < column_ids.size(); index++) {
+				auto column = column_ids[index];
+				if (column < kInlineUserColumnStart) {
+					EmitMetadataColumn(state.rows, state.offset, count, column, source.data[index]);
+				} else {
+					EmitUserColumn(state, state.offset, count, column - kInlineUserColumnStart, source.data[index]);
+				}
+				if (source_types[index] == types[index]) {
+					projected.data[index].Reference(source.data[index]);
+				} else {
+					duckdb::VectorOperations::DefaultCast(source.data[index], projected.data[index], count);
+				}
+			}
+			projected.SetChildCardinality(count);
+			result->Append(append, projected);
+			state.offset += count;
+		}
+	}
+	return result;
 }
 
 duckdb::TableFunction

@@ -13,7 +13,8 @@ fn repeated_inline_updates_preserve_time_travel_and_change_feeds() {
         run_ducklake_sql(store.path(), data.path(), sql);
         run_reference_ducklake_sql(reference.path(), reference_data.path(), sql);
     };
-    let probe = |sql: &str| {
+    let probe = |query: &str| {
+        let sql = &format!("SET threads = 4; {query}");
         let actual = csv_rows(&run_ducklake_sql(store.path(), data.path(), sql));
         let expected = csv_rows(&run_reference_ducklake_sql(
             reference.path(),
@@ -96,14 +97,9 @@ fn inline_history_survives_a_version_written_to_parquet() {
     }
 }
 
-/// Time travel through DuckLake's `AT (VERSION => N)`: a query at a past
-/// snapshot sees exactly that snapshot's data *and* schema. moraine adds
-/// no time-travel logic — it serves every `ducklake_*` row (current and
-/// history) row-faithfully with begin/end snapshots, and DuckLake filters
-/// by version in its own SQL, reconstructing the past schema from the
-/// `ducklake_column` versions moraine hands it. Each commit is one
-/// snapshot: 1 = CREATE, 2 = first INSERT, 3 = ADD COLUMN, 4 = second
-/// INSERT.
+/// Time travel reconstructs each snapshot's data and schema through the typed
+/// catalog adapter. Snapshots 1–4 create, insert, add a column, and insert
+/// again.
 #[test]
 #[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
 fn ducklake_time_travel_reads_past_data_and_schema() {
