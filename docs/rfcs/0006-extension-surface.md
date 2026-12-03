@@ -267,6 +267,93 @@ adds the structured DuckDB error field `commit_outcome=unknown`, which the
 bundled DuckLake patch reads to keep the commit's data and delete files through
 rollback.
 
+## Typed metadata adapter
+
+The metadata-manager interfaces used by DuckLake's REST client are the boundary
+for direct catalog operations. Moraine implements them in process through its
+C ABI; it does not serialize HTTP requests or start a server. DuckDB still
+plans user SQL and reads and writes Parquet. Only the intermediate metadata
+SQL is replaced. The store format and the attach forms above are unchanged.
+
+`MoraineMetadataManager` converts DuckLake values and forwards operations.
+The Rust core owns snapshot visibility, catalog mutations, conflict detection,
+index maintenance, and publication. DuckDB types and the REST wire schema do
+not become dependencies of the core's public API.
+
+### Reads
+
+A transaction retains one read scope for its metadata. Catalog definitions,
+file lists, delete information, column mappings, statistics, and inline rows
+must describe that same snapshot and include its staged changes where the
+caller requests them. Historical reads validate retention before returning
+rows. File-list filters are conservative pruning hints; DuckDB retains the
+predicate needed to evaluate the query. Projection preserves field identities,
+including nested fields and renamed columns.
+
+Results cross the existing bounded cursor and Arrow interfaces. A typed method
+must not replace a scoped cursor with a whole-catalog dump. Cache entries retain
+the snapshot, schema, and projection distinctions required by their results.
+Cancellation uses the driving client context even when no metadata SQL runs.
+
+### Commits
+
+The manager captures catalog changes in statement order and submits an owned,
+replayable description of the complete transaction. Committed-row deletes
+precede ordered catalog changes; inserts use the table definitions at the end
+of the transaction. References to newly created objects are resolved within the
+same atomic commit. Existing objects are identified by id, not looked up again
+by name after a concurrent rename.
+
+The core validates against the client's original snapshot and allocates final
+ids during publication. It returns the actual committed snapshot and the
+created-object mappings needed to reconcile DuckLake's local catalog entries.
+An options-only transaction retains the existing no-new-snapshot behavior.
+Statistics, change records, inline rows, file lifecycles, and index changes
+publish together. File rewrites preserve row identities and the change feed;
+only core-derived index entries retain derived-only provenance.
+
+One component owns each retry. The core replays only benign races, using the
+same immutable transaction description and the original conflict baseline.
+A rejected commit may release its unregistered files. An unknown outcome
+reports `PUBLICATION_UNKNOWN`, retains file ownership safely through rollback,
+and is never retried automatically. Acknowledged publication is reported as
+`PUBLISHED` before reconciling local DuckLake state, so a subsequent local
+failure cannot delete published files or repeat the commit.
+
+### Compatibility boundary
+
+The staged metadata-table route above remains the compatibility implementation
+for the pinned DuckLake until its typed replacements pass the same behavioral
+tests. A commit uses one complete route; it cannot publish some changes through
+typed calls and the remainder through an independent SQL transaction.
+Metadata inspection, maintenance, snapshot operations, and the standalone
+metadata attach retain their behavior while their implementations move.
+Unsupported REST-client operations do not narrow Moraine's supported surface.
+
+The source pin is immutable and paired with a published DuckDB build. Using a
+DuckLake revision other than that release's selected revision requires an
+explicit source mapping, ported patch series, and build and wire-contract
+validation. Both build paths must select and patch the same source. Loading
+stock DuckLake before Moraine remains refused.
+
+Delete a downstream patch only when its replacement passes its regressions.
+Typed inline publication removes the private-cache dependency; typed commits
+replace snapshot and statistics staging hooks, scoped file-drop SQL, and the
+old unknown-outcome catch patch. Orphan-deletion authorization remains required:
+a candidate inventory alone never authorizes deleting a file.
+
+### Adapter tests
+
+- Typed reads match metadata-table reads at the same pinned snapshot.
+- Concurrent writes cannot mix catalog definitions and files from two views.
+- Create, alter, delete, and insert in one transaction preserve statement order.
+- A benign retry resolves new ids without losing the original conflict baseline.
+- Unknown outcomes retain registered data and delete files and never replay.
+- A local failure after acknowledged publication cannot undo the commit.
+- Inline flushes, rewrites, and located mutations preserve indexes and row ids.
+- Maintenance and metadata inspection retain their existing results.
+- Core and external commit-log providers satisfy the same adapter contract.
+
 ## Table functions
 
 The shim registers these functions at load. Each takes a lake name or a store

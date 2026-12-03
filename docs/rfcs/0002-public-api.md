@@ -122,6 +122,21 @@ protocol](0003-commit-protocol.md). The DuckDB extension commits
 DuckLake-authored rows through that protocol's staged path and does not call
 these closures.
 
+## Typed extension boundary
+
+The extension's typed metadata adapter consumes the domain operations and
+pinned read scopes of this API. DuckLake C++ objects, REST request types, and
+HTTP transport are confined to the extension. Missing domain operations are
+added here with their contracts and tests; they do not become C++ catalog
+logic or a second store implementation.
+
+An adapter transaction owns replayable input and keeps its original read
+snapshot as the conflict baseline. Calling the ordinary head-based `commit`
+closure alone does not establish that baseline. The adapter must preserve the
+staged path's conflict validation when replacing it. Successful publication
+returns that transaction's snapshot and final created-object identities;
+a concurrently advanced catalog head is not a substitute for its result.
+
 ## Errors
 
 `Error` is `#[non_exhaustive]`. Only `CommitConflict` renders a message
