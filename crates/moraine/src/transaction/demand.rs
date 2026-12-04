@@ -5,14 +5,13 @@ use std::collections::{BTreeSet, HashSet};
 use crate::{
     Error, Result,
     catalog::{
-        CatalogSnapshot, ColumnAlteration, ColumnDef, ColumnId, ColumnInfo, ColumnOrder,
-        ColumnStats, DataFile, DataFileId, DataFileInfo, DeleteFile, DeleteFileId, DeleteFileInfo,
-        FileIndexEntry, FileIndexRemoval, FlushedDataFile, IndexDef, IndexEntry, IndexId,
-        IndexInfo, IndexMaintenance, IndexState, InlineChunk, MacroId, MacroImplementationDef,
-        MacroInfo, MappingId, MappingInfo, MergedSource, NameMappingDef, OptionScope,
-        PartitionColumnDef, PartitionId, PartitionSpec, PathIdentity, ReplacedDeleteFile,
-        RewrittenFile, SchemaId, SchemaInfo, SnapshotId, SnapshotInfo, SortId, SortKeyDef,
-        SortSpec, TableId, TableInfo, TableStats, TagEntry, TagTarget, ViewId, ViewInfo,
+        CatalogSnapshot, ColumnAlteration, ColumnDef, ColumnId, ColumnInfo, ColumnStats, DataFile,
+        DataFileId, DataFileInfo, DeleteFile, DeleteFileId, DeleteFileInfo, FlushedDataFile,
+        IndexId, IndexInfo, InlineChunk, MacroId, MacroImplementationDef, MacroInfo, MappingId,
+        MappingInfo, MergedSource, NameMappingDef, OptionScope, PartitionColumnDef, PartitionId,
+        PartitionSpec, PathIdentity, ReplacedDeleteFile, RewrittenFile, SchemaId, SchemaInfo,
+        SnapshotId, SnapshotInfo, SortId, SortKeyDef, SortSpec, TableId, TableInfo, TableStats,
+        TagEntry, TagTarget, ViewId, ViewInfo,
     },
     store::{
         handle::ReadHandle,
@@ -111,12 +110,20 @@ pub struct Transaction {
     pub(crate) session: std::sync::Arc<super::session::CommitSession>,
     pub(crate) base: CatalogSnapshot,
     pub(crate) inner: super::verbs::Transaction,
+    pub(crate) derive: super::commit::DeriveContext,
     loaded: HashSet<Selection>,
     keys: BTreeSet<EntityKey>,
     memory: crate::MemoryReservation,
 }
 
 impl Transaction {
+    /// Supplies the data files read to maintain this transaction's indexes.
+    /// Inline-only mutations need no data store.
+    pub fn set_data_store(&mut self, store: crate::DataStore, prefix: &str) {
+        self.derive.store = Some(store);
+        prefix.clone_into(&mut self.derive.prefix);
+    }
+
     pub(crate) fn new(
         session: std::sync::Arc<super::session::CommitSession>,
         base: CatalogSnapshot,
@@ -133,6 +140,7 @@ impl Transaction {
             session,
             base,
             inner,
+            derive: super::commit::DeriveContext::default(),
             loaded: HashSet::new(),
             memory: crate::MemoryReservation::reserve((keys.len() as u64).saturating_mul(128))?,
             keys,

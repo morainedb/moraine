@@ -37,8 +37,8 @@ use arrow::{
 use futures::stream::{self, StreamExt};
 use moraine::{
     Catalog, CatalogOptions, CensusRequest, ColumnDef, ColumnId, CompactStoreRequest, DataFile,
-    FileIndexEntry, IndexDef, IndexId, IndexKeyValue, IntWidth, MergeOutcome, ReadOnlyCatalog,
-    SubspaceName, TableId,
+    IndexDef, IndexId, IndexKeyValue, IntWidth, MergeOutcome, ReadOnlyCatalog, SubspaceName,
+    TableId,
 };
 use object_store::{ObjectStore, ObjectStoreExt, aws::AmazonS3Builder, path::Path};
 use parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
@@ -576,27 +576,47 @@ fn spread_keys_are_distinct_and_present() {
     assert!(keys.iter().all(|key| *key < INDEX_LOOKUP_ENTRIES));
 }
 
-/// Both indexes' entries for one data file: `a` is the global row number,
-/// `b` groups consecutive rows.
-fn index_lookup_entries(fixture: &IndexLookupFixture, file: u64) -> Vec<FileIndexEntry> {
-    let first_row = file * INDEX_LOOKUP_ROWS_PER_FILE;
-    (0..INDEX_LOOKUP_ROWS_PER_FILE)
-        .flat_map(|ordinal| {
-            let row = first_row + ordinal;
-            [
-                FileIndexEntry {
-                    index: fixture.unique,
-                    ordinal,
-                    values: vec![Some(int_key(row))],
-                },
-                FileIndexEntry {
-                    index: fixture.non_unique,
-                    ordinal,
-                    values: vec![Some(int_key(row / INDEX_LOOKUP_ROWS_PER_GROUP))],
-                },
-            ]
-        })
-        .collect()
+async fn write_index_lookup_file(store: &dyn ObjectStore, file: u64) -> (u64, u64) {
+    let first = file * INDEX_LOOKUP_ROWS_PER_FILE;
+    let values: Vec<i64> = (first..first + INDEX_LOOKUP_ROWS_PER_FILE)
+        .map(|value| i64::try_from(value).unwrap())
+        .collect();
+    let groups: Vec<i64> = values
+        .iter()
+        .map(|value| value / i64::try_from(INDEX_LOOKUP_ROWS_PER_GROUP).unwrap())
+        .collect();
+    let batch = arrow::record_batch::RecordBatch::try_from_iter(vec![
+        (
+            "a",
+            Arc::new(arrow::array::Int64Array::from(values.clone())) as arrow::array::ArrayRef,
+        ),
+        (
+            "b",
+            Arc::new(arrow::array::Int64Array::from(groups)) as arrow::array::ArrayRef,
+        ),
+        (
+            "c",
+            Arc::new(arrow::array::Int64Array::from(values)) as arrow::array::ArrayRef,
+        ),
+    ])
+    .unwrap();
+    let mut bytes = Vec::new();
+    let mut writer =
+        parquet::arrow::ArrowWriter::try_new(&mut bytes, batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let footer_size = u64::from(u32::from_le_bytes(
+        bytes[bytes.len() - 8..bytes.len() - 4].try_into().unwrap(),
+    ));
+    let file_size_bytes = bytes.len() as u64;
+    store
+        .put(
+            &object_store::path::Path::from(format!("bench/lookups/f{file}.parquet")),
+            bytes.into(),
+        )
+        .await
+        .unwrap();
+    (file_size_bytes, footer_size)
 }
 
 /// One table with a unique index on `a` and a non-unique index on `b`, then
@@ -635,7 +655,6 @@ async fn seed_index_lookup_measurement(
                         columns: vec![ColumnId::new(1)],
                         unique: true,
                     },
-                    &[],
                 )
                 .await?;
             let non_unique = tx
@@ -646,7 +665,6 @@ async fn seed_index_lookup_measurement(
                         columns: vec![ColumnId::new(2)],
                         unique: false,
                     },
-                    &[],
                 )
                 .await?;
             created.set(Some(IndexLookupFixture {
@@ -668,10 +686,13 @@ async fn seed_index_lookup_measurement(
         for file in
             handle * INDEX_LOOKUP_FILES_PER_HANDLE..(handle + 1) * INDEX_LOOKUP_FILES_PER_HANDLE
         {
-            let entries = index_lookup_entries(&fixture, file);
+            let (file_size_bytes, footer_size) =
+                write_index_lookup_file(store.as_ref(), file).await;
+            let data_store = moraine::DataStore::new(store.clone());
             let table = fixture.table;
             catalog
                 .commit(async move |tx| {
+                    tx.set_data_store(data_store.clone(), "");
                     tx.register_data_file(
                         table,
                         DataFile {
@@ -679,13 +700,12 @@ async fn seed_index_lookup_measurement(
                             path_is_relative: true,
                             file_format: "parquet".into(),
                             record_count: INDEX_LOOKUP_ROWS_PER_FILE,
-                            file_size_bytes: INDEX_LOOKUP_ROWS_PER_FILE * 24,
-                            footer_size: 4,
+                            file_size_bytes,
+                            footer_size,
                             encryption_key: None,
                             partition_values: Vec::new(),
                             column_stats: Vec::new(),
                         },
-                        &entries,
                     )
                     .await?;
                     Ok(())
@@ -1093,7 +1113,7 @@ async fn seed_located_lookup_measurement(
     catalog
         .commit(async move |tx| {
             for file in files.clone() {
-                tx.register_data_file(table, file, &[]).await?;
+                tx.register_data_file(table, file).await?;
             }
             Ok(())
         })

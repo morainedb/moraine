@@ -260,7 +260,6 @@ fn seed(dir: &Path) {
                         partition_values: vec![],
                         column_stats: vec![],
                     },
-                    &[],
                 )
                 .await?;
                 tx.create_view(schema, "orders_v", "duckdb", "select * from orders")
@@ -274,11 +273,39 @@ fn seed(dir: &Path) {
     });
 }
 
+fn inline_ipc(batch: &arrow::array::RecordBatch) -> (Vec<u8>, Vec<u8>) {
+    use arrow::ipc::writer::{
+        DictionaryTracker, IpcDataGenerator, IpcWriteContext, IpcWriteOptions, StreamWriter,
+    };
+    let mut schema = Vec::new();
+    StreamWriter::try_new(&mut schema, &batch.schema())
+        .unwrap()
+        .finish()
+        .unwrap();
+    let (_, encoded) = IpcDataGenerator::default()
+        .encode(
+            batch,
+            &mut DictionaryTracker::new(false),
+            &IpcWriteOptions::default(),
+            &mut IpcWriteContext::default(),
+        )
+        .unwrap();
+    let mut body = Vec::new();
+    body.extend_from_slice(
+        &u32::try_from(encoded.ipc_message.len())
+            .unwrap()
+            .to_le_bytes(),
+    );
+    body.extend_from_slice(&encoded.ipc_message);
+    body.extend_from_slice(&encoded.arrow_data);
+    (schema, body)
+}
+
 /// Seeds a catalog with a two-column table (`a BIGINT`, `b VARCHAR`), a
-/// three-row data file, and a composite unique index over `(a, b)` with
+/// three inline rows, and a composite unique index over `(a, b)` with
 /// one entry per row: `(5, "x")`, `(5, "y")`, `(7, "x")`.
 fn seed_composite(dir: &Path) {
-    use moraine::{ColumnId, IndexDef, IndexEntry, IndexKeyValue, IntWidth};
+    use moraine::{ColumnId, IndexDef};
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -317,29 +344,6 @@ fn seed_composite(dir: &Path) {
                         ],
                     )
                     .await?;
-                tx.register_data_file(
-                    table,
-                    DataFile {
-                        path: "t/data-1.parquet".into(),
-                        path_is_relative: true,
-                        file_format: "parquet".into(),
-                        record_count: 3,
-                        file_size_bytes: 1024,
-                        footer_size: 64,
-                        encryption_key: None,
-                        partition_values: vec![],
-                        column_stats: vec![],
-                    },
-                    &[],
-                )
-                .await?;
-                let a = |v: i128| {
-                    Some(IndexKeyValue::Int {
-                        value: v,
-                        width: IntWidth::I64,
-                    })
-                };
-                let b = |s: &str| Some(IndexKeyValue::Str(s.to_owned()));
                 tx.create_index(
                     table,
                     &IndexDef {
@@ -347,20 +351,30 @@ fn seed_composite(dir: &Path) {
                         columns: vec![ColumnId::new(1), ColumnId::new(2)],
                         unique: true,
                     },
-                    &[
-                        IndexEntry {
-                            row_id: 0,
-                            values: vec![a(5), b("x")],
-                        },
-                        IndexEntry {
-                            row_id: 1,
-                            values: vec![a(5), b("y")],
-                        },
-                        IndexEntry {
-                            row_id: 2,
-                            values: vec![a(7), b("x")],
-                        },
-                    ],
+                )
+                .await?;
+                let batch = arrow::record_batch::RecordBatch::try_from_iter(vec![
+                    (
+                        "a",
+                        Arc::new(arrow::array::Int64Array::from(vec![5, 5, 7]))
+                            as arrow::array::ArrayRef,
+                    ),
+                    (
+                        "b",
+                        Arc::new(arrow::array::StringArray::from(vec!["x", "y", "x"]))
+                            as arrow::array::ArrayRef,
+                    ),
+                ])
+                .unwrap();
+                let (schema, body) = inline_ipc(&batch);
+                tx.inline_insert(
+                    table,
+                    &moraine::InlineChunk {
+                        schema_version: 0,
+                        arrow_schema: schema,
+                        arrow_body: body,
+                        row_count: 3,
+                    },
                 )
                 .await?;
                 Ok(())
@@ -575,20 +589,19 @@ fn index_in_resolves_distinct_composite_keys() {
     unsafe { moraine_detach(handle) };
 }
 
-/// Drives `moraine_index_key_rows`, returning the row ids with the coverage
-/// and certification flags, or the error message.
+/// Drives `moraine_index_key_rows`, returning row ids and coverage, or an
+/// error.
 fn key_rows(
     handle: *mut MoraineCatalogHandle,
     columns: &[u64],
     keys: &[MoraineLookupKey],
     implied: &[MoraineIndexPredicate],
-) -> Result<(Vec<u64>, bool, bool), String> {
+) -> Result<(Vec<u64>, bool), String> {
     let schema = CString::new("sales").expect("no NUL");
     let table = CString::new("t").expect("no NUL");
     let mut items: *mut MoraineRowId = ptr::null_mut();
     let mut len = 0;
     let mut covered = false;
-    let mut certified = false;
     let mut err = MoraineError::default();
     // SAFETY: the handle, strings, column and nested key slices, and output
     // slots remain valid for the call.
@@ -606,7 +619,6 @@ fn key_rows(
             &raw mut items,
             &raw mut len,
             &raw mut covered,
-            &raw mut certified,
             None,
             ptr::null_mut(),
             &raw mut err,
@@ -629,7 +641,7 @@ fn key_rows(
         .collect::<Vec<_>>();
     // SAFETY: the array is freed exactly once by its matching function.
     unsafe { moraine_index_lookup_free(items, len) };
-    Ok((rows, covered, certified))
+    Ok((rows, covered))
 }
 
 /// A key set names the index's columns in any order and resolves exactly its
@@ -662,11 +674,13 @@ fn index_key_rows_resolve_keys_in_any_column_order() {
     ];
     assert_eq!(
         key_rows(handle, &[2, 1], &keys, &[]),
-        Ok((vec![1, 2], true, false)),
-        "writer-supplied entries are covered but untrusted"
+        Ok((vec![1, 2], true)),
+        "catalog-owned entries answer the complete keys"
     );
 
-    let (rows, covered, _) = key_rows(handle, &[1], &keys[..0], &[]).expect("call succeeds");
+    assert_eq!(key_rows(handle, &[1, 2], &[], &[]), Ok((vec![], true)));
+
+    let (rows, covered) = key_rows(handle, &[1], &keys[..0], &[]).expect("call succeeds");
     assert!(rows.is_empty() && !covered, "no index covers `a` alone");
 
     let short = [i64_lookup(5)];
@@ -692,7 +706,7 @@ fn index_key_rows_resolve_keys_in_any_column_order() {
     }];
     assert_eq!(
         key_rows(handle, &[2], &b_keys, &implied),
-        Ok((vec![1], true, false))
+        Ok((vec![1], true))
     );
 
     // SAFETY: `handle` was minted by `attach_ok`, detached once.

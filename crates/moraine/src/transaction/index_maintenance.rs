@@ -1,4 +1,4 @@
-//! Index entry maintenance: turning writer-supplied entries into staged
+//! Index entry maintenance: turning derived entries into staged
 //! `index` writes, with commit-time uniqueness enforcement. A unique
 //! entry's store key is the value, so two commits inserting the same value
 //! collide on write-write detection.
@@ -774,10 +774,7 @@ pub(crate) fn apply_deferred_maintenance(
         if value.build_state.is_none() {
             value.begin_snapshot = new_snapshot;
             value.build_state = Some("maintaining".to_owned());
-            // Additions land before the repair that places them, so the
-            // index is briefly short of the rows and any certificate it
-            // held is withdrawn.
-            value.verified_at_snapshot = None;
+            // Additions remain unindexed until the repair places them.
             value.build_cursor_row_id = base
                 .table_stats
                 .get(&table_id)

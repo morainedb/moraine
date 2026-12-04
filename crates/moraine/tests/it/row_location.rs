@@ -49,7 +49,7 @@ async fn table_with(catalog: &Catalog, files: Vec<DataFile>) -> TableId {
                 .id;
             let table = tx.create_table(schema, "orders", &[col("a")]).await?;
             for file in files.clone() {
-                tx.register_data_file(table, file, &[]).await?;
+                tx.register_data_file(table, file).await?;
             }
             created.set(Some(table));
             Ok(())
@@ -258,7 +258,6 @@ async fn an_inlined_row_locates_with_no_file() {
                     arrow_body: b"rows".to_vec(),
                     row_count: 2,
                 },
-                &[],
             )
             .await?;
             created.set(Some(table));
@@ -425,12 +424,11 @@ async fn publishing_selected_tables_respects_the_snapshot_cutoff() {
                     footer_size,
                     ..datafile(2)
                 },
-                &[],
             )
             .await?;
             let main = tx.schema_by_name("main").await.unwrap().unwrap().id;
             let other = tx.create_table(main, "other", &[col("a")]).await?;
-            tx.register_data_file(other, datafile(9), &[]).await?;
+            tx.register_data_file(other, datafile(9)).await?;
             Ok(())
         })
         .await
@@ -502,7 +500,6 @@ async fn warming_every_table_reaches_tables_outside_the_first_schema() {
                     footer_size: orders_footer,
                     ..datafile(3)
                 },
-                &[],
             )
             .await?;
 
@@ -515,7 +512,6 @@ async fn warming_every_table_reaches_tables_outside_the_first_schema() {
                     footer_size: events_footer,
                     ..datafile(2)
                 },
-                &[],
             )
             .await?;
             Ok(())
@@ -553,7 +549,7 @@ async fn warming_every_table_carries_on_past_a_table_it_cannot_read() {
             // Registered but never written: unreadable, and ordered before
             // the table that must still be warmed.
             let orders = tx.create_table(main, "orders", &[col("a")]).await?;
-            tx.register_data_file(orders, datafile(3), &[]).await?;
+            tx.register_data_file(orders, datafile(3)).await?;
 
             let analytics = tx.create_schema("analytics").await?;
             let events = tx.create_table(analytics, "events", &[col("a")]).await?;
@@ -564,7 +560,6 @@ async fn warming_every_table_carries_on_past_a_table_it_cannot_read() {
                     footer_size: events_footer,
                     ..datafile(2)
                 },
-                &[],
             )
             .await?;
             Ok(())
@@ -644,7 +639,6 @@ async fn an_inlined_row_with_a_file_copy_keeps_both_candidates_in_any_request_or
                     arrow_body: b"rows".to_vec(),
                     row_count: 3,
                 },
-                &[],
             )
             .await?;
             tx.register_data_file(
@@ -654,7 +648,6 @@ async fn an_inlined_row_with_a_file_copy_keeps_both_candidates_in_any_request_or
                     footer_size,
                     ..datafile(3)
                 },
-                &[],
             )
             .await?;
             created.set(Some(table));
@@ -782,7 +775,6 @@ mod locate_row_positions {
                         footer_size: dense_footer,
                         ..datafile(3)
                     },
-                    &[],
                 )
                 .await?;
                 tx.register_data_file(
@@ -792,7 +784,6 @@ mod locate_row_positions {
                         footer_size: rewrite_footer,
                         ..datafile(5)
                     },
-                    &[],
                 )
                 .await?;
                 created.set(Some(table));
@@ -1072,7 +1063,6 @@ mod locate_row_positions {
                         footer_size: delete_footer,
                         encryption_key: None,
                     },
-                    &[],
                 )
                 .await?;
                 Ok(())

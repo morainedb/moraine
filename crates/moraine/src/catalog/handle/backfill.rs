@@ -14,7 +14,7 @@ use super::{
     table_read::{TableRead, load_table},
 };
 use crate::{
-    catalog::{ColumnId, FileIndexEntry, IndexEntry, IndexId, TableId, resolve_data_path},
+    catalog::{ColumnId, IndexEntry, TableId, resolve_data_path},
     data_file::{self, DataStore},
     error::{Error, Result},
     store::{
@@ -196,51 +196,6 @@ pub(super) async fn read_inline_schemas(
 }
 
 impl ReadOnlyCatalog {
-    /// Derives the index entries for a file the extension path registers, by
-    /// scoped-reading it. The caller resolves each of the index's columns to
-    /// its physical position in the file and passes them in the index's
-    /// column order. `file_size` and `footer_size` are DuckLake's recorded
-    /// values. The returned entries feed
-    /// [`crate::Transaction::register_data_file`].
-    ///
-    /// A file carrying an embedded row-id column is refused: its rows
-    /// already have ids.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::Corruption`] if the file cannot be read or a column
-    /// type does not match its Parquet type, or [`Error::Constraint`] for a
-    /// non-indexable column type or a file carrying an embedded row-id
-    /// column.
-    pub async fn scoped_file_index_entries(
-        &self,
-        object_store: DataStore,
-        path: &Path,
-        file_size: u64,
-        footer_size: u64,
-        index: IndexId,
-        indexed_positions: &[usize],
-    ) -> Result<Vec<FileIndexEntry>> {
-        let entries = data_file::scoped_read_recorded_entries(
-            data_file::ParquetFile::new(object_store, path.clone(), file_size, footer_size)
-                .with_metrics(self.data_read_metrics())
-                .with_range_admission(crate::read_policy::CacheAdmission::ReuseOnly),
-            indexed_positions,
-            data_file::ScopedRows::All,
-            data_file::RowIdSource::Ordinal,
-        )
-        .await?
-        .into_iter()
-        .map(|entry| FileIndexEntry {
-            index,
-            ordinal: entry.row_id,
-            values: entry.values,
-        })
-        .collect();
-
-        Ok(entries)
-    }
-
     /// Backfills an index over a table's live data by scoped-reading every
     /// live file from `object_store` (the `DATA_PATH` store) and deriving one
     /// entry per row — the extension-path build for a table that already
@@ -260,7 +215,8 @@ impl ReadOnlyCatalog {
     /// [`Error::Constraint`] for a non-indexable type, or
     /// [`Error::Corruption`] if a file cannot be read or names no row-id
     /// source.
-    pub async fn scoped_backfill_entries(
+    #[cfg(test)]
+    pub(crate) async fn scoped_backfill_entries(
         &self,
         object_store: DataStore,
         data_prefix: &str,
@@ -272,8 +228,7 @@ impl ReadOnlyCatalog {
             .map(|(entries, _)| entries)
     }
 
-    /// [`Self::scoped_backfill_entries`] with the row-id bounds of each file
-    /// read, for the index creation that records them.
+    /// Backfills live Parquet rows and returns the row-id bounds of each file.
     pub(crate) async fn scoped_backfill(
         &self,
         object_store: DataStore,
@@ -311,7 +266,7 @@ impl ReadOnlyCatalog {
     }
 
     /// Backfill entries for a table's live **inline** rows, by scanning its
-    /// inline chunks — the counterpart to [`Self::scoped_backfill_entries`]
+    /// inline chunks — the counterpart to `scoped_backfill`
     /// for rows moraine holds in the store rather than external files.
     /// Tombstoned (inline-deleted) rows are excluded; a NULL indexed value
     /// yields a `None`, so `IS NULL` finds the row. Reads the catalog store,
@@ -321,7 +276,7 @@ impl ReadOnlyCatalog {
     ///
     /// [`Error::NotFound`] if a column is not live, or [`Error::Corruption`]
     /// if a chunk names no recorded schema or cannot be decoded.
-    pub async fn inline_backfill_entries(
+    pub(crate) async fn inline_backfill_entries(
         &self,
         table: TableId,
         columns: &[ColumnId],

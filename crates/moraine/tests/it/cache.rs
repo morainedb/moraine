@@ -38,7 +38,7 @@ async fn a_read_only_handle_materializes_once() {
                 .id;
             let table = tx.create_table(schema, "t", &[col("a")]).await?;
             for _ in 0..64 {
-                tx.register_data_file(table, datafile(100), &[]).await?;
+                tx.register_data_file(table, datafile(100)).await?;
             }
             Ok(())
         })
@@ -101,7 +101,7 @@ async fn a_materialization_reads_ahead_rather_than_block_by_block() {
                 .id;
             let table = tx.create_table(schema, "t", &[col("a")]).await?;
             for _ in 0..4_000 {
-                tx.register_data_file(table, datafile(100), &[]).await?;
+                tx.register_data_file(table, datafile(100)).await?;
             }
             Ok(())
         })
@@ -166,7 +166,7 @@ async fn a_read_only_handle_scans_once_for_many_dumps() {
             // Past what an open brings in whole, so the first dump is cold.
             let table = tx.create_table(schema, "t", &[col("a")]).await?;
             for _ in 0..20_000 {
-                tx.register_data_file(table, datafile(100), &[]).await?;
+                tx.register_data_file(table, datafile(100)).await?;
             }
             Ok(())
         })
@@ -229,7 +229,7 @@ async fn a_read_after_a_commit_sees_the_commit() {
     catalog
         .commit(async |tx| {
             tx.create_table(schema, "late", &[col("x")]).await?;
-            tx.register_data_file(table_a, datafile(5), &[]).await?;
+            tx.register_data_file(table_a, datafile(5)).await?;
             Ok(())
         })
         .await
@@ -254,7 +254,7 @@ async fn repeated_reads_agree() {
     let (catalog, schema, table_a, _) = seeded().await;
     catalog
         .commit(async |tx| {
-            tx.register_data_file(table_a, datafile(3), &[]).await?;
+            tx.register_data_file(table_a, datafile(3)).await?;
             Ok(())
         })
         .await
@@ -290,7 +290,7 @@ async fn a_cached_read_matches_a_cold_reopen() {
     let wide = std::cell::Cell::new(None);
     catalog
         .commit(async |tx| {
-            tx.register_data_file(table_a, datafile(7), &[]).await?;
+            tx.register_data_file(table_a, datafile(7)).await?;
             tx.rename_table(table_b, "renamed").await?;
             tx.create_view(schema, "v", "duckdb", "SELECT 1").await?;
             wide.set(Some(
@@ -363,7 +363,7 @@ async fn a_held_view_is_unmoved_by_later_commits() {
     for round in 0..4u64 {
         catalog
             .commit(async |tx| {
-                tx.register_data_file(table_a, datafile(round), &[]).await?;
+                tx.register_data_file(table_a, datafile(round)).await?;
                 tx.create_table(schema, &format!("later{round}"), &[col("x")])
                     .await?;
                 Ok(())
@@ -755,7 +755,7 @@ async fn the_shared_cache_reports_metadata_apart_from_data_blocks() {
                 .id;
             let table = tx.create_table(schema, "t", &[col("a")]).await?;
             for _ in 0..256 {
-                tx.register_data_file(table, datafile(100), &[]).await?;
+                tx.register_data_file(table, datafile(100)).await?;
             }
             Ok(())
         })
@@ -810,7 +810,7 @@ async fn a_handle_does_not_retain_decoded_catalogs() {
                 .id;
             let table = tx.create_table(schema, "t", &[col("a")]).await?;
             for _ in 0..64 {
-                tx.register_data_file(table, datafile(100), &[]).await?;
+                tx.register_data_file(table, datafile(100)).await?;
             }
             Ok(())
         })
@@ -830,7 +830,7 @@ async fn a_handle_does_not_retain_decoded_catalogs() {
                 .id;
             let table = tx.create_table(schema, "u", &[col("b")]).await?;
             for _ in 0..512 {
-                tx.register_data_file(table, datafile(100), &[]).await?;
+                tx.register_data_file(table, datafile(100)).await?;
             }
             Ok(())
         })
@@ -850,7 +850,7 @@ async fn a_handle_does_not_retain_decoded_catalogs() {
 /// start cold.
 #[tokio::test]
 async fn warming_a_table_reads_its_probe_ranges() {
-    use moraine::{IndexDef, IndexEntry, IndexKeyValue, IntWidth};
+    use moraine::{IndexDef, IndexKeyValue, IntWidth};
 
     let key = |value: i128| IndexKeyValue::Int {
         value,
@@ -875,14 +875,14 @@ async fn warming_a_table_reads_its_probe_ranges() {
                     .id;
                 let entries_up_to = |count: u64| {
                     (0..count)
-                        .map(|row_id| IndexEntry {
+                        .map(|row_id| SeedRow {
                             row_id,
                             values: vec![Some(key(i128::from(row_id)))],
                         })
                         .collect::<Vec<_>>()
                 };
                 let filler = tx.create_table(schema, "filler", &[col("value")]).await?;
-                tx.create_index(
+                tx.seed_index(
                     filler,
                     &IndexDef {
                         name: "filler_by_value".to_owned(),
@@ -895,7 +895,7 @@ async fn warming_a_table_reads_its_probe_ranges() {
                 let table = tx.create_table(schema, "items", &[col("value")]).await?;
                 let entries = entries_up_to(2_000);
                 let index = tx
-                    .create_index(
+                    .seed_index(
                         table,
                         &IndexDef {
                             name: "by_value".to_owned(),
@@ -1047,3 +1047,5 @@ async fn an_open_leaves_its_reads_resident_for_the_next() {
     second.close().await.unwrap();
     reader.close().await.unwrap();
 }
+
+use crate::seed_index::{SeedIndex, SeedRow};

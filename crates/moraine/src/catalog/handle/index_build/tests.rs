@@ -63,7 +63,7 @@ async fn fixture(chunks: &[InlineChunk]) -> (Catalog, TableId, IndexDef) {
                 }],
             )?;
             for chunk in chunks {
-                tx.inline_insert(id, chunk, &[])?;
+                tx.inline_insert_fixture(id, chunk, &[])?;
             }
             table.set(Some(id));
             Ok(())
@@ -239,7 +239,7 @@ async fn inline_resume_inside_a_chunk_excludes_tombstones() {
         .id
         .get();
     catalog
-        .commit_materialized(|tx| tx.inline_delete(table, 2, &[]))
+        .commit_materialized(|tx| tx.inline_delete_fixture(table, 2, &[]))
         .await
         .unwrap();
     let index = catalog
@@ -451,7 +451,7 @@ async fn index_lifecycle_avoids_unrelated_catalog_records() {
         .await
         .unwrap();
     let report = catalog
-        .certify_index(table, &def.name, None, "")
+        .verify_index(table, &def.name, None, "")
         .await
         .unwrap();
     assert!(report.is_clean());
@@ -560,7 +560,7 @@ async fn a_staged_build_records_the_row_id_bounds_of_the_files_it_reads() {
                     ..Default::default()
                 }],
             )?;
-            let file = tx.register_data_file(
+            let file = tx.register_data_file_fixture(
                 table,
                 DataFile {
                     path: "data.parquet".into(),

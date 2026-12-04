@@ -184,7 +184,7 @@ async fn seed(catalog: &Catalog, chunks: usize, rows: usize) -> Result<(TableId,
         let chunk = chunk(position * rows, rows)?;
         source_bytes += chunk.arrow_body.len();
         catalog
-            .commit(async |tx| tx.inline_insert(table, &chunk, &[]).await.map(|_| ()))
+            .commit(async |tx| tx.inline_insert(table, &chunk).await.map(|_| ()))
             .await?;
     }
     Ok((table, source_bytes))

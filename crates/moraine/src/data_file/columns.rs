@@ -39,9 +39,11 @@ pub(super) fn resolve_row_id_source(
     path: &Path,
 ) -> Result<(Option<usize>, u64)> {
     match (source, embedded_row_id_position(schema)) {
+        #[cfg(test)]
         (RowIdSource::Ordinal, Some(_)) => Err(Error::Constraint(format!(
             "scoped read: {path} carries an embedded row-id column and cannot be read by ordinal"
         ))),
+        #[cfg(test)]
         (RowIdSource::Ordinal, None) => Ok((None, 0)),
         (RowIdSource::Resolve { .. }, Some(position)) => Ok((Some(position), 0)),
         (

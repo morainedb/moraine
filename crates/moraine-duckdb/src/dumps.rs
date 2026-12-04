@@ -134,7 +134,6 @@ pub(crate) mod test_support {
                                 partition_values: vec![],
                                 column_stats: vec![seeded_column_stats(column)],
                             },
-                            &[],
                         )
                         .await?;
                     tx.register_delete_file(
@@ -149,7 +148,6 @@ pub(crate) mod test_support {
                             footer_size: 32,
                             encryption_key: Some("a2V5LWRlbA==".into()),
                         },
-                        &[],
                     )
                     .await?;
                     tx.update_column_stats(

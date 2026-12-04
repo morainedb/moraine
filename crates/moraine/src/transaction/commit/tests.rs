@@ -381,7 +381,7 @@ fn register_then_expire_in_one_commit_stages_no_orphaned_file_column_stats() {
     // this one commit's transaction.
     let mut tx = Transaction::new(base.clone(), 2);
     let file = tx
-        .register_data_file(
+        .register_data_file_fixture(
             table,
             DataFile {
                 path: "f.parquet".into(),
@@ -558,7 +558,7 @@ async fn verb_ddl_records_schema_changed_table_ids() {
     // A data-only commit changes no table's shape.
     catalog
         .commit_materialized(|tx| {
-            tx.register_data_file(
+            tx.register_data_file_fixture(
                 table,
                 DataFile {
                     path: "f.parquet".into(),
@@ -904,7 +904,7 @@ async fn register_three_row_file(
     let file = std::cell::Cell::new(None);
     catalog
         .commit_materialized(|tx| {
-            let id = tx.register_data_file(
+            let id = tx.register_data_file_fixture(
                 table,
                 DataFile {
                     path: "f.parquet".into(),
@@ -1826,79 +1826,6 @@ async fn index_lookup_on_missing_index_is_not_found() {
     catalog.close().await.unwrap();
 }
 
-#[tokio::test]
-async fn register_data_file_must_supply_index_entries_and_they_are_looked_up() {
-    use crate::catalog::{ColumnId, DataFile, FileIndexEntry, IndexDef};
-    let (catalog, table) = catalog_with_two_column_table().await;
-    let index = std::cell::Cell::new(None);
-    catalog
-        .commit_materialized(|tx| {
-            let id = tx.create_index(
-                table,
-                &IndexDef {
-                    name: "by_a".into(),
-                    columns: vec![ColumnId::new(1)],
-                    unique: true,
-                },
-                &[],
-            )?;
-            index.set(Some(id));
-            Ok(())
-        })
-        .await
-        .unwrap();
-    let index = index.get().unwrap();
-
-    let file = || DataFile {
-        path: "f.parquet".into(),
-        path_is_relative: true,
-        file_format: "parquet".into(),
-        record_count: 2,
-        file_size_bytes: 20,
-        footer_size: 4,
-        encryption_key: None,
-        partition_values: vec![],
-        column_stats: vec![],
-    };
-
-    // A non-empty file on an indexed table with no entries is refused.
-    let refused = catalog
-        .commit_materialized(|tx| tx.register_data_file(table, file(), &[]).map(|_| ()))
-        .await;
-    assert!(matches!(refused, Err(Error::Constraint(_))), "{refused:?}");
-
-    // With entries it lands; ordinals map to row ids 0 and 1.
-    catalog
-        .commit_materialized(|tx| {
-            tx.register_data_file(
-                table,
-                file(),
-                &[
-                    FileIndexEntry {
-                        index,
-                        ordinal: 0,
-                        values: vec![Some(int_value(10))],
-                    },
-                    FileIndexEntry {
-                        index,
-                        ordinal: 1,
-                        values: vec![Some(int_value(20))],
-                    },
-                ],
-            )
-            .map(|_| ())
-        })
-        .await
-        .unwrap();
-
-    let hits = catalog
-        .index_lookup(table, index, &[int_value(20)])
-        .await
-        .unwrap();
-    assert_eq!(hits, vec![1]);
-    catalog.close().await.unwrap();
-}
-
 /// Entries for `count` consecutive integer values starting at `first`,
 /// ordinals `0..count`, one indexed column.
 fn bulk_file_entries(
@@ -1960,7 +1887,7 @@ async fn bulk_unique_commit_lands_and_committed_duplicate_aborts() {
 
     catalog
         .commit_materialized(|tx| {
-            tx.register_data_file(table, bulk_file("a.parquet", COUNT), &{
+            tx.register_data_file_fixture(table, bulk_file("a.parquet", COUNT), &{
                 bulk_file_entries(index, 0, COUNT)
             })
             .map(|_| ())
@@ -1974,7 +1901,7 @@ async fn bulk_unique_commit_lands_and_committed_duplicate_aborts() {
     duplicated[700].values = vec![Some(int_value(42))];
     let err = catalog
         .commit_materialized(|tx| {
-            tx.register_data_file(table, bulk_file("b.parquet", COUNT), &duplicated)
+            tx.register_data_file_fixture(table, bulk_file("b.parquet", COUNT), &duplicated)
                 .map(|_| ())
         })
         .await
@@ -1999,7 +1926,7 @@ async fn bulk_unique_commit_lands_and_committed_duplicate_aborts() {
     // A fresh bulk commit after the abort lands, and both files resolve.
     catalog
         .commit_materialized(|tx| {
-            tx.register_data_file(table, bulk_file("c.parquet", COUNT), &{
+            tx.register_data_file_fixture(table, bulk_file("c.parquet", COUNT), &{
                 bulk_file_entries(index, i128::from(COUNT), COUNT)
             })
             .map(|_| ())
@@ -2042,9 +1969,10 @@ async fn bulk_unique_commit_frees_values_deleted_in_the_same_commit() {
                 &[],
             )?;
             index.set(Some(id));
-            let registered = tx.register_data_file(table, bulk_file("a.parquet", COUNT), &{
-                bulk_file_entries(id, 0, COUNT)
-            })?;
+            let registered =
+                tx.register_data_file_fixture(table, bulk_file("a.parquet", COUNT), &{
+                    bulk_file_entries(id, 0, COUNT)
+                })?;
             file.set(Some(registered));
             Ok(())
         })
@@ -2066,8 +1994,8 @@ async fn bulk_unique_commit_frees_values_deleted_in_the_same_commit() {
                 .collect();
             let mut killer = delete_file(file);
             killer.delete_count = COUNT;
-            tx.register_delete_file(table, killer, &removals)?;
-            tx.register_data_file(table, bulk_file("b.parquet", COUNT), &{
+            tx.register_delete_file_fixture(table, killer, &removals)?;
+            tx.register_data_file_fixture(table, bulk_file("b.parquet", COUNT), &{
                 bulk_file_entries(index, 0, COUNT)
             })
             .map(|_| ())
@@ -2129,7 +2057,7 @@ async fn bulk_commit_over_two_unique_indexes_names_the_violated_index() {
     };
     catalog
         .commit_materialized(|tx| {
-            tx.register_data_file(table, bulk_file("a.parquet", COUNT), &both(0, 100_000))
+            tx.register_data_file_fixture(table, bulk_file("a.parquet", COUNT), &both(0, 100_000))
                 .map(|_| ())
         })
         .await
@@ -2140,7 +2068,7 @@ async fn bulk_commit_over_two_unique_indexes_names_the_violated_index() {
     entries[usize::try_from(COUNT).unwrap() + 900].values = vec![Some(int_value(100_042))];
     let err = catalog
         .commit_materialized(|tx| {
-            tx.register_data_file(table, bulk_file("b.parquet", COUNT), &entries)
+            tx.register_data_file_fixture(table, bulk_file("b.parquet", COUNT), &entries)
                 .map(|_| ())
         })
         .await
@@ -2177,7 +2105,7 @@ async fn catalog_with_indexed_data_file() -> (
                 &[],
             )?;
             index.set(Some(id));
-            let registered = tx.register_data_file(
+            let registered = tx.register_data_file_fixture(
                 table,
                 DataFile {
                     path: "f.parquet".into(),
@@ -2233,7 +2161,7 @@ async fn register_delete_file_removes_the_entries_it_names() {
 
     catalog
         .commit_materialized(|tx| {
-            tx.register_delete_file(
+            tx.register_delete_file_fixture(
                 table,
                 delete_file(file),
                 &[FileIndexRemoval {
@@ -2264,71 +2192,6 @@ async fn register_delete_file_removes_the_entries_it_names() {
         1,
         "the surviving row is still indexed"
     );
-    catalog.close().await.unwrap();
-}
-
-/// Supplying no entries on an indexed table is refused, exactly as it is
-/// on the register side — a silently under-covered index is a lie.
-#[tokio::test]
-async fn register_delete_file_must_supply_index_entries() {
-    let (catalog, table, _, file) = catalog_with_indexed_data_file().await;
-    let refused = catalog
-        .commit_materialized(|tx| {
-            tx.register_delete_file(table, delete_file(file), &[])
-                .map(|_| ())
-        })
-        .await;
-    assert!(matches!(refused, Err(Error::Constraint(_))), "{refused:?}");
-    catalog.close().await.unwrap();
-}
-
-/// Entries without deletes would strip the index of rows the catalog
-/// still counts as live.
-#[tokio::test]
-async fn register_delete_file_rejects_index_entries_without_deletes() {
-    use crate::catalog::FileIndexRemoval;
-    let (catalog, table, index, file) = catalog_with_indexed_data_file().await;
-    let refused = catalog
-        .commit_materialized(|tx| {
-            tx.register_delete_file(
-                table,
-                crate::catalog::DeleteFile {
-                    delete_count: 0,
-                    ..delete_file(file)
-                },
-                &[FileIndexRemoval {
-                    index,
-                    row_id: 1,
-                    values: vec![Some(int_value(20))],
-                }],
-            )
-            .map(|_| ())
-        })
-        .await;
-    assert!(matches!(refused, Err(Error::Constraint(_))), "{refused:?}");
-    catalog.close().await.unwrap();
-}
-
-/// A row id past a dense target's range would name a row it does not hold.
-#[tokio::test]
-async fn register_delete_file_rejects_an_out_of_range_row_id() {
-    use crate::catalog::FileIndexRemoval;
-    let (catalog, table, index, file) = catalog_with_indexed_data_file().await;
-    let refused = catalog
-        .commit_materialized(|tx| {
-            tx.register_delete_file(
-                table,
-                delete_file(file),
-                &[FileIndexRemoval {
-                    index,
-                    row_id: 2,
-                    values: vec![Some(int_value(30))],
-                }],
-            )
-            .map(|_| ())
-        })
-        .await;
-    assert!(matches!(refused, Err(Error::Constraint(_))), "{refused:?}");
     catalog.close().await.unwrap();
 }
 
@@ -2381,7 +2244,8 @@ async fn unique_index_rejects_a_duplicate_value_across_commits() {
     catalog
         .commit_materialized(|tx| {
             let (file, entry) = one_row_with(10);
-            tx.register_data_file(table, file, &[entry]).map(|_| ())
+            tx.register_data_file_fixture(table, file, &[entry])
+                .map(|_| ())
         })
         .await
         .unwrap();
@@ -2390,7 +2254,8 @@ async fn unique_index_rejects_a_duplicate_value_across_commits() {
     let dup = catalog
         .commit_materialized(|tx| {
             let (file, entry) = one_row_with(10);
-            tx.register_data_file(table, file, &[entry]).map(|_| ())
+            tx.register_data_file_fixture(table, file, &[entry])
+                .map(|_| ())
         })
         .await;
     assert!(matches!(dup, Err(Error::Constraint(_))), "{dup:?}");
@@ -2453,28 +2318,14 @@ async fn scoped_read_covers_a_registration_end_to_end() {
     ));
     data.put(&path, buffer.into()).await.unwrap();
 
-    // moraine derives coverage entries by the scoped read (column "a"
-    // at position 0), then registration lands them — DuckLake supplied
-    // none, and the read stands in for the refusal.
-    let entries = catalog
-        .scoped_file_index_entries(
-            crate::DataStore::new(data.clone()),
-            &path,
-            file_size,
-            footer_size,
-            index,
-            &[0],
-        )
-        .await
-        .unwrap();
-    assert_eq!(entries.len(), 3);
     catalog
-        .commit_materialized(|tx| {
+        .commit(async |tx| {
+            tx.set_data_store(crate::DataStore::new(data.clone()), "");
             tx.register_data_file(
                 table,
                 DataFile {
                     path: "t/data-1.parquet".into(),
-                    path_is_relative: true,
+                    path_is_relative: false,
                     file_format: "parquet".into(),
                     record_count: 3,
                     file_size_bytes: file_size,
@@ -2483,8 +2334,8 @@ async fn scoped_read_covers_a_registration_end_to_end() {
                     partition_values: vec![],
                     column_stats: vec![],
                 },
-                &entries,
             )
+            .await
             .map(|_| ())
         })
         .await
@@ -2799,7 +2650,7 @@ async fn a_writer_duplicating_a_value_mid_build_poisons_the_index() {
     // A writer now registers a file whose row claims that same value.
     catalog
         .commit_materialized(|tx| {
-            tx.register_data_file(
+            tx.register_data_file_fixture(
                 table,
                 DataFile {
                     path: "w.parquet".into(),
@@ -2843,7 +2694,7 @@ async fn a_writer_duplicating_a_value_on_a_ready_index_still_fails() {
     let (catalog, table, index, _) = catalog_with_indexed_data_file().await;
     let refused = catalog
         .commit_materialized(|tx| {
-            tx.register_data_file(
+            tx.register_data_file_fixture(
                 table,
                 crate::catalog::DataFile {
                     path: "w.parquet".into(),
@@ -3625,7 +3476,7 @@ async fn maintain_does_not_conflict_with_a_live_writer() {
         let path = format!("live-{round}.parquet");
         catalog
             .commit_materialized(move |tx| {
-                tx.register_data_file(
+                tx.register_data_file_fixture(
                     table,
                     DataFile {
                         path: path.clone(),
@@ -3763,7 +3614,7 @@ async fn caller_owned_snapshot_matches_a_fresh_scan() {
 
     catalog
         .commit_materialized(|tx| {
-            tx.register_data_file(
+            tx.register_data_file_fixture(
                 keep,
                 DataFile {
                     path: "f.parquet".into(),
@@ -4196,7 +4047,7 @@ async fn an_incremental_refresh_matches_a_full_rematerialization() {
     // record, a changed one, an ended child, and a whole ended subtree.
     catalog
         .commit_materialized(|tx| {
-            tx.register_data_file(tables[0], bulk_file("f0.parquet", 3), &[])
+            tx.register_data_file_fixture(tables[0], bulk_file("f0.parquet", 3), &[])
                 .map(|_| ())
         })
         .await
@@ -4287,7 +4138,7 @@ async fn a_refresh_declines_a_gap_a_maintenance_batch_landed_in() {
         .unwrap();
     catalog
         .commit_materialized(|tx| {
-            tx.register_data_file(tables[0], bulk_file("f0.parquet", 3), &[])
+            tx.register_data_file_fixture(tables[0], bulk_file("f0.parquet", 3), &[])
                 .map(|_| ())
         })
         .await
@@ -4322,8 +4173,12 @@ async fn a_refresh_declines_a_gap_swept_out_of_the_changelog_window() {
     for round in 0..commits {
         catalog
             .commit_materialized(|tx| {
-                tx.register_data_file(tables[0], bulk_file(&format!("f{round}.parquet"), 3), &[])
-                    .map(|_| ())
+                tx.register_data_file_fixture(
+                    tables[0],
+                    bulk_file(&format!("f{round}.parquet"), 3),
+                    &[],
+                )
+                .map(|_| ())
             })
             .await
             .unwrap();
@@ -4375,8 +4230,12 @@ async fn a_refresh_declines_churn_that_outruns_the_catalog() {
     for index in 0..6u64 {
         catalog
             .commit_materialized(|tx| {
-                tx.register_data_file(tables[0], bulk_file(&format!("f{index}.parquet"), 3), &[])
-                    .map(|_| ())
+                tx.register_data_file_fixture(
+                    tables[0],
+                    bulk_file(&format!("f{index}.parquet"), 3),
+                    &[],
+                )
+                .map(|_| ())
             })
             .await
             .unwrap();
@@ -4444,7 +4303,7 @@ async fn measure_refresh_versus_rematerialization() {
                 catalog
                     .commit_materialized(|tx| {
                         for file in 0..FILES_PER_COMMIT {
-                            tx.register_data_file(
+                            tx.register_data_file_fixture(
                                 target,
                                 bulk_file(&format!("g{round}-{file}.parquet"), 10),
                                 &[],
@@ -4555,7 +4414,8 @@ async fn measure_changelog_read_cost() {
                         column_stats: stats,
                         ..bulk_file(&format!("f{round}.parquet"), 10)
                     };
-                    tx.register_data_file(tables[0], file, &[]).map(|_| ())
+                    tx.register_data_file_fixture(tables[0], file, &[])
+                        .map(|_| ())
                 })
                 .await
                 .unwrap();
@@ -4686,7 +4546,7 @@ async fn a_commit_landing_after_an_attempts_materialization_is_always_detected()
     // open at an earlier sequence.
     catalog
         .commit_materialized(|tx| {
-            tx.register_data_file(tables[0], bulk_file("winner.parquet", 3), &[])
+            tx.register_data_file_fixture(tables[0], bulk_file("winner.parquet", 3), &[])
                 .map(|_| ())
         })
         .await
@@ -4785,7 +4645,7 @@ async fn a_commit_landing_mid_materialization_is_invisible_to_the_whole_pass() {
                     ..Default::default()
                 }],
             )?;
-            tx.register_data_file(tables[0], bulk_file("mid.parquet", 3), &[])
+            tx.register_data_file_fixture(tables[0], bulk_file("mid.parquet", 3), &[])
                 .map(|_| ())
         })
         .await
@@ -5004,7 +4864,7 @@ async fn a_mixed_delete_commit_classifies_at_table_grain_from_its_record() {
     let file = std::cell::Cell::new(None);
     catalog
         .commit_materialized(|tx| {
-            file.set(Some(tx.register_data_file(
+            file.set(Some(tx.register_data_file_fixture(
                 table,
                 bulk_file("f0.parquet", 3),
                 &[],
@@ -5018,8 +4878,8 @@ async fn a_mixed_delete_commit_classifies_at_table_grain_from_its_record() {
 
     catalog
         .commit_materialized(|tx| {
-            tx.register_delete_file(table, delete_file(file), &[])?;
-            tx.inline_delete(table, 0, &[])
+            tx.register_delete_file_fixture(table, delete_file(file), &[])?;
+            tx.inline_delete_fixture(table, 0, &[])
         })
         .await
         .unwrap();

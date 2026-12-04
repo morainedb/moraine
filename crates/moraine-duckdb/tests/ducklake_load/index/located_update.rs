@@ -1,4 +1,4 @@
-//! An `UPDATE` whose predicate a certified index answers reads its rows by
+//! An `UPDATE` whose predicate an index answers reads its rows by
 //! position: the located scan feeds DuckLake's own update operator, which
 //! deletes the old versions by file position and writes the new ones under
 //! their row ids. Anything the located scan cannot serve leaves the plan as
@@ -6,19 +6,19 @@
 
 use crate::helpers::*;
 
-/// Two files of permuted keys with a certified unique index on `a`.
-fn certified_table(run: &dyn Fn(&str) -> String) {
+/// Two files of permuted keys with a unique index on `a`.
+fn indexed_table(run: &dyn Fn(&str) -> String) {
     run("CREATE TABLE lake.main.t AS SELECT (i*7919)%100000 AS a,
              repeat(md5(i::VARCHAR),6) AS b FROM range(50000) r(i);
          INSERT INTO lake.main.t SELECT (i*7919)%100000,
              repeat(md5(i::VARCHAR),6) FROM range(50000,100000) r(i);
          CREATE UNIQUE INDEX by_a ON lake.main.t(a);");
-    let certified = run("SELECT * FROM moraine_index_verify('lake','main','t','by_a');");
+    let report = run("SELECT * FROM moraine_index_verify('lake','main','t','by_a');");
     assert!(
-        certified
+        report
             .lines()
-            .any(|line| line.starts_with("100000,100000,0,0,0,")),
-        "the index did not verify clean: {certified}"
+            .any(|line| line.starts_with("100000,100000,0,0,0")),
+        "the index did not verify clean: {report}"
     );
 }
 
@@ -32,7 +32,7 @@ fn an_indexed_update_reads_its_rows_by_position() {
         data.path().display()
     );
     let run = |sql: &str| run_ducklake_sql_with_options(store.path(), data.path(), &meta, sql);
-    certified_table(&run);
+    indexed_table(&run);
     let before = csv_rows(&run("SELECT rowid, b FROM lake.main.t WHERE a = 30001;"));
     assert_eq!(before.len(), 1, "{before:?}");
 
@@ -82,8 +82,8 @@ fn an_update_of_an_inlined_row_keeps_the_scan() {
          CREATE UNIQUE INDEX by_a ON lake.main.t(a);");
     // Below the inlining limit, so this row is inlined rather than written.
     run("INSERT INTO lake.main.t VALUES (5000, 'inlined');");
-    let certified = run("SELECT * FROM moraine_index_verify('lake','main','t','by_a');");
-    assert!(certified.contains(",0,0,0,"), "{certified}");
+    let report = run("SELECT * FROM moraine_index_verify('lake','main','t','by_a');");
+    assert!(report.contains(",0,0,0"), "{report}");
 
     let plan = run("EXPLAIN ANALYZE UPDATE lake.main.t SET b = 'z' WHERE a = 5000;");
     assert!(
@@ -109,7 +109,7 @@ fn an_update_after_a_local_file_insert_keeps_the_scan() {
         data.path().display()
     );
     let run = |sql: &str| run_ducklake_sql_with_options(store.path(), data.path(), &meta, sql);
-    certified_table(&run);
+    indexed_table(&run);
 
     let result = run("BEGIN;
         INSERT INTO lake.main.t VALUES (100001, 'local');
@@ -125,10 +125,10 @@ fn an_update_after_a_local_file_insert_keeps_the_scan() {
     assert!(has_line(&result, "local,local"), "{result}");
 }
 
-/// The certified table with small inserts inlined rather than written.
-fn certified_table_with_inlining(run: &dyn Fn(&str) -> String) {
+/// The indexed table with small inserts inlined rather than written.
+fn indexed_table_with_inlining(run: &dyn Fn(&str) -> String) {
     run("SET ducklake_default_data_inlining_row_limit = 0;");
-    certified_table(run);
+    indexed_table(run);
 }
 
 /// Rows the transaction inserted inline have a position in its inlined
@@ -141,7 +141,7 @@ fn an_update_after_a_local_inlined_insert_reads_by_position() {
     let data = TempDir::new("located-update-inlined-local-data");
     let meta = format!(", META_DATA_PATH '{}'", data.path().display());
     let run = |sql: &str| run_ducklake_sql_with_options(store.path(), data.path(), &meta, sql);
-    certified_table_with_inlining(&run);
+    indexed_table_with_inlining(&run);
 
     let result = run("BEGIN;
         INSERT INTO lake.main.t VALUES (100001, 'local'), (100002, 'other');
@@ -176,7 +176,7 @@ fn a_delete_after_a_local_inlined_insert_reads_by_position() {
     let data = TempDir::new("located-delete-inlined-local-data");
     let meta = format!(", META_DATA_PATH '{}'", data.path().display());
     let run = |sql: &str| run_ducklake_sql_with_options(store.path(), data.path(), &meta, sql);
-    certified_table_with_inlining(&run);
+    indexed_table_with_inlining(&run);
 
     let result = run("BEGIN;
         INSERT INTO lake.main.t VALUES (100001, 'local'), (100002, 'other');
@@ -209,7 +209,7 @@ fn a_join_update_after_a_local_inlined_insert_reads_by_position() {
     let data = TempDir::new("located-join-update-inlined-data");
     let meta = format!(", META_DATA_PATH '{}'", data.path().display());
     let run = |sql: &str| run_ducklake_sql_with_options(store.path(), data.path(), &meta, sql);
-    certified_table_with_inlining(&run);
+    indexed_table_with_inlining(&run);
 
     let result = run("BEGIN;
         INSERT INTO lake.main.t VALUES (100001, 'local');
@@ -257,7 +257,7 @@ fn an_update_in_a_file_with_deletions_replaces_its_deletion_file() {
         data.path().display()
     );
     let run = |sql: &str| run_ducklake_sql_with_options(store.path(), data.path(), &meta, sql);
-    certified_table(&run);
+    indexed_table(&run);
     run(&format!("DELETE FROM lake.main.t WHERE a = {DELETED_KEY};"));
 
     let plan = run(&format!(
@@ -282,7 +282,7 @@ fn an_update_after_a_local_delete_merges_its_deletions() {
         data.path().display()
     );
     let run = |sql: &str| run_ducklake_sql_with_options(store.path(), data.path(), &meta, sql);
-    certified_table(&run);
+    indexed_table(&run);
 
     let result = run(&format!(
         "BEGIN;
@@ -309,7 +309,7 @@ fn an_update_in_a_file_with_inlined_deletions_adds_to_them() {
         data.path().display()
     );
     let run = |sql: &str| run_ducklake_sql_with_options(store.path(), data.path(), &meta, sql);
-    certified_table(&run);
+    indexed_table(&run);
     run(&format!("DELETE FROM lake.main.t WHERE a = {DELETED_KEY};"));
 
     let plan = run(&format!(

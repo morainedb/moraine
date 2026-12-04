@@ -389,11 +389,15 @@ pub unsafe extern "C" fn moraine_commit_request_submit(
         // safety contract.
         let receipt = unsafe {
             handle_ref.block_on_cancellable(probe, probe_ctx, async {
-                handle_ref
-                    .catalog
-                    .writer()?
-                    .commit_request_deriving(&request, files.store, &files.prefix)
-                    .await
+                let writer = handle_ref.catalog.writer()?;
+                match files.store {
+                    Some(store) => {
+                        writer
+                            .commit_request_with_data_store(&request, store, &files.prefix)
+                            .await
+                    }
+                    None => writer.commit_request(&request).await,
+                }
             })
         }?;
         // Repair runs only when this commit deferred entries, after the data

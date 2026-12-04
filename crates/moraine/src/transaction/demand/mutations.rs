@@ -1,9 +1,8 @@
 //! Fallible operations over demand-loaded mutation premises.
 
 use super::{
-    ColumnAlteration, ColumnDef, ColumnId, ColumnOrder, ColumnStats, DataFile, DataFileId,
-    DeleteFile, DeleteFileId, EntityKey, FileIndexEntry, FileIndexRemoval, FlushedDataFile,
-    IndexDef, IndexEntry, IndexId, IndexMaintenance, IndexState, InlineChunk, Kind, MacroId,
+    ColumnAlteration, ColumnDef, ColumnId, ColumnStats, DataFile, DataFileId, DeleteFile,
+    DeleteFileId, EntityKey, FlushedDataFile, IndexId, InlineChunk, Kind, MacroId,
     MacroImplementationDef, MappingId, MergedSource, NameMappingDef, OptionScope,
     PartitionColumnDef, PartitionId, PathIdentity, ReplacedDeleteFile, Result, RewrittenFile,
     SchemaId, SnapshotId, SortId, SortKeyDef, TableId, TagTarget, Transaction, ViewId,
@@ -134,13 +133,12 @@ impl Transaction {
         table: TableId,
         file: DeleteFile,
         replacing: &ReplacedDeleteFile,
-        index_entries: &[FileIndexRemoval],
     ) -> Result<DeleteFileId> {
         self.definition(table).await?;
         self.data_files_of(table).await?;
         self.delete_files_of(table).await?;
         self.inner
-            .register_delete_file_replacing(table, file, replacing, index_entries)
+            .register_delete_file_replacing(table, file, replacing)
     }
     /// [`Self::create_table`] under the UUID and data path an external
     /// client already assigned the table.
@@ -382,73 +380,75 @@ impl Transaction {
         self.definition(table).await?;
         self.inner.clear_sorting(table)
     }
-    /// Creates an equality index over a table, staging entries for the
-    /// writer-supplied backfill in the same commit.
+
+    /// Creates an index on a table with no committed rows. Rows added in
+    /// this transaction are indexed at commit. Use `Catalog::create_index`
+    /// to backfill an existing table.
     ///
     /// # Errors
-    ///
-    /// Returns [`crate::Error::NotFound`] if the table or any referenced column
-    /// is not live. Returns [`crate::Error::AlreadyExists`] if an index
-    /// with that name already exists in the schema (case-insensitive).
-    /// Returns [`crate::Error::Constraint`] if the column list is empty, an
-    /// entry's value count does not match the column count, an indexed
-    /// value exceeds the size cap, or the backfill contains a duplicate of
-    /// a unique value.
+    /// Returns an error for an invalid definition or existing rows.
     pub async fn create_index(
         &mut self,
         table: TableId,
-        def: &IndexDef,
-        backfill: &[IndexEntry],
+        definition: &crate::IndexDef,
     ) -> Result<IndexId> {
-        self.definition(table).await?;
-        if let Some(value) = self.inner.table_by_id(table) {
-            self.index_namespace(value.schema_id).await?;
-        }
-        self.inner.create_index(table, def, backfill)
+        self.create_index_ordered(table, definition, &[]).await
     }
-    /// Creates an index with explicit per-column sort orders — ascending or
-    /// descending, NULLS FIRST or LAST. `orders` runs parallel to
-    /// `def.columns`; an empty slice is all-ascending / NULLS LAST, exactly
-    /// [`Self::create_index`].
+
+    /// Creates an index with explicit column ordering on an empty table.
     ///
     /// # Errors
-    ///
-    /// As [`Self::create_index`], plus [`crate::Error::Constraint`] if `orders`
-    /// is non-empty and its length does not match the column count.
+    /// As [`Self::create_index`].
     pub async fn create_index_ordered(
         &mut self,
         table: TableId,
-        def: &IndexDef,
-        orders: &[ColumnOrder],
-        backfill: &[IndexEntry],
+        definition: &crate::IndexDef,
+        orders: &[crate::ColumnOrder],
     ) -> Result<IndexId> {
         self.definition(table).await?;
+        if self
+            .base
+            .table_stats(table)
+            .is_some_and(|stats| stats.record_count > 0)
+        {
+            return Err(crate::Error::Constraint(
+                "creating an index on existing rows requires Catalog::create_index".into(),
+            ));
+        }
         if let Some(value) = self.inner.table_by_id(table) {
             self.index_namespace(value.schema_id).await?;
         }
-        self.inner
-            .create_index_ordered(table, def, orders, backfill)
+        self.inner.create_index_derived(
+            table,
+            definition,
+            orders,
+            crate::IndexMaintenance::Synchronous,
+            &[],
+        )
     }
-    /// Create index ordered with maintenance after loading its validation
-    /// dependencies.
+
+    /// Begins a catalog-owned staged build. Resume it with
+    /// `Catalog::create_index_staged`; no entries can be supplied directly.
     ///
     /// # Errors
-    /// Returns a read, validation, or memory-admission error.
-    pub async fn create_index_ordered_with_maintenance(
+    /// Returns an error for an invalid definition or unavailable table.
+    pub async fn create_index_staged(
         &mut self,
         table: TableId,
-        def: &IndexDef,
-        orders: &[ColumnOrder],
-        maintenance: IndexMaintenance,
-        backfill: &[IndexEntry],
+        definition: &crate::IndexDef,
     ) -> Result<IndexId> {
         self.definition(table).await?;
         if let Some(value) = self.inner.table_by_id(table) {
             self.index_namespace(value.schema_id).await?;
         }
-        self.inner
-            .create_index_ordered_with_maintenance(table, def, orders, maintenance, backfill)
+        self.inner.create_index_staged_derived(
+            table,
+            definition,
+            &[],
+            crate::IndexMaintenance::Synchronous,
+        )
     }
+
     /// Drops an equality index. The definition ends into history; its
     /// entries are orphaned and reclaimed lazily.
     ///
@@ -459,135 +459,21 @@ impl Transaction {
         self.index(index).await?;
         self.inner.drop_index(index)
     }
-    /// The owning table id and definition of a live index.
-    /// Records that a verifier pass agreed with the rows at `at`, or
-    /// withdraws an earlier agreement when `at` is `None`. A plan that
-    /// would let the index answer a predicate without the scan re-checking
-    /// it reads this.
-    ///
-    /// `observed` is the definition version the pass read, and the call is
-    /// refused if the definition has moved since — a rebuild landing
-    /// between the pass and this commit must not inherit its agreement.
+
+    /// Registers a data file and allocates its dense row-id range.
+    /// Index entries are derived at commit using [`Self::set_data_store`].
     ///
     /// # Errors
-    ///
-    /// Returns [`crate::Error::NotFound`] if the index is not live, or
-    /// [`crate::Error::Constraint`] if it is not ready — a building or
-    /// repairing index is short of the rows by design — or if the
-    /// definition moved.
-    pub async fn record_index_verification(
-        &mut self,
-        index: IndexId,
-        observed: SnapshotId,
-        at: Option<SnapshotId>,
-    ) -> Result<()> {
-        self.index(index).await?;
-        self.inner.record_index_verification(index, observed, at)
-    }
-    /// Begins a staged (multi-commit) index build. The definition lands in
-    /// `building` state, serving no lookups; the host streams backfill
-    /// batches through [`Self::build_index_step`] until a final step flips it
-    /// ready. Writers maintain entries from this commit forward.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`crate::Error::NotFound`] if the table or any referenced column
-    /// is not live, [`crate::Error::AlreadyExists`] if the name is taken,
-    /// or [`crate::Error::Constraint`] if the column list is empty.
-    pub async fn create_index_staged(&mut self, table: TableId, def: &IndexDef) -> Result<IndexId> {
-        self.definition(table).await?;
-        if let Some(value) = self.inner.table_by_id(table) {
-            self.index_namespace(value.schema_id).await?;
-        }
-        self.inner.create_index_staged(table, def)
-    }
-    /// Begins a staged build with explicit per-column sort orders, the
-    /// staged counterpart to [`Self::create_index_ordered`].
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::create_index_staged`], plus [`crate::Error::Constraint`] if
-    /// `orders` is non-empty and its length differs from the column list's.
-    pub async fn create_index_staged_ordered(
-        &mut self,
-        table: TableId,
-        def: &IndexDef,
-        orders: &[ColumnOrder],
-    ) -> Result<IndexId> {
-        self.definition(table).await?;
-        if let Some(value) = self.inner.table_by_id(table) {
-            self.index_namespace(value.schema_id).await?;
-        }
-        self.inner.create_index_staged_ordered(table, def, orders)
-    }
-    /// Create index staged ordered with maintenance after loading its
-    /// validation dependencies.
-    ///
-    /// # Errors
-    /// Returns a read, validation, or memory-admission error.
-    pub async fn create_index_staged_ordered_with_maintenance(
-        &mut self,
-        table: TableId,
-        def: &IndexDef,
-        orders: &[ColumnOrder],
-        maintenance: IndexMaintenance,
-    ) -> Result<IndexId> {
-        self.definition(table).await?;
-        if let Some(value) = self.inner.table_by_id(table) {
-            self.index_namespace(value.schema_id).await?;
-        }
-        self.inner
-            .create_index_staged_ordered_with_maintenance(table, def, orders, maintenance)
-    }
-    /// Advances a staged build by one batch of writer-supplied entries,
-    /// persisting a row-id cursor. With `is_final`, flips the index ready
-    /// in this same commit and advances the catalog schema version; a
-    /// non-final step preserves it. Returns the resulting state.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`crate::Error::NotFound`] if the index does not exist,
-    /// [`crate::Error::Constraint`] if it is not building, an entry's value
-    /// count is wrong, a value exceeds the size cap, or the batch
-    /// introduces a duplicate of a unique value (the build fails; its
-    /// driver drops it).
-    pub async fn build_index_step(
-        &mut self,
-        index: IndexId,
-        batch: &[IndexEntry],
-        is_final: bool,
-    ) -> Result<IndexState> {
-        self.index(index).await?;
-        self.inner.build_index_step(index, batch, is_final)
-    }
-    /// Registers a data file, allocating its dense row-id range from the
-    /// table's row-id counter and folding its size into the table's
-    /// statistics.
-    ///
-    /// A partitioned table's file carries `file.partition_values`, one per
-    /// key of the live spec in key order, and the record names that spec.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`crate::Error::NotFound`] if the table does not exist, or if
-    /// any entry in `file.column_stats` names a column that is not live on
-    /// the table, or if an `index_entries` entry names an index not live on
-    /// the table.
-    /// Returns [`crate::Error::Constraint`] if the table has live indexes and a
-    /// non-empty file supplies no `index_entries`, an entry's `ordinal` is
-    /// outside the file's rows, a supplied indexed value exceeds the size
-    /// cap, the entries duplicate a unique value, or the file's partition
-    /// values do not match the live spec's keys one for one.
-    /// Returns [`crate::Error::Corruption`] if the table has no statistics
-    /// record.
+    /// Returns [`crate::Error::NotFound`] for a missing table or column,
+    /// [`crate::Error::Constraint`] for invalid partition values, or
+    /// [`crate::Error::Corruption`] for missing table statistics.
     pub async fn register_data_file(
         &mut self,
         table: TableId,
         file: DataFile,
-        index_entries: &[FileIndexEntry],
     ) -> Result<DataFileId> {
         self.definition(table).await?;
-        self.inner.register_data_file(table, file, index_entries)
+        self.inner.register_data_file(table, file)
     }
     /// Records a delete that matched no rows, which conflicts with a
     /// concurrent insert into the table.
@@ -627,14 +513,12 @@ impl Transaction {
         table: TableId,
         file: DataFile,
         mapping: Option<MappingId>,
-        index_entries: &[FileIndexEntry],
     ) -> Result<DataFileId> {
         self.definition(table).await?;
         if mapping.is_some() {
             self.range(Kind::Mapping, Some(table.get())).await?;
         }
-        self.inner
-            .register_data_file_mapped(table, file, mapping, index_entries)
+        self.inner.register_data_file_mapped(table, file, mapping)
     }
 
     /// Expires a data file, removing it and subtracting its contribution
@@ -673,27 +557,15 @@ impl Transaction {
             .await?;
         self.inner.drop_data_file(table, file)
     }
-    /// Registers a delete file targeting a live data file's rows, removing
-    /// the equality-index entries of the rows it kills. Each removal names
-    /// the killed row by id, within the recorded bounds of the target's
-    /// embedded row-id column or else its dense range, with the values the
-    /// dead row was indexed under. Table statistics are unchanged.
+    /// Registers a delete file targeting a live data file.
+    /// Index removals are derived from the deleted rows at commit.
     ///
     /// # Errors
-    ///
-    /// Returns [`crate::Error::NotFound`] if the table does not exist, if
-    /// `file.data_file_id` is not live on the table, or if an
-    /// `index_entries` entry names an index not live on the table.
-    /// Returns [`crate::Error::Constraint`] if the table has live indexes and a
-    /// non-empty delete file supplies no `index_entries`, an empty delete
-    /// file supplies any, an entry's row id is outside the ids the target
-    /// holds, or an entry's value count does not match its index's column
-    /// count.
+    /// Returns [`crate::Error::NotFound`] for a missing table or data file.
     pub async fn register_delete_file(
         &mut self,
         table: TableId,
         file: DeleteFile,
-        index_entries: &[FileIndexRemoval],
     ) -> Result<DeleteFileId> {
         self.definition(table).await?;
         self.point(EntityKey::File {
@@ -702,7 +574,7 @@ impl Transaction {
         })
         .await?;
         self.range(Kind::DeleteFile, Some(table.get())).await?;
-        self.inner.register_delete_file(table, file, index_entries)
+        self.inner.register_delete_file(table, file)
     }
     /// Expires a delete file, removing it.
     ///
@@ -856,7 +728,6 @@ impl Transaction {
         begin_snapshot: SnapshotId,
         partial_max: Option<SnapshotId>,
         replacing: Option<&ReplacedDeleteFile>,
-        index_entries: &[FileIndexRemoval],
     ) -> Result<DeleteFileId> {
         self.definition(table).await?;
         if replacing.is_some() {
@@ -869,14 +740,8 @@ impl Transaction {
             .await?;
         }
         self.delete_files_of(table).await?;
-        self.inner.register_delete_file_dated(
-            table,
-            file,
-            begin_snapshot,
-            partial_max,
-            replacing,
-            index_entries,
-        )
+        self.inner
+            .register_delete_file_dated(table, file, begin_snapshot, partial_max, replacing)
     }
 
     /// Removes the inline file deletions dated at or below `flush_snapshot`.
@@ -1089,34 +954,16 @@ impl Transaction {
         .await?;
         self.inner.remove_tag(target, key)
     }
-    /// Inlines a chunk of rows into the catalog's `inline` subspace instead
-    /// of a data file. Row ids are allocated as for a data file: the
-    /// returned id is the chunk's first and its rows run densely from
-    /// there. The rows count toward `record_count` from here on; a later
-    /// [`flush`](Self::flush_inlined_data) does not recount them.
-    ///
-    /// `index_entries` covers the chunk's rows for every live equality
-    /// index, positioned by ordinal within the chunk, as
-    /// [`Self::register_data_file`] covers a file's.
+    /// Inlines rows and returns the first id of their allocated dense range.
+    /// Index entries are derived from the Arrow chunk at commit.
     ///
     /// # Errors
-    ///
-    /// Returns [`crate::Error::NotFound`] if the table is not live, or if an
-    /// `index_entries` entry names an index not live on it.
-    /// Returns [`crate::Error::Constraint`] if the chunk carries no rows, if
-    /// the table has live indexes and no entries are supplied, if an
-    /// entry's ordinal is outside the chunk, or if a supplied value exceeds
-    /// the indexed-value size cap.
-    /// Returns [`crate::Error::Corruption`] if the table has no statistics
-    /// record.
-    pub async fn inline_insert(
-        &mut self,
-        table: TableId,
-        chunk: &InlineChunk,
-        index_entries: &[FileIndexEntry],
-    ) -> Result<u64> {
+    /// Returns [`crate::Error::NotFound`] for a missing table,
+    /// [`crate::Error::Constraint`] for an empty chunk, or
+    /// [`crate::Error::Corruption`] for missing table statistics.
+    pub async fn inline_insert(&mut self, table: TableId, chunk: &InlineChunk) -> Result<u64> {
         self.definition(table).await?;
-        self.inner.inline_insert(table, chunk, index_entries)
+        self.inner.inline_insert(table, chunk)
     }
     /// [`Self::inline_insert`] with the rows keeping the dense ids from
     /// `row_id_start`, for rows a rewrite re-inlines under their original
@@ -1131,38 +978,25 @@ impl Transaction {
         table: TableId,
         chunk: &InlineChunk,
         row_id_start: u64,
-        index_entries: &[FileIndexEntry],
     ) -> Result<u64> {
         self.definition(table).await?;
-        self.inner
-            .inline_insert_at(table, chunk, row_id_start, index_entries)
+        self.inner.inline_insert_at(table, chunk, row_id_start)
     }
-    /// Deletes rows of a data file by recording their positions inline
-    /// instead of writing a delete file; the deletions apply from this
-    /// commit's snapshot on and combine with the file's delete file.
-    ///
-    /// `index_entries` names the values the dead rows were indexed under,
-    /// for every live equality index; each entry's row id must be one of
-    /// `row_ids`.
+    /// Records file row positions as inline deletions.
+    /// Index removals are derived from the deleted rows at commit.
     ///
     /// # Errors
-    ///
-    /// Returns [`crate::Error::NotFound`] if the table or data file is not
-    /// live, or if an entry names an index not live on the table. Returns
-    /// [`crate::Error::Constraint`] if no rows are named, if the table has
-    /// live indexes and no entries are supplied, or if an entry names a
-    /// row outside `row_ids`.
+    /// Returns [`crate::Error::NotFound`] for a missing table or file, or
+    /// [`crate::Error::Constraint`] for an empty deletion.
     pub async fn inline_file_delete(
         &mut self,
         table: TableId,
         data_file: DataFileId,
         row_ids: &[u64],
-        index_entries: &[FileIndexRemoval],
     ) -> Result<()> {
         self.definition(table).await?;
         self.data_files_of(table).await?;
-        self.inner
-            .inline_file_delete(table, data_file, row_ids, index_entries)
+        self.inner.inline_file_delete(table, data_file, row_ids)
     }
     /// Records the author, message, and extra information the commit's
     /// snapshot carries; an absent value clears an earlier one. Sets no
@@ -1176,28 +1010,14 @@ impl Transaction {
         self.inner
             .set_commit_info(author, commit_message, commit_extra_info);
     }
-    /// Tombstones one inlined row: the row stays visible to reads below
-    /// this commit's snapshot and disappears from here on. Table
-    /// statistics are unchanged.
-    ///
-    /// `index_entries` names the values the dead row was indexed under, for
-    /// every live equality index; each entry's row id must be `row_id`.
+    /// Tombstones an inline row and derives its index removals at commit.
+    /// Earlier snapshots retain the row.
     ///
     /// # Errors
-    ///
-    /// Returns [`crate::Error::NotFound`] if the table is not live, or if an
-    /// `index_entries` entry names an index not live on it.
-    /// Returns [`crate::Error::Constraint`] if the table has live indexes and
-    /// no entries are supplied, or if an entry names a row other than
-    /// `row_id`.
-    pub async fn inline_delete(
-        &mut self,
-        table: TableId,
-        row_id: u64,
-        index_entries: &[FileIndexRemoval],
-    ) -> Result<()> {
+    /// Returns [`crate::Error::NotFound`] for a missing table.
+    pub async fn inline_delete(&mut self, table: TableId, row_id: u64) -> Result<()> {
         self.definition(table).await?;
-        self.inner.inline_delete(table, row_id, index_entries)
+        self.inner.inline_delete(table, row_id)
     }
     /// Drains a table's inlined rows into data files the caller already
     /// wrote, registering those files and removing every `inline/insert`

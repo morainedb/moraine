@@ -333,7 +333,6 @@ async fn a_registered_file_carries_the_partition_it_falls_in() {
                     partition_values: vec!["eu-west".into(), "2026".into()],
                     ..datafile(3)
                 },
-                &[],
             )
             .await?;
             Ok(())
@@ -393,7 +392,6 @@ async fn a_file_must_carry_one_value_per_partition_key() {
                         partition_values: values.clone(),
                         ..datafile(1)
                     },
-                    &[],
                 )
                 .await?;
                 Ok(())
@@ -415,7 +413,6 @@ async fn an_unpartitioned_table_refuses_a_file_carrying_values() {
                     partition_values: vec!["eu-west".into()],
                     ..datafile(1)
                 },
-                &[],
             )
             .await?;
             Ok(())
@@ -463,7 +460,6 @@ async fn a_file_keeps_its_own_spec_across_a_repartition() {
                     partition_values: vec!["old".into()],
                     ..datafile(1)
                 },
-                &[],
             )
             .await?;
             Ok(())
@@ -486,7 +482,6 @@ async fn a_file_keeps_its_own_spec_across_a_repartition() {
                     partition_values: vec!["new".into()],
                     ..datafile(2)
                 },
-                &[],
             )
             .await?;
             Ok(())

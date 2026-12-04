@@ -157,20 +157,12 @@ async fn same_table_appends_both_land_with_dense_row_ids() {
     let c1 = catalog.clone();
     let c2 = catalog.clone();
     let t1 = tokio::spawn(async move {
-        c1.commit(async move |tx| {
-            tx.register_data_file(a, datafile(100), &[])
-                .await
-                .map(|_| ())
-        })
-        .await
+        c1.commit(async move |tx| tx.register_data_file(a, datafile(100)).await.map(|_| ()))
+            .await
     });
     let t2 = tokio::spawn(async move {
-        c2.commit(async move |tx| {
-            tx.register_data_file(a, datafile(50), &[])
-                .await
-                .map(|_| ())
-        })
-        .await
+        c2.commit(async move |tx| tx.register_data_file(a, datafile(50)).await.map(|_| ()))
+            .await
     });
     t1.await.unwrap().unwrap();
     t2.await.unwrap().unwrap();
@@ -213,8 +205,8 @@ async fn same_table_deletes_of_different_files_both_land() {
     // Two data files to delete from, registered up front.
     catalog
         .commit(async move |tx| {
-            tx.register_data_file(a, datafile(100), &[]).await?;
-            tx.register_data_file(a, datafile(50), &[]).await?;
+            tx.register_data_file(a, datafile(100)).await?;
+            tx.register_data_file(a, datafile(50)).await?;
             Ok(())
         })
         .await
@@ -246,7 +238,7 @@ async fn same_table_deletes_of_different_files_both_land() {
     let c2 = catalog.clone();
     let t1 = tokio::spawn(async move {
         c1.commit(async move |tx| {
-            tx.register_delete_file(a, delete_over(first), &[])
+            tx.register_delete_file(a, delete_over(first))
                 .await
                 .map(|_| ())
         })
@@ -254,7 +246,7 @@ async fn same_table_deletes_of_different_files_both_land() {
     });
     let t2 = tokio::spawn(async move {
         c2.commit(async move |tx| {
-            tx.register_delete_file(a, delete_over(second), &[])
+            tx.register_delete_file(a, delete_over(second))
                 .await
                 .map(|_| ())
         })
@@ -278,12 +270,8 @@ async fn append_vs_drop_is_a_real_error() {
     let c1 = catalog.clone();
     let c2 = catalog.clone();
     let t1 = tokio::spawn(async move {
-        c1.commit(async move |tx| {
-            tx.register_data_file(a, datafile(10), &[])
-                .await
-                .map(|_| ())
-        })
-        .await
+        c1.commit(async move |tx| tx.register_data_file(a, datafile(10)).await.map(|_| ()))
+            .await
     });
     let t2 = tokio::spawn(async move { c2.commit(async move |tx| tx.drop_table(a).await).await });
     let r1 = t1.await.unwrap();

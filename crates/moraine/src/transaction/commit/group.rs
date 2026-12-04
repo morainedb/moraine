@@ -198,7 +198,10 @@ where
 }
 
 /// A demand-loaded public commit callback.
-pub(crate) struct DemandMember<F>(pub(crate) F);
+pub(crate) struct DemandMember<F> {
+    pub(crate) callback: F,
+    pub(crate) reads: Arc<crate::data_file::DataStoreCounters>,
+}
 
 impl<F> StageOnto for DemandMember<F>
 where
@@ -210,11 +213,16 @@ where
         _db: &Store,
         projections: &std::sync::RwLock<ProjectionCache>,
     ) -> Result<Staging> {
-        batch.stage_demand(&self.0, projections).await
+        batch
+            .stage_demand(&self.callback, projections, &self.reads)
+            .await
     }
 }
 
-pub(crate) struct DemandGroup<'a>(pub(crate) &'a [crate::CommitMember<'a>]);
+pub(crate) struct DemandGroup<'a> {
+    pub(crate) members: &'a [crate::CommitMember<'a>],
+    pub(crate) reads: Arc<crate::data_file::DataStoreCounters>,
+}
 
 impl StageOnto for DemandGroup<'_> {
     async fn stage_onto(
@@ -225,8 +233,9 @@ impl StageOnto for DemandGroup<'_> {
     ) -> Result<Staging> {
         let mut ids = Vec::new();
         let mut ours = Vec::new();
-        for member in self.0 {
+        for member in self.members {
             let (mut transaction, observed) = batch.begin_demand().await?;
+            transaction.derive.reads = Arc::clone(&self.reads);
             let result = member(&mut transaction).await;
             match batch
                 .finish_demand(transaction, observed, result, projections, None)
@@ -251,11 +260,13 @@ impl Batch {
         &mut self,
         callback: &F,
         projections: &std::sync::RwLock<ProjectionCache>,
+        reads: &Arc<crate::data_file::DataStoreCounters>,
     ) -> Result<Staging>
     where
         F: AsyncFn(&mut crate::transaction::demand::Transaction) -> Result<()>,
     {
         let (mut transaction, observed) = self.begin_demand().await?;
+        transaction.derive.reads = Arc::clone(reads);
         let result = callback(&mut transaction).await;
         self.finish_demand(transaction, observed, result, projections, None)
             .await
@@ -306,6 +317,7 @@ impl Batch {
             transaction.inner.into_parts(),
             &transaction.base,
             context,
+            Some(context.map_or(&transaction.derive, |context| &context.derive)),
         )
         .await?;
         let (id, ours) = match prepared {

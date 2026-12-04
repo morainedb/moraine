@@ -1105,7 +1105,6 @@ impl ReadOnlyCatalog {
     ///                 arrow_body: record_batch_bytes(),
     ///                 row_count: 2,
     ///             },
-    ///             &[],
     ///         ).await?;
     /// #       created.set(Some(orders));
     ///         Ok(())
@@ -2238,7 +2237,10 @@ impl Catalog {
     {
         let ids = Box::pin(commit::commit_cycle(
             &self.store,
-            &commit::DemandMember(callback),
+            &commit::DemandMember {
+                callback,
+                reads: self.data_reads(),
+            },
             &self.commits,
         ))
         .await?;
@@ -2255,7 +2257,15 @@ impl Catalog {
     /// Any callback error aborts the group. Store and conflict errors
     /// propagate.
     pub async fn commit_group(&self, members: &[CommitMember<'_>]) -> Result<Vec<SnapshotId>> {
-        commit::commit_cycle(&self.store, &commit::DemandGroup(members), &self.commits).await
+        commit::commit_cycle(
+            &self.store,
+            &commit::DemandGroup {
+                members,
+                reads: self.data_reads(),
+            },
+            &self.commits,
+        )
+        .await
     }
 
     /// Commits an owned, replayable request validated against the
@@ -2270,35 +2280,34 @@ impl Catalog {
         &self,
         request: &crate::transaction::CommitRequest,
     ) -> Result<crate::transaction::CommitReceipt> {
-        let member =
-            crate::transaction::request::RequestMember::new(request, self.cache_counters());
+        let member = crate::transaction::request::RequestMember::new(
+            request,
+            self.cache_counters(),
+            self.data_reads(),
+        );
         commit::commit_cycle(&self.store, &member, &self.commits).await?;
         member.into_receipt()
     }
 
-    /// As [`Self::commit_request`], deriving the index entries the request
-    /// omits for writes to indexed tables: registered files are read from
-    /// `data_store` under `data_prefix`, inline rows from the request.
+    /// Commits a request with access to Parquet files for index maintenance.
+    /// Files resolve under `data_prefix` in `data_store`.
     ///
     /// # Errors
     ///
-    /// As [`Self::commit_request`]; also [`Error::Constraint`] when a
-    /// registered file on an indexed table cannot be read because no store
-    /// was given.
-    pub async fn commit_request_deriving(
+    /// As [`Self::commit_request`]; also errors when required data cannot be
+    /// read.
+    pub async fn commit_request_with_data_store(
         &self,
         request: &crate::transaction::CommitRequest,
-        data_store: Option<crate::data_file::DataStore>,
+        data_store: crate::data_file::DataStore,
         data_prefix: &str,
     ) -> Result<crate::transaction::CommitReceipt> {
-        let member =
-            crate::transaction::request::RequestMember::new(request, self.cache_counters())
-                .deriving(commit::DeriveContext {
-                    store: data_store,
-                    prefix: data_prefix.to_owned(),
-                    reads: self.data_reads(),
-                    deferred: std::sync::Mutex::new(Vec::new()),
-                });
+        let member = crate::transaction::request::RequestMember::new(
+            request,
+            self.cache_counters(),
+            self.data_reads(),
+        )
+        .with_data_store(data_store, data_prefix);
         commit::commit_cycle(&self.store, &member, &self.commits).await?;
         member.into_receipt()
     }

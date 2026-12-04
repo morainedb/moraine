@@ -21,11 +21,7 @@ async fn registration_is_data_only_and_visible() {
     let before = catalog.read_scope().await.unwrap().current_snapshot();
 
     catalog
-        .commit(async move |tx| {
-            tx.register_data_file(t, datafile(100), &[])
-                .await
-                .map(|_| ())
-        })
+        .commit(async move |tx| tx.register_data_file(t, datafile(100)).await.map(|_| ()))
         .await
         .unwrap();
 
@@ -49,11 +45,7 @@ async fn registration_is_data_only_and_visible() {
 async fn expiry_time_travels_and_row_ids_stay_dense() {
     let (catalog, t) = seeded().await;
     catalog
-        .commit(async move |tx| {
-            tx.register_data_file(t, datafile(100), &[])
-                .await
-                .map(|_| ())
-        })
+        .commit(async move |tx| tx.register_data_file(t, datafile(100)).await.map(|_| ()))
         .await
         .unwrap();
     let registered = catalog.read_scope().await.unwrap().current_snapshot().id;
@@ -79,11 +71,7 @@ async fn expiry_time_travels_and_row_ids_stay_dense() {
 
     // A later registration allocates above the expired rows.
     catalog
-        .commit(async move |tx| {
-            tx.register_data_file(t, datafile(10), &[])
-                .await
-                .map(|_| ())
-        })
+        .commit(async move |tx| tx.register_data_file(t, datafile(10)).await.map(|_| ()))
         .await
         .unwrap();
     let head = catalog.read_scope().await.unwrap();
@@ -107,7 +95,6 @@ async fn encryption_keys_round_trip_verbatim() {
                         encryption_key: Some("ZGF0YS1rZXk=".into()),
                         ..datafile(10)
                     },
-                    &[],
                 )
                 .await?;
             tx.register_delete_file(
@@ -122,7 +109,6 @@ async fn encryption_keys_round_trip_verbatim() {
                     footer_size: 4,
                     encryption_key: Some("ZGVsZXRlLWtleQ==".into()),
                 },
-                &[],
             )
             .await?;
             Ok(())
@@ -151,7 +137,7 @@ async fn delete_files_cascade_with_their_data_file() {
     let (catalog, t) = seeded().await;
     catalog
         .commit(async move |tx| {
-            let f = tx.register_data_file(t, datafile(100), &[]).await?;
+            let f = tx.register_data_file(t, datafile(100)).await?;
             tx.register_delete_file(
                 t,
                 DeleteFile {
@@ -164,7 +150,6 @@ async fn delete_files_cascade_with_their_data_file() {
                     footer_size: 4,
                     encryption_key: None,
                 },
-                &[],
             )
             .await?;
             Ok(())
@@ -197,7 +182,6 @@ async fn delete_files_cascade_with_their_data_file() {
                     footer_size: 4,
                     encryption_key: None,
                 },
-                &[],
             )
             .await
             .map(|_| ())
@@ -229,7 +213,6 @@ async fn column_stats_round_trip_verbatim() {
                     }],
                     ..datafile(100)
                 },
-                &[],
             )
             .await?;
             tx.update_column_stats(
@@ -275,7 +258,7 @@ async fn expired_delete_files_vanish_at_head_but_time_travel_sees_them() {
 
     catalog
         .commit(async move |tx| {
-            let file = tx.register_data_file(t, datafile(10), &[]).await?;
+            let file = tx.register_data_file(t, datafile(10)).await?;
             tx.register_delete_file(
                 t,
                 DeleteFile {
@@ -288,7 +271,6 @@ async fn expired_delete_files_vanish_at_head_but_time_travel_sees_them() {
                     footer_size: 4,
                     encryption_key: None,
                 },
-                &[],
             )
             .await?;
             Ok(())
@@ -350,7 +332,6 @@ async fn expiry_keeps_file_column_stats_the_past_still_resolves() {
                     }],
                     ..datafile(100)
                 },
-                &[],
             )
             .await
             .map(|_| ())
@@ -412,11 +393,7 @@ async fn file_column_stats_sweep_is_bounded_and_idempotent() {
 
     let (catalog, t) = seeded().await;
     catalog
-        .commit(async move |tx| {
-            tx.register_data_file(t, datafile(100), &[])
-                .await
-                .map(|_| ())
-        })
+        .commit(async move |tx| tx.register_data_file(t, datafile(100)).await.map(|_| ()))
         .await
         .unwrap();
 

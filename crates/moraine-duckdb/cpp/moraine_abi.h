@@ -250,20 +250,11 @@ typedef struct MoraineIndexDesc {
   bool building;
   // The index's build lifecycle.
   MoraineIndexState state;
-  // The snapshot a clean verifier pass agreed at; meaningful only when
-  // `has_certificate`.
-  uint64_t certified_at;
-  // Whether a verifier pass has agreed with the rows since the
-  // definition last changed.
-  bool has_certificate;
-  // Whether every entry came from the catalog's own reads, which a plan
-  // trusts as it trusts a certificate.
-  bool derived_only;
   // The index name, owned — free via [`moraine_indexes_free`].
   char *name;
 } MoraineIndexDesc;
 
-// One verifier pass's counts, and the certificate it left.
+// One verifier pass's counts.
 typedef struct MoraineIndexVerification {
   // Entries the index holds.
   uint64_t stored;
@@ -275,11 +266,6 @@ typedef struct MoraineIndexVerification {
   uint64_t dead;
   // Unique entries under the right value naming another row.
   uint64_t mismatched;
-  // The snapshot the index is certified at; meaningful only when
-  // `has_certificate`.
-  uint64_t certified_at;
-  // Whether the index now carries a certificate.
-  bool has_certificate;
 } MoraineIndexVerification;
 
 // A value passed to [`moraine_index_lookup`], tagged by kind. The shim
@@ -1864,9 +1850,7 @@ int32_t moraine_indexes(struct MoraineCatalogHandle *handle,
 void moraine_indexes_free(struct MoraineIndexDesc *items, size_t len);
 
 // Recomputes an index's entries from the table's rows and reports how they
-// differ from the entries the index holds. A read-write attach records the
-// outcome on the definition — a clean pass certifies, a discrepancy
-// withdraws an earlier certificate — and a read-only attach reports
+// differ from the entries the index holds. Verification reports
 // without writing.
 //
 // # Safety
@@ -2013,8 +1997,8 @@ int32_t moraine_index_nulls(struct MoraineCatalogHandle *handle,
 void moraine_index_nulls_free(struct MoraineRowId *items, size_t len);
 
 // Resolves a conjunction through a ready index, or declines via `out_covered`.
-// `out_certified` means every supplied predicate was answered exactly by a
-// certified index. Original residual predicates remain the caller's
+// `out_exact` means every supplied predicate was answered exactly by a
+// catalog-owned index. Original residual predicates remain the caller's
 // responsibility.
 //
 // # Safety
@@ -2029,7 +2013,7 @@ int32_t moraine_index_predicate_rows(struct MoraineCatalogHandle *handle,
                                      struct MoraineRowId **out_items,
                                      size_t *out_len,
                                      bool *out_covered,
-                                     bool *out_certified,
+                                     bool *out_exact,
                                      MoraineInterruptProbe probe,
                                      void *probe_ctx,
                                      struct MoraineError *err);
@@ -2039,8 +2023,7 @@ int32_t moraine_index_predicate_rows(struct MoraineCatalogHandle *handle,
 // `out_covered`. Each key lists one value per column in the order of
 // `columns`; a NULL-bearing key matches no row. `implied` holds kind-6
 // predicates, one value each, for columns every row holds one value in; an
-// index may fill its remaining columns from them. `out_certified` means the
-// index is certified or derived-only, so the rows are the exact answer.
+// index may fill its remaining columns from them. A covered result is exact.
 // Free the result with `moraine_index_lookup_free`.
 //
 // # Safety
@@ -2059,7 +2042,6 @@ int32_t moraine_index_key_rows(struct MoraineCatalogHandle *handle,
                                struct MoraineRowId **out_items,
                                size_t *out_len,
                                bool *out_covered,
-                               bool *out_certified,
                                MoraineInterruptProbe probe,
                                void *probe_ctx,
                                struct MoraineError *err);

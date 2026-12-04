@@ -11,24 +11,12 @@ fn indexed_table(run: &dyn Fn(&str) -> String) {
     run("CREATE UNIQUE INDEX by_a ON lake.main.t(a);");
 }
 
-/// The same, with the index certified — the state the rewrite requires.
-fn certified_table(run: &dyn Fn(&str) -> String) {
-    indexed_table(run);
-    let certified = run("SELECT * FROM moraine_index_verify('lake','main','t','by_a');");
-    assert!(
-        certified
-            .lines()
-            .any(|line| line.starts_with("100000,100000,0,0,0,")),
-        "the index did not verify clean: {certified}"
-    );
-}
-
-/// A `DELETE` whose whole predicate a certified index answers plans as the
+/// A `DELETE` whose whole predicate an index answers plans as the
 /// positional deletion of the rows it reports: no scan survives, so nothing
 /// is read.
 #[test]
 #[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
-fn a_certified_equality_delete_reads_nothing() {
+fn an_indexed_equality_delete_reads_nothing() {
     let store = TempDir::new("delete-rewrite-store");
     let data = TempDir::new("delete-rewrite-data");
     let meta = format!(
@@ -36,7 +24,7 @@ fn a_certified_equality_delete_reads_nothing() {
         data.path().display()
     );
     let run = |sql: &str| run_ducklake_sql_with_options(store.path(), data.path(), &meta, sql);
-    certified_table(&run);
+    indexed_table(&run);
 
     assert_eq!(
         csv_rows(&run(
@@ -80,7 +68,7 @@ fn the_rewrite_deletes_exactly_its_rows() {
         data.path().display()
     );
     let run = |sql: &str| run_ducklake_sql_with_options(store.path(), data.path(), &meta, sql);
-    certified_table(&run);
+    indexed_table(&run);
 
     assert_eq!(
         csv_rows(&run(
@@ -123,10 +111,8 @@ fn a_fresh_index_answers_a_positional_delete_without_a_verify_pass() {
     indexed_table(&run);
     run("INSERT INTO lake.main.t VALUES (100001, 'after');");
 
-    let listing = run(
-        "SELECT index_name, certified_at, derived_only FROM moraine_indexes('lake','main','t');",
-    );
-    assert!(has_line(&listing, "by_a,NULL,true"), "{listing}");
+    let listing = run("SELECT index_name, state FROM moraine_indexes('lake','main','t');");
+    assert!(has_line(&listing, "by_a,ready"), "{listing}");
     let plan = run("EXPLAIN ANALYZE DELETE FROM lake.main.t WHERE a = 30001;");
     assert!(
         plan.contains("MORAINE_DELETE_POSITIONS"),
@@ -187,7 +173,7 @@ fn a_second_predicate_keeps_the_scan() {
         data.path().display()
     );
     let run = |sql: &str| run_ducklake_sql_with_options(store.path(), data.path(), &meta, sql);
-    certified_table(&run);
+    indexed_table(&run);
 
     let plan = run("EXPLAIN DELETE FROM lake.main.t WHERE a = 30001 AND b = 'nothing';");
     assert!(
@@ -232,7 +218,7 @@ fn an_update_matches_explicit_lookup_pruning() {
             data.path().display()
         );
         let run = |sql: &str| run_ducklake_sql_with_options(store.path(), data.path(), &meta, sql);
-        certified_table(&run);
+        indexed_table(&run);
         located(&run(
             "EXPLAIN ANALYZE UPDATE lake.main.t SET b = 'z' WHERE a = 30001;",
         ));
@@ -250,7 +236,7 @@ fn an_update_matches_explicit_lookup_pruning() {
             data.path().display()
         );
         let run = |sql: &str| run_ducklake_sql_with_options(store.path(), data.path(), &meta, sql);
-        certified_table(&run);
+        indexed_table(&run);
         located(&run("EXPLAIN ANALYZE UPDATE lake.main.t SET b = 'z' \
              FROM moraine_index_lookup('lake','main','t','by_a',30001) hits \
              WHERE t.rowid = hits.row_id;"));
@@ -273,7 +259,7 @@ fn prepared_deletes_obey_transaction_boundaries() {
         data.path().display()
     );
     let run = |sql: &str| run_ducklake_sql_with_options(store.path(), data.path(), &meta, sql);
-    certified_table(&run);
+    indexed_table(&run);
     let result = run("PREPARE remove AS DELETE FROM lake.main.t WHERE a = 30001;
         BEGIN;
         EXECUTE remove;
@@ -303,7 +289,7 @@ fn deletes_preserve_existing_masks_and_local_rows() {
         data.path().display()
     );
     let run = |sql: &str| run_ducklake_sql_with_options(store.path(), data.path(), &meta, sql);
-    certified_table(&run);
+    indexed_table(&run);
     run("DELETE FROM lake.main.t WHERE a < 1000;");
     let plan = run("EXPLAIN ANALYZE DELETE FROM lake.main.t WHERE a = 30001;");
     assert!(plan.contains("MORAINE_DELETE_POSITIONS"), "{plan}");
@@ -328,7 +314,7 @@ fn deletion_vectors_keep_the_scan() {
         data.path().display()
     );
     let run = |sql: &str| run_ducklake_sql_with_options(store.path(), data.path(), &meta, sql);
-    certified_table(&run);
+    indexed_table(&run);
     run("CALL ducklake_set_option('lake', 'write_deletion_vectors', true);");
     let plan = run("EXPLAIN DELETE FROM lake.main.t WHERE a = 30001;");
     assert!(!plan.contains("MORAINE_DELETE_POSITIONS"), "{plan}");
@@ -352,7 +338,7 @@ fn an_indexed_update_maintains_keys_and_row_ids() {
         data.path().display()
     );
     let run = |sql: &str| run_ducklake_sql_with_options(store.path(), data.path(), &meta, sql);
-    certified_table(&run);
+    indexed_table(&run);
     let result = run("CREATE TEMP TABLE original AS SELECT rowid AS id FROM lake.main.t WHERE a = 30001;
         UPDATE lake.main.t SET a = 200000, b = upper(b) WHERE a = 30001;
         SELECT 'old', count(*) FROM lake.main.t WHERE a = 30001;

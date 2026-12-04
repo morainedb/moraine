@@ -1,4 +1,4 @@
-//! `Catalog::scoped_backfill_entries`: deriving index entries for a
+//! Catalog-owned index construction over a
 //! table's registered files by scoped-reading them from a data store.
 
 use std::sync::Arc;
@@ -57,7 +57,6 @@ async fn scoped_backfill_reads_registered_files_from_the_data_store() {
                     footer_size,
                     ..datafile(3)
                 },
-                &[],
             )
             .await?;
             created.set(Some(table));
@@ -67,24 +66,35 @@ async fn scoped_backfill_reads_registered_files_from_the_data_store() {
         .unwrap();
     let table = created.get().unwrap();
 
-    let entries = catalog
-        .scoped_backfill_entries(
-            moraine::DataStore::new(data),
-            "",
+    let index = catalog
+        .create_index(
             table,
-            &[ColumnId::new(1)],
+            &moraine::IndexDef {
+                name: "by_a".into(),
+                columns: vec![ColumnId::new(1)],
+                unique: true,
+            },
+            &[],
+            moraine::IndexMaintenance::Synchronous,
+            Some(moraine::DataStore::new(data)),
+            "",
         )
         .await
         .unwrap();
-    assert_eq!(entries.len(), 3);
-    for (entry, (row_id, value)) in entries.iter().zip([(0, 10), (1, 20), (2, 30)]) {
-        assert_eq!(entry.row_id, row_id);
+    for (row_id, value) in [(0, 10), (1, 20), (2, 30)] {
         assert_eq!(
-            entry.values,
-            vec![Some(IndexKeyValue::Int {
-                value,
-                width: IntWidth::I64,
-            })]
+            catalog
+                .index_lookup(
+                    table,
+                    index,
+                    &[IndexKeyValue::Int {
+                        value,
+                        width: IntWidth::I64
+                    }]
+                )
+                .await
+                .unwrap(),
+            vec![row_id]
         );
     }
     catalog.close().await.unwrap();

@@ -152,7 +152,6 @@ fn seed(dir: &Path) {
                         partition_values: vec![],
                         column_stats: vec![],
                     },
-                    &[],
                 )
                 .await?;
 

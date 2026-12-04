@@ -41,7 +41,7 @@ async fn indexed_inline_table(catalog: &Catalog) -> (TableId, IndexId) {
                     width: IntWidth::I64,
                 })],
             };
-            tx.inline_insert(
+            tx.inline_insert_fixture(
                 table,
                 &InlineChunk {
                     schema_version: 0,
@@ -137,4 +137,70 @@ async fn repeated_probes_use_scoped_reads_without_retaining_catalog_views() {
 
     reader.close().await.unwrap();
     writer.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn legacy_indexes_cannot_be_read_or_written_even_with_a_certificate() {
+    for derived_only in [None, Some(false)] {
+        let catalog = Catalog::open(Arc::new(InMemory::new()), CatalogOptions::default())
+            .await
+            .unwrap();
+        let (table, index) = indexed_inline_table(&catalog).await;
+        catalog
+            .commit_materialized(|tx| {
+                let mut value = (*tx.state.indexes[&table.get()][&index.get()]).clone();
+                value.derived_only = derived_only;
+                value.verified_at_snapshot = Some(tx.current_snapshot().id.get());
+                tx.state.put_index(value);
+                tx.create_schema("legacy")?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let error = catalog
+            .index_lookup(
+                table,
+                index,
+                &[IndexKeyValue::Int {
+                    value: 7,
+                    width: IntWidth::I64,
+                }],
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::Constraint(_)), "{error}");
+        let before = catalog.read_scope().await.unwrap().current_snapshot().id;
+        let error = catalog
+            .commit(async |tx| tx.inline_delete(table, 0).await)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::Constraint(_)), "{error}");
+        assert_eq!(
+            catalog.read_scope().await.unwrap().current_snapshot().id,
+            before
+        );
+        let scope = catalog.index_read_scope().await.unwrap();
+        let reads = scope.reads();
+        let snapshot = reads.materialized().await.unwrap();
+        let column = snapshot.columns_of(table)[0].id;
+        assert!(
+            reads
+                .index_predicate_rows_projected(
+                    &snapshot,
+                    table,
+                    &[crate::IndexPredicate {
+                        column,
+                        comparison: crate::IndexComparison::Any(vec![IndexKeyValue::Int {
+                            value: 7,
+                            width: IntWidth::I64
+                        }])
+                    }]
+                )
+                .await
+                .unwrap()
+                .is_none()
+        );
+        drop(scope);
+        catalog.close().await.unwrap();
+    }
 }

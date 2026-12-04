@@ -33,11 +33,11 @@ async fn index_names_are_case_insensitively_unique_within_a_schema() {
                 };
                 if table_name == "two" {
                     assert!(matches!(
-                        tx.create_index(table, &definition, &[]).await,
+                        tx.create_index(table, &definition).await,
                         Err(Error::AlreadyExists(_))
                     ));
                 } else {
-                    tx.create_index(table, &definition, &[]).await?;
+                    tx.create_index(table, &definition).await?;
                 }
             }
             Ok(())
@@ -86,11 +86,11 @@ async fn index_names_are_case_insensitively_unique_within_a_schema() {
     };
     let (first, second) = tokio::join!(
         catalog.commit(async |tx| tx
-            .create_index(one, &definition(one).await, &[])
+            .create_index(one, &definition(one).await)
             .await
             .map(|_| ())),
         catalog.commit(async |tx| tx
-            .create_index(two, &definition(two).await, &[])
+            .create_index(two, &definition(two).await)
             .await
             .map(|_| ())),
     );
@@ -130,7 +130,6 @@ async fn moving_tables_preserves_schema_index_names() {
                         columns: vec![column],
                         unique: false,
                     },
-                    &[],
                 )
                 .await?;
             }
@@ -222,7 +221,6 @@ async fn schema_moves_racing_index_creation_preserve_unique_names() {
                             columns: vec![column],
                             unique: false,
                         },
-                        &[],
                     )
                     .await?;
                 }
@@ -253,7 +251,7 @@ async fn schema_moves_racing_index_creation_preserve_unique_names() {
     };
     let (moved, created) = tokio::join!(
         catalog.commit(async |tx| tx.set_table_schema(two, main).await),
-        catalog.commit(async |tx| tx.create_index(one, &definition, &[]).await.map(|_| ())),
+        catalog.commit(async |tx| tx.create_index(one, &definition).await.map(|_| ())),
     );
     assert!(
         matches!(

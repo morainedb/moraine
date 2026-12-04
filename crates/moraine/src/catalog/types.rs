@@ -621,7 +621,8 @@ pub struct MappingInfo {
 /// The ordinal is the row's 0-based position in the file; the commit maps
 /// it to a row id (`row_id_start + ordinal`).
 #[derive(Debug, Clone, PartialEq)]
-pub struct FileIndexEntry {
+#[cfg(test)]
+pub(crate) struct FileIndexEntry {
     /// The index this entry belongs to.
     pub index: IndexId,
     /// The row's 0-based position within the file.
@@ -638,7 +639,8 @@ pub struct FileIndexEntry {
 /// against a per-row-id target it is the file's embedded id, supplied
 /// verbatim.
 #[derive(Debug, Clone, PartialEq)]
-pub struct FileIndexRemoval {
+#[cfg(test)]
+pub(crate) struct FileIndexRemoval {
     /// The index the removal belongs to.
     pub index: IndexId,
     /// The killed row's id.
@@ -715,15 +717,9 @@ pub struct IndexInfo {
     pub maintenance: IndexMaintenance,
     /// The build lifecycle state.
     pub state: IndexState,
-    /// The snapshot a clean verifier pass agreed with the rows at. `None`
-    /// means no pass has agreed since the definition last changed — a
-    /// rebuild or a repair withdraws it, ordinary maintained writes do
-    /// not.
-    pub verified_at_snapshot: Option<SnapshotId>,
-    /// Whether every entry the index has held came from the catalog's own
-    /// reads, which a plan trusts as it trusts a certificate. Cleared for
-    /// good by a writer-supplied entry, backfill batch, or removal.
-    pub derived_only: bool,
+    /// Whether this definition was built by the catalog. Legacy definitions
+    /// without this marker must be dropped and rebuilt before use.
+    pub(crate) derived_only: bool,
     /// Row-id watermark for manual steps and older builds. Streamed inline
     /// steps leave it unchanged until the inline leg completes, using a
     /// separate source checkpoint. Always `None` on a single-commit index.
@@ -748,13 +744,13 @@ pub struct IndexDef {
     pub unique: bool,
 }
 
-/// One writer-supplied index entry: a row and its indexed column values,
+/// One derived index entry: a row and its indexed column values,
 /// in the index's column order. A `None` in any position is SQL NULL; a
 /// row with any NULL indexed value is stored as a collision-exempt
 /// multi-shaped entry, so `IS NULL` finds it and a unique index still admits
 /// unlimited NULL rows.
 #[derive(Debug, Clone, PartialEq)]
-pub struct IndexEntry {
+pub(crate) struct IndexEntry {
     /// The row this entry points at.
     pub row_id: u64,
     /// The indexed column values, positionally matching the index's

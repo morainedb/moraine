@@ -122,7 +122,7 @@ fn seed_heavy_statistics(directory: &std::path::Path) {
                 let table = tx.create_table(schema, "files", &one_column).await?;
                 let column = tx.columns_of(table).await?[0].id;
                 for id in 0..2048 {
-                    tx.register_data_file(table, statistics_file(id, Some(column), &payload), &[])
+                    tx.register_data_file(table, statistics_file(id, Some(column), &payload))
                         .await?;
                 }
                 Ok(())
