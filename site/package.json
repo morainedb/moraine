@@ -16,7 +16,7 @@
   },
   "dependencies": {
     "@astrojs/starlight": "^0.43.2",
-    "astro": "^7.4.13",
+    "astro": "^7.4.14",
     "sharp": "^0.35.6",
     "starlight-blog": "^0.31.0",
     "starlight-theme-nova": "^0.12.3"
