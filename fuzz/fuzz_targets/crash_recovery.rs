@@ -38,6 +38,7 @@ fn column(name: &str) -> ColumnDef {
         nulls_allowed: true,
         default_value: None,
         children: Vec::new(),
+        ..Default::default()
     }
 }
 
