@@ -44,8 +44,7 @@ fn interrupting_a_statement_cancels_the_metadata_read_it_blocked_on() {
     );
 
     let mut session = Session(
-        Command::new(cli_path())
-            .args(["-unsigned", "-csv"])
+        cli_command()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

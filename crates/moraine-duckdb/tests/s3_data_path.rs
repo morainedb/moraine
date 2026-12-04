@@ -5,13 +5,13 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
-use std::{env, process::Command};
+use std::env;
 
 #[allow(dead_code)]
 #[path = "ducklake_load/helpers.rs"]
 mod helpers;
 
-use helpers::{TempDir, cli_path, csv_rows, load_statement};
+use helpers::{TempDir, cli_command, csv_rows, load_statement};
 
 #[test]
 #[ignore = "needs the packaged extensions, DuckDB CLI with httpfs, and an S3 emulator"]
@@ -30,13 +30,13 @@ fn indexed_parquet_mutations_reopen_roots_with_trailing_separators() {
             let options = data_root.map_or_else(String::new, |root| {
                 format!(", DATA_PATH '{root}', META_DATA_PATH '{root}'")
             });
-            let output = Command::new(cli_path())
+            let output = cli_command()
                 .env("AWS_ACCESS_KEY_ID", "moraineadmin")
                 .env("AWS_SECRET_ACCESS_KEY", "moraineadmin")
                 .env("AWS_REGION", "us-east-1")
                 .env("AWS_ENDPOINT", format!("http://{endpoint}"))
                 .env("AWS_ALLOW_HTTP", "true")
-                .args(["-unsigned", "-csv", "-batch", "-bail", "-c"])
+                .args(["-batch", "-bail", "-c"])
                 .arg(format!(
                     "LOAD httpfs; {}
                      CREATE SECRET emulator (TYPE s3, KEY_ID 'moraineadmin',

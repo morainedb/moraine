@@ -13,8 +13,6 @@
 //! metadata connection included. Nothing in moraine is instrumented for
 //! these tests.
 
-use std::process::Command;
-
 use crate::helpers::*;
 
 /// The exact DuckLake commit whose behaviour these pins describe and that
@@ -62,9 +60,7 @@ fn ducklake_nests_a_hidden_moraine_attach_named_for_its_alias() {
 
     // Addressable by that name, and hidden from the database listing.
     let visible = assert_session_ok(
-        Command::new(cli_path())
-            .arg("-unsigned")
-            .arg("-csv")
+        cli_command()
             .arg("-c")
             .arg("SET threads=1;")
             .arg("-c")
