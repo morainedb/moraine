@@ -553,6 +553,11 @@ fn encode_lookup_keys(
 
 /// Checks that the point-read definition is ready to serve.
 fn ready_index(info: IndexInfo, index: IndexId) -> Result<IndexInfo> {
+    if !info.derived_only {
+        return Err(Error::Constraint(format!(
+            "index {index} predates catalog-owned entries; drop and rebuild it before use"
+        )));
+    }
     match info.state {
         IndexState::Ready => Ok(info),
         IndexState::Building | IndexState::Maintaining => Err(Error::IndexBuilding(format!(

@@ -44,7 +44,7 @@ async fn table_with_one_deleted_row(catalog: &Catalog, data: &InMemory) -> (u64,
                     ..Default::default()
                 }],
             )?;
-            let file = tx.register_data_file(
+            let file = tx.register_data_file_fixture(
                 table,
                 DataFile {
                     path: "data.parquet".into(),
@@ -59,7 +59,7 @@ async fn table_with_one_deleted_row(catalog: &Catalog, data: &InMemory) -> (u64,
                 },
                 &[],
             )?;
-            tx.register_delete_file(
+            tx.register_delete_file_fixture(
                 table,
                 DeleteFile {
                     data_file_id: file,
@@ -144,7 +144,7 @@ async fn a_small_selection_fans_out_across_row_groups() {
                     ..Default::default()
                 }],
             )?;
-            tx.register_data_file(
+            tx.register_data_file_fixture(
                 table,
                 DataFile {
                     path: "data.parquet".into(),

@@ -6,8 +6,8 @@
 //! catalog behaviour is exercised without an Arrow encoder in the way.
 
 use moraine::{
-    Catalog, CatalogOptions, DataFile, Error, FileIndexEntry, FileIndexRemoval, FlushedDataFile,
-    IndexDef, IndexKeyValue, InlineChunk, IntWidth, SnapshotId, TableId,
+    Catalog, CatalogOptions, DataFile, Error, FlushedDataFile, IndexDef, IndexKeyValue,
+    InlineChunk, IntWidth, SnapshotId, TableId,
 };
 
 use crate::fixtures::{col, datafile, seeded};
@@ -38,7 +38,7 @@ async fn an_inlined_chunk_reads_back_with_dense_ids_and_its_bytes() {
     let (catalog, _, table, _) = seeded().await;
     let start = catalog
         .commit(async |tx| {
-            tx.inline_insert(table, &chunk("rows-a", 3), &[]).await?;
+            tx.inline_insert(table, &chunk("rows-a", 3)).await?;
             Ok(())
         })
         .await
@@ -74,22 +74,22 @@ async fn row_ids_continue_across_chunks_commits_and_data_files() {
     let (catalog, _, table, _) = seeded().await;
     catalog
         .commit(async |tx| {
-            assert_eq!(tx.inline_insert(table, &chunk("a", 2), &[]).await?, 0);
-            assert_eq!(tx.inline_insert(table, &chunk("b", 1), &[]).await?, 2);
+            assert_eq!(tx.inline_insert(table, &chunk("a", 2)).await?, 0);
+            assert_eq!(tx.inline_insert(table, &chunk("b", 1)).await?, 2);
             Ok(())
         })
         .await
         .unwrap();
     catalog
         .commit(async |tx| {
-            tx.register_data_file(table, datafile(5), &[]).await?;
+            tx.register_data_file(table, datafile(5)).await?;
             Ok(())
         })
         .await
         .unwrap();
     catalog
         .commit(async |tx| {
-            assert_eq!(tx.inline_insert(table, &chunk("c", 1), &[]).await?, 8);
+            assert_eq!(tx.inline_insert(table, &chunk("c", 1)).await?, 8);
             Ok(())
         })
         .await
@@ -114,13 +114,13 @@ async fn a_tombstoned_row_disappears_from_the_live_rows() {
     let (catalog, _, table, _) = seeded().await;
     catalog
         .commit(async |tx| {
-            tx.inline_insert(table, &chunk("a", 3), &[]).await?;
+            tx.inline_insert(table, &chunk("a", 3)).await?;
             Ok(())
         })
         .await
         .unwrap();
     catalog
-        .commit(async |tx| tx.inline_delete(table, 1, &[]).await)
+        .commit(async |tx| tx.inline_delete(table, 1).await)
         .await
         .unwrap();
 
@@ -155,18 +155,18 @@ async fn recent_rows_at_reads_the_rows_live_at_a_past_snapshot() {
     let (catalog, _, table, _) = seeded().await;
     let inserted = catalog
         .commit(async |tx| {
-            tx.inline_insert(table, &chunk("a", 3), &[]).await?;
+            tx.inline_insert(table, &chunk("a", 3)).await?;
             Ok(())
         })
         .await
         .unwrap();
     let tombstoned = catalog
-        .commit(async |tx| tx.inline_delete(table, 1, &[]).await)
+        .commit(async |tx| tx.inline_delete(table, 1).await)
         .await
         .unwrap();
     let appended = catalog
         .commit(async |tx| {
-            tx.inline_insert(table, &chunk("b", 1), &[]).await?;
+            tx.inline_insert(table, &chunk("b", 1)).await?;
             Ok(())
         })
         .await
@@ -217,7 +217,7 @@ async fn recent_rows_at_finds_nothing_once_the_rows_are_flushed() {
     let (catalog, _, table, _) = seeded().await;
     let inlined = catalog
         .commit(async |tx| {
-            tx.inline_insert(table, &chunk("a", 3), &[]).await?;
+            tx.inline_insert(table, &chunk("a", 3)).await?;
             Ok(())
         })
         .await
@@ -274,7 +274,7 @@ async fn recent_rows_are_scoped_to_their_table() {
     let (catalog, _, a, b) = seeded().await;
     catalog
         .commit(async |tx| {
-            tx.inline_insert(a, &chunk("a", 1), &[]).await?;
+            tx.inline_insert(a, &chunk("a", 1)).await?;
             Ok(())
         })
         .await
@@ -290,7 +290,7 @@ async fn an_empty_chunk_is_refused() {
     let (catalog, _, table, _) = seeded().await;
     let err = catalog
         .commit(async |tx| {
-            tx.inline_insert(table, &chunk("", 0), &[]).await?;
+            tx.inline_insert(table, &chunk("", 0)).await?;
             Ok(())
         })
         .await
@@ -303,8 +303,7 @@ async fn inlining_into_an_absent_table_is_not_found() {
     let (catalog, _, _, _) = seeded().await;
     let err = catalog
         .commit(async |tx| {
-            tx.inline_insert(TableId::new(9999), &chunk("a", 1), &[])
-                .await?;
+            tx.inline_insert(TableId::new(9999), &chunk("a", 1)).await?;
             Ok(())
         })
         .await
@@ -320,7 +319,7 @@ async fn a_flush_drains_the_chunks_and_registers_the_backdated_file() {
     let (catalog, _, table, _) = seeded().await;
     let inlined = catalog
         .commit(async |tx| {
-            tx.inline_insert(table, &chunk("a", 3), &[]).await?;
+            tx.inline_insert(table, &chunk("a", 3)).await?;
             Ok(())
         })
         .await
@@ -372,13 +371,13 @@ async fn a_flush_with_no_files_drains_wholly_tombstoned_chunks() {
     let (catalog, _, table, _) = seeded().await;
     catalog
         .commit(async |tx| {
-            tx.inline_insert(table, &chunk("a", 1), &[]).await?;
+            tx.inline_insert(table, &chunk("a", 1)).await?;
             Ok(())
         })
         .await
         .unwrap();
     catalog
-        .commit(async |tx| tx.inline_delete(table, 0, &[]).await)
+        .commit(async |tx| tx.inline_delete(table, 0).await)
         .await
         .unwrap();
     catalog
@@ -410,7 +409,7 @@ async fn one_commit_inlines_into_a_table_and_flushes_it() {
     let (catalog, _, table, _) = seeded().await;
     let inlined = catalog
         .commit(async |tx| {
-            tx.inline_insert(table, &chunk("a", 2), &[]).await?;
+            tx.inline_insert(table, &chunk("a", 2)).await?;
             Ok(())
         })
         .await
@@ -422,7 +421,7 @@ async fn one_commit_inlines_into_a_table_and_flushes_it() {
     };
     catalog
         .commit(async move |tx| {
-            tx.inline_insert(table, &chunk("b", 1), &[]).await?;
+            tx.inline_insert(table, &chunk("b", 1)).await?;
             tx.flush_inlined_data(
                 table,
                 0,
@@ -463,7 +462,7 @@ async fn tombstoning_a_row_the_same_commit_flushes_is_refused() {
     let (catalog, _, table, _) = seeded().await;
     let inlined = catalog
         .commit(async |tx| {
-            tx.inline_insert(table, &chunk("a", 3), &[]).await?;
+            tx.inline_insert(table, &chunk("a", 3)).await?;
             Ok(())
         })
         .await
@@ -471,7 +470,7 @@ async fn tombstoning_a_row_the_same_commit_flushes_is_refused() {
 
     let err = catalog
         .commit(async move |tx| {
-            tx.inline_delete(table, 1, &[]).await?;
+            tx.inline_delete(table, 1).await?;
             tx.flush_inlined_data(
                 table,
                 0,
@@ -506,7 +505,6 @@ async fn tombstoning_a_row_the_same_commit_flushes_is_refused() {
                     arrow_schema: b"schema-v1".to_vec(),
                     ..chunk("v1", 1)
                 },
-                &[],
             )
             .await?;
             Ok(())
@@ -515,7 +513,7 @@ async fn tombstoning_a_row_the_same_commit_flushes_is_refused() {
         .unwrap();
     catalog
         .commit(async move |tx| {
-            tx.inline_delete(table, 3, &[]).await?;
+            tx.inline_delete(table, 3).await?;
             tx.flush_inlined_data(
                 table,
                 0,
@@ -546,7 +544,7 @@ async fn a_flushed_file_may_not_start_at_the_ids_its_own_commit_minted() {
     let (catalog, _, table, _) = seeded().await;
     let inlined = catalog
         .commit(async |tx| {
-            tx.inline_insert(table, &chunk("a", 2), &[]).await?;
+            tx.inline_insert(table, &chunk("a", 2)).await?;
             Ok(())
         })
         .await
@@ -554,7 +552,7 @@ async fn a_flushed_file_may_not_start_at_the_ids_its_own_commit_minted() {
 
     let err = catalog
         .commit(async move |tx| {
-            tx.inline_insert(table, &chunk("b", 1), &[]).await?;
+            tx.inline_insert(table, &chunk("b", 1)).await?;
             tx.flush_inlined_data(
                 table,
                 0,
@@ -599,7 +597,7 @@ async fn a_flushed_file_must_be_backdated_and_stay_inside_the_allocated_ids() {
     let (catalog, _, table, _) = seeded().await;
     let inlined = catalog
         .commit(async |tx| {
-            tx.inline_insert(table, &chunk("a", 2), &[]).await?;
+            tx.inline_insert(table, &chunk("a", 2)).await?;
             Ok(())
         })
         .await
@@ -658,9 +656,9 @@ async fn several_chunks_in_one_commit_all_survive() {
     let (catalog, _, table, _) = seeded().await;
     catalog
         .commit(async |tx| {
-            tx.inline_insert(table, &chunk("a", 1), &[]).await?;
-            tx.inline_insert(table, &chunk("b", 1), &[]).await?;
-            tx.inline_insert(table, &chunk("c", 1), &[]).await?;
+            tx.inline_insert(table, &chunk("a", 1)).await?;
+            tx.inline_insert(table, &chunk("b", 1)).await?;
+            tx.inline_insert(table, &chunk("c", 1)).await?;
             Ok(())
         })
         .await
@@ -682,7 +680,7 @@ async fn schema_versions_are_independent_through_read_and_flush() {
     let (catalog, _, table, _) = seeded().await;
     catalog
         .commit(async |tx| {
-            tx.inline_insert(table, &chunk("v0", 1), &[]).await?;
+            tx.inline_insert(table, &chunk("v0", 1)).await?;
             tx.inline_insert(
                 table,
                 &InlineChunk {
@@ -690,7 +688,6 @@ async fn schema_versions_are_independent_through_read_and_flush() {
                     arrow_schema: b"schema-v1".to_vec(),
                     ..chunk("v1", 1)
                 },
-                &[],
             )
             .await?;
             Ok(())
@@ -744,7 +741,6 @@ async fn indexed() -> (Catalog, TableId, moraine::IndexId) {
                     columns: vec![column],
                     unique: false,
                 },
-                &[],
             )
             .await?;
             Ok(())
@@ -771,105 +767,77 @@ fn indexed_value(v: i128) -> IndexKeyValue {
     }
 }
 
-/// An index that silently misses a table's inlined rows is a lie, so an
-/// uncovered inline insert is refused — the rule a data-file registration
-/// already enforces.
+/// Invalid inline bytes and missing deleted rows cannot publish an indexed
+/// mutation.
 #[tokio::test]
-async fn an_uncovered_inline_insert_into_an_indexed_table_is_refused() {
+async fn invalid_index_sources_abort_the_commit() {
     let (catalog, table, _) = Box::pin(indexed()).await;
-    let err = catalog
+    let before = catalog.read_scope().await.unwrap().current_snapshot().id;
+    let error = catalog
         .commit(async |tx| {
-            tx.inline_insert(table, &chunk("a", 1), &[]).await?;
+            tx.inline_insert(table, &chunk("invalid", 1)).await?;
             Ok(())
         })
         .await
         .unwrap_err();
-    assert!(matches!(err, Error::Constraint(_)), "{err}");
-
-    let err = catalog
-        .commit(async |tx| tx.inline_delete(table, 0, &[]).await)
+    assert!(matches!(error, Error::Corruption(_)), "{error}");
+    let error = catalog
+        .commit(async |tx| tx.inline_delete(table, 0).await)
         .await
         .unwrap_err();
-    assert!(matches!(err, Error::Constraint(_)), "{err}");
+    assert!(matches!(error, Error::Corruption(_)), "{error}");
+    assert_eq!(
+        catalog.read_scope().await.unwrap().current_snapshot().id,
+        before
+    );
 }
 
-/// A covered inlined row is findable by the index; tombstoning it strips the
-/// entry, so the index never reports a row the table no longer has.
+/// Deleting one row removes only its derived index entry.
 #[tokio::test]
-async fn a_covered_inlined_row_is_findable_until_it_is_tombstoned() {
+async fn derived_inline_entries_follow_the_deleted_rows() {
+    use arrow::{
+        array::{ArrayRef, Int64Array},
+        record_batch::RecordBatch,
+    };
     let (catalog, table, index) = Box::pin(indexed()).await;
+    let batch = RecordBatch::try_from_iter(vec![(
+        "x",
+        std::sync::Arc::new(Int64Array::from(vec![10, 20])) as ArrayRef,
+    )])
+    .unwrap();
+    let chunk = crate::seed_index::inline_chunk(&batch);
     catalog
-        .commit(async move |tx| {
-            tx.inline_insert(
-                table,
-                &chunk("a", 2),
-                &[
-                    FileIndexEntry {
-                        index,
-                        ordinal: 0,
-                        values: vec![Some(indexed_value(10))],
-                    },
-                    FileIndexEntry {
-                        index,
-                        ordinal: 1,
-                        values: vec![Some(indexed_value(20))],
-                    },
-                ],
-            )
-            .await?;
+        .commit(async |tx| {
+            tx.inline_insert(table, &chunk).await?;
             Ok(())
         })
         .await
         .unwrap();
-
-    let twenty = [indexed_value(20)];
-    let found = catalog.index_lookup(table, index, &twenty).await.unwrap();
-    assert_eq!(found, vec![1]);
-    catalog
-        .commit(async move |tx| {
-            tx.inline_delete(
-                table,
-                1,
-                &[FileIndexRemoval {
-                    index,
-                    row_id: 1,
-                    values: vec![Some(indexed_value(20))],
-                }],
-            )
+    assert_eq!(
+        catalog
+            .index_lookup(table, index, &[indexed_value(20)])
             .await
-        })
+            .unwrap(),
+        vec![1]
+    );
+    catalog
+        .commit(async |tx| tx.inline_delete(table, 1).await)
         .await
         .unwrap();
     assert!(
         catalog
-            .index_lookup(table, index, &twenty)
+            .index_lookup(table, index, &[indexed_value(20)])
             .await
             .unwrap()
             .is_empty()
     );
-}
-
-/// A removal must name the row being tombstoned; naming another row would
-/// strip a live row's entry.
-#[tokio::test]
-async fn an_inline_delete_refuses_a_removal_for_another_row() {
-    let (catalog, table, index) = Box::pin(indexed()).await;
-    let err = catalog
-        .commit(async move |tx| {
-            tx.inline_delete(
-                table,
-                0,
-                &[FileIndexRemoval {
-                    index,
-                    row_id: 7,
-                    values: vec![Some(indexed_value(1))],
-                }],
-            )
+    assert_eq!(
+        catalog
+            .index_lookup(table, index, &[indexed_value(10)])
             .await
-        })
-        .await
-        .unwrap_err();
-    assert!(matches!(err, Error::Constraint(_)), "{err}");
+            .unwrap(),
+        vec![0]
+    );
 }
 
 /// Inlined rows are store state, not handle state: a second handle opened
@@ -892,7 +860,7 @@ async fn inlined_rows_survive_a_reopen() {
                     .expect("bootstrap schema")
                     .id;
                 let table = tx.create_table(schema, "orders", &[col("a")]).await?;
-                tx.inline_insert(table, &chunk("durable", 2), &[]).await?;
+                tx.inline_insert(table, &chunk("durable", 2)).await?;
                 created.set(Some(table));
                 Ok(())
             })
@@ -921,14 +889,14 @@ async fn a_flushed_file_spanning_snapshots_carries_its_partial_max() {
     let (catalog, _, table, _) = seeded().await;
     let first = catalog
         .commit(async |tx| {
-            tx.inline_insert(table, &chunk("a", 2), &[]).await?;
+            tx.inline_insert(table, &chunk("a", 2)).await?;
             Ok(())
         })
         .await
         .unwrap();
     let second = catalog
         .commit(async |tx| {
-            tx.inline_insert(table, &chunk("b", 1), &[]).await?;
+            tx.inline_insert(table, &chunk("b", 1)).await?;
             Ok(())
         })
         .await
@@ -985,7 +953,7 @@ async fn a_partial_max_outside_the_drained_snapshots_is_refused() {
     let (catalog, _, table, _) = seeded().await;
     let inlined = catalog
         .commit(async |tx| {
-            tx.inline_insert(table, &chunk("a", 1), &[]).await?;
+            tx.inline_insert(table, &chunk("a", 1)).await?;
             Ok(())
         })
         .await

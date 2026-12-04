@@ -1312,7 +1312,7 @@ where
     state.admit(0)?;
     let mut tx = Transaction::new(state, new_id);
     f(&mut tx)?;
-    finish_and_stage(db_tx, projections, tx.into_parts(), base, None).await
+    finish_and_stage(db_tx, projections, tx.into_parts(), base, None, None).await
 }
 
 /// The counters a request commit reports to, and what it reads to derive
@@ -1320,11 +1320,12 @@ where
 pub(crate) struct RequestContext {
     /// Receives the landed commit's size.
     pub(crate) counters: Arc<crate::store::cache::CacheCounters>,
-    /// Set when the commit derives the index entries the request omits.
-    pub(crate) derive: Option<DeriveContext>,
+    /// Derives index entries and collects deferred indexes for the receipt.
+    pub(crate) derive: DeriveContext,
 }
 
 /// Where a commit that derives index entries reads the files it registers.
+#[derive(Default)]
 pub(crate) struct DeriveContext {
     pub(crate) store: Option<crate::data_file::DataStore>,
     pub(crate) prefix: String,
@@ -1335,7 +1336,7 @@ pub(crate) struct DeriveContext {
 }
 
 /// Derives the index entries a transaction's writes to indexed tables
-/// left to the commit, staging them beside any it supplied.
+/// left to the commit.
 fn derive_index_entries<'a>(
     db_tx: &'a Arc<CommitSession>,
     projections: &'a std::sync::RwLock<ProjectionCache>,
@@ -1347,6 +1348,13 @@ fn derive_index_entries<'a>(
 
     Box::pin(async move {
         let inputs = index_upkeep::MaintenanceInputs::from_transaction(parts, base);
+        // Newly defined indexes also cover rows added in this transaction.
+        let mut premise = base.clone();
+        premise.indexes = parts.state.indexes.clone();
+        premise.tables = parts.state.tables.clone();
+        premise.schemas = parts.state.schemas.clone();
+        premise.columns = parts.state.columns.clone();
+        let base = &premise;
         if !inputs.touches_indexed_table(base) {
             return Ok(None);
         }
@@ -1372,7 +1380,7 @@ fn derive_index_entries<'a>(
     })
 }
 
-/// Stages the supplied and derived index entries beside the inline writes,
+/// Stages backfill and derived index entries beside the inline writes,
 /// before the entity diff so a poisoned or deferred definition rides it.
 /// The two reads touch disjoint subspaces, so they run together.
 #[allow(clippy::too_many_arguments)]
@@ -1475,14 +1483,12 @@ async fn finish_and_stage(
     parts: TransactionParts,
     base: &CatalogSnapshot,
     context: Option<&RequestContext>,
+    derive: Option<&DeriveContext>,
 ) -> Result<Prepared> {
     let head = base.snapshot.snapshot_id;
     let new_id = head + 1;
-    let derive = context.and_then(|context| context.derive.as_ref());
     let derived = match derive {
-        Some(derive) if parts.derives_index_entries => {
-            derive_index_entries(db_tx, projections, &parts, base, derive).await?
-        }
+        Some(derive) => derive_index_entries(db_tx, projections, &parts, base, derive).await?,
         _ => None,
     };
     let TransactionParts {

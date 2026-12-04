@@ -46,8 +46,8 @@ impl IndexComparison {
 pub struct IndexPredicateRows {
     /// Stable row identifiers; the caller retains residual predicates.
     pub rows: Vec<u64>,
-    /// All supplied predicates were answered exactly by a certified index.
-    pub certified_exact: bool,
+    /// Every supplied predicate was answered exactly.
+    pub exact: bool,
 }
 
 struct Plan {
@@ -170,7 +170,7 @@ fn range_bound(
 
 impl ReadOnlyCatalog {
     /// Selects a ready index for a conjunction, returning candidates or `None`.
-    /// Retain the original predicates unless `certified_exact` is true.
+    /// Retain the original predicates unless `exact` is true.
     /// Call on a pinned read scope with that scope's snapshot. Probes that
     /// exceed 4,096 entries decline before row location.
     ///
@@ -205,7 +205,7 @@ impl ReadOnlyCatalog {
         let Some(plan) = snapshot
             .indexes_of(table)
             .into_iter()
-            .filter(|index| index.state == IndexState::Ready)
+            .filter(|index| index.state == IndexState::Ready && index.derived_only)
             .filter_map(|index| plan(index, predicates))
             .max_by_key(|plan| plan.used)
         else {
@@ -220,9 +220,7 @@ impl ReadOnlyCatalog {
             .iter()
             .filter(|predicate| !predicate.comparison.is_implied())
             .count();
-        let certified_exact = full_keys
-            && plan.asked == asked
-            && (plan.index.verified_at_snapshot.is_some() || plan.index.derived_only);
+        let exact = full_keys && plan.asked == asked;
         let probes = if full_keys {
             vec![Probe::Many(
                 plan.prefixes
@@ -277,10 +275,7 @@ impl ReadOnlyCatalog {
         }
         rows.sort_unstable();
         rows.dedup();
-        Ok(Some(IndexPredicateRows {
-            rows,
-            certified_exact,
-        }))
+        Ok(Some(IndexPredicateRows { rows, exact }))
     }
 }
 
@@ -288,9 +283,8 @@ impl ReadOnlyCatalog {
     /// Resolves a set of complete equality keys over `columns`, named in any
     /// order, through a ready index over those columns, filling any further
     /// index column from `implied`, the constants every live row holds.
-    /// Every key is answered in full, so `certified_exact` reports the
-    /// index's trust alone. Returns `None` when no such index exists or the
-    /// set exceeds 4,096 keys or rows.
+    /// Every key is answered in full. Returns `None` when no such index exists
+    /// or the set exceeds 4,096 keys or rows.
     ///
     /// # Errors
     /// Returns [`Error::Constraint`](crate::Error::Constraint) for a key that
@@ -304,14 +298,14 @@ impl ReadOnlyCatalog {
         columns: &[ColumnId],
         keys: &[Vec<IndexKeyValue>],
         implied: &[(ColumnId, IndexKeyValue)],
-    ) -> Result<Option<IndexPredicateRows>> {
+    ) -> Result<Option<Vec<u64>>> {
         if keys.len() > MAX_PREDICATE_ROWS || columns.is_empty() {
             return Ok(None);
         }
         let Some(index) = snapshot
             .indexes_of(table)
             .into_iter()
-            .filter(|index| index.state == IndexState::Ready)
+            .filter(|index| index.state == IndexState::Ready && index.derived_only)
             .find(|index| {
                 columns.iter().all(|column| index.columns.contains(column))
                     && index.columns.iter().all(|column| {
@@ -353,7 +347,6 @@ impl ReadOnlyCatalog {
                 &index.nulls,
             )?);
         }
-        let certified_exact = index.verified_at_snapshot.is_some() || index.derived_only;
         let mut rows = self
             .probe_limited(
                 table,
@@ -368,10 +361,7 @@ impl ReadOnlyCatalog {
         }
         rows.sort_unstable();
         rows.dedup();
-        Ok(Some(IndexPredicateRows {
-            rows,
-            certified_exact,
-        }))
+        Ok(Some(rows))
     }
 }
 

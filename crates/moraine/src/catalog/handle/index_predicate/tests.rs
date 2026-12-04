@@ -5,8 +5,8 @@ use object_store::memory::InMemory;
 
 use super::*;
 use crate::{
-    Catalog, CatalogOptions, ColumnDef, DataFile, FileIndexEntry, IndexDef, IndexId,
-    IndexMaintenance, InlineChunk, IntWidth,
+    Catalog, CatalogOptions, ColumnDef, FileIndexEntry, IndexDef, IndexId, IndexMaintenance,
+    InlineChunk, IntWidth,
 };
 
 fn number(value: i128) -> IndexKeyValue {
@@ -59,10 +59,6 @@ async fn composite_predicates_resolve_against_a_real_pinned_store() {
             .unwrap()
             .unwrap();
         assert_eq!(result.rows, expected);
-        assert!(
-            !result.certified_exact,
-            "unverified index cannot replace predicates"
-        );
     }
     assert!(
         reads
@@ -115,7 +111,7 @@ async fn seed(catalog: &Catalog, unique: bool) -> (TableId, ColumnId, ColumnId) 
                     values: vec![Some(number(a)), b.map(number)],
                 })
                 .collect::<Vec<_>>();
-            tx.inline_insert(
+            tx.inline_insert_fixture(
                 table,
                 &InlineChunk {
                     schema_version: 0,
@@ -289,7 +285,6 @@ async fn derived_and_exact(
         .into_iter()
         .find(|info| info.id == index)
         .unwrap();
-    assert!(info.verified_at_snapshot.is_none(), "no pass ran");
     let predicates = [IndexPredicate {
         column: a,
         comparison: Any(vec![number(7)]),
@@ -299,13 +294,13 @@ async fn derived_and_exact(
         .await
         .unwrap()
         .unwrap();
-    (info.derived_only, result.certified_exact, result.rows.len())
+    (info.derived_only, result.exact, result.rows.len())
 }
 
 /// An index the catalog built from its own reads answers a full-key probe
-/// exactly without a certificate.
+/// exactly from catalog-owned entries.
 #[tokio::test]
-async fn a_catalog_built_index_is_exact_without_a_certificate() {
+async fn a_catalog_built_index_is_exact() {
     let catalog = Catalog::open(Arc::new(InMemory::new()), CatalogOptions::default())
         .await
         .unwrap();
@@ -314,84 +309,6 @@ async fn a_catalog_built_index_is_exact_without_a_certificate() {
         derived_and_exact(&catalog, table, a, index).await,
         (true, true, 0)
     );
-    catalog.close().await.unwrap();
-}
-
-/// A writer-supplied entry withdraws the derived-only mark for good, and
-/// with it the exactness nothing has checked.
-#[tokio::test]
-async fn a_writer_supplied_entry_withdraws_the_derived_mark() {
-    let catalog = Catalog::open(Arc::new(InMemory::new()), CatalogOptions::default())
-        .await
-        .unwrap();
-    let (table, a, index) = catalog_built_index(&catalog).await;
-    catalog
-        .commit_materialized(|tx| {
-            tx.register_data_file(
-                table,
-                DataFile {
-                    path: "t/f.parquet".into(),
-                    path_is_relative: true,
-                    file_format: "parquet".into(),
-                    record_count: 1,
-                    file_size_bytes: 1,
-                    footer_size: 1,
-                    encryption_key: None,
-                    partition_values: vec![],
-                    column_stats: vec![],
-                },
-                &[FileIndexEntry {
-                    index,
-                    ordinal: 0,
-                    values: vec![Some(number(7))],
-                }],
-            )?;
-            Ok(())
-        })
-        .await
-        .unwrap();
-    assert_eq!(
-        derived_and_exact(&catalog, table, a, index).await,
-        (false, false, 1)
-    );
-    catalog.close().await.unwrap();
-}
-
-/// An index a writer backfilled and fed entries through the embedding API
-/// is not exact until a verifier pass certifies it.
-#[tokio::test]
-async fn a_writer_built_index_is_not_exact_without_a_certificate() {
-    let catalog = Catalog::open(Arc::new(InMemory::new()), CatalogOptions::default())
-        .await
-        .unwrap();
-    let (table, a, b) = seed(&catalog, true).await;
-    let scope = catalog.index_read_scope().await.unwrap();
-    let reads = scope.reads();
-    let snapshot = reads.materialized().await.unwrap();
-    assert!(
-        snapshot
-            .indexes_of(table)
-            .iter()
-            .all(|info| !info.derived_only)
-    );
-    let predicates = [
-        IndexPredicate {
-            column: a,
-            comparison: Any(vec![number(0)]),
-        },
-        IndexPredicate {
-            column: b,
-            comparison: Any(vec![number(2)]),
-        },
-    ];
-    let result = reads
-        .index_predicate_rows_projected(&snapshot, table, &predicates)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(!result.certified_exact);
-    assert_eq!(result.rows.len(), 1);
-    drop(scope);
     catalog.close().await.unwrap();
 }
 
@@ -418,11 +335,7 @@ async fn key_sets_resolve_their_keys_and_nothing_the_cross_product_adds() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(result.rows, vec![1, 2]);
-    assert!(
-        !result.certified_exact,
-        "writer-supplied entries are untrusted"
-    );
+    assert_eq!(result, vec![1, 2]);
 
     // (0,1) and (1,2): the cross product holds (0,2), which row 1 carries.
     let result = reads
@@ -436,7 +349,7 @@ async fn key_sets_resolve_their_keys_and_nothing_the_cross_product_adds() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(result.rows, vec![0]);
+    assert_eq!(result, vec![0]);
 
     assert!(
         reads
@@ -478,7 +391,7 @@ async fn broad_key_sets_decline() {
     catalog.close().await.unwrap();
 }
 
-/// A catalog-built index answers a key set exactly without a certificate.
+/// A catalog-built index answers a key set exactly from catalog-owned entries.
 #[tokio::test]
 async fn a_catalog_built_index_answers_key_sets_exactly() {
     let catalog = Catalog::open(Arc::new(InMemory::new()), CatalogOptions::default())
@@ -493,8 +406,7 @@ async fn a_catalog_built_index_answers_key_sets_exactly() {
         .await
         .unwrap()
         .unwrap();
-    assert!(result.certified_exact);
-    assert!(result.rows.is_empty());
+    assert!(result.is_empty());
     catalog.close().await.unwrap();
 }
 
@@ -612,7 +524,7 @@ async fn an_implied_constant_extends_the_key_but_is_never_residual() {
         .unwrap()
         .unwrap();
     assert!(
-        result.certified_exact,
+        result.exact,
         "an unconsumed implied constant is not residual"
     );
     assert!(result.rows.is_empty());
@@ -648,7 +560,7 @@ async fn key_sets_complete_their_columns_from_implied_constants() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(result.rows, vec![1]);
+    assert_eq!(result, vec![1]);
     catalog.close().await.unwrap();
 
     let catalog = Catalog::open(Arc::new(InMemory::new()), CatalogOptions::default())
@@ -669,6 +581,6 @@ async fn key_sets_complete_their_columns_from_implied_constants() {
         .await
         .unwrap()
         .unwrap();
-    assert!(result.certified_exact && result.rows.is_empty());
+    assert!(result.is_empty());
     catalog.close().await.unwrap();
 }

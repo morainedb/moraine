@@ -1350,7 +1350,6 @@ mod tests {
                             variant_stats: Vec::new(),
                         }],
                     },
-                    &[],
                 )?;
                 tx.register_delete_file(
                     table,
@@ -1364,7 +1363,6 @@ mod tests {
                         footer_size: 32,
                         encryption_key: None,
                     },
-                    &[],
                 )?;
                 tx.update_column_stats(
                     table,
@@ -2067,7 +2065,6 @@ mod tests {
                                 variant_stats: Vec::new(),
                             }],
                         },
-                        &[],
                     )?;
                 }
                 Ok(())
@@ -2139,7 +2136,6 @@ mod tests {
                             partition_values: vec![],
                             column_stats: vec![],
                         },
-                        &[],
                     )?;
                 }
                 Ok(())
@@ -2219,7 +2215,6 @@ mod tests {
                             partition_values: vec![],
                             column_stats: vec![],
                         },
-                        &[],
                     )?;
                     tx.register_delete_file(
                         table,
@@ -2233,7 +2228,6 @@ mod tests {
                             footer_size: 8,
                             encryption_key: None,
                         },
-                        &[],
                     )?;
                 }
                 Ok(())

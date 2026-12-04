@@ -300,7 +300,6 @@ async fn positioning_sources_expose_each_named_file_by_id() {
                         partition_values: vec![],
                         column_stats: vec![],
                     },
-                    &[],
                 )
                 .await?;
             }

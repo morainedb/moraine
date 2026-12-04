@@ -1,7 +1,7 @@
 //! The mutation handle passed to a commit closure.
 
 use std::{
-    collections::{HashMap, HashSet, hash_map::Entry},
+    collections::{HashMap, HashSet},
     ops::Deref,
     sync::Arc,
 };
@@ -12,11 +12,11 @@ use uuid::Uuid;
 use crate::{
     catalog::{
         CatalogSnapshot, ColumnAlteration, ColumnDef, ColumnId, ColumnOrder, ColumnStats, DataFile,
-        DataFileId, DeleteFile, DeleteFileId, FileIndexEntry, FileIndexRemoval, FlushedDataFile,
-        IndexDef, IndexEntry, IndexId, IndexMaintenance, IndexState, InlineChunk, MacroId,
-        MacroImplementationDef, MappingId, MergedSource, NameMappingDef, OptionScope,
-        PartitionColumnDef, PartitionId, PathIdentity, ReplacedDeleteFile, RewrittenFile, SchemaId,
-        SnapshotId, SortId, SortKeyDef, TableId, TagTarget, ViewId,
+        DataFileId, DeleteFile, DeleteFileId, FlushedDataFile, IndexDef, IndexEntry, IndexId,
+        IndexMaintenance, IndexState, InlineChunk, MacroId, MacroImplementationDef, MappingId,
+        MergedSource, NameMappingDef, OptionScope, PartitionColumnDef, PartitionId, PathIdentity,
+        ReplacedDeleteFile, RewrittenFile, SchemaId, SnapshotId, SortId, SortKeyDef, TableId,
+        TagTarget, ViewId,
     },
     error::{Error, Result},
     store::{
@@ -134,7 +134,6 @@ pub(crate) struct Transaction {
     /// otherwise drop as unknown.
     raw_writes: Vec<crate::transaction::commit::StagedWrite>,
     inline_file_deletes: Vec<(u64, u64, u64)>,
-    derives_index_entries: bool,
     next_catalog_id: u64,
     next_file_id: u64,
     new_snapshot_id: u64,
@@ -163,9 +162,6 @@ pub(crate) struct TransactionParts {
     pub(crate) next_file_id: u64,
     /// Inline file deletions as `(table, data file, position)`.
     pub(crate) inline_file_deletes: Vec<(u64, u64, u64)>,
-    /// Whether the commit derives the index entries the verbs did not
-    /// receive by reading the files and rows they named.
-    pub(crate) derives_index_entries: bool,
 }
 
 impl Deref for Transaction {
@@ -193,17 +189,10 @@ impl Transaction {
             removed_outright: Vec::new(),
             raw_writes: Vec::new(),
             inline_file_deletes: Vec::new(),
-            derives_index_entries: false,
             next_catalog_id,
             next_file_id,
             new_snapshot_id,
         }
-    }
-
-    /// Lets writes to indexed tables omit their index entries: the commit
-    /// derives them by reading the files and rows the verbs name.
-    pub(crate) fn derive_index_entries(&mut self) {
-        self.derives_index_entries = true;
     }
 
     /// The operations recorded so far, in order.
@@ -238,7 +227,6 @@ impl Transaction {
             next_catalog_id: self.next_catalog_id,
             next_file_id: self.next_file_id,
             inline_file_deletes: self.inline_file_deletes,
-            derives_index_entries: self.derives_index_entries,
         }
     }
 
@@ -1062,7 +1050,7 @@ impl Transaction {
         Ok(())
     }
 
-    /// Encodes one writer-supplied entry and stages it. A row with any NULL
+    /// Encodes one backfill entry and stages it. A row with any NULL
     /// indexed column is exempt from the unique-value collision.
     fn stage_index_entry(
         &mut self,
@@ -1100,77 +1088,7 @@ impl Transaction {
         Ok(())
     }
 
-    /// Creates an equality index over a table, staging entries for the
-    /// writer-supplied backfill in the same commit.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::NotFound`] if the table or any referenced column is
-    /// not live. Returns [`Error::AlreadyExists`] if an index with that name
-    /// already exists in the schema (case-insensitive). Returns
-    /// [`Error::Constraint`] if the column list is empty, an entry's value
-    /// count does not match the column count, an indexed value exceeds the
-    /// size cap, or the backfill contains a duplicate of a unique value.
-    pub fn create_index(
-        &mut self,
-        table: TableId,
-        def: &IndexDef,
-        backfill: &[IndexEntry],
-    ) -> Result<IndexId> {
-        self.create_index_ordered_with_maintenance(
-            table,
-            def,
-            &[],
-            IndexMaintenance::Synchronous,
-            backfill,
-        )
-    }
-
-    /// Creates an index with explicit per-column sort orders — ascending or
-    /// descending, NULLS FIRST or LAST. `orders` runs parallel to
-    /// `def.columns`; an empty slice is all-ascending / NULLS LAST, exactly
-    /// [`Self::create_index`].
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::create_index`], plus [`Error::Constraint`] if `orders` is
-    /// non-empty and its length does not match the column count.
-    pub fn create_index_ordered(
-        &mut self,
-        table: TableId,
-        def: &IndexDef,
-        orders: &[ColumnOrder],
-        backfill: &[IndexEntry],
-    ) -> Result<IndexId> {
-        self.create_index_ordered_with_maintenance(
-            table,
-            def,
-            orders,
-            IndexMaintenance::Synchronous,
-            backfill,
-        )
-    }
-
-    /// Creates an index with explicit sort orders and upkeep mode.
-    /// Deferred upkeep is available only to non-unique indexes.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::create_index_ordered`], plus [`Error::Constraint`] when
-    /// deferred upkeep is requested for a unique index.
-    pub fn create_index_ordered_with_maintenance(
-        &mut self,
-        table: TableId,
-        def: &IndexDef,
-        orders: &[ColumnOrder],
-        maintenance: IndexMaintenance,
-        backfill: &[IndexEntry],
-    ) -> Result<IndexId> {
-        self.create_index_from(table, def, orders, maintenance, backfill, false)
-    }
-
-    /// As [`Self::create_index_ordered_with_maintenance`], for a backfill
-    /// the catalog derived itself, which marks the index derived-only.
+    /// Creates an index with a catalog-derived backfill.
     pub(crate) fn create_index_derived(
         &mut self,
         table: TableId,
@@ -1179,20 +1097,7 @@ impl Transaction {
         maintenance: IndexMaintenance,
         backfill: &[IndexEntry],
     ) -> Result<IndexId> {
-        self.create_index_from(table, def, orders, maintenance, backfill, true)
-    }
-
-    fn create_index_from(
-        &mut self,
-        table: TableId,
-        def: &IndexDef,
-        orders: &[ColumnOrder],
-        maintenance: IndexMaintenance,
-        backfill: &[IndexEntry],
-        derived_only: bool,
-    ) -> Result<IndexId> {
-        let index_id =
-            self.insert_index_definition(table, def, maintenance, None, orders, derived_only)?;
+        let index_id = self.insert_index_definition(table, def, maintenance, None, orders)?;
         let shape = IndexShape::of_definition(def, orders);
         for entry in backfill {
             self.stage_index_entry(index_id, &shape, entry.row_id, &entry.values, false)?;
@@ -1212,7 +1117,6 @@ impl Transaction {
         maintenance: IndexMaintenance,
         build_state: Option<String>,
         orders: &[ColumnOrder],
-        derived_only: bool,
     ) -> Result<u64> {
         nonempty_name("index", &def.name)?;
         self.live_table(table)?;
@@ -1279,7 +1183,7 @@ impl Transaction {
             ducklake_index_id: None,
             deferred_maintenance: (maintenance == IndexMaintenance::Deferred).then_some(true),
             verified_at_snapshot: None,
-            derived_only: derived_only.then_some(true),
+            derived_only: Some(true),
         });
         Ok(index_id)
     }
@@ -1297,45 +1201,6 @@ impl Transaction {
         Ok(())
     }
 
-    /// The owning table id and definition of a live index.
-    /// Records that a verifier pass agreed with the rows at `at`, or
-    /// withdraws an earlier agreement when `at` is `None`. A plan that
-    /// would let the index answer a predicate without the scan re-checking
-    /// it reads this.
-    ///
-    /// `observed` is the definition version the pass read, and the call is
-    /// refused if the definition has moved since — a rebuild landing
-    /// between the pass and this commit must not inherit its agreement.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::NotFound`] if the index is not live, or
-    /// [`Error::Constraint`] if it is not ready — a building or repairing
-    /// index is short of the rows by design — or if the definition moved.
-    pub fn record_index_verification(
-        &mut self,
-        index: IndexId,
-        observed: SnapshotId,
-        at: Option<SnapshotId>,
-    ) -> Result<()> {
-        let (table_id, mut value) = self.live_index(index)?;
-        if value.build_state.is_some() || value.poisoned == Some(true) {
-            return Err(Error::Constraint(format!(
-                "index {index} is not ready; only a ready index can be verified"
-            )));
-        }
-        if value.begin_snapshot != observed.get() {
-            return Err(Error::Constraint(format!(
-                "index {index} changed while it was being verified"
-            )));
-        }
-        value.begin_snapshot = self.new_snapshot_id;
-        value.verified_at_snapshot = at.map(SnapshotId::get);
-        self.state.put_index(value);
-        self.mark_altered(table_id);
-        Ok(())
-    }
-
     fn live_index(&self, index: IndexId) -> Result<(u64, IndexValue)> {
         self.state
             .indexes
@@ -1348,59 +1213,7 @@ impl Transaction {
             .ok_or_else(|| Error::NotFound(format!("index {index}")))
     }
 
-    /// Begins a staged (multi-commit) index build. The definition lands in
-    /// `building` state, serving no lookups; the host streams backfill
-    /// batches through [`Self::build_index_step`] until a final step flips it
-    /// ready. Writers maintain entries from this commit forward.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::NotFound`] if the table or any referenced column is
-    /// not live, [`Error::AlreadyExists`] if the name is taken, or
-    /// [`Error::Constraint`] if the column list is empty.
-    pub fn create_index_staged(&mut self, table: TableId, def: &IndexDef) -> Result<IndexId> {
-        self.create_index_staged_ordered(table, def, &[])
-    }
-
-    /// Begins a staged build with explicit per-column sort orders, the
-    /// staged counterpart to [`Self::create_index_ordered`].
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::create_index_staged`], plus [`Error::Constraint`] if
-    /// `orders` is non-empty and its length differs from the column list's.
-    pub fn create_index_staged_ordered(
-        &mut self,
-        table: TableId,
-        def: &IndexDef,
-        orders: &[ColumnOrder],
-    ) -> Result<IndexId> {
-        self.create_index_staged_ordered_with_maintenance(
-            table,
-            def,
-            orders,
-            IndexMaintenance::Synchronous,
-        )
-    }
-
-    /// Begins a staged build with explicit sort orders and upkeep mode.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::create_index_staged_ordered`], plus [`Error::Constraint`]
-    /// when deferred upkeep is requested for a unique index.
-    pub fn create_index_staged_ordered_with_maintenance(
-        &mut self,
-        table: TableId,
-        def: &IndexDef,
-        orders: &[ColumnOrder],
-        maintenance: IndexMaintenance,
-    ) -> Result<IndexId> {
-        self.create_index_staged_from(table, def, orders, maintenance, false)
-    }
-
-    /// As [`Self::create_index_staged_ordered_with_maintenance`], for a
-    /// build the catalog drives itself, which marks the index derived-only.
+    /// Begins a staged build driven by the catalog.
     pub(crate) fn create_index_staged_derived(
         &mut self,
         table: TableId,
@@ -1408,76 +1221,16 @@ impl Transaction {
         orders: &[ColumnOrder],
         maintenance: IndexMaintenance,
     ) -> Result<IndexId> {
-        self.create_index_staged_from(table, def, orders, maintenance, true)
-    }
-
-    fn create_index_staged_from(
-        &mut self,
-        table: TableId,
-        def: &IndexDef,
-        orders: &[ColumnOrder],
-        maintenance: IndexMaintenance,
-        derived_only: bool,
-    ) -> Result<IndexId> {
         let index_id = self.insert_index_definition(
             table,
             def,
             maintenance,
             Some("building".to_owned()),
             orders,
-            derived_only,
         )?;
         self.mark_altered(table.get());
 
         Ok(IndexId::new(index_id))
-    }
-
-    /// Records that a writer supplied entries or removals for `index`, after
-    /// which nothing but a verifier pass can vouch for it.
-    fn mark_index_supplied(&mut self, index: IndexId) -> Result<()> {
-        let (_, mut value) = self.live_index(index)?;
-        if value.derived_only == Some(true) {
-            value.derived_only = None;
-            self.state.put_index(value);
-        }
-        Ok(())
-    }
-
-    /// Advances a staged build by one batch of writer-supplied entries,
-    /// persisting a row-id cursor. With `is_final`, flips the index ready
-    /// in this same commit and advances the catalog schema version; a
-    /// non-final step preserves it. Returns the resulting state.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::NotFound`] if the index does not exist,
-    /// [`Error::Constraint`] if it is not building, an entry's value count
-    /// is wrong, a value exceeds the size cap, or the batch introduces a
-    /// duplicate of a unique value (the build fails; its driver drops it).
-    pub fn build_index_step(
-        &mut self,
-        index: IndexId,
-        batch: &[IndexEntry],
-        is_final: bool,
-    ) -> Result<IndexState> {
-        if !batch.is_empty() {
-            self.mark_index_supplied(index)?;
-        }
-        self.build_index_step_at(index, batch, is_final, None, None)
-    }
-
-    /// Advances a staged build and persists the file position covered by
-    /// this step.
-    #[cfg(test)]
-    pub(crate) fn build_index_source_step(
-        &mut self,
-        index: IndexId,
-        batch: &[IndexEntry],
-        is_final: bool,
-        source: Option<(u64, u64)>,
-        inline: Option<&crate::store::proto::InlineBuildCursorValue>,
-    ) -> Result<IndexState> {
-        self.build_index_step_at(index, batch, is_final, source, inline)
     }
 
     /// Advances a staged build with entries its driver already encoded to
@@ -1522,33 +1275,6 @@ impl Transaction {
         ))
     }
 
-    fn build_index_step_at(
-        &mut self,
-        index: IndexId,
-        batch: &[IndexEntry],
-        is_final: bool,
-        source: Option<(u64, u64)>,
-        inline: Option<&crate::store::proto::InlineBuildCursorValue>,
-    ) -> Result<IndexState> {
-        let (table_id, value) = self.building_index(index)?;
-        let shape = IndexShape::of_value(&value);
-        let mut cursor = value.build_cursor_row_id.unwrap_or(0);
-        for entry in batch {
-            cursor = cursor.max(entry.row_id);
-            self.stage_index_entry(index.get(), &shape, entry.row_id, &entry.values, false)?;
-        }
-
-        Ok(self.finish_build_step(
-            table_id,
-            value,
-            cursor,
-            batch.is_empty(),
-            is_final,
-            source,
-            inline,
-        ))
-    }
-
     /// The live definition of an index whose build may still advance.
     fn building_index(&self, index: IndexId) -> Result<(u64, IndexValue)> {
         let (table_id, value) = self.live_index(index)?;
@@ -1578,7 +1304,6 @@ impl Transaction {
         value.begin_snapshot = self.new_snapshot_id;
         // This step rewrote entries, so whatever a verifier pass agreed
         // with no longer describes the index.
-        value.verified_at_snapshot = None;
         // Unordered inline sources must not advance the older row watermark.
         if !empty && inline.is_none_or(|cursor| cursor.complete) {
             value.build_cursor_row_id = Some(cursor);
@@ -1676,32 +1401,15 @@ impl Transaction {
         Ok(Some(spec.partition_id))
     }
 
-    /// Registers a data file, allocating its dense row-id range from the
-    /// table's row-id counter and folding its size into the table's
-    /// statistics.
-    ///
-    /// A partitioned table's file carries `file.partition_values`, one per
-    /// key of the live spec in key order, and the record names that spec.
+    /// Registers a data file and allocates its dense row-id range.
+    /// Index entries are derived at commit using the transaction data store.
     ///
     /// # Errors
-    ///
-    /// Returns [`Error::NotFound`] if the table does not exist, or if any
-    /// entry in `file.column_stats` names a column that is not live on the
-    /// table, or if an `index_entries` entry names an index not live on the
-    /// table.
-    /// Returns [`Error::Constraint`] if the table has live indexes and a
-    /// non-empty file supplies no `index_entries`, an entry's `ordinal` is
-    /// outside the file's rows, a supplied indexed value exceeds the size
-    /// cap, the entries duplicate a unique value, or the file's partition
-    /// values do not match the live spec's keys one for one.
-    /// Returns [`Error::Corruption`] if the table has no statistics record.
-    pub fn register_data_file(
-        &mut self,
-        table: TableId,
-        file: DataFile,
-        index_entries: &[FileIndexEntry],
-    ) -> Result<DataFileId> {
-        self.register_data_file_mapped(table, file, None, index_entries)
+    /// Returns [`crate::Error::NotFound`] for a missing table or column,
+    /// [`crate::Error::Constraint`] for invalid partition values, or
+    /// [`crate::Error::Corruption`] for missing table statistics.
+    pub fn register_data_file(&mut self, table: TableId, file: DataFile) -> Result<DataFileId> {
+        self.register_data_file_mapped(table, file, None)
     }
 
     /// As [`Self::register_data_file`], with the file's columns read through
@@ -1716,7 +1424,6 @@ impl Transaction {
         table: TableId,
         file: DataFile,
         mapping: Option<MappingId>,
-        index_entries: &[FileIndexEntry],
     ) -> Result<DataFileId> {
         self.live_table(table)?;
         if let Some(mapping) = mapping
@@ -1732,30 +1439,6 @@ impl Transaction {
         }
         for entry in &file.column_stats {
             self.live_column(table, entry.column_id)?;
-        }
-        let live_index_count = self
-            .state
-            .indexes
-            .get(&table.get())
-            .map_or(0, imbl::OrdMap::len);
-        if live_index_count > 0
-            && file.record_count > 0
-            && index_entries.is_empty()
-            && !self.derives_index_entries
-        {
-            return Err(Error::Constraint(format!(
-                "register_data_file on indexed table {table} must supply index entries"
-            )));
-        }
-        // An entry's row is `row_id_start + ordinal`.
-        for entry in index_entries {
-            if entry.ordinal >= file.record_count {
-                return Err(Error::Constraint(format!(
-                    "register_data_file: index entry ordinal {} is outside file record count {} \
-                     on table {table}",
-                    entry.ordinal, file.record_count
-                )));
-            }
         }
         let partition_id = self.resolve_file_partition(table, &file.partition_values)?;
 
@@ -1805,17 +1488,6 @@ impl Transaction {
                 max_is_exact: None,
             });
         }
-        self.stage_file_index_entries(table, row_id_start, index_entries)?;
-        // A file registered with its entries is dense, so its bounds need
-        // no read; a derived commit reads them from the file, which may
-        // carry its own row ids.
-        if live_index_count > 0
-            && !self.derives_index_entries
-            && let Some(high) = file.record_count.checked_sub(1)
-            && let Some(high) = row_id_start.checked_add(high)
-        {
-            self.put_row_id_bounds(table.get(), data_file_id, (row_id_start, high));
-        }
         self.ops.push(Operation::RegisterDataFile {
             table_id: table.get(),
         });
@@ -1839,37 +1511,6 @@ impl Transaction {
                 data_file_id,
                 bounds,
             ));
-    }
-
-    /// Stages file-supplied index entries, each for the row at
-    /// `row_id_start + ordinal`; overflow is refused.
-    fn stage_file_index_entries(
-        &mut self,
-        table: TableId,
-        row_id_start: u64,
-        index_entries: &[FileIndexEntry],
-    ) -> Result<()> {
-        let mut shapes = HashMap::new();
-        for file_entry in index_entries {
-            self.mark_index_supplied(file_entry.index)?;
-            let shape = self.cached_index_shape(&mut shapes, table, file_entry.index)?;
-            let row_id = row_id_start
-                .checked_add(file_entry.ordinal)
-                .ok_or_else(|| {
-                    Error::Constraint(format!(
-                        "index entry ordinal {} overflows the row-id range on table {table}",
-                        file_entry.ordinal
-                    ))
-                })?;
-            self.stage_index_entry(
-                file_entry.index.get(),
-                shape,
-                row_id,
-                &file_entry.values,
-                false,
-            )?;
-        }
-        Ok(())
     }
 
     /// Records a delete that matched no rows: it conflicts with a concurrent
@@ -1994,30 +1635,17 @@ impl Transaction {
         Ok(())
     }
 
-    /// Registers a delete file targeting a live data file's rows, removing
-    /// the equality-index entries of the rows it kills. Each removal names
-    /// the killed row by id — within the ids the target's rows hold: the
-    /// recorded bounds of its embedded row-id column, else its dense range
-    /// — with the values the dead row was indexed under. Table statistics
-    /// are unchanged.
+    /// Registers a delete file targeting a live data file.
+    /// Index removals are derived from the deleted rows at commit.
     ///
     /// # Errors
-    ///
-    /// Returns [`Error::NotFound`] if the table does not exist, if
-    /// `file.data_file_id` is not live on the table, or if an
-    /// `index_entries` entry names an index not live on the table.
-    /// Returns [`Error::Constraint`] if the table has live indexes and a
-    /// non-empty delete file supplies no `index_entries`, an empty delete
-    /// file supplies any, an entry's row id is outside the ids the target
-    /// holds, or an entry's value count does not match its index's column
-    /// count.
+    /// Returns [`crate::Error::NotFound`] for a missing table or data file.
     pub fn register_delete_file(
         &mut self,
         table: TableId,
         file: DeleteFile,
-        index_entries: &[FileIndexRemoval],
     ) -> Result<DeleteFileId> {
-        self.register_delete_file_rows(table, file, index_entries, None, None)
+        self.register_delete_file_rows(table, file, None, None)
     }
 
     /// [`Self::register_delete_file`] for a data file that already has a
@@ -2034,9 +1662,8 @@ impl Transaction {
         table: TableId,
         file: DeleteFile,
         replacing: &ReplacedDeleteFile,
-        index_entries: &[FileIndexRemoval],
     ) -> Result<DeleteFileId> {
-        self.register_delete_file_rows(table, file, index_entries, Some(replacing), None)
+        self.register_delete_file_rows(table, file, Some(replacing), None)
     }
 
     /// Removes the superseded delete file's record outright and schedules its
@@ -2091,7 +1718,6 @@ impl Transaction {
         begin_snapshot: SnapshotId,
         partial_max: Option<SnapshotId>,
         replacing: Option<&ReplacedDeleteFile>,
-        index_entries: &[FileIndexRemoval],
     ) -> Result<DeleteFileId> {
         if begin_snapshot.get() >= self.new_snapshot_id {
             return Err(Error::Constraint(format!(
@@ -2112,7 +1738,6 @@ impl Transaction {
         self.register_delete_file_rows(
             table,
             file,
-            index_entries,
             replacing,
             Some((begin_snapshot.get(), partial_max.map(SnapshotId::get))),
         )
@@ -2122,7 +1747,6 @@ impl Transaction {
         &mut self,
         table: TableId,
         file: DeleteFile,
-        index_entries: &[FileIndexRemoval],
         replacing: Option<&ReplacedDeleteFile>,
         dated: Option<(u64, Option<u64>)>,
     ) -> Result<DeleteFileId> {
@@ -2130,12 +1754,10 @@ impl Transaction {
         if let Some(replaced) = replacing {
             self.remove_replaced_delete_file(table, file.data_file_id, replaced)?;
         }
-        let data_file = self
-            .state
+        self.state
             .data_files
             .get(&table.get())
             .and_then(|files| files.get(&file.data_file_id.get()))
-            .cloned()
             .ok_or_else(|| {
                 Error::NotFound(format!("data file {} of table {table}", file.data_file_id))
             })?;
@@ -2152,41 +1774,6 @@ impl Transaction {
                  expire it first",
                 file.data_file_id
             )));
-        }
-        let live_index_count = self
-            .state
-            .indexes
-            .get(&table.get())
-            .map_or(0, imbl::OrdMap::len);
-        if live_index_count > 0
-            && file.delete_count > 0
-            && index_entries.is_empty()
-            && !self.derives_index_entries
-        {
-            return Err(Error::Constraint(format!(
-                "register_delete_file on indexed table {table} must supply index entries"
-            )));
-        }
-        if file.delete_count == 0 && !index_entries.is_empty() {
-            return Err(Error::Constraint(format!(
-                "register_delete_file on table {table} supplies index entries but deletes no rows"
-            )));
-        }
-
-        if let Some((low, end)) = self.file_row_id_range(table, &data_file)? {
-            for entry in index_entries {
-                if entry.row_id < low || entry.row_id >= end {
-                    return Err(Error::Constraint(format!(
-                        "register_delete_file: index entry row id {} is outside the target \
-                         file's row-id range on table {table}",
-                        entry.row_id
-                    )));
-                }
-            }
-        }
-
-        for entry in index_entries {
-            self.mark_index_supplied(entry.index)?;
         }
         let delete_file_id = self.alloc_file_id();
         // A replacing file carries the superseded deletions with their own
@@ -2219,8 +1806,6 @@ impl Transaction {
             row_group_count: None,
         });
 
-        self.stage_delete_file_index_entries(table, index_entries)?;
-
         self.ops.push(Operation::RegisterDeleteFile {
             table_id: table.get(),
             data_file_id: file.data_file_id.get(),
@@ -2233,83 +1818,6 @@ impl Transaction {
     /// bounds of its embedded row-id column when it carries them or the
     /// dense range at its start. A file with neither leaves its ids to the
     /// writer.
-    fn file_row_id_range(
-        &self,
-        table: TableId,
-        data_file: &DataFileValue,
-    ) -> Result<Option<(u64, u64)>> {
-        let overflow = || {
-            Error::Constraint(format!(
-                "register_delete_file: target data file {}'s row-id range overflows u64 \
-                 on table {table}",
-                data_file.data_file_id
-            ))
-        };
-        let recorded = self
-            .state
-            .file_column_stats
-            .get(&table.get())
-            .and_then(|stats| {
-                stats.get(&(data_file.data_file_id, crate::data_file::ROW_ID_FIELD_ID))
-            });
-        let parse = |value: &Option<String>| -> Option<u64> {
-            u64::try_from(value.as_ref()?.parse::<i64>().ok()?).ok()
-        };
-        if let Some(stats) = recorded
-            && let (Some(low), Some(high)) = (parse(&stats.min_value), parse(&stats.max_value))
-            && low <= high
-        {
-            return Ok(Some((low, high.checked_add(1).ok_or_else(overflow)?)));
-        }
-
-        let Some(start) = data_file.row_id_start else {
-            return Ok(None);
-        };
-        let end = start
-            .checked_add(data_file.record_count)
-            .ok_or_else(overflow)?;
-        Ok(Some((start, end)))
-    }
-
-    /// Stages the entry removals a delete file's index entries name, each
-    /// under its writer-supplied row id.
-    fn stage_delete_file_index_entries(
-        &mut self,
-        table: TableId,
-        index_entries: &[FileIndexRemoval],
-    ) -> Result<()> {
-        let mut shapes = HashMap::new();
-        for entry in index_entries {
-            let shape = self.cached_index_shape(&mut shapes, table, entry.index)?;
-            self.stage_index_entry(entry.index.get(), shape, entry.row_id, &entry.values, true)?;
-        }
-        Ok(())
-    }
-
-    /// A live index's shape, resolved once per `shapes`.
-    fn cached_index_shape<'a>(
-        &self,
-        shapes: &'a mut HashMap<IndexId, IndexShape>,
-        table: TableId,
-        index: IndexId,
-    ) -> Result<&'a IndexShape> {
-        match shapes.entry(index) {
-            Entry::Occupied(occupied) => Ok(occupied.into_mut()),
-            Entry::Vacant(vacant) => Ok(vacant.insert(self.live_index_shape(table, index)?)),
-        }
-    }
-
-    /// The shape of a live index on the table.
-    fn live_index_shape(&self, table: TableId, index: IndexId) -> Result<IndexShape> {
-        let value = self
-            .state
-            .indexes
-            .get(&table.get())
-            .and_then(|per_table| per_table.get(&index.get()))
-            .ok_or_else(|| Error::NotFound(format!("index {index} on table {table}")))?;
-        Ok(IndexShape::of_value(value))
-    }
-
     /// Expires a delete file, removing it.
     ///
     /// # Errors
@@ -2990,32 +2498,15 @@ impl Transaction {
         }
     }
 
-    /// Inlines a chunk of rows into the catalog's `inline` subspace instead
-    /// of a data file. Row ids are allocated as for a data file: the
-    /// returned id is the chunk's first and its rows run densely from
-    /// there. The rows count toward `record_count` from here on; a later
-    /// [`flush`](Self::flush_inlined_data) does not recount them.
-    ///
-    /// `index_entries` covers the chunk's rows for every live equality
-    /// index, positioned by ordinal within the chunk, as
-    /// [`Self::register_data_file`] covers a file's.
+    /// Inlines rows and returns the first id of their allocated dense range.
+    /// Index entries are derived from the Arrow chunk at commit.
     ///
     /// # Errors
-    ///
-    /// Returns [`Error::NotFound`] if the table is not live, or if an
-    /// `index_entries` entry names an index not live on it.
-    /// Returns [`Error::Constraint`] if the chunk carries no rows, if the
-    /// table has live indexes and no entries are supplied, if an entry's
-    /// ordinal is outside the chunk, or if a supplied value exceeds the
-    /// indexed-value size cap.
-    /// Returns [`Error::Corruption`] if the table has no statistics record.
-    pub fn inline_insert(
-        &mut self,
-        table: TableId,
-        chunk: &InlineChunk,
-        index_entries: &[FileIndexEntry],
-    ) -> Result<u64> {
-        self.inline_insert_rows(table, chunk, None, index_entries)
+    /// Returns [`crate::Error::NotFound`] for a missing table,
+    /// [`crate::Error::Constraint`] for an empty chunk, or
+    /// [`crate::Error::Corruption`] for missing table statistics.
+    pub fn inline_insert(&mut self, table: TableId, chunk: &InlineChunk) -> Result<u64> {
+        self.inline_insert_rows(table, chunk, None)
     }
 
     /// [`Self::inline_insert`] with the chunk's rows keeping the dense ids
@@ -3026,9 +2517,8 @@ impl Transaction {
         table: TableId,
         chunk: &InlineChunk,
         row_id_start: u64,
-        index_entries: &[FileIndexEntry],
     ) -> Result<u64> {
-        self.inline_insert_rows(table, chunk, Some(row_id_start), index_entries)
+        self.inline_insert_rows(table, chunk, Some(row_id_start))
     }
 
     fn inline_insert_rows(
@@ -3036,7 +2526,6 @@ impl Transaction {
         table: TableId,
         chunk: &InlineChunk,
         preserved_row_id_start: Option<u64>,
-        index_entries: &[FileIndexEntry],
     ) -> Result<u64> {
         self.live_table(table)?;
         if chunk.row_count == 0 {
@@ -3044,29 +2533,6 @@ impl Transaction {
                 "inline_insert on table {table} carries no rows"
             )));
         }
-        let live_index_count = self
-            .state
-            .indexes
-            .get(&table.get())
-            .map_or(0, imbl::OrdMap::len);
-        if live_index_count > 0 && index_entries.is_empty() && !self.derives_index_entries {
-            return Err(Error::Constraint(format!(
-                "inline_insert on indexed table {table} must supply index entries"
-            )));
-        }
-        for entry in index_entries {
-            if entry.ordinal >= chunk.row_count {
-                return Err(Error::Constraint(format!(
-                    "inline_insert: index entry ordinal {} is outside the chunk's {} rows \
-                     on table {table}",
-                    entry.ordinal, chunk.row_count
-                )));
-            }
-        }
-        for entry in index_entries {
-            self.mark_index_supplied(entry.index)?;
-        }
-
         let tstat = self.live_table_stats(table)?;
         let allocated = self.allocate_row_ids(table, &tstat);
         let row_id_start = preserved_row_id_start.unwrap_or(allocated);
@@ -3105,7 +2571,6 @@ impl Transaction {
             row_count: chunk.row_count,
             arrow_body: chunk.arrow_body.clone(),
         });
-        self.stage_file_index_entries(table, row_id_start, index_entries)?;
         self.ops.push(Operation::InlineInsert {
             table_id: table.get(),
         });
@@ -3146,56 +2611,18 @@ impl Transaction {
         Ok(())
     }
 
-    /// Tombstones one inlined row: the row stays visible to reads below
-    /// this commit's snapshot and disappears from here on. Table
-    /// statistics are unchanged.
-    ///
-    /// `index_entries` names the values the dead row was indexed under, for
-    /// every live equality index; each entry's row id must be `row_id`.
+    /// Tombstones an inline row and derives its index removals at commit.
+    /// Earlier snapshots retain the row.
     ///
     /// # Errors
-    ///
-    /// Returns [`Error::NotFound`] if the table is not live, or if an
-    /// `index_entries` entry names an index not live on it.
-    /// Returns [`Error::Constraint`] if the table has live indexes and no
-    /// entries are supplied, or if an entry names a row other than
-    /// `row_id`.
-    pub fn inline_delete(
-        &mut self,
-        table: TableId,
-        row_id: u64,
-        index_entries: &[FileIndexRemoval],
-    ) -> Result<()> {
+    /// Returns [`crate::Error::NotFound`] for a missing table.
+    pub fn inline_delete(&mut self, table: TableId, row_id: u64) -> Result<()> {
         self.live_table(table)?;
-        let live_index_count = self
-            .state
-            .indexes
-            .get(&table.get())
-            .map_or(0, imbl::OrdMap::len);
-        if live_index_count > 0 && index_entries.is_empty() && !self.derives_index_entries {
-            return Err(Error::Constraint(format!(
-                "inline_delete on indexed table {table} must supply index entries"
-            )));
-        }
-        for entry in index_entries {
-            if entry.row_id != row_id {
-                return Err(Error::Constraint(format!(
-                    "inline_delete: index entry names row {} but the tombstoned row is {row_id} \
-                     on table {table}",
-                    entry.row_id
-                )));
-            }
-        }
-        for entry in index_entries {
-            self.mark_index_supplied(entry.index)?;
-        }
-
         self.inline_ops.push(InlineStage::Tombstone {
             table_id: table.get(),
             row_id,
             end_snapshot: self.new_snapshot_id,
         });
-        self.stage_delete_file_index_entries(table, index_entries)?;
         self.ops.push(Operation::InlineDelete {
             table_id: table.get(),
         });
@@ -3203,28 +2630,17 @@ impl Transaction {
         Ok(())
     }
 
-    /// Deletes rows of a data file by recording their positions inline
-    /// instead of writing a delete file. The deletions apply from this
-    /// commit's snapshot on and combine with any delete file the data file
-    /// already carries. Table statistics are unchanged.
-    ///
-    /// `index_entries` names the values the dead rows were indexed under,
-    /// for every live equality index; each entry's row id must be one of
-    /// `row_ids`.
+    /// Records file row positions as inline deletions.
+    /// Index removals are derived from the deleted rows at commit.
     ///
     /// # Errors
-    ///
-    /// Returns [`Error::NotFound`] if the table is not live, if the data
-    /// file is not live on it, or if an `index_entries` entry names an
-    /// index not live on it. Returns [`Error::Constraint`] if no rows are
-    /// named, if the table has live indexes and no entries are supplied,
-    /// or if an entry names a row outside `row_ids`.
+    /// Returns [`crate::Error::NotFound`] for a missing table or file, or
+    /// [`crate::Error::Constraint`] for an empty deletion.
     pub fn inline_file_delete(
         &mut self,
         table: TableId,
         data_file: DataFileId,
         row_ids: &[u64],
-        index_entries: &[FileIndexRemoval],
     ) -> Result<()> {
         self.live_table(table)?;
         if row_ids.is_empty() {
@@ -3242,29 +2658,6 @@ impl Transaction {
                 "data file {data_file} of table {table}"
             )));
         }
-        let live_index_count = self
-            .state
-            .indexes
-            .get(&table.get())
-            .map_or(0, imbl::OrdMap::len);
-        if live_index_count > 0 && index_entries.is_empty() && !self.derives_index_entries {
-            return Err(Error::Constraint(format!(
-                "inline_file_delete on indexed table {table} must supply index entries"
-            )));
-        }
-        for entry in index_entries {
-            if !row_ids.contains(&entry.row_id) {
-                return Err(Error::Constraint(format!(
-                    "inline_file_delete: index entry names row {}, which is not deleted on \
-                     table {table}",
-                    entry.row_id
-                )));
-            }
-        }
-        for entry in index_entries {
-            self.mark_index_supplied(entry.index)?;
-        }
-
         if self.file_delete_tables.insert(table.get()) {
             self.raw_writes
                 .push(staged::inline::inline_file_delete_table_write(table.get()));
@@ -3280,7 +2673,6 @@ impl Transaction {
             self.inline_file_deletes
                 .push((table.get(), data_file.get(), *row_id));
         }
-        self.stage_delete_file_index_entries(table, index_entries)?;
         self.ops.push(Operation::RegisterDeleteFile {
             table_id: table.get(),
             data_file_id: data_file.get(),
@@ -3849,10 +3241,7 @@ mod tests {
     use super::*;
     use crate::{
         catalog::{CatalogSnapshot, FileColumnStats},
-        store::{
-            index_encoding::{IndexKeyValue, IntWidth},
-            proto::SnapshotValue,
-        },
+        store::proto::SnapshotValue,
     };
 
     fn empty_transaction() -> Transaction {
@@ -4463,10 +3852,10 @@ mod tests {
         assert_eq!((stats.record_count, stats.next_row_id), (0, 0));
 
         let f1 = transaction
-            .register_data_file(t, datafile(100, vec![]), &[])
+            .register_data_file_fixture(t, datafile(100, vec![]), &[])
             .unwrap();
         let f2 = transaction
-            .register_data_file(t, datafile(50, vec![]), &[])
+            .register_data_file_fixture(t, datafile(50, vec![]), &[])
             .unwrap();
         assert_ne!(f1, f2);
         let files = transaction.data_files_of(t);
@@ -4484,7 +3873,7 @@ mod tests {
         let s = transaction.create_schema("s").unwrap();
         let t = transaction.create_table(s, "t", &[col("a")]).unwrap();
         assert!(matches!(
-            transaction.register_data_file(TableId::new(99), datafile(1, vec![]), &[]),
+            transaction.register_data_file_fixture(TableId::new(99), datafile(1, vec![]), &[]),
             Err(Error::NotFound(_))
         ));
         let bad_stats = vec![FileColumnStats {
@@ -4499,44 +3888,8 @@ mod tests {
             variant_stats: Vec::new(),
         }];
         assert!(matches!(
-            transaction.register_data_file(t, datafile(1, bad_stats), &[]),
+            transaction.register_data_file_fixture(t, datafile(1, bad_stats), &[]),
             Err(Error::NotFound(_))
-        ));
-    }
-
-    #[test]
-    fn register_rejects_an_out_of_range_index_ordinal() {
-        use crate::store::index_encoding::{IndexKeyValue, IntWidth};
-
-        let mut transaction = empty_transaction();
-        let s = transaction.create_schema("s").unwrap();
-        let t = transaction.create_table(s, "t", &[col("a")]).unwrap();
-        let col_a = transaction.state.columns_of(t)[0].id;
-        let index = transaction
-            .create_index(
-                t,
-                &IndexDef {
-                    name: "by_a".into(),
-                    columns: vec![col_a],
-                    unique: true,
-                },
-                &[],
-            )
-            .unwrap();
-
-        // The file has three rows (ordinals 0..=2); an entry at ordinal 3
-        // would index a row id outside the file's range.
-        let entry = FileIndexEntry {
-            index,
-            ordinal: 3,
-            values: vec![Some(IndexKeyValue::Int {
-                value: 7,
-                width: IntWidth::I64,
-            })],
-        };
-        assert!(matches!(
-            transaction.register_data_file(t, datafile(3, vec![]), &[entry]),
-            Err(Error::Constraint(_))
         ));
     }
 
@@ -4546,10 +3899,10 @@ mod tests {
         let s = transaction.create_schema("s").unwrap();
         let t = transaction.create_table(s, "t", &[col("a")]).unwrap();
         let f = transaction
-            .register_data_file(t, datafile(100, vec![]), &[])
+            .register_data_file_fixture(t, datafile(100, vec![]), &[])
             .unwrap();
         let d = transaction
-            .register_delete_file(
+            .register_delete_file_fixture(
                 t,
                 DeleteFile {
                     data_file_id: f,
@@ -4577,7 +3930,7 @@ mod tests {
         // The row-id counter never regresses.
         assert_eq!(stats.next_row_id, 100);
         let f2 = transaction
-            .register_data_file(t, datafile(10, vec![]), &[])
+            .register_data_file_fixture(t, datafile(10, vec![]), &[])
             .unwrap();
         assert_eq!(transaction.data_files_of(t)[0].row_id_start, Some(100));
         let _ = f2;
@@ -4589,7 +3942,7 @@ mod tests {
         let s = transaction.create_schema("s").unwrap();
         let t = transaction.create_table(s, "t", &[col("a")]).unwrap();
         assert!(matches!(
-            transaction.register_delete_file(
+            transaction.register_delete_file_fixture(
                 t,
                 DeleteFile {
                     data_file_id: DataFileId::new(99),
@@ -4627,21 +3980,21 @@ mod tests {
         let s = transaction.create_schema("s").unwrap();
         let t = transaction.create_table(s, "t", &[col("a")]).unwrap();
         let f = transaction
-            .register_data_file(t, datafile(100, vec![]), &[])
+            .register_data_file_fixture(t, datafile(100, vec![]), &[])
             .unwrap();
 
         let first = transaction
-            .register_delete_file(t, delete_file(f), &[])
+            .register_delete_file_fixture(t, delete_file(f), &[])
             .unwrap();
         assert!(matches!(
-            transaction.register_delete_file(t, delete_file(f), &[]),
+            transaction.register_delete_file_fixture(t, delete_file(f), &[]),
             Err(Error::Constraint(_))
         ));
 
         // Expiring the predecessor frees the slot.
         transaction.expire_delete_file(t, first).unwrap();
         transaction
-            .register_delete_file(t, delete_file(f), &[])
+            .register_delete_file_fixture(t, delete_file(f), &[])
             .unwrap();
     }
 
@@ -4651,7 +4004,7 @@ mod tests {
         let s = transaction.create_schema("s").unwrap();
         let t = transaction.create_table(s, "t", &[col("a")]).unwrap();
         transaction
-            .register_data_file(t, datafile(100, vec![]), &[])
+            .register_data_file_fixture(t, datafile(100, vec![]), &[])
             .unwrap();
         transaction.update_table_stats(t, 42, 420).unwrap();
         let stats = transaction.table_stats(t).unwrap();
@@ -4941,385 +4294,7 @@ mod tests {
             .set_option(OptionScope::Global, "other", "v")
             .unwrap();
     }
-
-    /// A `DeleteFile` over `data_file_id` with `delete_count` deletes —
-    /// the repeated literal the removal tests share.
-    fn delete_file_over(data_file_id: DataFileId, delete_count: u64) -> DeleteFile {
-        DeleteFile {
-            data_file_id,
-            path: "d.parquet".into(),
-            path_is_relative: true,
-            format: "parquet".into(),
-            delete_count,
-            file_size_bytes: 50,
-            footer_size: 4,
-            encryption_key: None,
-        }
-    }
-
-    /// A `DataFileValue` carrying per-row ids, placed directly in state —
-    /// only DuckLake's staged path can create one, but the embedding API
-    /// must still maintain deletes against it.
-    fn seed_per_row_id_file(transaction: &mut Transaction, table: TableId, data_file_id: u64) {
-        transaction.state.put_data_file(DataFileValue {
-            data_file_id,
-            table_id: table.get(),
-            begin_snapshot: 1,
-            end_snapshot: None,
-            file_order: None,
-            path: "rewrite.parquet".into(),
-            path_is_relative: true,
-            file_format: "parquet".into(),
-            record_count: 3,
-            file_size_bytes: 1024,
-            footer_size: 64,
-            row_id_start: None,
-            partition_id: None,
-            encryption_key: None,
-            mapping_id: None,
-            partial_max: None,
-            partition_values: vec![],
-            row_group_count: None,
-        });
-    }
-
-    /// One `BIGINT` removal value.
-    fn removal_value(value: i64) -> Vec<Option<IndexKeyValue>> {
-        vec![Some(IndexKeyValue::Int {
-            value: i128::from(value),
-            width: IntWidth::I64,
-        })]
-    }
-
-    #[test]
-    fn delete_removals_land_verbatim_against_a_per_row_id_target() {
-        let mut transaction = empty_transaction();
-        let s = transaction.create_schema("s").unwrap();
-        let t = transaction.create_table(s, "t", &[col("a")]).unwrap();
-        let col_a = transaction.state.columns_of(t)[0].id;
-        let index = transaction
-            .create_index(
-                t,
-                &IndexDef {
-                    name: "by_a".into(),
-                    columns: vec![col_a],
-                    unique: false,
-                },
-                &[],
-            )
-            .unwrap();
-        seed_per_row_id_file(&mut transaction, t, 77);
-
-        transaction
-            .register_delete_file(
-                t,
-                delete_file_over(DataFileId::new(77), 1),
-                &[FileIndexRemoval {
-                    index,
-                    row_id: 42,
-                    values: removal_value(7),
-                }],
-            )
-            .unwrap();
-
-        assert!(
-            transaction
-                .index_entries
-                .iter()
-                .any(|e| e.delete && e.row_id == 42),
-            "the removal is staged under the supplied row id"
-        );
-    }
-
-    /// A `DataFileValue` registered at a dense start whose rows carry
-    /// other ids, with the row-id statistics DuckLake records for the
-    /// embedded column: a merged file, as DuckLake registers one.
-    fn seed_merged_file(transaction: &mut Transaction, table: TableId, data_file_id: u64) {
-        transaction.state.put_data_file(DataFileValue {
-            data_file_id,
-            table_id: table.get(),
-            begin_snapshot: 1,
-            end_snapshot: None,
-            file_order: None,
-            path: "merged.parquet".into(),
-            path_is_relative: true,
-            file_format: "parquet".into(),
-            record_count: 20,
-            file_size_bytes: 1024,
-            footer_size: 64,
-            row_id_start: Some(100),
-            partition_id: None,
-            encryption_key: None,
-            mapping_id: None,
-            partial_max: None,
-            partition_values: vec![],
-            row_group_count: None,
-        });
-        transaction
-            .state
-            .put_file_column_stats(FileColumnStatsValue {
-                data_file_id,
-                table_id: table.get(),
-                column_id: crate::data_file::ROW_ID_FIELD_ID,
-                column_size_bytes: 160,
-                value_count: Some(20),
-                null_count: Some(0),
-                min_value: Some("9".into()),
-                max_value: Some("119".into()),
-                contains_nan: None,
-                extra_stats: None,
-                variant_stats: vec![],
-                min_is_exact: None,
-                max_is_exact: None,
-            });
-    }
-
-    #[test]
-    fn delete_removals_against_a_merged_target_are_checked_against_its_embedded_ids() {
-        let mut transaction = empty_transaction();
-        let s = transaction.create_schema("s").unwrap();
-        let t = transaction.create_table(s, "t", &[col("a")]).unwrap();
-        let col_a = transaction.state.columns_of(t)[0].id;
-        let index = transaction
-            .create_index(
-                t,
-                &IndexDef {
-                    name: "by_a".into(),
-                    columns: vec![col_a],
-                    unique: false,
-                },
-                &[],
-            )
-            .unwrap();
-        seed_merged_file(&mut transaction, t, 91);
-
-        // Row id 9 lies below the dense start yet is the file's lowest
-        // embedded id.
-        transaction
-            .register_delete_file(
-                t,
-                delete_file_over(DataFileId::new(91), 1),
-                &[FileIndexRemoval {
-                    index,
-                    row_id: 9,
-                    values: removal_value(7),
-                }],
-            )
-            .unwrap();
-        assert!(
-            transaction
-                .index_entries
-                .iter()
-                .any(|e| e.delete && e.row_id == 9),
-            "the removal is staged under the embedded row id"
-        );
-    }
-
-    #[test]
-    fn delete_removals_outside_a_merged_targets_embedded_ids_are_refused() {
-        let mut transaction = empty_transaction();
-        let s = transaction.create_schema("s").unwrap();
-        let t = transaction.create_table(s, "t", &[col("a")]).unwrap();
-        let col_a = transaction.state.columns_of(t)[0].id;
-        let index = transaction
-            .create_index(
-                t,
-                &IndexDef {
-                    name: "by_a".into(),
-                    columns: vec![col_a],
-                    unique: false,
-                },
-                &[],
-            )
-            .unwrap();
-        seed_merged_file(&mut transaction, t, 91);
-
-        // Row id 120 would be inside the dense range [100, 120) only if
-        // it were half-open from 100; the file's ids end at 119.
-        let err = transaction
-            .register_delete_file(
-                t,
-                delete_file_over(DataFileId::new(91), 1),
-                &[FileIndexRemoval {
-                    index,
-                    row_id: 120,
-                    values: removal_value(7),
-                }],
-            )
-            .unwrap_err();
-        assert!(matches!(err, Error::Constraint(_)), "{err}");
-    }
-
-    #[test]
-    fn delete_removals_are_range_checked_against_a_dense_target() {
-        let mut transaction = empty_transaction();
-        let s = transaction.create_schema("s").unwrap();
-        let t = transaction.create_table(s, "t", &[col("a")]).unwrap();
-        let col_a = transaction.state.columns_of(t)[0].id;
-        let index = transaction
-            .create_index(
-                t,
-                &IndexDef {
-                    name: "by_a".into(),
-                    columns: vec![col_a],
-                    unique: false,
-                },
-                &[],
-            )
-            .unwrap();
-        // Rows 0..=2 land as ids 0..=2; the file's entries ride
-        // registration.
-        let file = transaction
-            .register_data_file(
-                t,
-                datafile(3, vec![]),
-                &[
-                    FileIndexEntry {
-                        index,
-                        ordinal: 0,
-                        values: removal_value(10),
-                    },
-                    FileIndexEntry {
-                        index,
-                        ordinal: 1,
-                        values: removal_value(20),
-                    },
-                    FileIndexEntry {
-                        index,
-                        ordinal: 2,
-                        values: removal_value(30),
-                    },
-                ],
-            )
-            .unwrap();
-
-        // An id inside the range [0, 3) stages; row id 1 kills value 20.
-        transaction
-            .register_delete_file(
-                t,
-                delete_file_over(file, 1),
-                &[FileIndexRemoval {
-                    index,
-                    row_id: 1,
-                    values: removal_value(20),
-                }],
-            )
-            .unwrap();
-        assert!(
-            transaction
-                .index_entries
-                .iter()
-                .any(|e| e.delete && e.row_id == 1)
-        );
-    }
-
-    #[test]
-    fn delete_removals_outside_a_dense_targets_range_are_refused() {
-        let mut transaction = empty_transaction();
-        let s = transaction.create_schema("s").unwrap();
-        let t = transaction.create_table(s, "t", &[col("a")]).unwrap();
-        let col_a = transaction.state.columns_of(t)[0].id;
-        let index = transaction
-            .create_index(
-                t,
-                &IndexDef {
-                    name: "by_a".into(),
-                    columns: vec![col_a],
-                    unique: false,
-                },
-                &[],
-            )
-            .unwrap();
-        let file = transaction
-            .register_data_file(
-                t,
-                datafile(3, vec![]),
-                &[
-                    FileIndexEntry {
-                        index,
-                        ordinal: 0,
-                        values: removal_value(10),
-                    },
-                    FileIndexEntry {
-                        index,
-                        ordinal: 1,
-                        values: removal_value(20),
-                    },
-                    FileIndexEntry {
-                        index,
-                        ordinal: 2,
-                        values: removal_value(30),
-                    },
-                ],
-            )
-            .unwrap();
-
-        // The file holds ids 0..=2, so row id 3 names no row of it.
-        let err = transaction
-            .register_delete_file(
-                t,
-                delete_file_over(file, 1),
-                &[FileIndexRemoval {
-                    index,
-                    row_id: 3,
-                    values: removal_value(30),
-                }],
-            )
-            .unwrap_err();
-        assert!(matches!(err, Error::Constraint(_)), "{err}");
-    }
-
-    #[test]
-    fn delete_removals_against_a_dense_target_whose_range_overflows_are_refused() {
-        let mut transaction = empty_transaction();
-        let s = transaction.create_schema("s").unwrap();
-        let t = transaction.create_table(s, "t", &[col("a")]).unwrap();
-        let col_a = transaction.state.columns_of(t)[0].id;
-        let index = transaction
-            .create_index(
-                t,
-                &IndexDef {
-                    name: "by_a".into(),
-                    columns: vec![col_a],
-                    unique: false,
-                },
-                &[],
-            )
-            .unwrap();
-        // A dense file whose recorded range end runs off the top of u64:
-        // start + record_count cannot be represented, so no id is in range.
-        transaction.state.put_data_file(DataFileValue {
-            data_file_id: 88,
-            table_id: t.get(),
-            begin_snapshot: 1,
-            end_snapshot: None,
-            file_order: None,
-            path: "dense.parquet".into(),
-            path_is_relative: true,
-            file_format: "parquet".into(),
-            record_count: 3,
-            file_size_bytes: 1024,
-            footer_size: 64,
-            row_id_start: Some(u64::MAX - 1),
-            partition_id: None,
-            encryption_key: None,
-            mapping_id: None,
-            partial_max: None,
-            partition_values: vec![],
-            row_group_count: None,
-        });
-
-        let err = transaction
-            .register_delete_file(
-                t,
-                delete_file_over(DataFileId::new(88), 1),
-                &[FileIndexRemoval {
-                    index,
-                    row_id: u64::MAX,
-                    values: removal_value(30),
-                }],
-            )
-            .unwrap_err();
-        assert!(matches!(err, Error::Constraint(_)), "{err}");
-    }
 }
+
+#[cfg(test)]
+mod fixtures;

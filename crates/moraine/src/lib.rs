@@ -325,12 +325,12 @@ pub use catalog::{
     CensusRequest, ColumnAlteration, ColumnDef, ColumnId, ColumnInfo, ColumnOrder, ColumnStats,
     CommitMember, CompactStoreReport, CompactStoreRequest, CompactionTarget, DataFile, DataFileId,
     DataFileInfo, DeleteFile, DeleteFileId, DeleteFileInfo, ExcludedPositions, FileColumnStats,
-    FileIndexEntry, FileIndexRemoval, FileRowCandidate, FileVariantStats, FlushedDataFile,
-    IndexComparison, IndexDef, IndexEntry, IndexId, IndexInfo, IndexMaintenance, IndexPredicate,
-    IndexPredicateRows, IndexReadIdentity, IndexReadScope, IndexState, IndexVerification,
-    InlineChunk, LiveCount, LocatedDeletion, LocatedRowScan, MAX_CATALOG_VERSION, MacroId,
-    MacroImplementationDef, MacroInfo, MacroParameterDef, MaintenanceBoundary, MaintenanceCoverage,
-    MaintenanceKind, MaintenanceProgress, MaintenanceReport, MaintenanceRequest, MaintenanceState,
+    FileRowCandidate, FileVariantStats, FlushedDataFile, IndexComparison, IndexDef, IndexId,
+    IndexInfo, IndexMaintenance, IndexPredicate, IndexPredicateRows, IndexReadIdentity,
+    IndexReadScope, IndexState, IndexVerification, InlineChunk, LiveCount, LocatedDeletion,
+    LocatedRowScan, MAX_CATALOG_VERSION, MacroId, MacroImplementationDef, MacroInfo,
+    MacroParameterDef, MaintenanceBoundary, MaintenanceCoverage, MaintenanceKind,
+    MaintenanceProgress, MaintenanceReport, MaintenanceRequest, MaintenanceState,
     MaintenanceStatusPass, MaintenanceStatusStep, MappingId, MappingInfo, MergeOutcome,
     MergedSource, MigrationRequest, NameMappingDef, OptionScope, PartitionColumnDef, PartitionId,
     PartitionSpec, PathIdentity, ReadOnlyCatalog, ReadScope, RecentRow, ReplacedDeleteFile,
@@ -371,4 +371,8 @@ pub use transaction::{
 };
 
 mod maintenance_schedule;
+#[cfg(test)]
+pub(crate) use catalog::IndexEntry;
+#[cfg(test)]
+pub(crate) use catalog::{FileIndexEntry, FileIndexRemoval};
 pub use maintenance_schedule::{MaintenanceDue, MaintenancePolicy, maintenance_definition};

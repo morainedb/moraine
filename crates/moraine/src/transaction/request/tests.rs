@@ -192,7 +192,7 @@ async fn request_tolerates_benign_commits_after_its_baseline() {
     let (events, baseline) = seed_table(&catalog, "events").await;
     catalog
         .commit(async |tx| {
-            tx.register_data_file(orders, parquet("orders-0.parquet"), &[])
+            tx.register_data_file(orders, parquet("orders-0.parquet"))
                 .await?;
             tx.add_column(events, &column("c")).await?;
             Ok(())
@@ -507,7 +507,7 @@ async fn request_statistics_rebase_over_a_concurrent_append() {
     // Another writer appends ten rows between our baseline and our commit.
     catalog
         .commit(async |tx| {
-            tx.register_data_file(table, parquet("orders-0.parquet"), &[])
+            tx.register_data_file(table, parquet("orders-0.parquet"))
                 .await?;
             tx.update_column_stats(table, column, bounds("5", "50"))
                 .await
@@ -1982,7 +1982,6 @@ async fn seed_indexed_table(catalog: &Catalog) -> (TableId, crate::catalog::Inde
                         columns: vec![a],
                         unique: false,
                     },
-                    &[],
                 )
                 .await?;
             *found.lock().unwrap() = Some(index);
@@ -2046,7 +2045,7 @@ async fn requests_derive_index_entries_from_the_files_and_rows_they_name() {
     let unsupplied = catalog.commit_request(&request).await.unwrap_err();
     assert!(matches!(unsupplied, Error::Constraint(_)), "{unsupplied}");
     let registered = catalog
-        .commit_request_deriving(&request, Some(data_store.clone()), "")
+        .commit_request_with_data_store(&request, data_store.clone(), "")
         .await
         .unwrap();
     let CreatedId::DataFile(file_id) = registered.created[0].1 else {
@@ -2060,7 +2059,7 @@ async fn requests_derive_index_entries_from_the_files_and_rows_they_name() {
 
     let (schema, body) = inline_ipc(&bigint_batch(&[40]));
     let inlined = catalog
-        .commit_request_deriving(
+        .commit_request_with_data_store(
             &CommitRequest {
                 baseline: registered.snapshot.unwrap(),
                 operations: vec![
@@ -2081,7 +2080,7 @@ async fn requests_derive_index_entries_from_the_files_and_rows_they_name() {
                     },
                 ],
             },
-            Some(data_store),
+            data_store,
             "",
         )
         .await

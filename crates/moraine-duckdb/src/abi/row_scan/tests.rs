@@ -185,7 +185,6 @@ fn row_scan_fixture() -> (MoraineCatalogHandle, moraine::TableId, moraine::DataF
                             partition_values: vec![],
                             column_stats: vec![],
                         },
-                        &[],
                     )
                     .await?;
                 for index in 0..128 {

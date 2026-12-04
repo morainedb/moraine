@@ -661,6 +661,12 @@ impl Catalog {
         let snapshot = self.table_snapshot(table, TableRead::IndexCreation).await?;
         require_data_store(&snapshot, table, has_data_store)?;
         if let Some(existing) = snapshot.index_by_name(table, &def.name) {
+            if !existing.derived_only {
+                return Err(Error::Constraint(format!(
+                    "index {} has legacy entries; drop and rebuild it",
+                    def.name
+                )));
+            }
             return match existing.state {
                 IndexState::Ready => Err(Error::AlreadyExists(format!(
                     "index {} on table {table}",

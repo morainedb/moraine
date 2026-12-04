@@ -55,9 +55,6 @@ struct IndexesBindData : public duckdb::FunctionData {
 		bool unique;
 		bool building;
 		std::string state;
-		uint64_t certified_at;
-		bool has_certificate;
-		bool derived_only;
 	};
 	std::vector<Row> rows;
 
@@ -94,14 +91,12 @@ duckdb::unique_ptr<duckdb::FunctionData> IndexesBind(duckdb::ClientContext &cont
 	}
 	for (auto &desc : descs) {
 		bind_data->rows.push_back({static_cast<int64_t>(desc.index_id), std::string(desc.name), desc.unique,
-		                           desc.building, IndexStateName(desc.state), desc.certified_at, desc.has_certificate,
-		                           desc.derived_only});
+		                           desc.building, IndexStateName(desc.state)});
 	}
 
-	return_types = {duckdb::LogicalType::BIGINT,  duckdb::LogicalType::VARCHAR, duckdb::LogicalType::BOOLEAN,
-	                duckdb::LogicalType::BOOLEAN, duckdb::LogicalType::VARCHAR, duckdb::LogicalType::UBIGINT,
-	                duckdb::LogicalType::BOOLEAN};
-	names = {"index_id", "index_name", "is_unique", "is_building", "state", "certified_at", "derived_only"};
+	return_types = {duckdb::LogicalType::BIGINT, duckdb::LogicalType::VARCHAR, duckdb::LogicalType::BOOLEAN,
+	                duckdb::LogicalType::BOOLEAN, duckdb::LogicalType::VARCHAR};
+	names = {"index_id", "index_name", "is_unique", "is_building", "state"};
 	return bind_data;
 }
 
@@ -132,10 +127,6 @@ void IndexesImpl(duckdb::ClientContext &, duckdb::TableFunctionInput &data, duck
 		output.SetValue(2, i, duckdb::Value::BOOLEAN(row.unique));
 		output.SetValue(3, i, duckdb::Value::BOOLEAN(row.building));
 		output.SetValue(4, i, duckdb::Value(row.state));
-		output.SetValue(5, i,
-		                row.has_certificate ? duckdb::Value::UBIGINT(row.certified_at)
-		                                    : duckdb::Value(duckdb::LogicalType::UBIGINT));
-		output.SetValue(6, i, duckdb::Value::BOOLEAN(row.derived_only));
 	}
 	state.offset += count;
 	output.SetChildCardinality(count);
@@ -685,11 +676,7 @@ bool IndexReadTable(const duckdb::TableFunction &function, const duckdb::Functio
 	return true;
 }
 
-// moraine_index_verify: recomputes the entries from the rows and reports the
-// difference. One row of counts, then the snapshot the index is certified
-// at, NULL when it is not. A clean index reports zeros for missing, dead
-// and mismatched. A read-write attach records the outcome; a read-only one
-// reports without writing.
+// Recomputes entries from the rows and reports discrepancies without writing.
 
 struct IndexVerifyBindData : public duckdb::FunctionData {
 	std::string catalog_name;
@@ -746,9 +733,6 @@ void IndexVerifyImpl(duckdb::ClientContext &, duckdb::TableFunctionInput &data, 
 	for (duckdb::idx_t column = 0; column < 5; column++) {
 		output.SetValue(column, 0, duckdb::Value::UBIGINT(counts[column]));
 	}
-	output.SetValue(5, 0,
-	                report.has_certificate ? duckdb::Value::UBIGINT(report.certified_at)
-	                                       : duckdb::Value(duckdb::LogicalType::UBIGINT));
 	output.SetChildCardinality(1);
 	state.emitted = true;
 }
@@ -762,8 +746,8 @@ duckdb::unique_ptr<duckdb::FunctionData> VerifyBind(duckdb::ClientContext &, duc
 	bind_data->table_name = input.inputs[2].GetValue<std::string>();
 	bind_data->index_name = input.inputs[3].GetValue<std::string>();
 	return_types = {duckdb::LogicalType::UBIGINT, duckdb::LogicalType::UBIGINT, duckdb::LogicalType::UBIGINT,
-	                duckdb::LogicalType::UBIGINT, duckdb::LogicalType::UBIGINT, duckdb::LogicalType::UBIGINT};
-	names = {"stored", "expected", "missing", "dead", "mismatched", "certified_at"};
+	                duckdb::LogicalType::UBIGINT, duckdb::LogicalType::UBIGINT};
+	names = {"stored", "expected", "missing", "dead", "mismatched"};
 	return bind_data;
 }
 

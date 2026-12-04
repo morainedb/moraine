@@ -277,7 +277,7 @@ async fn table_with(catalog: &Catalog, columns: &[&str], files: Vec<DataFile>) -
                 .await?;
             let table = tx.create_table(schema, "orders", &defs).await?;
             for file in files.clone() {
-                tx.register_data_file(table, file, &[]).await?;
+                tx.register_data_file(table, file).await?;
             }
             created.set(Some(table));
             Ok(())
@@ -541,7 +541,6 @@ async fn rows_deleted_at_the_snapshot_are_omitted() {
                     footer_size: delete_footer,
                     encryption_key: None,
                 },
-                &[],
             )
             .await
             .map(|_| ())
@@ -614,7 +613,6 @@ async fn repeated_summary_positions_read_only_the_live_version() {
                     footer_size: delete_footer,
                     encryption_key: None,
                 },
-                &[],
             )
             .await
             .map(|_| ())
@@ -666,7 +664,7 @@ async fn inlined_rows_decode_from_their_chunk() {
     let table = table_with(&catalog, &["a"], vec![]).await;
     catalog
         .commit(async |tx| {
-            tx.inline_insert(table, &inline_chunk(&[7, 8, 9]), &[])
+            tx.inline_insert(table, &inline_chunk(&[7, 8, 9]))
                 .await
                 .map(|_| ())
         })
@@ -699,14 +697,14 @@ async fn an_inlined_row_deleted_at_the_snapshot_is_refused() {
     let table = table_with(&catalog, &["a"], vec![]).await;
     catalog
         .commit(async |tx| {
-            tx.inline_insert(table, &inline_chunk(&[7, 8]), &[])
+            tx.inline_insert(table, &inline_chunk(&[7, 8]))
                 .await
                 .map(|_| ())
         })
         .await
         .unwrap();
     catalog
-        .commit(async |tx| tx.inline_delete(table, 1, &[]).await)
+        .commit(async |tx| tx.inline_delete(table, 1).await)
         .await
         .unwrap();
 
@@ -829,7 +827,6 @@ async fn an_older_snapshot_still_serves_a_row_deleted_later() {
                     footer_size: delete_footer,
                     encryption_key: None,
                 },
-                &[],
             )
             .await
             .map(|_| ())
@@ -919,7 +916,6 @@ async fn a_file_the_snapshot_does_not_hold_is_refused() {
                     footer_size: footer_b,
                     ..datafile(2)
                 },
-                &[],
             )
             .await
             .map(|_| ())
@@ -1045,7 +1041,6 @@ async fn a_position_a_replacement_delete_file_deletes_later_is_still_served() {
                     footer_size: delete_footer,
                     encryption_key: None,
                 },
-                &[],
             )
             .await
             .map(|_| ())

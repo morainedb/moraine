@@ -87,6 +87,7 @@ means `ReadOnlyCatalog`.
 | `scan_schemas`, `scan_tables_in`, `scan_views_in`, `scan_macros_in`, `scan_columns_of`, `scan_data_files_of`, `scan_delete_files_of`, `scan_indexes_of`, `scan_mappings_of` | `CatalogCursor<T>` | `ReadScope` only |
 | `recent_rows`, `recent_rows_at`, `recent_row` | inlined rows as `RecentRow` | catalog |
 | `index_lookup`, `index_lookup_many`, `index_range`, `index_nulls` | candidate row ids at head | catalog |
+| `index_key_rows` | `Option<Vec<u64>>`: exact complete-key matches, or `None` when declined | catalog |
 | `locate_row_ids`, `scan_rows_at`, `locate_row_positions_at`, `index_predicate_rows` | row positions and scans through a `DataStore` | catalog |
 | `warm_tables`, `verify_index`, `store_census`, `maintenance_status` | cache warm-up, index audit, store weight, past passes | catalog |
 
@@ -152,11 +153,12 @@ anything is
 staged; benign races replay it. The `CommitReceipt` reports the minted
 snapshot, `None` for an options-only request, the id every placeholder
 resolved to, and the deferred-maintenance indexes the commit left for
-`repair_deferred_indexes`. A request supplies no index entries:
-`Catalog::commit_request_deriving(&CommitRequest, Option<DataStore>, &str)`
-derives them, reading the files it registers from the given data store under
-its prefix and the rows it inlines from the request, and removing those of the
-positions it deletes; `commit_request` refuses a write to an indexed table.
+`repair_deferred_indexes`. Writes derive index entries from rows; callers
+supply no entries or removals.
+`Transaction::set_data_store` provides Parquet access. Inline-only writes need
+no data store. `commit_request_with_data_store` provides the same access for
+requests.
+Missing required data aborts the commit.
 
 ## Errors
 
@@ -198,9 +200,9 @@ Mutation methods on `Transaction` are async.
 | Macros | `create_macro`, `drop_macro` |
 | Partitioning | `set_partitioning` (an empty spec is a live record of an unpartitioned table, as DuckLake writes a reset), `clear_partitioning` |
 | Sorting | `set_sorting`, `clear_sorting`. A sort change does not advance the schema version. |
-| Indexes | `create_index`, `create_index_ordered`, `create_index_ordered_with_maintenance`, `create_index_staged`, `create_index_staged_ordered`, `create_index_staged_ordered_with_maintenance`, `build_index_step`, `record_index_verification`, `drop_index` |
-| Data files | `register_data_file`, carrying column statistics, partition values, and index entries. `expire_data_file`. `merge_data_files`, which removes the merged sources outright, schedules their files, and registers the outputs backdated under the sources' row ids and snapshots. `rewrite_data_files`, which ends the sources and their delete files with history, registers the outputs at the commit under preserved row ids, moves the bytes, and keeps the gross row count so bounds stay inexact. `expire_data_file` drops the table's column bounds with the file for the same reason. `drop_data_file` ends a file a delete emptied the same way, recording a delete of that file rather than a compaction, so a concurrent insert conflicts as DuckLake's would. `register_data_file_mapped` reads the file's columns through a name mapping; `create_name_mapping` records one, with its id from the data-file counter as DuckLake allocates it. `note_delete_attempt` records a delete that matched no rows, which conflicts with a concurrent insert and stores nothing. |
-| Delete files | `register_delete_file`, carrying index removals; `register_delete_file_replacing`, which removes the data file's superseded delete file outright, schedules its removal, and records the new file from the earliest deletion it carries forward with its own deletions dated to the commit; `register_delete_file_dated`, which records a file of earlier deletions, as a flush of inline file deletions writes them, from the given snapshot and partial up to a given one, replacing the superseded file the same way when asked. `expire_delete_file` |
+| Indexes | `create_index`, `create_index_ordered`, `create_index_staged`, `drop_index` |
+| Data files | `register_data_file`, carrying column statistics and partition values. `expire_data_file`. `merge_data_files`, which removes the merged sources outright, schedules their files, and registers the outputs backdated under the sources' row ids and snapshots. `rewrite_data_files`, which ends the sources and their delete files with history, registers the outputs at the commit under preserved row ids, moves the bytes, and keeps the gross row count so bounds stay inexact. `expire_data_file` drops the table's column bounds with the file for the same reason. `drop_data_file` ends a file a delete emptied the same way, recording a delete of that file rather than a compaction, so a concurrent insert conflicts as DuckLake's would. `register_data_file_mapped` reads the file's columns through a name mapping; `create_name_mapping` records one, with its id from the data-file counter as DuckLake allocates it. `note_delete_attempt` records a delete that matched no rows, which conflicts with a concurrent insert and stores nothing. |
+| Delete files | `register_delete_file`; `register_delete_file_replacing`, which removes the data file's superseded delete file outright, schedules its removal, and records the new file from the earliest deletion it carries forward with its own deletions dated to the commit; `register_delete_file_dated`, which records a file of earlier deletions, as a flush of inline file deletions writes them, from the given snapshot and partial up to a given one, replacing the superseded file the same way when asked. `expire_delete_file` |
 | Statistics | `update_table_stats`, `update_column_stats` |
 | Tags | `set_tag`, `remove_tag` on a schema, table, or view; `set_column_tag`, `remove_column_tag` on a column, whose tags travel on its record; `set_view_column_tag`, `remove_view_column_tag` on a view's column, named rather than numbered, whose tags travel on the view's record without versioning it. A request names a created target through a `TagRef` placeholder. |
 | Options | `set_option`, `unset_option`. An options-only commit mints no snapshot. |
@@ -220,7 +222,7 @@ itself, so they are `Catalog` methods or associated functions.
 |---|---|
 | `commit`, `commit_group` | The closure commit path. |
 | `set_option`, `adopt_data_path`, `rewrite_data_path` | One-option commits that load no unrelated entities. |
-| `create_index`, `drop_index`, `create_index_staged`, `create_index_staged_with_maintenance`, `repair_deferred_indexes`, `certify_index` | Index builds reading data files through a `DataStore`, over one or many commits. |
+| `create_index`, `drop_index`, `create_index_staged`, `create_index_staged_with_maintenance`, `repair_deferred_indexes` | Index builds reading data files through a `DataStore`, over one or many commits. |
 | `maintain(MaintenanceRequest)`, `record_maintenance_pass`, `reclaim_index_entries`, `reregister_stranded_inline_schemas` | A bounded maintenance pass that mints no snapshot, and its pieces for a host that sequences them itself. |
 | `compact_store(CompactStoreRequest)` | Merges a subspace's sorted runs into one. Needs the writer. |
 | `create_checkpoint(lifetime)`, and the associated `delete_checkpoint` and `checkpoints` | Mint, release, or list checkpoints. None fences a writer. |

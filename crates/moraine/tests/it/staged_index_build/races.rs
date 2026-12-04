@@ -40,7 +40,7 @@ async fn seeded_files(files: usize) -> (Catalog, TableId, Arc<GatedReadStore>) {
             let main = tx.schema_by_name("main").await.unwrap().unwrap().id;
             let table = tx.create_table(main, "orders", &[col("a")]).await?;
             for file in &registrations {
-                tx.register_data_file(table, file.clone(), &[]).await?;
+                tx.register_data_file(table, file.clone()).await?;
             }
             created.set(Some(table));
             Ok(())
@@ -146,19 +146,25 @@ async fn expiry_during_build(files: usize, step: usize) {
             1
         );
     }
+    let batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)])),
+        vec![Arc::new(Int64Array::from(vec![999]))],
+    )
+    .unwrap();
+    let (file_size_bytes, footer_size) =
+        crate::fixtures::write_parquet(gate.as_ref(), "main/orders/replacement.parquet", &batch)
+            .await;
     catalog
         .commit(async |tx| {
+            tx.set_data_store(DataStore::new(gate.clone()), "");
             tx.register_data_file(
                 table,
                 moraine::DataFile {
                     path: "replacement.parquet".into(),
+                    file_size_bytes,
+                    footer_size,
                     ..datafile(1)
                 },
-                &[moraine::FileIndexEntry {
-                    index,
-                    ordinal: 0,
-                    values: vec![Some(int(first_expired))],
-                }],
             )
             .await?;
             Ok(())
@@ -225,11 +231,7 @@ fn inline_chunk(value: i64) -> moraine::InlineChunk {
 async fn a_buffered_inline_row_is_not_restored_after_deletion() {
     let (catalog, table, gate) = seeded_files(1).await;
     catalog
-        .commit(async |tx| {
-            tx.inline_insert(table, &inline_chunk(99), &[])
-                .await
-                .map(|_| ())
-        })
+        .commit(async |tx| tx.inline_insert(table, &inline_chunk(99)).await.map(|_| ()))
         .await
         .unwrap();
     let definition = def(true);
@@ -244,19 +246,7 @@ async fn a_buffered_inline_row_is_not_restored_after_deletion() {
     let delete = async {
         gate.arrival().await;
         catalog
-            .commit(async |tx| {
-                let index = tx.index_by_name(table, "by_a").await.unwrap().unwrap().id;
-                tx.inline_delete(
-                    table,
-                    2,
-                    &[moraine::FileIndexRemoval {
-                        index,
-                        row_id: 2,
-                        values: vec![Some(int(99))],
-                    }],
-                )
-                .await
-            })
+            .commit(async |tx| tx.inline_delete(table, 2).await)
             .await
             .unwrap();
         gate.open();
@@ -308,7 +298,7 @@ async fn empty_and_inline_only_tables_need_no_data_store() {
             .commit(async |tx| {
                 tx.expire_data_file(table, file).await?;
                 if inline {
-                    tx.inline_insert(table, &inline_chunk(99), &[]).await?;
+                    tx.inline_insert(table, &inline_chunk(99)).await?;
                 }
                 Ok(())
             })

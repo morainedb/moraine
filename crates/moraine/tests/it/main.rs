@@ -33,3 +33,6 @@ mod staged_index_build;
 mod tags;
 mod views_options;
 mod wal_store;
+
+#[path = "../support/seed_index.rs"]
+mod seed_index;

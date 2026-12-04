@@ -2,19 +2,19 @@ use crate::helpers::*;
 
 /// 100,000 rows in two files where every `(c, a)` pair with `c` in 0..4
 /// exists, so a cross product of key columns always names rows the keys
-/// do not. A certified unique index covers `(c, a)`.
+/// do not. A unique index covers `(c, a)`.
 fn keyed_table(run: &dyn Fn(&str) -> String) {
     run("CREATE TABLE lake.main.t AS SELECT i%4 AS c, i//4 AS a,
              repeat(md5(i::VARCHAR),6) AS payload FROM range(50000) r(i);
          INSERT INTO lake.main.t SELECT i%4, i//4,
              repeat(md5(i::VARCHAR),6) FROM range(50000,100000) r(i);
          CREATE UNIQUE INDEX by_ca ON lake.main.t(c, a);");
-    let certified = run("SELECT * FROM moraine_index_verify('lake','main','t','by_ca');");
+    let report = run("SELECT * FROM moraine_index_verify('lake','main','t','by_ca');");
     assert!(
-        certified
+        report
             .lines()
-            .any(|line| line.starts_with("100000,100000,0,0,0,")),
-        "the index did not verify clean: {certified}"
+            .any(|line| line.starts_with("100000,100000,0,0,0")),
+        "the index did not verify clean: {report}"
     );
 }
 

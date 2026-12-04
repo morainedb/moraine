@@ -5,19 +5,19 @@
 
 use crate::helpers::*;
 
-/// Two files of permuted keys with a certified unique index on `a`.
-fn certified_table(run: &dyn Fn(&str) -> String) {
+/// Two files of permuted keys with a unique index on `a`.
+fn indexed_table(run: &dyn Fn(&str) -> String) {
     run("CREATE TABLE lake.main.t AS SELECT (i*7919)%100000 AS a,
              repeat(md5(i::VARCHAR),6) AS b FROM range(50000) r(i);
          INSERT INTO lake.main.t SELECT (i*7919)%100000,
              repeat(md5(i::VARCHAR),6) FROM range(50000,100000) r(i);
          CREATE UNIQUE INDEX by_a ON lake.main.t(a);");
-    let certified = run("SELECT * FROM moraine_index_verify('lake','main','t','by_a');");
+    let report = run("SELECT * FROM moraine_index_verify('lake','main','t','by_a');");
     assert!(
-        certified
+        report
             .lines()
-            .any(|line| line.starts_with("100000,100000,0,0,0,")),
-        "the index did not verify clean: {certified}"
+            .any(|line| line.starts_with("100000,100000,0,0,0")),
+        "the index did not verify clean: {report}"
     );
 }
 
@@ -31,7 +31,7 @@ fn a_predicate_in_a_writing_transaction_reads_committed_and_local_rows() {
         data.path().display()
     );
     let run = |sql: &str| run_ducklake_sql_with_options(store.path(), data.path(), &meta, sql);
-    certified_table(&run);
+    indexed_table(&run);
 
     let result = run("BEGIN;
         INSERT INTO lake.main.t VALUES (100001, 'local');
@@ -68,7 +68,7 @@ fn a_predicate_in_a_writing_transaction_reads_local_inlined_rows() {
         data.path().display()
     );
     let run = |sql: &str| run_ducklake_sql_with_options(store.path(), data.path(), &meta, sql);
-    certified_table(&run);
+    indexed_table(&run);
 
     let result = run("BEGIN;
         INSERT INTO lake.main.t VALUES (100001, 'local'), (100002, 'other');
@@ -107,7 +107,7 @@ fn a_predicate_after_a_local_update_sees_the_new_version_once() {
         data.path().display()
     );
     let run = |sql: &str| run_ducklake_sql_with_options(store.path(), data.path(), &meta, sql);
-    certified_table(&run);
+    indexed_table(&run);
 
     let result = run("BEGIN;
         UPDATE lake.main.t SET b = 'u' WHERE a = 30001;

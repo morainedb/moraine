@@ -29,8 +29,8 @@ pub struct MoraineIndexPredicate {
 }
 
 /// Resolves a conjunction through a ready index, or declines via `out_covered`.
-/// `out_certified` means every supplied predicate was answered exactly by a
-/// certified index. Original residual predicates remain the caller's
+/// `out_exact` means every supplied predicate was answered exactly by a
+/// catalog-owned index. Original residual predicates remain the caller's
 /// responsibility.
 ///
 /// # Safety
@@ -48,13 +48,13 @@ pub unsafe extern "C" fn moraine_index_predicate_rows(
     out_items: *mut *mut MoraineRowId,
     out_len: *mut usize,
     out_covered: *mut bool,
-    out_certified: *mut bool,
+    out_exact: *mut bool,
     probe: MoraineInterruptProbe,
     probe_ctx: *mut c_void,
     err: *mut MoraineError,
 ) -> i32 {
     let produce = |handle_ref: &MoraineCatalogHandle| -> Result<(Vec<MoraineRowId>, moraine::MemoryReservation), AbiError> {
-        if out_covered.is_null() || out_certified.is_null() || predicates.is_null() {
+        if out_covered.is_null() || out_exact.is_null() || predicates.is_null() {
             return Err(AbiError::invalid_argument(
                 "null predicate or coverage pointer",
             ));
@@ -62,7 +62,7 @@ pub unsafe extern "C" fn moraine_index_predicate_rows(
         // SAFETY: checked non-null; output validity is the caller's contract.
         unsafe {
             *out_covered = false;
-            *out_certified = false;
+            *out_exact = false;
         }
         // SAFETY: caller contract for strings.
         let schema = unsafe { borrow_str(schema_name, "schema_name") }?;
@@ -136,7 +136,7 @@ pub unsafe extern "C" fn moraine_index_predicate_rows(
         // SAFETY: output pointers checked above.
         unsafe {
             *out_covered = true;
-            *out_certified = result.certified_exact;
+            *out_exact = result.exact;
         }
         // SAFETY: caller contract for interrupt callbacks.
         unsafe {
@@ -154,8 +154,7 @@ pub unsafe extern "C" fn moraine_index_predicate_rows(
 /// `out_covered`. Each key lists one value per column in the order of
 /// `columns`; a NULL-bearing key matches no row. `implied` holds kind-6
 /// predicates, one value each, for columns every row holds one value in; an
-/// index may fill its remaining columns from them. `out_certified` means the
-/// index is certified or derived-only, so the rows are the exact answer.
+/// index may fill its remaining columns from them. A covered result is exact.
 /// Free the result with `moraine_index_lookup_free`.
 ///
 /// # Safety
@@ -177,13 +176,12 @@ pub unsafe extern "C" fn moraine_index_key_rows(
     out_items: *mut *mut MoraineRowId,
     out_len: *mut usize,
     out_covered: *mut bool,
-    out_certified: *mut bool,
     probe: MoraineInterruptProbe,
     probe_ctx: *mut c_void,
     err: *mut MoraineError,
 ) -> i32 {
     let produce = |handle_ref: &MoraineCatalogHandle| -> Result<(Vec<MoraineRowId>, moraine::MemoryReservation), AbiError> {
-        if out_covered.is_null() || out_certified.is_null() || columns.is_null() {
+        if out_covered.is_null() || columns.is_null() {
             return Err(AbiError::invalid_argument(
                 "null column or coverage pointer",
             ));
@@ -196,7 +194,6 @@ pub unsafe extern "C" fn moraine_index_key_rows(
         // SAFETY: checked non-null; output validity is the caller's contract.
         unsafe {
             *out_covered = false;
-            *out_certified = false;
         }
         // SAFETY: caller contract for strings.
         let schema = unsafe { borrow_str(schema_name, "schema_name") }?;
@@ -249,18 +246,17 @@ pub unsafe extern "C" fn moraine_index_key_rows(
                 ),
             )
         }?;
-        let Some(result) = result else {
+        let Some(rows) = result else {
             return Ok((Vec::new(), moraine::MemoryReservation::reserve(0)?));
         };
         // SAFETY: output pointers checked above.
         unsafe {
             *out_covered = true;
-            *out_certified = result.certified_exact;
         }
         // SAFETY: caller contract for interrupt callbacks.
         unsafe {
             abi_located_row_ids(handle_ref, probe, probe_ctx, table_id, async {
-                Ok(result.rows)
+                Ok(rows)
             })
         }
     };

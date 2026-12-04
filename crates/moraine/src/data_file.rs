@@ -47,8 +47,10 @@ mod tests;
 use std::{sync::Arc, time::Instant};
 
 use bytes::Bytes;
+#[cfg(test)]
+use futures::TryStreamExt;
 use futures::{
-    StreamExt, TryStreamExt,
+    StreamExt,
     stream::{self, BoxStream},
 };
 use object_store::path::Path;
@@ -157,6 +159,7 @@ pub(crate) enum RowIdSource {
     },
     /// Row ids are file ordinals from 0; a file carrying the embedded
     /// column is refused.
+    #[cfg(test)]
     Ordinal,
 }
 
@@ -174,6 +177,7 @@ fn usize_as_u64(value: usize) -> u64 {
 }
 
 /// Reads entries from one recorded Parquet object.
+#[cfg(test)]
 pub(crate) async fn scoped_read_recorded_entries(
     file: ParquetFile,
     indexed_positions: &[usize],

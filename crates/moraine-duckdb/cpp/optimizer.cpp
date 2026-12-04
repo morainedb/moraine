@@ -215,7 +215,7 @@ void LocateJoinsAgainstIndexReads(duckdb::ClientContext &context, duckdb::unique
 // would save: a probe costs about 3 ms, about what scanning a megabyte does.
 constexpr duckdb::idx_t MIN_PRUNABLE_TABLE_BYTES = 4ULL * 1024 * 1024;
 
-// Candidate rows and exact-answer certification at the scan's snapshot.
+// Candidate rows and whether they answer the predicates exactly.
 struct ResolvedPredicate {
 	duckdb::optional_ptr<duckdb::DuckLakeTableEntry> table;
 	std::string catalog_name;
@@ -225,7 +225,7 @@ struct ResolvedPredicate {
 	// The snapshot the scan reads, which a positional change names so
 	// DuckLake refuses it against a newer view.
 	uint64_t snapshot_id = 0;
-	bool certified = false;
+	bool exact = false;
 	// Rows the transaction inserted into the table, which the index, which
 	// describes committed rows, cannot know: inlined ones the located scan
 	// serves from the transaction's buffer, ones in files it wrote need
@@ -242,7 +242,7 @@ struct QualifiedScan {
 	duckdb::DuckLakeFunctionInfo *info;
 	duckdb::shared_ptr<duckdb::DuckLakeTransaction> transaction;
 
-	ResolvedPredicate Resolved(std::vector<MoraineRowId> rows, bool certified) const {
+	ResolvedPredicate Resolved(std::vector<MoraineRowId> rows, bool exact) const {
 		return ResolvedPredicate {
 		    table,
 		    table->ParentCatalog().GetName().GetIdentifierName(),
@@ -250,7 +250,7 @@ struct QualifiedScan {
 		    table->name.GetIdentifierName(),
 		    std::move(rows),
 		    info->snapshot.snapshot_id,
-		    certified,
+		    exact,
 		    transaction->GetTransactionLocalInlinedData(info->table_id) != nullptr,
 		    !transaction->GetTransactionLocalFiles(info->table_id).empty(),
 		};
@@ -411,10 +411,10 @@ ResolveIndexedPredicate(duckdb::ClientContext &context, duckdb::Optimizer &optim
 	OwnedArray<MoraineRowId> rows(moraine_index_lookup_free);
 	bool covered = false;
 	MoraineError error {};
-	bool certified = false;
+	bool exact = false;
 	auto code = moraine_index_predicate_rows(
 	    handle, schema_name.c_str(), table_name.c_str(), predicates.predicates.data(), predicates.predicates.size(),
-	    rows.OutItems(), rows.OutLen(), &covered, &certified, moraine_shim_is_interrupted, &context, &error);
+	    rows.OutItems(), rows.OutLen(), &covered, &exact, moraine_shim_is_interrupted, &context, &error);
 	if (code == MORAINE_INTERRUPTED) {
 		ThrowMoraineError(error);
 	}
@@ -426,16 +426,11 @@ ResolveIndexedPredicate(duckdb::ClientContext &context, duckdb::Optimizer &optim
 		return std::nullopt;
 	}
 
-	return qualified->Resolved(std::vector<MoraineRowId>(rows.begin(), rows.end()), certified && complete);
+	return qualified->Resolved(std::vector<MoraineRowId>(rows.begin(), rows.end()), exact && complete);
 }
 
-// Resolves a delete's whole predicate, the scan's pushed filters, the filter
-// DuckDB kept above it, and the IN lists it planned as MARK joins, as a set
-// of complete keys through an index over exactly those columns. Every row the
-// keys name is an answer and no predicate is left over, so the result is
-// certified whenever the index is. Declines when any conjunct is not an
-// equality list, when the columns match no index, or when the keys outnumber
-// what a probe collects.
+// Resolves the whole predicate, including pushed filters and MARK joins,
+// through complete equality keys. Declines unsupported or oversized key sets.
 std::optional<ResolvedPredicate> ResolveKeySet(duckdb::ClientContext &context, duckdb::Optimizer &optimizer,
                                                duckdb::LogicalGet &get, duckdb::LogicalFilter &filter,
                                                const std::vector<duckdb::LogicalComparisonJoin *> &marks) {
@@ -594,11 +589,10 @@ std::optional<ResolvedPredicate> ResolveKeySet(duckdb::ClientContext &context, d
 	auto table_name = table.name.GetIdentifierName();
 	OwnedArray<MoraineRowId> rows(moraine_index_lookup_free);
 	bool covered = false;
-	bool certified = false;
 	MoraineError error {};
 	auto code = moraine_index_key_rows(handle, schema_name.c_str(), table_name.c_str(), fields.data(), fields.size(),
 	                                   lookup_keys.data(), lookup_keys.size(), implied.predicates.data(),
-	                                   implied.predicates.size(), rows.OutItems(), rows.OutLen(), &covered, &certified,
+	                                   implied.predicates.size(), rows.OutItems(), rows.OutLen(), &covered,
 	                                   moraine_shim_is_interrupted, &context, &error);
 	if (code == MORAINE_INTERRUPTED) {
 		ThrowMoraineError(error);
@@ -610,7 +604,7 @@ std::optional<ResolvedPredicate> ResolveKeySet(duckdb::ClientContext &context, d
 	if (!covered) {
 		return std::nullopt;
 	}
-	return qualified->Resolved(std::vector<MoraineRowId>(rows.begin(), rows.end()), certified);
+	return qualified->Resolved(std::vector<MoraineRowId>(rows.begin(), rows.end()), true);
 }
 
 // DuckLake's file list over exactly the given entries. DuckLake rebuilds a
@@ -826,7 +820,7 @@ duckdb::Value PositionalFiles(const OwnedArray<MoraineLocatedFile> &files) {
 	return duckdb::Value::LIST(duckdb::LogicalType::STRUCT(fields), std::move(entries));
 }
 
-// Replace an exactly answered, certified delete with positional deletion.
+// Replace an exactly answered delete with positional deletion.
 // Residual predicates and unsupported delete formats retain the scan.
 bool RewriteDeleteByIndexedPredicate(duckdb::ClientContext &context, duckdb::Optimizer &optimizer,
                                      duckdb::unique_ptr<duckdb::LogicalOperator> &plan,
@@ -836,11 +830,11 @@ bool RewriteDeleteByIndexedPredicate(duckdb::ClientContext &context, duckdb::Opt
 		return false;
 	}
 	// No residual predicate may survive, because none is evaluated; and the
-	// index's answer stands in for the scan's, so it must be certified.
+	// index's answer stands in for the scan's, so it must be exact.
 	auto &table = *found.table;
 	auto &catalog = table.ParentCatalog().Cast<duckdb::DuckLakeCatalog>();
 	auto &schema = table.ParentSchema().Cast<duckdb::DuckLakeSchemaEntry>();
-	if (!found.certified || catalog.CatalogSnapshot() ||
+	if (!found.exact || catalog.CatalogSnapshot() ||
 	    catalog.WriteDeletionVectors(schema.GetSchemaId(), table.GetTableId())) {
 		return false;
 	}

@@ -666,6 +666,20 @@ pub(crate) async fn stage_index_maintenance(
     metrics: Arc<data_file::ScopedReadMetrics>,
     projections: &std::sync::RwLock<ProjectionCache>,
 ) -> Result<StagedEntries> {
+    for (table, indexes) in &base.indexes {
+        if indexes
+            .values()
+            .any(|index| index.derived_only != Some(true))
+        {
+            let mut selected = base.clone();
+            selected.indexes = [(*table, indexes.clone())].into_iter().collect();
+            if inputs.touches_indexed_table(&selected) {
+                return Err(Error::Constraint(format!(
+                    "table {table} has a legacy index; drop and rebuild it before writing"
+                )));
+            }
+        }
+    }
     let inline_schemas = InlineSchemaCache::new(&inputs.pending_schemas);
     let context = FileContext {
         store: data_store,

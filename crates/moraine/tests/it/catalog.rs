@@ -809,7 +809,6 @@ async fn a_variant_column_is_storable_on_every_column_verb_but_never_indexable()
                     columns: vec![added],
                     unique: false,
                 },
-                &[],
             )
             .await
             .map(|_| ())

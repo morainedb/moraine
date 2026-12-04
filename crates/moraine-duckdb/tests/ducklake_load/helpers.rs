@@ -164,7 +164,6 @@ pub fn seed(dir: &Path, file_size_bytes: u64, footer_size: u64) {
                         partition_values: vec![],
                         column_stats: vec![],
                     },
-                    &[],
                 )
                 .await?;
                 // History depth: `t_old`'s current row ends, a history row is

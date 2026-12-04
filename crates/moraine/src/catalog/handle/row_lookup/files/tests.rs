@@ -93,7 +93,7 @@ async fn table_with(catalog: &Catalog, files: Vec<DataFile>) -> (TableId, Vec<Da
             )?;
             let mut ids = Vec::new();
             for file in files.clone() {
-                ids.push(tx.register_data_file(table, file, &[])?);
+                ids.push(tx.register_data_file_fixture(table, file, &[])?);
             }
             created.set(Some((table, ids)));
             Ok(())
@@ -294,7 +294,11 @@ async fn a_registered_file_is_the_only_one_a_warm_directory_summarizes() {
     let table = warm.table;
     warm.catalog
         .commit_materialized(|tx| {
-            added.set(Some(tx.register_data_file(table, file.clone(), &[])?));
+            added.set(Some(tx.register_data_file_fixture(
+                table,
+                file.clone(),
+                &[],
+            )?));
             Ok(())
         })
         .await
@@ -574,7 +578,11 @@ async fn warm_table_with_unreadable_file() -> (WarmTable, DataFileId, u64) {
     let added = Cell::new(None);
     warm.catalog
         .commit_materialized(|tx| {
-            added.set(Some(tx.register_data_file(table, missing_file(9), &[])?));
+            added.set(Some(tx.register_data_file_fixture(
+                table,
+                missing_file(9),
+                &[],
+            )?));
             Ok(())
         })
         .await
@@ -641,7 +649,10 @@ async fn a_new_file_is_summarized_without_retrying_a_failing_one() {
     let table = warm.table;
     let file = dense_file(&warm.data, 5, 3).await;
     warm.catalog
-        .commit_materialized(|tx| tx.register_data_file(table, file.clone(), &[]).map(|_| ()))
+        .commit_materialized(|tx| {
+            tx.register_data_file_fixture(table, file.clone(), &[])
+                .map(|_| ())
+        })
         .await
         .unwrap();
 
@@ -662,7 +673,7 @@ async fn registering_files_does_not_restart_the_failed_summary_wait() {
         let file = dense_file(&warm.data, 100 + u64::from(ordinal), 3).await;
         warm.catalog
             .commit_materialized(|tx| {
-                tx.register_data_file(warm.table, file.clone(), &[])
+                tx.register_data_file_fixture(warm.table, file.clone(), &[])
                     .map(|_| ())
             })
             .await
@@ -687,7 +698,7 @@ async fn a_transient_summary_failure_recovers() {
     let added = Cell::new(None);
     warm.catalog
         .commit_materialized(|tx| {
-            added.set(Some(tx.register_data_file(
+            added.set(Some(tx.register_data_file_fixture(
                 warm.table,
                 file.clone(),
                 &[],

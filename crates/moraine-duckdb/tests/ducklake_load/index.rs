@@ -38,6 +38,22 @@ fn an_index_backfills_from_the_data_path_ducklake_records() {
         vec![vec!["x".to_string()]],
         "the lookup reads through the index"
     );
+    let columns = csv_rows(&run(
+        "DESCRIBE SELECT * FROM moraine_indexes('lake', 'main', 't');",
+    ));
+    assert_eq!(
+        columns
+            .iter()
+            .map(|column| column[0].as_str())
+            .collect::<Vec<_>>(),
+        [
+            "index_id",
+            "index_name",
+            "is_unique",
+            "is_building",
+            "state"
+        ]
+    );
     let listed = csv_rows(&run(
         "SELECT index_name, state FROM moraine_indexes('lake', 'main', 't');",
     ));

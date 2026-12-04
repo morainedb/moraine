@@ -147,7 +147,6 @@ async fn table_with_file(values: Vec<i64>) -> (Catalog, TableId, DataStore) {
                     footer_size,
                     ..datafile(rows)
                 },
-                &[],
             )
             .await?;
             created.set(Some(table));
@@ -382,39 +381,9 @@ async fn staged_build_reports_explicit_progress() {
 async fn interrupted_staged_build_resumes_from_its_cursor() {
     let (catalog, table, data) = table_with_file((0..7).collect()).await;
 
-    // Begin the definition and advance one step by hand, leaving it
-    // building — the state a cancelled or crashed driver leaves behind.
-    let index = std::cell::Cell::new(None);
-    catalog
-        .commit(async |tx| {
-            let id = tx.create_index_staged(table, &def(true)).await?;
-            index.set(Some(id));
-            Ok(())
-        })
-        .await
-        .unwrap();
-    let index = index.get().unwrap();
-    catalog
-        .commit(async |tx| {
-            tx.build_index_step(
-                index,
-                &[
-                    moraine::IndexEntry {
-                        row_id: 0,
-                        values: vec![Some(int(0))],
-                    },
-                    moraine::IndexEntry {
-                        row_id: 1,
-                        values: vec![Some(int(1))],
-                    },
-                ],
-                false,
-            )
-            .await
-            .map(|_| ())
-        })
-        .await
-        .unwrap();
+    let index =
+        crate::seed_index::interrupt_build(&catalog, table, &def(true), Some(data.clone()), 2)
+            .await;
     let building = catalog
         .read_scope()
         .await
@@ -700,7 +669,7 @@ async fn table_with_grouped_files(
                 .id;
             let table = tx.create_table(schema, "orders", &[col("a")]).await?;
             for file in &registrations {
-                tx.register_data_file(table, file.clone(), &[]).await?;
+                tx.register_data_file(table, file.clone()).await?;
             }
             created.set(Some(table));
             Ok(())

@@ -178,7 +178,11 @@ async fn snapshot_refresh() {
             .commit_materialized(|tx| {
                 for &table in &ids {
                     for file in 0..8 {
-                        tx.register_data_file(table, bulk_file(&format!("f{file}"), 1), &[])?;
+                        tx.register_data_file_fixture(
+                            table,
+                            bulk_file(&format!("f{file}"), 1),
+                            &[],
+                        )?;
                     }
                 }
                 Ok(())
@@ -278,7 +282,7 @@ async fn indexed_catalog(entries: u64) -> (Catalog, Arc<InMemory>, TableId, Inde
                 },
                 &[],
             )?;
-            tx.register_data_file(
+            tx.register_data_file_fixture(
                 table,
                 bulk_file("seed", entries),
                 &bulk_file_entries(index, 0, entries),
@@ -385,7 +389,7 @@ async fn index_maintenance() {
                 let measurement = Measurement::start(&catalog, &durability);
                 catalog
                     .commit_materialized(|tx| {
-                        tx.register_data_file(table, file.clone(), &entries)
+                        tx.register_data_file_fixture(table, file.clone(), &entries)
                             .map(|_| ())
                     })
                     .await
@@ -448,7 +452,7 @@ fn profile_index_append(
     let measurement = Region::new(ALLOCATOR);
     runtime
         .block_on(catalog.commit_materialized(|tx| {
-            tx.register_data_file(table, file.clone(), entries)
+            tx.register_data_file_fixture(table, file.clone(), entries)
                 .map(|_| ())
         }))
         .unwrap();
@@ -545,7 +549,7 @@ async fn index_maintenance_input_order() {
             let measurement = Measurement::start(&catalog, &durability);
             catalog
                 .commit_materialized(|tx| {
-                    tx.register_data_file(table, file.clone(), &entries)
+                    tx.register_data_file_fixture(table, file.clone(), &entries)
                         .map(|_| ())
                 })
                 .await
@@ -636,7 +640,7 @@ async fn verb_commit_scaling() {
                             )
                             .await?;
                         for file in 0..FILES_PER_TABLE {
-                            tx.register_data_file(table, bulk_file(&format!("f{file}"), 1), &[])
+                            tx.register_data_file(table, bulk_file(&format!("f{file}"), 1))
                                 .await?;
                         }
                     }
@@ -744,7 +748,6 @@ async fn seed_lookup_sources(
                             partition_values: Vec::new(),
                             column_stats: Vec::new(),
                         },
-                        &[],
                     )
                     .await?;
                 } else {
@@ -756,7 +759,6 @@ async fn seed_lookup_sources(
                             arrow_schema: b"opaque schema".to_vec(),
                             arrow_body: vec![0; 1024],
                         },
-                        &[],
                     )
                     .await?;
                 }

@@ -797,8 +797,8 @@ async fn replay_inline(
         } => {
             let table = resolved.table(*table)?;
             match row_id_start {
-                Some(start) => tx.inline_insert_at(table, chunk, *start, &[]).await?,
-                None => tx.inline_insert(table, chunk, &[]).await?,
+                Some(start) => tx.inline_insert_at(table, chunk, *start).await?,
+                None => tx.inline_insert(table, chunk).await?,
             };
         }
         Op::InlineFileDelete {
@@ -810,7 +810,6 @@ async fn replay_inline(
                 resolved.table(*table)?,
                 resolved.data_file(*data_file)?,
                 row_ids,
-                &[],
             )
             .await?;
         }
@@ -824,8 +823,7 @@ async fn replay_inline(
             commit_extra_info.as_deref(),
         ),
         Op::InlineDelete { table, row_id } => {
-            tx.inline_delete(resolved.table(*table)?, *row_id, &[])
-                .await?;
+            tx.inline_delete(resolved.table(*table)?, *row_id).await?;
         }
         Op::FlushInlinedData {
             table,
@@ -902,7 +900,7 @@ async fn replay_data(
                 None => None,
             };
             let id = tx
-                .register_data_file_mapped(resolved.table(*table)?, file, mapping, &[])
+                .register_data_file_mapped(resolved.table(*table)?, file, mapping)
                 .await?;
             resolved.record(*placeholder, CreatedId::DataFile(id))?;
         }
@@ -919,10 +917,10 @@ async fn replay_data(
             let table = resolved.table(*table)?;
             let id = match replacing {
                 Some(replaced) => {
-                    tx.register_delete_file_replacing(table, file, replaced, &[])
+                    tx.register_delete_file_replacing(table, file, replaced)
                         .await?
                 }
-                None => tx.register_delete_file(table, file, &[]).await?,
+                None => tx.register_delete_file(table, file).await?,
             };
             resolved.record(*placeholder, CreatedId::DeleteFile(id))?;
         }
@@ -1016,7 +1014,6 @@ async fn replay_annotations(
                     *begin_snapshot,
                     *partial_max,
                     replacing.as_ref(),
-                    &[],
                 )
                 .await?;
             resolved.record(*placeholder, CreatedId::DeleteFile(id))?;
@@ -1196,21 +1193,29 @@ impl<'a> RequestMember<'a> {
     pub(crate) fn new(
         request: &'a CommitRequest,
         counters: Arc<crate::store::cache::CacheCounters>,
+        reads: Arc<crate::data_file::DataStoreCounters>,
     ) -> Self {
         Self {
             request,
             receipt: Mutex::new(None),
             context: commit::RequestContext {
                 counters,
-                derive: None,
+                derive: commit::DeriveContext {
+                    reads,
+                    ..Default::default()
+                },
             },
         }
     }
 
-    /// Derives index entries for the request's writes by reading the files
-    /// and rows they name through `derive`.
-    pub(crate) fn deriving(mut self, derive: commit::DeriveContext) -> Self {
-        self.context.derive = Some(derive);
+    /// Supplies Parquet access for index maintenance.
+    pub(crate) fn with_data_store(
+        mut self,
+        data_store: crate::data_file::DataStore,
+        data_prefix: &str,
+    ) -> Self {
+        self.context.derive.store = Some(data_store);
+        data_prefix.clone_into(&mut self.context.derive.prefix);
         self
     }
 
@@ -1239,9 +1244,6 @@ impl StageOnto for RequestMember<'_> {
         }
 
         let (mut transaction, observed) = batch.begin_demand().await?;
-        if self.context.derive.is_some() {
-            transaction.inner.derive_index_entries();
-        }
         let inputs = match file_inputs::FileInputs::validate(self.request, &mut transaction).await {
             Ok(inputs) => inputs,
             Err(error) => return Ok(Staging::Declined(error)),
@@ -1276,22 +1278,17 @@ impl StageOnto for RequestMember<'_> {
             .await?;
         if let Staging::Staged { ids, .. } = &staging {
             let snapshot = ids.first().copied().filter(|id| id.get() > head_before);
-            let deferred_indexes = self
-                .context
-                .derive
-                .as_ref()
-                .map(|derive| {
-                    std::mem::take(
-                        &mut *derive
-                            .deferred
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner),
-                    )
-                })
-                .unwrap_or_default()
-                .into_iter()
-                .map(IndexId::new)
-                .collect();
+            let deferred_indexes = std::mem::take(
+                &mut *self
+                    .context
+                    .derive
+                    .deferred
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            )
+            .into_iter()
+            .map(IndexId::new)
+            .collect();
             let receipt = CommitReceipt {
                 snapshot,
                 created: resolved.created,

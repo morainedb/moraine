@@ -13,9 +13,9 @@ use std::sync::Arc;
 
 use futures::TryStreamExt;
 use moraine::{
-    Catalog, CatalogOptions, ColumnId, CrashCase, CrashPoint, Error, IndexDef, IndexEntry,
-    IndexKeyValue, IndexState, IntWidth, MaintenanceRequest, MigrationRequest, OptionScope,
-    SchemaId, SyntheticMigration, TableId, inject_crash, install_migration,
+    Catalog, CatalogOptions, ColumnId, CrashCase, CrashPoint, Error, IndexDef, IndexKeyValue,
+    IndexState, IntWidth, MaintenanceRequest, MigrationRequest, OptionScope, SchemaId,
+    SyntheticMigration, TableId, inject_crash, install_migration,
 };
 use object_store::{ObjectStore, memory::InMemory};
 
@@ -169,7 +169,7 @@ async fn durable_commit_survives_a_crash_before_its_acknowledgement() {
     let (schema, table) = ids.get().unwrap();
     writer
         .commit(async move |tx| {
-            tx.register_data_file(table, datafile(100), &[])
+            tx.register_data_file(table, datafile(100))
                 .await
                 .map(|_| ())
         })
@@ -214,7 +214,7 @@ async fn durable_commit_survives_a_crash_before_its_acknowledgement() {
     // colliding with the pre-crash commit's.
     reopened
         .commit(async move |tx| {
-            tx.register_data_file(table, datafile(100), &[])
+            tx.register_data_file(table, datafile(100))
                 .await
                 .map(|_| ())
         })
@@ -517,20 +517,20 @@ fn key(value: u64) -> IndexKeyValue {
     }
 }
 
-/// The backfill entry pairing row `row_id` with key `row_id`.
-fn entry(row_id: u64) -> IndexEntry {
-    IndexEntry {
-        row_id,
-        values: vec![Some(key(row_id))],
-    }
-}
-
 /// A catalog on `backing` holding one empty table, ready to index.
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 async fn catalog_with_table(backing: &Arc<InMemory>) -> (Catalog, TableId) {
     let catalog = Catalog::open(backing.clone(), CatalogOptions::default())
         .await
         .unwrap();
+    let batch = arrow::record_batch::RecordBatch::try_from_iter(vec![(
+        "a",
+        Arc::new(arrow::array::Int64Array::from_iter_values(0..7)) as arrow::array::ArrayRef,
+    )])
+    .unwrap();
+    let (file_size_bytes, footer_size) =
+        crate::fixtures::write_parquet(backing.as_ref(), "main/orders/data-7.parquet", &batch)
+            .await;
     let created = std::cell::Cell::new(None);
     catalog
         .commit(async |tx| {
@@ -541,7 +541,15 @@ async fn catalog_with_table(backing: &Arc<InMemory>) -> (Catalog, TableId) {
                 .expect("bootstrap schema")
                 .id;
             let table = tx.create_table(schema, "orders", &[col("a")]).await?;
-            tx.register_data_file(table, datafile(7), &[]).await?;
+            tx.register_data_file(
+                table,
+                moraine::DataFile {
+                    file_size_bytes,
+                    footer_size,
+                    ..datafile(7)
+                },
+            )
+            .await?;
             created.set(Some(table));
             Ok(())
         })
@@ -561,25 +569,15 @@ async fn interrupted_index_build_resumes_from_its_persisted_cursor() {
     let backing: Arc<InMemory> = Arc::new(InMemory::new());
     let (catalog, table) = catalog_with_table(&backing).await;
 
-    let created = std::cell::Cell::new(None);
-    catalog
-        .commit(async |tx| {
-            created.set(Some(tx.create_index_staged(table, &index_def()).await?));
-            Ok(())
-        })
-        .await
-        .unwrap();
-    let index = created.get().unwrap();
-
-    // One step lands durably, then the process dies mid-build.
-    catalog
-        .commit(async move |tx| {
-            tx.build_index_step(index, &[entry(0), entry(1), entry(2)], false)
-                .await
-                .map(|_| ())
-        })
-        .await
-        .unwrap();
+    let index = crate::seed_index::interrupt_build(
+        &catalog,
+        table,
+        &index_def(),
+        Some(moraine::DataStore::new(backing.clone())),
+        3,
+    )
+    .await;
+    catalog.close().await.unwrap();
     drop(catalog);
 
     let reopened = Catalog::open(backing.clone(), CatalogOptions::default())
@@ -612,13 +610,15 @@ async fn interrupted_index_build_resumes_from_its_persisted_cursor() {
         .unwrap_err();
     assert!(matches!(err, Error::IndexBuilding(_)), "got {err:?}");
 
-    // Resume past the cursor and finish.
     reopened
-        .commit(async move |tx| {
-            tx.build_index_step(index, &[entry(3), entry(4), entry(5), entry(6)], true)
-                .await
-                .map(|_| ())
-        })
+        .create_index_staged(
+            table,
+            &index_def(),
+            &[],
+            Some(moraine::DataStore::new(backing.clone())),
+            "",
+            None,
+        )
         .await
         .unwrap();
 
@@ -655,18 +655,15 @@ async fn interrupted_entry_reclamation_converges_on_re_run() {
     let backing: Arc<InMemory> = Arc::new(InMemory::new());
     let (catalog, table) = catalog_with_table(&backing).await;
 
-    let created = std::cell::Cell::new(None);
-    catalog
-        .commit(async |tx| {
-            created.set(Some(tx.create_index_staged(table, &index_def()).await?));
-            Ok(())
-        })
-        .await
-        .unwrap();
-    let index = created.get().unwrap();
-    let entries: Vec<IndexEntry> = (0..7).map(entry).collect();
-    catalog
-        .commit(async move |tx| tx.build_index_step(index, &entries, true).await.map(|_| ()))
+    let index = catalog
+        .create_index_staged(
+            table,
+            &index_def(),
+            &[],
+            Some(moraine::DataStore::new(backing.clone())),
+            "",
+            None,
+        )
         .await
         .unwrap();
     catalog
@@ -1017,8 +1014,8 @@ async fn table_to_drop(catalog: &Catalog) -> TableId {
             let table = tx
                 .create_table(schema, "orders", &[col("a"), col("b"), col("c")])
                 .await?;
-            tx.register_data_file(table, datafile(10), &[]).await?;
-            tx.register_data_file(table, datafile(20), &[]).await?;
+            tx.register_data_file(table, datafile(10)).await?;
+            tx.register_data_file(table, datafile(20)).await?;
             created.set(Some(table));
             Ok(())
         })

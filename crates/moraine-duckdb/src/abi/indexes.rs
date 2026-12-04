@@ -40,15 +40,6 @@ pub struct MoraineIndexDesc {
     pub building: bool,
     /// The index's build lifecycle.
     pub state: MoraineIndexState,
-    /// The snapshot a clean verifier pass agreed at; meaningful only when
-    /// `has_certificate`.
-    pub certified_at: u64,
-    /// Whether a verifier pass has agreed with the rows since the
-    /// definition last changed.
-    pub has_certificate: bool,
-    /// Whether every entry came from the catalog's own reads, which a plan
-    /// trusts as it trusts a certificate.
-    pub derived_only: bool,
     /// The index name, owned — free via [`moraine_indexes_free`].
     pub name: *mut c_char,
 }
@@ -418,7 +409,7 @@ pub unsafe extern "C" fn moraine_indexes(
     probe_ctx: *mut c_void,
     err: *mut MoraineError,
 ) -> i32 {
-    let produce = |handle_ref: &MoraineCatalogHandle| -> Result<(Vec<MoraineIndexDesc>, moraine::MemoryReservation), AbiError> {
+    let produce = |handle_ref: &MoraineCatalogHandle| -> Result<_, AbiError> {
         // SAFETY: caller contract for the string pointers.
         let schema = unsafe { borrow_str(schema_name, "schema_name") }?;
         // SAFETY: caller contract.
@@ -426,17 +417,19 @@ pub unsafe extern "C" fn moraine_indexes(
 
         // SAFETY: caller contract for `probe`/`probe_ctx`.
         let snapshot = unsafe {
-            handle_ref.block_on_cancellable(probe, probe_ctx, moraine::ffi_support::catalog_read::index_table(handle_ref.catalog.reads(), schema, table, false))
+            handle_ref.block_on_cancellable(
+                probe,
+                probe_ctx,
+                moraine::ffi_support::catalog_read::index_table(
+                    handle_ref.catalog.reads(),
+                    schema,
+                    table,
+                    false,
+                ),
+            )
         }?;
         let table_id = resolve_table(&snapshot, schema, table)?;
-        let owned: Vec<(
-            u64,
-            bool,
-            moraine::IndexState,
-            Option<moraine::SnapshotId>,
-            bool,
-            CString,
-        )> = snapshot
+        let owned: Vec<(u64, bool, moraine::IndexState, CString)> = snapshot
             .indexes_of(table_id)
             .into_iter()
             .map(|index| {
@@ -444,28 +437,30 @@ pub unsafe extern "C" fn moraine_indexes(
                     index.id.get(),
                     index.unique,
                     index.state,
-                    index.verified_at_snapshot,
-                    index.derived_only,
                     to_c_string(index.name)?,
                 ))
             })
             .collect::<Result<_, AbiError>>()?;
-        let memory = crate::abi::reserve_array::<MoraineIndexDesc>(owned.len(), owned.iter().map(|row| row.5.as_bytes_with_nul().len() as u64).sum())?;
-            Ok((owned
-            .into_iter()
-            .map(
-                |(index_id, unique, state, certified, derived_only, name)| MoraineIndexDesc {
+        let memory = crate::abi::reserve_array::<MoraineIndexDesc>(
+            owned.len(),
+            owned
+                .iter()
+                .map(|row| row.3.as_bytes_with_nul().len() as u64)
+                .sum(),
+        )?;
+        Ok((
+            owned
+                .into_iter()
+                .map(|(index_id, unique, state, name)| MoraineIndexDesc {
                     index_id,
                     unique,
                     building: state != moraine::IndexState::Ready,
                     state: state.into(),
-                    certified_at: certified.map_or(0, moraine::SnapshotId::get),
-                    has_certificate: certified.is_some(),
-                    derived_only,
                     name: name.into_raw(),
-                },
-            )
-            .collect(), memory))
+                })
+                .collect(),
+            memory,
+        ))
     };
 
     // SAFETY: caller contract for the pointers.
@@ -489,7 +484,7 @@ pub unsafe extern "C" fn moraine_indexes_free(items: *mut MoraineIndexDesc, len:
     let _ = catch_unwind(AssertUnwindSafe(attempt));
 }
 
-/// One verifier pass's counts, and the certificate it left.
+/// One verifier pass's counts.
 #[repr(C)]
 pub struct MoraineIndexVerification {
     /// Entries the index holds.
@@ -502,17 +497,10 @@ pub struct MoraineIndexVerification {
     pub dead: u64,
     /// Unique entries under the right value naming another row.
     pub mismatched: u64,
-    /// The snapshot the index is certified at; meaningful only when
-    /// `has_certificate`.
-    pub certified_at: u64,
-    /// Whether the index now carries a certificate.
-    pub has_certificate: bool,
 }
 
 /// Recomputes an index's entries from the table's rows and reports how they
-/// differ from the entries the index holds. A read-write attach records the
-/// outcome on the definition — a clean pass certifies, a discrepancy
-/// withdraws an earlier certificate — and a read-only attach reports
+/// differ from the entries the index holds. Verification reports
 /// without writing.
 ///
 /// # Safety
@@ -560,34 +548,18 @@ pub unsafe extern "C" fn moraine_index_verify(
         let files = handle_ref.data_files()?;
         let data_store = files.store;
         let prefix = files.prefix;
-        // A read-only attach reports; a writer records what it found.
-        let report = match handle_ref.catalog.writer() {
-            Ok(catalog) => {
-                // SAFETY: caller contract for `probe`/`probe_ctx`.
-                unsafe {
-                    handle_ref.block_on_commit(
-                        probe,
-                        probe_ctx,
-                        catalog.certify_index(table_id, name, data_store, &prefix),
-                    )
-                }?
-            }
-            Err(_) => {
-                // SAFETY: caller contract for `probe`/`probe_ctx`.
-                unsafe {
-                    handle_ref.block_on_cancellable(
-                        probe,
-                        probe_ctx,
-                        handle_ref
-                            .catalog
-                            .reads()
-                            .verify_index(table_id, name, data_store, &prefix),
-                    )
-                }?
-            }
-        };
+        // SAFETY: caller contract for `probe`/`probe_ctx`.
+        let report = unsafe {
+            handle_ref.block_on_cancellable(
+                probe,
+                probe_ctx,
+                handle_ref
+                    .catalog
+                    .reads()
+                    .verify_index(table_id, name, data_store, &prefix),
+            )
+        }?;
 
-        let certified = report.certified_at;
         // SAFETY: checked non-null above, writable per the caller contract.
         unsafe {
             out.write(MoraineIndexVerification {
@@ -596,8 +568,6 @@ pub unsafe extern "C" fn moraine_index_verify(
                 missing: report.missing,
                 dead: report.dead,
                 mismatched: report.mismatched,
-                certified_at: certified.map_or(0, moraine::SnapshotId::get),
-                has_certificate: certified.is_some(),
             });
         }
         Ok(())

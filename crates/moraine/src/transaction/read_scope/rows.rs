@@ -148,7 +148,7 @@ impl ReadOnlyCatalog {
         columns: &[crate::ColumnId],
         keys: &[Vec<crate::IndexKeyValue>],
         implied: &[(crate::ColumnId, crate::IndexKeyValue)],
-    ) -> Result<Option<crate::IndexPredicateRows>> {
+    ) -> Result<Option<Vec<u64>>> {
         let view = scope
             .projection(&[Selection::Range(Kind::Index, Some(table.get()))])
             .await?;

@@ -25,8 +25,8 @@ use std::{
 };
 
 use moraine::{
-    Catalog, CatalogOptions, CensusRequest, ColumnId, DataFile, FileIndexEntry, IndexDef,
-    IndexEntry, IndexKeyValue, IntWidth, MaintenanceRequest, SubspaceName,
+    Catalog, CatalogOptions, CensusRequest, ColumnId, DataFile, IndexDef, IndexKeyValue, IntWidth,
+    MaintenanceRequest, SubspaceName,
 };
 use object_store::{
     memory::InMemory,
@@ -125,7 +125,7 @@ async fn measure_materialization_by_catalog_size() {
                         .id;
                     let table = tx.create_table(schema, &format!("t{t}"), &columns).await?;
                     for _ in 0..FILES_PER_TABLE {
-                        tx.register_data_file(table, datafile(100), &[]).await?;
+                        tx.register_data_file(table, datafile(100)).await?;
                     }
                     Ok(())
                 })
@@ -455,6 +455,24 @@ async fn measure_attach_cost_under_get_latency() {
     println!();
 }
 
+#[allow(clippy::unwrap_used)]
+async fn write_index_measurement_file(
+    data: &Arc<InMemory>,
+    path: &str,
+    first: u64,
+    count: u64,
+) -> (u64, u64) {
+    let values: Vec<i64> = (0..count)
+        .map(|ordinal| i64::try_from(first + ordinal).unwrap())
+        .collect();
+    let batch = arrow::record_batch::RecordBatch::try_from_iter(vec![(
+        "a",
+        Arc::new(arrow::array::Int64Array::from(values)) as arrow::array::ArrayRef,
+    )])
+    .unwrap();
+    crate::fixtures::write_parquet(data.as_ref(), path, &batch).await
+}
+
 /// does a cold attach pay for the `index` subspace it never scans?
 ///
 /// A production store measured 3.364 GB in `index` (75.6M live entries)
@@ -497,38 +515,40 @@ async fn measure_attach_cost_by_index_size() {
                     columns: vec![ColumnId::new(1)],
                     unique: true,
                 };
-                created.set(Some((table, tx.create_index(table, &def, &[]).await?)));
+                created.set(Some((table, tx.create_index(table, &def).await?)));
                 Ok(())
             })
             .await
             .unwrap();
-        let (table, index) = created.get().expect("index created");
+        let (table, _index) = created.get().expect("index created");
 
         // Every commit registers one data file — one `current` row — and
         // BATCH index entries. `current` therefore grows by one row per
         // commit while `index` grows by thousands, which is the production
         // store's shape in miniature.
         catalog.close().await.unwrap();
+        let data = Arc::new(InMemory::new());
         for k in 0..commits {
             let catalog = open_with(store.clone(), SEED_FLUSH_MS).await;
             let k = k as u64;
-            let entries: Vec<FileIndexEntry> = (0..BATCH)
-                .map(|ordinal| FileIndexEntry {
-                    index,
-                    ordinal,
-                    values: vec![Some(IndexKeyValue::Int {
-                        value: i128::from(k * BATCH + ordinal),
-                        width: IntWidth::I64,
-                    })],
-                })
-                .collect();
+            let (file_size_bytes, footer_size) = write_index_measurement_file(
+                &data,
+                &format!("main/t/f{k}.parquet"),
+                k * BATCH,
+                BATCH,
+            )
+            .await;
+            let data_store = moraine::DataStore::new(data.clone());
             catalog
                 .commit(async move |tx| {
+                    tx.set_data_store(data_store.clone(), "");
                     let file = DataFile {
                         path: format!("f{k}.parquet"),
+                        file_size_bytes,
+                        footer_size,
                         ..datafile(BATCH)
                     };
-                    tx.register_data_file(table, file, &entries).await?;
+                    tx.register_data_file(table, file).await?;
                     Ok(())
                 })
                 .await
@@ -736,9 +756,7 @@ async fn measure_commit_throughput_by_concurrency() {
                     for _ in 0..per_caller {
                         catalog
                             .commit(async move |tx| {
-                                tx.register_data_file(table, datafile(10), &[])
-                                    .await
-                                    .map(|_| ())
+                                tx.register_data_file(table, datafile(10)).await.map(|_| ())
                             })
                             .await
                             .unwrap();
@@ -870,7 +888,7 @@ async fn measure_reclaim_by_batch_size() {
                     unique: false,
                 };
                 let entries: Vec<_> = (0..DEAD_ENTRIES)
-                    .map(|row_id| IndexEntry {
+                    .map(|row_id| SeedRow {
                         row_id,
                         values: vec![Some(IndexKeyValue::Int {
                             value: i128::from(row_id),
@@ -878,7 +896,7 @@ async fn measure_reclaim_by_batch_size() {
                         })],
                     })
                     .collect();
-                index.set(Some(tx.create_index(table, &def, &entries).await?));
+                index.set(Some(tx.seed_index(table, &def, &entries).await?));
                 Ok(())
             })
             .await
@@ -976,7 +994,7 @@ async fn measure_read_concurrency_under_io_latency() {
                         .create_table(schema, &format!("t{t}"), &[col("a")])
                         .await?;
                     for _ in 0..8 {
-                        tx.register_data_file(table, datafile(100), &[]).await?;
+                        tx.register_data_file(table, datafile(100)).await?;
                     }
                     Ok(())
                 })
@@ -1081,42 +1099,51 @@ async fn measure_index_maintenance_by_store_size() {
                     columns: vec![ColumnId::new(1)],
                     unique: true,
                 };
-                created.set(Some((table, tx.create_index(table, &def, &[]).await?)));
+                created.set(Some((table, tx.create_index(table, &def).await?)));
                 Ok(())
             })
             .await
             .unwrap();
-        let (table, index) = created.get().expect("index created");
+        let (table, _index) = created.get().expect("index created");
 
         let mut samples = Vec::with_capacity(COMMITS);
+        let data = Arc::new(InMemory::new());
         for k in 0..COMMITS {
             let k = k as u64;
-            let entries: Vec<FileIndexEntry> = (0..BATCH)
+            let values: Vec<i64> = (0..BATCH)
                 .map(|ordinal| {
-                    let value = if scattered {
+                    i64::try_from(if scattered {
                         k + COMMITS as u64 * ordinal
                     } else {
                         k * BATCH + ordinal
-                    };
-                    FileIndexEntry {
-                        index,
-                        ordinal,
-                        values: vec![Some(IndexKeyValue::Int {
-                            value: i128::from(value),
-                            width: IntWidth::I64,
-                        })],
-                    }
+                    })
+                    .unwrap()
                 })
                 .collect();
+            let batch = arrow::record_batch::RecordBatch::try_from_iter(vec![(
+                "a",
+                Arc::new(arrow::array::Int64Array::from(values)) as arrow::array::ArrayRef,
+            )])
+            .unwrap();
+            let (file_size_bytes, footer_size) = crate::fixtures::write_parquet(
+                data.as_ref(),
+                &format!("main/t/f{k}.parquet"),
+                &batch,
+            )
+            .await;
+            let data_store = moraine::DataStore::new(data.clone());
 
             let start = Instant::now();
             catalog
                 .commit(async move |tx| {
+                    tx.set_data_store(data_store.clone(), "");
                     let file = DataFile {
                         path: format!("f{k}.parquet"),
+                        file_size_bytes,
+                        footer_size,
                         ..datafile(BATCH)
                     };
-                    tx.register_data_file(table, file, &entries).await?;
+                    tx.register_data_file(table, file).await?;
                     Ok(())
                 })
                 .await
@@ -1203,7 +1230,7 @@ async fn measure_cpu_bound_decode_under_worker_pressure() {
                         .id;
                     let table = tx.create_table(schema, &format!("t{t}"), &columns).await?;
                     for _ in 0..FILES_PER_TABLE {
-                        tx.register_data_file(table, datafile(100), &[]).await?;
+                        tx.register_data_file(table, datafile(100)).await?;
                     }
                     Ok(())
                 })
@@ -1373,7 +1400,7 @@ async fn measure_warm_read_attribution() {
                     .id;
                 let table = tx.create_table(schema, &format!("t{t}"), &columns).await?;
                 for _ in 0..16 {
-                    tx.register_data_file(table, datafile(100), &[]).await?;
+                    tx.register_data_file(table, datafile(100)).await?;
                 }
                 Ok(())
             })
@@ -1617,32 +1644,41 @@ async fn measure_probe_cost_by_index_size() {
                     columns: vec![ColumnId::new(1)],
                     unique: true,
                 };
-                created.set(Some((table, tx.create_index(table, &def, &[]).await?)));
+                created.set(Some((table, tx.create_index(table, &def).await?)));
                 Ok(())
             })
             .await
             .unwrap();
         let (table, index) = created.get().expect("index created");
 
+        let data = Arc::new(InMemory::new());
         for k in 0..commits {
             let k = k as u64;
-            let entries: Vec<FileIndexEntry> = (0..BATCH)
-                .map(|ordinal| FileIndexEntry {
-                    index,
-                    ordinal,
-                    values: vec![Some(IndexKeyValue::Int {
-                        value: i128::from(k * BATCH + ordinal),
-                        width: IntWidth::I64,
-                    })],
-                })
+            let values: Vec<i64> = (0..BATCH)
+                .map(|ordinal| i64::try_from(k * BATCH + ordinal).unwrap())
                 .collect();
+            let batch = arrow::record_batch::RecordBatch::try_from_iter(vec![(
+                "a",
+                Arc::new(arrow::array::Int64Array::from(values)) as arrow::array::ArrayRef,
+            )])
+            .unwrap();
+            let (file_size_bytes, footer_size) = crate::fixtures::write_parquet(
+                data.as_ref(),
+                &format!("main/t/f{k}.parquet"),
+                &batch,
+            )
+            .await;
+            let data_store = moraine::DataStore::new(data.clone());
             catalog
                 .commit(async move |tx| {
+                    tx.set_data_store(data_store.clone(), "");
                     let file = DataFile {
                         path: format!("f{k}.parquet"),
+                        file_size_bytes,
+                        footer_size,
                         ..datafile(BATCH)
                     };
-                    tx.register_data_file(table, file, &entries).await?;
+                    tx.register_data_file(table, file).await?;
                     Ok(())
                 })
                 .await
@@ -1715,3 +1751,5 @@ async fn measure_probe_cost_by_index_size() {
     }
     println!();
 }
+
+use crate::seed_index::{SeedIndex, SeedRow};

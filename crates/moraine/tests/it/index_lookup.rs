@@ -1,4 +1,4 @@
-use moraine::{IndexDef, IndexEntry, IndexKeyValue, IntWidth};
+use moraine::{IndexDef, IndexKeyValue, IntWidth};
 
 use crate::fixtures::{col, open_memory};
 
@@ -19,14 +19,14 @@ async fn index_read_scope_survives_a_concurrent_index_drop() {
             let schema = tx.schema_by_name("main").await.unwrap().unwrap().id;
             let table = tx.create_table(schema, "scoped", &[col("value")]).await?;
             let index = tx
-                .create_index(
+                .seed_index(
                     table,
                     &IndexDef {
                         name: "by_value".into(),
                         columns: vec![moraine::ColumnId::new(1)],
                         unique: true,
                     },
-                    &[IndexEntry {
+                    &[SeedRow {
                         row_id: 7,
                         values: vec![Some(key(10))],
                     }],
@@ -93,7 +93,7 @@ async fn index_lookup_many_returns_the_union_of_distinct_keys() {
                 .id;
             let table = tx.create_table(schema, "items", &[col("value")]).await?;
             let index = tx
-                .create_index(
+                .seed_index(
                     table,
                     &IndexDef {
                         name: "by_value".to_owned(),
@@ -101,11 +101,11 @@ async fn index_lookup_many_returns_the_union_of_distinct_keys() {
                         unique: true,
                     },
                     &[
-                        IndexEntry {
+                        SeedRow {
                             row_id: 0,
                             values: vec![Some(key(10))],
                         },
-                        IndexEntry {
+                        SeedRow {
                             row_id: 1,
                             values: vec![Some(key(20))],
                         },
@@ -153,7 +153,6 @@ async fn index_lookup_many_accepts_an_empty_key_set() {
                         columns: vec![moraine::ColumnId::new(1)],
                         unique: true,
                     },
-                    &[],
                 )
                 .await?;
             created.set(Some((table, index)));
@@ -189,14 +188,14 @@ async fn a_chunked_batch_answers_what_single_key_lookups_answer() {
             // Two rows per value, so a probe returns more than it is asked.
             let entries: Vec<_> = (0..VALUES)
                 .flat_map(|value| {
-                    [0u64, 1].map(|row| IndexEntry {
+                    [0u64, 1].map(|row| SeedRow {
                         row_id: u64::try_from(value).unwrap() * 2 + row,
                         values: vec![Some(key(value))],
                     })
                 })
                 .collect();
             let index = tx
-                .create_index(
+                .seed_index(
                     table,
                     &IndexDef {
                         name: "by_value".into(),
@@ -253,3 +252,5 @@ async fn a_chunked_batch_answers_what_single_key_lookups_answer() {
 
     catalog.close().await.unwrap();
 }
+
+use crate::seed_index::{SeedIndex, SeedRow};

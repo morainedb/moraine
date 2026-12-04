@@ -48,7 +48,7 @@ async fn fixture() -> (Arc<InMemory>, TableId) {
             )?;
             table.set(Some(id));
             for body in [b"first".to_vec(), b"second".to_vec(), b"third".to_vec()] {
-                tx.inline_insert(
+                tx.inline_insert_fixture(
                     id,
                     &InlineChunk {
                         schema_version: 0,
@@ -65,7 +65,7 @@ async fn fixture() -> (Arc<InMemory>, TableId) {
         .unwrap();
     let table = table.get().unwrap();
     catalog
-        .commit_materialized(|tx| tx.inline_delete(table, 2, &[]))
+        .commit_materialized(|tx| tx.inline_delete_fixture(table, 2, &[]))
         .await
         .unwrap();
     catalog.close().await.unwrap();
@@ -114,7 +114,7 @@ async fn a_writer_scans_a_table_once_and_folds_every_batch_after_it() {
             };
             let looked_up = tx.create_table(schema, "looked_up", std::slice::from_ref(&column))?;
             let unrelated = tx.create_table(schema, "unrelated", std::slice::from_ref(&column))?;
-            tx.inline_insert(looked_up, &chunk, &[])?;
+            tx.inline_insert_fixture(looked_up, &chunk, &[])?;
             tables.set(Some((looked_up, unrelated)));
             Ok(())
         })
@@ -127,7 +127,7 @@ async fn a_writer_scans_a_table_once_and_folds_every_batch_after_it() {
     assert_eq!(builds(), 1);
 
     catalog
-        .commit_materialized(|tx| tx.inline_insert(unrelated, &chunk, &[]).map(|_| ()))
+        .commit_materialized(|tx| tx.inline_insert_fixture(unrelated, &chunk, &[]).map(|_| ()))
         .await
         .unwrap();
     assert!(catalog.recent_row(looked_up, 1).await.unwrap().is_some());
@@ -136,7 +136,7 @@ async fn a_writer_scans_a_table_once_and_folds_every_batch_after_it() {
     // A tombstone moves no range: the directory stands, and the row is
     // still resolved as dead from the tombstone beside it.
     catalog
-        .commit_materialized(|tx| tx.inline_delete(looked_up, 1, &[]))
+        .commit_materialized(|tx| tx.inline_delete_fixture(looked_up, 1, &[]))
         .await
         .unwrap();
     assert!(catalog.recent_row(looked_up, 1).await.unwrap().is_none());
@@ -149,7 +149,7 @@ async fn a_writer_scans_a_table_once_and_folds_every_batch_after_it() {
     // A chunk arriving moves ranges, and the fold carries it: the row it
     // holds resolves, from a directory rebuilt without a scan.
     catalog
-        .commit_materialized(|tx| tx.inline_insert(looked_up, &chunk, &[]).map(|_| ()))
+        .commit_materialized(|tx| tx.inline_insert_fixture(looked_up, &chunk, &[]).map(|_| ()))
         .await
         .unwrap();
     assert!(catalog.recent_row(looked_up, 2).await.unwrap().is_some());
@@ -173,7 +173,7 @@ async fn requested_rows_resolve_deletions_across_skipped_tombstones() {
     let before_deletes = catalog.materialized().await.unwrap().snapshot.snapshot_id;
     for row in [3, 4] {
         catalog
-            .commit_materialized(|tx| tx.inline_delete(table, row, &[]))
+            .commit_materialized(|tx| tx.inline_delete_fixture(table, row, &[]))
             .await
             .unwrap();
     }
@@ -385,7 +385,7 @@ async fn a_confirmation_opens_one_tombstone_scan_whatever_it_asks_about() {
                 }],
             )?;
             table.set(Some(id));
-            tx.inline_insert(
+            tx.inline_insert_fixture(
                 id,
                 &InlineChunk {
                     schema_version: 0,
@@ -401,7 +401,7 @@ async fn a_confirmation_opens_one_tombstone_scan_whatever_it_asks_about() {
         .unwrap();
     let table = table.get().unwrap();
     catalog
-        .commit_materialized(|tx| tx.inline_delete(table, 7, &[]))
+        .commit_materialized(|tx| tx.inline_delete_fixture(table, 7, &[]))
         .await
         .unwrap();
 

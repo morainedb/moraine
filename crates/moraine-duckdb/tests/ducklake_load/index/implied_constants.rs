@@ -3,7 +3,7 @@ use crate::helpers::*;
 const INSTANCE: &str = "'00000000-0000-0000-0000-000000000001'::UUID";
 
 /// 100,000 rows in two files, every one under the same `instance_id`, with
-/// a certified unique index over `(instance_id, source_key)`. DuckDB's
+/// a unique index over `(instance_id, source_key)`. DuckDB's
 /// statistics pass proves an equality on `instance_id` always true and
 /// removes it before the planner sees the predicate.
 fn single_instance_table(run: &dyn Fn(&str) -> String) {
@@ -14,12 +14,12 @@ fn single_instance_table(run: &dyn Fn(&str) -> String) {
              repeat(md5(i::VARCHAR),6) FROM range(50000,100000) r(i);
          CREATE UNIQUE INDEX t_identity ON lake.main.t(instance_id, source_key);"
     ));
-    let certified = run("SELECT * FROM moraine_index_verify('lake','main','t','t_identity');");
+    let report = run("SELECT * FROM moraine_index_verify('lake','main','t','t_identity');");
     assert!(
-        certified
+        report
             .lines()
-            .any(|line| line.starts_with("100000,100000,0,0,0,")),
-        "the index did not verify clean: {certified}"
+            .any(|line| line.starts_with("100000,100000,0,0,0")),
+        "the index did not verify clean: {report}"
     );
 }
 

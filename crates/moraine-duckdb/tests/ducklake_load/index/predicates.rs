@@ -183,7 +183,7 @@ fn prepared_predicates_refresh_and_writes_keep_residuals() {
 
 #[test]
 #[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
-fn certified_composite_equalities_delete_without_a_scan() {
+fn indexed_composite_equalities_delete_without_a_scan() {
     let store = TempDir::new("predicate-composite-delete-store");
     let data = TempDir::new("predicate-composite-delete-data");
     let options = format!(

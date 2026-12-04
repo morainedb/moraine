@@ -30,30 +30,30 @@ fn a_maintained_index_verifies_clean_through_dml() {
     assert!(
         result
             .lines()
-            .any(|line| line.starts_with("built,2000,2000,0,0,0,")),
+            .any(|line| line.starts_with("built,2000,2000,0,0,0")),
         "{result}"
     );
     assert!(
         result
             .lines()
-            .any(|line| line.starts_with("deleted,1900,1900,0,0,0,")),
+            .any(|line| line.starts_with("deleted,1900,1900,0,0,0")),
         "{result}"
     );
     assert!(
         result
             .lines()
-            .any(|line| line.starts_with("inserted,1950,1950,0,0,0,")),
+            .any(|line| line.starts_with("inserted,1950,1950,0,0,0")),
         "{result}"
     );
     assert!(
         result
             .lines()
-            .any(|line| line.starts_with("updated,1950,1950,0,0,0,")),
+            .any(|line| line.starts_with("updated,1950,1950,0,0,0")),
         "{result}"
     );
 }
 
-/// Read-only verification reports agreement without recording a certificate.
+/// Read-only verification leaves the snapshot unchanged.
 #[test]
 #[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
 fn read_only_verification_commits_no_snapshot() {
@@ -78,7 +78,7 @@ fn read_only_verification_commits_no_snapshot() {
             read_only: true,
         },
         "SELECT 'before', max(snapshot_id) FROM ducklake_snapshots('lake');
-         SELECT 'verify', stored, expected, missing, dead, mismatched, certified_at IS NULL
+         SELECT 'verify', stored, expected, missing, dead, mismatched
            FROM moraine_index_verify('lake','main','t','by_a');
          SELECT 'after', max(snapshot_id) FROM ducklake_snapshots('lake');",
         &[],
@@ -92,9 +92,7 @@ fn read_only_verification_commits_no_snapshot() {
             .unwrap_or_else(|| panic!("no {label} line in {result}"))
     };
     assert!(
-        result
-            .lines()
-            .any(|line| line == "verify,500,500,0,0,0,true"),
+        result.lines().any(|line| line == "verify,500,500,0,0,0"),
         "{result}"
     );
     assert_eq!(
@@ -130,7 +128,7 @@ fn compaction_leaves_the_index_agreeing_with_the_rows() {
     assert!(
         result
             .lines()
-            .any(|line| line.starts_with("compacted,600,600,0,0,0,")),
+            .any(|line| line.starts_with("compacted,600,600,0,0,0")),
         "{result}"
     );
 }
@@ -156,14 +154,12 @@ fn an_absent_index_is_refused() {
     assert!(refused.contains("index by_b"), "got: {refused}");
 }
 
-/// A read-write attach records what the pass found: a clean index carries a
-/// certificate naming the snapshot it agreed at, `moraine_indexes` reports
-/// it, and a rebuild withdraws it.
+/// Verification leaves the snapshot unchanged on a writable attach.
 #[test]
 #[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
-fn a_clean_pass_certifies_and_a_rebuild_withdraws() {
-    let store = TempDir::new("verify-certify-store");
-    let data = TempDir::new("verify-certify-data");
+fn verification_is_read_only_and_rebuilt_indexes_are_ready() {
+    let store = TempDir::new("verify-writable-store");
+    let data = TempDir::new("verify-writable-data");
     let options = format!(
         ", META_DATA_PATH '{}', DATA_INLINING_ROW_LIMIT 0",
         data.path().display()
@@ -174,22 +170,31 @@ fn a_clean_pass_certifies_and_a_rebuild_withdraws() {
         &options,
         "CREATE TABLE lake.main.t AS SELECT i a FROM range(600) r(i);
          CREATE UNIQUE INDEX by_a ON lake.main.t(a);
-         SELECT 'fresh', certified_at IS NULL FROM moraine_indexes('lake','main','t');
-         SELECT 'pass', missing, dead, mismatched, certified_at IS NOT NULL
+         SELECT 'fresh', state FROM moraine_indexes('lake','main','t');
+         SELECT 'before', max(snapshot_id) FROM ducklake_snapshots('lake');
+         SELECT 'pass', missing, dead, mismatched
            FROM moraine_index_verify('lake','main','t','by_a');
-         SELECT 'listed', certified_at IS NOT NULL FROM moraine_indexes('lake','main','t');
+         SELECT 'after', max(snapshot_id) FROM ducklake_snapshots('lake');
+         SELECT 'listed', state FROM moraine_indexes('lake','main','t');
          DELETE FROM lake.main.t WHERE a < 10;
-         SELECT 'after_dml', certified_at IS NOT NULL FROM moraine_indexes('lake','main','t');
+         SELECT 'after_dml', state FROM moraine_indexes('lake','main','t');
          DROP INDEX lake.main.by_a;
          CREATE UNIQUE INDEX by_a ON lake.main.t(a);
-         SELECT 'rebuilt', certified_at IS NULL FROM moraine_indexes('lake','main','t');",
+         SELECT 'rebuilt', state FROM moraine_indexes('lake','main','t');",
     );
-    assert!(has_line(&result, "fresh,true"), "{result}");
-    assert!(has_line(&result, "pass,0,0,0,true"), "{result}");
-    assert!(has_line(&result, "listed,true"), "{result}");
+    let snapshot = |prefix: &str| {
+        result
+            .lines()
+            .find_map(|line| line.strip_prefix(prefix))
+            .unwrap()
+    };
+    assert_eq!(snapshot("before,"), snapshot("after,"), "{result}");
+    assert!(has_line(&result, "fresh,ready"), "{result}");
+    assert!(has_line(&result, "pass,0,0,0"), "{result}");
+    assert!(has_line(&result, "listed,ready"), "{result}");
     assert!(
-        has_line(&result, "after_dml,true"),
-        "a maintained DELETE keeps the certificate: {result}"
+        has_line(&result, "after_dml,ready"),
+        "a maintained DELETE keeps the index ready: {result}"
     );
-    assert!(has_line(&result, "rebuilt,true"), "{result}");
+    assert!(has_line(&result, "rebuilt,ready"), "{result}");
 }

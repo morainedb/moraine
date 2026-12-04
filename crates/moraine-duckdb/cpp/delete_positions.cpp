@@ -1,5 +1,5 @@
 // Positional deletes: the located-row write path the optimizer selects when a
-// certified index answers a DELETE's predicate in full.
+// catalog-owned index answers a DELETE's predicate in full.
 #include "delete_positions.hpp"
 
 #include "common/index.hpp"
