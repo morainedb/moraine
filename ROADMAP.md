@@ -1,27 +1,20 @@
 # Roadmap
 
-Moraine 0.8 supports DuckDB 2.0.0.
+Moraine 0.10 targets DuckDB 2.0.1. Completed items below include unreleased
+work on the current branch.
 
 ## Next
 
-- [ ] `INSTALL moraine FROM community`. The build runs through DuckDB's
-  extension toolchain and the community descriptor is in the repository;
-  what remains is the pull request to the community extension repository.
-  Until then, releases are signed with Moraine's own key and served from the
-  extension repository at `https://morainedb.com/ext`.
-- [ ] Online index rebuild. Today a rebuild is `DROP INDEX` then
-  `CREATE INDEX`, and the index serves neither lookups nor uniqueness in
-  between.
+- [ ] Update the community extension to the current release. The
+  [initial listing](https://github.com/duckdb/community-extensions/pull/3667)
+  is merged, but the upstream descriptor still pins 0.9.2.
+- [ ] Unify index creation around bounded, resumable staged builds,
+  retaining per-commit entry and byte protections and removing the explicit
+  staged-mode switch. Build online by default, with an option to block
+  writes to the target table while its reads and operations on other tables
+  continue.
 - [ ] Windows builds. The extension is built and proven for Linux and macOS
-  on x86-64 and arm64; Windows is unverified and WebAssembly is out of scope,
-  since the Rust core's dependencies do not target it.
-- [ ] Lower per-commit overhead on DuckLake's side. Of a 42 ms one-row
-  commit against S3, 28 ms is the write that makes it durable and 10 ms is
-  DuckLake's metadata SQL, nearly all of that parsing, binding, and
-  optimizing the generated SQL, which DuckDB re-plans on every execution
-  ([measurement](docs/benchmarks.md#commit-timing)). Moraine reports a
-  catalog version so that plan reuse is possible once DuckDB stops
-  re-planning; the rest of the gain is upstream.
+  on x86-64 and arm64; Windows is unverified.
 
 ## Done
 
@@ -51,9 +44,13 @@ Moraine 0.8 supports DuckDB 2.0.0.
 - [x] Ordered, optionally unique indexes over table columns, maintained in
   the same commit as the rows; `CREATE INDEX` and `DROP INDEX` from DuckDB;
   equality, `IN`, range, and `IS NULL` lookups chosen by the planner; staged
-  builds for large tables; verification and scan-free `DELETE` on a
-  verified index
+  builds for large tables and read-only verification
   ([equality and range indexes](docs/rfcs/0009-equality-indexes.md)).
+- [x] Index additions and removals derived from actual rows during commit,
+  with uniqueness enforced atomically across closure, grouped, and request
+  commits; no caller-supplied index entries or separate certification step.
+- [x] Indexed `UPDATE` and `DELETE` inside writing transactions, including
+  locally inserted rows; scan-free `DELETE` by complete key sets.
 
 ### DuckDB extension
 
@@ -65,6 +62,8 @@ Moraine 0.8 supports DuckDB 2.0.0.
 - [x] Query interruption: Ctrl-C aborts a blocked read, and a submitted
   commit completes and reports its outcome.
 - [x] DuckLake bundled with the extension and loaded by the same `LOAD` command.
+- [x] Typed metadata reads and replayable commit requests, including DDL.
+  The metadata tables remain queryable but reject direct SQL writes.
 
 ### Operations
 
@@ -76,9 +75,20 @@ Moraine 0.8 supports DuckDB 2.0.0.
   catalog version raised on request.
 - [x] Crash recovery: every state-changing path is one atomic batch or a
   resumable sequence ([crash recovery](docs/rfcs/0008-crash-recovery.md)).
+- [x] Orphan deletion ordered against file publication: cleanup durably
+  reserves paths before deleting objects, so a concurrent writer cannot
+  publish a file being removed
+  ([safe orphan cleanup](docs/rfcs/0013-safe-orphan-cleanup.md)).
+- [x] Persisted maintenance progress by kind, with shared scheduling rules
+  and coverage that cannot advance past the boundary a pass examined
+  ([maintenance progress](docs/rfcs/0014-maintenance-progress.md)).
 
 ### Performance
 
+- [x] Remove DuckLake metadata SQL from the commit path. The typed route
+  avoids its parsing, binding, and planning overhead; the measured S3
+  commit now spends nearly all its time waiting for the durable PUT
+  ([commit timing](docs/benchmarks.md#commit-timing)).
 - [x] The write-ahead log on an object store of its own, so a commit's one
   PUT can land on S3 Express One Zone while the catalog stays on standard
   storage; `moraine_move_wal` moves an existing lake's log either way.
@@ -90,6 +100,8 @@ Moraine 0.8 supports DuckDB 2.0.0.
   ([read path](docs/rfcs/0007-read-path-and-caching.md)).
 - [x] Commit-served projections and shared commit preparation, so commit
   latency does not grow with snapshot history.
+- [x] Reuse completed read views and WAL sessions across scope advances;
+  warm written segments at attach and within the open catalog.
 - [x] Working-memory budgets per process, transaction, commit, and summary
   build. Operations fail when they exceed their budget.
 
@@ -125,3 +137,5 @@ stays complete on the single-writer path without it.
   recovery.
 - [x] Versioned tags drive the changelog and per-DuckDB-version,
   per-platform extension builds attached to GitHub releases.
+- [x] Community extension listing accepted; release updates prepared by
+  `cargo xtask community-pr`, which pins the descriptor to a published tag.
