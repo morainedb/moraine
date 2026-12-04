@@ -520,6 +520,13 @@ snapshot, including conflicts committed before its publication attempt starts.
 A re-drive may update allocation and statistics premises, but cannot replace
 that baseline with the latest head and thereby erase an intervening conflict.
 
+Prepared file operations first verify that their source and delete-target IDs
+are live at the publication premise. A target lost after the baseline is a
+conflict. For a pure compaction, intervening compactions of other inputs and deletions naming only
+other files are benign. Deletions without precise targets, unknown history,
+schema changes, and shared inputs still refuse publication. Definite conflict
+removes only the request's newly written files; an unknown outcome retains them.
+
 Statistics in a request carry the row the client read at its baseline beside
 the row it computed. Publication stores the computed row when the premise still
 shows the baseline; otherwise it applies the client's difference to the

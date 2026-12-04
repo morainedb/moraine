@@ -2171,20 +2171,25 @@ async fn classify_intervening_changes(
     classify_changes_between(db, head_before, head, ours).await
 }
 
-/// The first snapshot in `(after, through]` whose changes conflict with
-/// `ours`, for a request whose client validated against `after` while the
-/// batch premise already stands at `through`.
+/// The first snapshot in `(after, through]` refused by the request's conflict
+/// check.
 pub(crate) async fn conflicting_change_between(
     db: &Store,
     after: u64,
     through: u64,
-    ours: &ChangeSet,
+    conflicts: impl Fn(&ChangeSet) -> bool,
 ) -> Result<Option<u64>> {
-    Ok(
-        classify_changes_between(db, after, through, std::slice::from_ref(ours))
-            .await?
-            .conflict,
-    )
+    let mut changes = std::pin::pin!(intervening_change_stream(
+        db,
+        after.saturating_add(1),
+        through
+    ));
+    while let Some((snapshot, theirs)) = changes.try_next().await? {
+        if conflicts(&theirs) {
+            return Ok(Some(snapshot));
+        }
+    }
+    Ok(None)
 }
 
 async fn classify_changes_between(

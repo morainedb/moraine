@@ -1654,6 +1654,8 @@ void MoraineMetadataManager::FlushChangesTyped(duckdb::DuckLakeTransaction &flus
 		// maintenance driver recognize as a transient refusal.
 		std::string message = error.message ? std::string(error.message) : std::string("moraine: commit conflict");
 		moraine_error_free(error.message);
+		// This request was refused before publication; only its own outputs are unreferenced.
+		flush_transaction.CleanupFiles();
 		throw duckdb::TransactionException("Transaction conflict - %s", message);
 	}
 	if (code != MORAINE_OK) {

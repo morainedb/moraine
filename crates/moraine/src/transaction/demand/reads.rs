@@ -274,6 +274,22 @@ impl Transaction {
             .await?;
         Ok(self.inner.data_files_of(table))
     }
+    /// Whether a data file is live at this attempt's premise, including staged
+    /// changes.
+    pub(crate) async fn has_data_file(&mut self, table: u64, file: u64) -> Result<bool> {
+        self.point(EntityKey::File {
+            table_id: table,
+            data_file_id: file,
+        })
+        .await?;
+        Ok(self
+            .inner
+            .state
+            .data_files
+            .get(&table)
+            .is_some_and(|files| files.contains_key(&file)))
+    }
+
     /// Reads delete files of a table including staged changes.
     ///
     /// # Errors
