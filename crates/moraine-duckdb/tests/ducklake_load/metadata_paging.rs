@@ -176,9 +176,7 @@ fn seed_heavy_snapshots(
         )
         .unwrap();
     }
-    let mut child = std::process::Command::new(cli_path())
-        .arg("-unsigned")
-        .arg("-csv")
+    let mut child = cli_command()
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())

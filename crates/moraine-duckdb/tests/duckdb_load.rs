@@ -22,10 +22,12 @@
 // functions — exempted here instead, crate-wide, as tests.
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
+#[path = "support/cli.rs"]
+mod cli;
+
 use std::{
     env,
     path::{Path, PathBuf},
-    process::Command,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -176,7 +178,7 @@ fn write_parquet(store_dir: &Path) {
     std::fs::create_dir_all(&table_dir).expect("test setup: create table dir");
     let file = table_dir.join("data.parquet");
 
-    let status = Command::new(cli_path())
+    let status = cli::command(cli_path())
         .arg("-c")
         .arg(format!(
             "COPY (SELECT i::BIGINT AS id, (i * 1.5)::DOUBLE AS amount FROM range({ROW_COUNT}) t(i)) \
@@ -193,9 +195,7 @@ fn write_parquet(store_dir: &Path) {
 /// fresh CLI invocation, so each query's CSV output is exactly one
 /// header line plus its rows, nothing else interleaved.
 fn run_sql(store_dir: &Path, sql: &str) -> String {
-    let output = Command::new(cli_path())
-        .arg("-unsigned")
-        .arg("-csv")
+    let output = cli::command(cli_path())
         .arg("-c")
         .arg(format!("LOAD '{}';", ext_path().display()))
         .arg("-c")
@@ -220,9 +220,7 @@ fn run_sql(store_dir: &Path, sql: &str) -> String {
 /// of asserting success. Used for the standalone attach's data-scan
 /// redirect, which must raise at execution time.
 fn run_sql_expect_failure(store_dir: &Path, sql: &str) -> String {
-    let output = Command::new(cli_path())
-        .arg("-unsigned")
-        .arg("-csv")
+    let output = cli::command(cli_path())
         .arg("-c")
         .arg(format!("LOAD '{}';", ext_path().display()))
         .arg("-c")

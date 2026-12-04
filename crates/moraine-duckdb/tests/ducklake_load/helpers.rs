@@ -14,6 +14,13 @@ use std::{
 use moraine::{Catalog, CatalogOptions, ColumnDef, DataFile};
 use object_store::local::LocalFileSystem;
 
+#[path = "../support/cli.rs"]
+mod cli;
+
+pub fn cli_command() -> Command {
+    cli::command(cli_path())
+}
+
 pub struct TempDir(PathBuf);
 
 impl TempDir {
@@ -198,7 +205,7 @@ pub fn write_parquet(data_path: &Path) -> (u64, u64) {
     std::fs::create_dir_all(&table_dir).expect("test setup: create table dir");
     let file = table_dir.join("data.parquet");
 
-    let status = Command::new(cli_path())
+    let status = cli_command()
         .arg("-c")
         .arg(format!(
             "COPY (SELECT i::BIGINT AS id, (i * 1.5)::DOUBLE AS amount FROM range({ROW_COUNT}) t(i)) \
@@ -272,9 +279,8 @@ pub fn run_session_with_env(
     sql: &str,
     environment: &[(&str, &str)],
 ) -> std::process::Output {
-    let mut command = Command::new(cli_path());
+    let mut command = cli_command();
     command.envs(environment.iter().copied());
-    command.arg("-unsigned").arg("-csv");
     // One load serves every shape: the reference attach runs on the bundled
     // DuckLake with no moraine in its chain.
     command.arg("-c").arg(load_statement());
@@ -335,9 +341,7 @@ pub fn kill_ducklake_session_after(
 ) {
     use std::io::Write;
 
-    let mut child = Command::new(cli_path())
-        .arg("-unsigned")
-        .arg("-csv")
+    let mut child = cli_command()
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -389,9 +393,7 @@ pub fn run_ducklake_sql_with_pause(
     // Everything goes through stdin: the CLI runs its `-c` arguments and
     // exits without ever reading stdin, so a session that must outlive a
     // pause cannot use them.
-    let mut child = Command::new(cli_path())
-        .arg("-unsigned")
-        .arg("-csv")
+    let mut child = cli_command()
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -469,9 +471,7 @@ pub fn run_ducklake_sql_around(
 ) -> std::process::Output {
     use std::io::Write;
 
-    let mut child = Command::new(cli_path())
-        .arg("-unsigned")
-        .arg("-csv")
+    let mut child = cli_command()
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -707,9 +707,7 @@ fn is_log_line(line: &str) -> bool {
 /// for the verbs that take a store path precisely because no session may
 /// hold the store.
 pub fn run_unattached(sql: &str) -> std::process::Output {
-    Command::new(cli_path())
-        .arg("-unsigned")
-        .arg("-csv")
+    cli_command()
         .arg("-c")
         .arg(format!("LOAD '{}';", ext_path().display()))
         .arg("-c")
@@ -876,10 +874,8 @@ pub fn query_log(store: &Path, data_path: &Path, alias: &str, statements: &[&str
     let capture = TempDir::new("querylog");
     let out = capture.path().join("log.csv");
 
-    let mut command = Command::new(cli_path());
+    let mut command = cli_command();
     command
-        .arg("-unsigned")
-        .arg("-csv")
         .arg("-c")
         .arg("SET threads=1;")
         .arg("-c")

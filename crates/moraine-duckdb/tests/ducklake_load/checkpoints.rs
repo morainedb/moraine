@@ -2,8 +2,6 @@
 //! mints a SlateDB checkpoint, `CHECKPOINT` pins an attach to it, and
 //! the pinned attach serves a fixed cut without touching the store.
 
-use std::process::Command;
-
 use crate::helpers::*;
 
 /// The whole lifecycle through SQL: mint a checkpoint, attach against it,
@@ -185,9 +183,7 @@ fn a_pinned_attach_leaves_the_store_untouched() {
     // counts the pinned attach alone.
     let before = store_objects(store);
     let pinned = assert_session_ok(
-        Command::new(cli_path())
-            .arg("-unsigned")
-            .arg("-csv")
+        cli_command()
             .arg("-c")
             .arg(format!("LOAD '{}';", ext_path().display()))
             .arg("-c")

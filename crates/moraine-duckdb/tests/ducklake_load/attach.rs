@@ -1,4 +1,4 @@
-use std::{process::Command, sync::Arc};
+use std::sync::Arc;
 
 use moraine::{Catalog, CatalogOptions, OptionScope};
 use object_store::local::LocalFileSystem;
@@ -15,9 +15,7 @@ fn moraine_prefix_attach_without_type_clause() {
     // Never scanned by this test — placeholder stats are fine.
     seed(dir.path(), 0, 0);
 
-    let output = Command::new(cli_path())
-        .arg("-unsigned")
-        .arg("-csv")
+    let output = cli_command()
         .arg("-c")
         .arg(format!("LOAD '{}';", ext_path().display()))
         .arg("-c")
@@ -91,9 +89,7 @@ fn ducklake_attach_reads_through_moraine_metadata() {
     ));
     assert_eq!(at_v1, vec![vec![ROW_COUNT.to_string()]]);
 
-    let output = Command::new(cli_path())
-        .arg("-unsigned")
-        .arg("-csv")
+    let output = cli_command()
         .arg("-c")
         .arg(load_statement())
         .arg("-c")

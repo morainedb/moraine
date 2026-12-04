@@ -1169,10 +1169,15 @@ fn attaching_re_registers_a_deregistered_inlined_table_that_still_holds_rows() {
 
     // The attach that repairs says so, and the repair is durable: a later
     // attach finds the version listed and nothing left to re-register.
-    let repair_log = run_standalone_sql(store, "SELECT 1;");
-    assert!(
-        repair_log.contains("re-registered 1 inlined table(s)"),
-        "the read-write attach reports what it re-registered: {repair_log}"
+    let repair_log = csv_rows(&run_standalone_sql(
+        store,
+        "SELECT count(*) FROM duckdb_logs WHERE type = 'moraine' \
+         AND message LIKE '%re-registered 1 inlined table(s)%';",
+    ));
+    assert_eq!(
+        repair_log,
+        vec![vec!["1"]],
+        "the read-write attach reports what it re-registered"
     );
     let repaired = csv_rows(&run_standalone_sql(
         store,
