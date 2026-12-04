@@ -1,3 +1,5 @@
+mod maintenance;
+
 use std::sync::Arc;
 
 use object_store::memory::InMemory;

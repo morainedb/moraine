@@ -2086,12 +2086,11 @@ async fn read_head_snapshot_id(db: &Store) -> Result<u64> {
     Ok(head.snapshot_id)
 }
 
-async fn read_intervening_change(db: &Store, snapshot_id: u64) -> Result<(u64, ChangeSet)> {
-    let change_set = match db
-        .read_handle()
-        .get(Key::Snapshot { snapshot_id }.encode())
-        .await?
-    {
+async fn read_intervening_change(
+    handle: ReadHandle<'_>,
+    snapshot_id: u64,
+) -> Result<(u64, ChangeSet)> {
+    let change_set = match handle.get(Key::Snapshot { snapshot_id }.encode()).await? {
         Some(bytes) => {
             let snapshot: proto::SnapshotValue = value::decode_value(&bytes)?;
             let mut change_set = ChangeSet::parse(&snapshot.changes_made);
@@ -2114,13 +2113,14 @@ async fn read_intervening_change(db: &Store, snapshot_id: u64) -> Result<(u64, C
 }
 
 fn intervening_change_stream(
-    db: &Store,
+    handle: ReadHandle<'_>,
     first: u64,
     last: u64,
 ) -> impl futures::Stream<Item = Result<(u64, ChangeSet)>> + '_ {
     stream::iter(
-        (first..=last)
-            .map(move |snapshot_id| async move { read_intervening_change(db, snapshot_id).await }),
+        (first..=last).map(move |snapshot_id| async move {
+            read_intervening_change(handle, snapshot_id).await
+        }),
     )
     .buffered(INTERVENING_READ_CONCURRENCY)
 }
@@ -2171,20 +2171,28 @@ async fn classify_intervening_changes(
     classify_changes_between(db, head_before, head, ours).await
 }
 
-/// The first snapshot in `(after, through]` whose changes conflict with
-/// `ours`, for a request whose client validated against `after` while the
-/// batch premise already stands at `through`.
+/// The first snapshot in `(after, through]` refused by the request's conflict
+/// check.
 pub(crate) async fn conflicting_change_between(
-    db: &Store,
+    handle: ReadHandle<'_>,
     after: u64,
     through: u64,
-    ours: &ChangeSet,
+    conflicts: impl Fn(&ChangeSet) -> bool,
 ) -> Result<Option<u64>> {
-    Ok(
-        classify_changes_between(db, after, through, std::slice::from_ref(ours))
-            .await?
-            .conflict,
-    )
+    if after >= through {
+        return Ok(None);
+    }
+    let mut changes = std::pin::pin!(intervening_change_stream(
+        handle,
+        after.saturating_add(1),
+        through
+    ));
+    while let Some((snapshot, theirs)) = changes.try_next().await? {
+        if conflicts(&theirs) {
+            return Ok(Some(snapshot));
+        }
+    }
+    Ok(None)
 }
 
 async fn classify_changes_between(
@@ -2200,7 +2208,7 @@ async fn classify_changes_between(
         });
     }
     let mut changes = std::pin::pin!(intervening_change_stream(
-        db,
+        db.read_handle(),
         after.saturating_add(1),
         through,
     ));
@@ -2233,7 +2241,7 @@ async fn intervening_changes(db: &Store, head_before: u64) -> Result<Vec<(u64, C
     if head_before >= head {
         return Ok(Vec::new());
     }
-    intervening_change_stream(db, head_before.saturating_add(1), head)
+    intervening_change_stream(db.read_handle(), head_before.saturating_add(1), head)
         .try_collect()
         .await
 }

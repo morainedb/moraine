@@ -13,6 +13,7 @@ impl Transaction {
     pub fn current_snapshot(&self) -> SnapshotInfo {
         self.inner.current_snapshot()
     }
+
     /// Reads schemas including staged changes.
     ///
     /// # Errors
@@ -21,6 +22,7 @@ impl Transaction {
         self.ensure(Selection::Range(Kind::Schema, None)).await?;
         Ok(self.inner.schemas())
     }
+
     /// Reads schema by name including staged changes.
     ///
     /// # Errors
@@ -30,6 +32,7 @@ impl Transaction {
             .await?;
         Ok(self.inner.schema_by_name(name))
     }
+
     /// Reads schema by id including staged changes.
     ///
     /// # Errors
@@ -41,6 +44,7 @@ impl Transaction {
         .await?;
         Ok(self.inner.schema_by_id(id))
     }
+
     /// Reads tables in a schema including staged changes.
     ///
     /// # Errors
@@ -50,6 +54,7 @@ impl Transaction {
             .await?;
         Ok(self.inner.tables_in(schema))
     }
+
     /// Reads table by name including staged changes.
     ///
     /// # Errors
@@ -67,6 +72,7 @@ impl Transaction {
         .await?;
         Ok(self.inner.table_by_name(schema, name))
     }
+
     /// Reads table by id including staged changes.
     ///
     /// # Errors
@@ -76,6 +82,7 @@ impl Transaction {
             .await?;
         Ok(self.inner.table_by_id(id))
     }
+
     /// Reads columns of a table including staged changes.
     ///
     /// # Errors
@@ -85,6 +92,7 @@ impl Transaction {
             .await?;
         Ok(self.inner.columns_of(table))
     }
+
     /// Reads views in a schema including staged changes.
     ///
     /// # Errors
@@ -94,6 +102,7 @@ impl Transaction {
             .await?;
         Ok(self.inner.views_in(schema))
     }
+
     /// Reads view by name including staged changes.
     ///
     /// # Errors
@@ -107,6 +116,7 @@ impl Transaction {
         .await?;
         Ok(self.inner.view_by_name(schema, name))
     }
+
     /// Reads view by id including staged changes.
     ///
     /// # Errors
@@ -116,6 +126,7 @@ impl Transaction {
             .await?;
         Ok(self.inner.view_by_id(id))
     }
+
     /// Reads macros in a schema including staged changes.
     ///
     /// # Errors
@@ -125,6 +136,7 @@ impl Transaction {
             .await?;
         Ok(self.inner.macros_in(schema))
     }
+
     /// Reads macro by name including staged changes.
     ///
     /// # Errors
@@ -142,6 +154,7 @@ impl Transaction {
         .await?;
         Ok(self.inner.macro_by_name(schema, name))
     }
+
     /// Reads macro by id including staged changes.
     ///
     /// # Errors
@@ -151,6 +164,7 @@ impl Transaction {
             .await?;
         Ok(self.inner.macro_by_id(id))
     }
+
     /// Reads mappings of a table including staged changes.
     ///
     /// # Errors
@@ -160,6 +174,7 @@ impl Transaction {
             .await?;
         Ok(self.inner.mappings_of(table))
     }
+
     /// Reads partitioning of a table including staged changes.
     ///
     /// # Errors
@@ -169,6 +184,7 @@ impl Transaction {
             .await?;
         Ok(self.inner.partitioning_of(table))
     }
+
     /// Reads sorting of a table including staged changes.
     ///
     /// # Errors
@@ -178,6 +194,7 @@ impl Transaction {
             .await?;
         Ok(self.inner.sorting_of(table))
     }
+
     /// Reads indexes of a table including staged changes.
     ///
     /// # Errors
@@ -187,6 +204,7 @@ impl Transaction {
             .await?;
         Ok(self.inner.indexes_of(table))
     }
+
     /// Reads index by name including staged changes.
     ///
     /// # Errors
@@ -196,6 +214,7 @@ impl Transaction {
             .await?;
         Ok(self.inner.index_by_name(table, name))
     }
+
     /// Reads index by schema name including staged changes.
     ///
     /// # Errors
@@ -208,6 +227,7 @@ impl Transaction {
         self.index_namespace(schema).await?;
         self.inner.index_by_schema_name(schema, name)
     }
+
     /// Reads index on columns including staged changes.
     ///
     /// # Errors
@@ -221,6 +241,7 @@ impl Transaction {
             .await?;
         Ok(self.inner.index_on_columns(table, columns))
     }
+
     /// Reads index by id including staged changes.
     ///
     /// # Errors
@@ -230,6 +251,7 @@ impl Transaction {
             .await?;
         Ok(self.inner.index_by_id(table, id))
     }
+
     /// Reads option including staged changes.
     ///
     /// # Errors
@@ -244,6 +266,7 @@ impl Transaction {
         }
         Ok(self.inner.option(scope, key))
     }
+
     /// Reads data path including staged changes.
     ///
     /// # Errors
@@ -256,6 +279,7 @@ impl Transaction {
         .await?;
         Ok(self.inner.data_path())
     }
+
     /// Reads tags for a target including staged changes.
     ///
     /// # Errors
@@ -265,6 +289,7 @@ impl Transaction {
             .await?;
         Ok(self.inner.tags_of(object_id))
     }
+
     /// Reads data files of a table including staged changes.
     ///
     /// # Errors
@@ -274,6 +299,23 @@ impl Transaction {
             .await?;
         Ok(self.inner.data_files_of(table))
     }
+
+    /// Whether a data file is live at this attempt's premise, including staged
+    /// changes.
+    pub(crate) async fn has_data_file(&mut self, table: u64, file: u64) -> Result<bool> {
+        self.point(EntityKey::File {
+            table_id: table,
+            data_file_id: file,
+        })
+        .await?;
+        Ok(self
+            .inner
+            .state
+            .data_files
+            .get(&table)
+            .is_some_and(|files| files.contains_key(&file)))
+    }
+
     /// Reads delete files of a table including staged changes.
     ///
     /// # Errors
@@ -283,6 +325,7 @@ impl Transaction {
             .await?;
         Ok(self.inner.delete_files_of(table))
     }
+
     /// Reads table stats including staged changes.
     ///
     /// # Errors
@@ -294,6 +337,7 @@ impl Transaction {
         .await?;
         Ok(self.inner.table_stats(table))
     }
+
     /// Reads column stats including staged changes.
     ///
     /// # Errors

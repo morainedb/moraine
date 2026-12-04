@@ -23,6 +23,8 @@ use crate::{
     },
 };
 
+mod file_inputs;
+
 /// A caller-chosen id for an object the request creates, so later
 /// operations can reference it before the commit allocates its real id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -1225,7 +1227,7 @@ impl StageOnto for RequestMember<'_> {
     async fn stage_onto(
         &self,
         batch: &mut Batch,
-        db: &Store,
+        _db: &Store,
         projections: &std::sync::RwLock<ProjectionCache>,
     ) -> Result<Staging> {
         let head_before = batch.head_before();
@@ -1240,13 +1242,22 @@ impl StageOnto for RequestMember<'_> {
         if self.context.derive.is_some() {
             transaction.inner.derive_index_entries();
         }
+        let inputs = match file_inputs::FileInputs::validate(self.request, &mut transaction).await {
+            Ok(inputs) => inputs,
+            Err(error) => return Ok(Staging::Declined(error)),
+        };
         let mut resolved = Resolved::default();
         let result = replay(self.request, &mut transaction, &mut resolved).await;
         if result.is_ok() && baseline < head_before {
             let ours = ChangeSet::from_operations(transaction.inner.operations());
             if !ours.is_empty()
-                && let Some(winner) =
-                    commit::conflicting_change_between(db, baseline, head_before, &ours).await?
+                && let Some(winner) = commit::conflicting_change_between(
+                    batch.db_tx.handle(),
+                    baseline,
+                    head_before,
+                    |theirs| inputs.conflicts(&ours, theirs),
+                )
+                .await?
             {
                 return Ok(Staging::Declined(Error::CommitConflict(format!(
                     "commit conflict: snapshot {winner} changed state this request read or wrote"
