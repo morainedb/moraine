@@ -137,6 +137,7 @@ jobs:
       # outlived their advisories unnoticed. Failing on it makes a stale one
       # say so.
       - run: cargo deny check -D advisory-not-detected
+      - run: cargo deny --manifest-path fuzz/Cargo.toml --locked check advisories -D advisory-not-detected
 
   pins:
     runs-on: ubuntu-latest
