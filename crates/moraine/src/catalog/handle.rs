@@ -2236,8 +2236,12 @@ impl Catalog {
     where
         F: AsyncFn(&mut Transaction) -> Result<()>,
     {
-        let ids = commit::commit_cycle(&self.store, &commit::DemandMember(callback), &self.commits)
-            .await?;
+        let ids = Box::pin(commit::commit_cycle(
+            &self.store,
+            &commit::DemandMember(callback),
+            &self.commits,
+        ))
+        .await?;
         ids.first()
             .copied()
             .ok_or_else(|| Error::Corruption("commit returned no snapshot".into()))
