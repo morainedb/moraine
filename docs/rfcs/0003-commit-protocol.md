@@ -520,6 +520,10 @@ snapshot, including conflicts committed before its publication attempt starts.
 A re-drive may update allocation and statistics premises, but cannot replace
 that baseline with the latest head and thereby erase an intervening conflict.
 
+Baseline validation reads intervening snapshots through the batch's fixed read
+view, including commits replayed from the log that maintenance has not folded
+into the store yet. A separate store reader may lag that publication premise.
+
 Prepared file operations first verify that their source and delete-target IDs
 are live at the publication premise. A target lost after the baseline is a
 conflict. For a pure compaction, intervening compactions of other inputs and

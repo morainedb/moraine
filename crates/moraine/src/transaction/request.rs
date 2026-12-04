@@ -1227,7 +1227,7 @@ impl StageOnto for RequestMember<'_> {
     async fn stage_onto(
         &self,
         batch: &mut Batch,
-        db: &Store,
+        _db: &Store,
         projections: &std::sync::RwLock<ProjectionCache>,
     ) -> Result<Staging> {
         let head_before = batch.head_before();
@@ -1251,11 +1251,13 @@ impl StageOnto for RequestMember<'_> {
         if result.is_ok() && baseline < head_before {
             let ours = ChangeSet::from_operations(transaction.inner.operations());
             if !ours.is_empty()
-                && let Some(winner) =
-                    commit::conflicting_change_between(db, baseline, head_before, |theirs| {
-                        inputs.conflicts(&ours, theirs)
-                    })
-                    .await?
+                && let Some(winner) = commit::conflicting_change_between(
+                    batch.db_tx.handle(),
+                    baseline,
+                    head_before,
+                    |theirs| inputs.conflicts(&ours, theirs),
+                )
+                .await?
             {
                 return Ok(Staging::Declined(Error::CommitConflict(format!(
                     "commit conflict: snapshot {winner} changed state this request read or wrote"
