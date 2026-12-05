@@ -6,7 +6,7 @@ use super::*;
 use crate::{
     abi::moraine_detach,
     error::codes,
-    test_support::{StrArena, TempDir, attach_ok, bool_cell, null_cell, u64_cell},
+    test_support::{StrArena, TempDir, attach_ok, attached, bool_cell, null_cell, u64_cell},
 };
 
 /// The error's message, or an empty string when the call wrote none.
@@ -67,8 +67,7 @@ fn submit(
 
 /// The head snapshot id, through a no-op verb commit.
 fn head(handle: *mut MoraineCatalogHandle) -> u64 {
-    // SAFETY: attached and not detached.
-    let handle_ref = unsafe { &*handle };
+    let handle_ref = attached(handle);
     handle_ref
         .block_on(async { handle_ref.catalog.writer()?.commit(async |_| Ok(())).await })
         .unwrap()
@@ -202,8 +201,7 @@ fn a_request_creates_a_table_with_a_file_and_reports_ids() {
     assert_eq!(table.columns_len, 2);
     let table_id = moraine::TableId::new(table.id);
 
-    // SAFETY: attached and not detached.
-    let handle_ref = unsafe { &*handle };
+    let handle_ref = attached(handle);
     handle_ref
         .block_on(async {
             handle_ref
@@ -274,8 +272,7 @@ fn a_conflict_above_the_baseline_is_reported_and_resubmittable() {
     }
 
     // A column lands above the baseline.
-    // SAFETY: attached and not detached.
-    let handle_ref = unsafe { &*handle };
+    let handle_ref = attached(handle);
     handle_ref
         .block_on(async {
             handle_ref
@@ -386,8 +383,7 @@ fn inline_rows_cross_the_boundary() {
         .map(|entry| entry.id)
         .expect("table id");
     let snapshot = receipt.snapshot_id;
-    // SAFETY: attached and not detached.
-    let handle_ref = unsafe { &*handle };
+    let handle_ref = attached(handle);
     let rows = handle_ref
         .block_on(moraine::ffi_support::inline::inline_net_row_count(
             handle_ref.catalog.reads(),
@@ -412,8 +408,7 @@ fn an_options_only_request_reports_no_snapshot() {
     let handle = attach_ok(lake.path());
     let mut arena = StrArena::new();
     let table_id = seed_table(handle, &mut arena);
-    // SAFETY: attached and not detached.
-    let handle_ref = unsafe { &*handle };
+    let handle_ref = attached(handle);
 
     let options = new_request();
     assert_eq!(
@@ -532,8 +527,7 @@ fn commit_info_and_inline_file_deletes_cross_the_boundary() {
         .expect("file id");
     let snapshot = receipt.snapshot_id;
 
-    // SAFETY: attached and not detached.
-    let handle_ref = unsafe { &*handle };
+    let handle_ref = attached(handle);
     let deletes = handle_ref
         .block_on(moraine::ffi_support::inline::inline_file_deletes(
             handle_ref.catalog.reads(),
@@ -632,8 +626,7 @@ fn identity_initial_default_and_column_refs_cross_the_boundary() {
     let amount = unsafe { std::slice::from_raw_parts(table.columns, table.columns_len) }[1];
     let events = moraine::TableId::new(table.id);
 
-    // SAFETY: attached and not detached.
-    let handle_ref = unsafe { &*handle };
+    let handle_ref = attached(handle);
     handle_ref
         .block_on(async {
             let scope = handle_ref.catalog.reads().read_scope().await?;

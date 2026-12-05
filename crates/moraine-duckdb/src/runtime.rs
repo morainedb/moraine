@@ -535,7 +535,7 @@ mod tests {
     use super::{MAX_WORKER_THREADS, MIN_WORKER_THREADS, MoraineCatalogHandle, worker_threads};
     use crate::{
         abi::moraine_detach,
-        test_support::{TempDir, attach_ok, attach_with_data_path},
+        test_support::{TempDir, attach_ok, attach_with_data_path, attached},
     };
 
     #[test]
@@ -581,8 +581,7 @@ mod tests {
     fn an_attach_without_a_data_path_store_spawns_one_warming_pass() {
         let lake = TempDir::new("warm-no-store");
         let handle = attach_ok(lake.path());
-        // SAFETY: freshly attached above and not yet detached.
-        let warming = unsafe { &*handle }.finish_warming();
+        let warming = attached(handle).finish_warming();
 
         assert_eq!(warming, 1, "the attach spawned no warming pass");
         // SAFETY: attached above, detached exactly once.
@@ -594,8 +593,7 @@ mod tests {
         let lake = TempDir::new("warm-lake");
         let data = TempDir::new("warm-data");
         let handle = attach_with_data_path(lake.path(), data.path());
-        // SAFETY: freshly attached above and not yet detached.
-        let warming = unsafe { &*handle }.finish_warming();
+        let warming = attached(handle).finish_warming();
 
         assert_eq!(warming, 1, "the attach spawned no warming pass");
         // SAFETY: attached above, detached exactly once.
