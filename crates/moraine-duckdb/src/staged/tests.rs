@@ -12,8 +12,8 @@ use crate::{
     },
     runtime::MoraineCatalogHandle,
     test_support::{
-        StrArena, TempDir, attach_ok, attach_with_data_path, begin, begin_pinned, bool_cell,
-        commit, committed_page, i64_cell, null_cell, stage, u64_cell,
+        StrArena, TempDir, attach_ok, attach_with_data_path, attached, begin, begin_pinned,
+        bool_cell, commit, committed_page, i64_cell, null_cell, stage, u64_cell,
     },
 };
 
@@ -58,8 +58,7 @@ fn a_commit_registering_data_files_warms_those_tables() {
     let data = TempDir::new("commit-warm-data");
     let handle = attach_with_data_path(lake.path(), data.path());
     // Drained first, so what remains at the end is the commit's own.
-    // SAFETY: attached above and not yet detached.
-    unsafe { &*handle }.finish_warming();
+    attached(handle).finish_warming();
 
     let tx = begin(handle);
     let mut arena = StrArena::new();
@@ -69,8 +68,7 @@ fn a_commit_registering_data_files_warms_those_tables() {
     stage(tx, 11, 0, &[u64_cell(1), u64_cell(1), u64_cell(1)]);
     commit(tx);
 
-    // SAFETY: still attached.
-    let warming = unsafe { &*handle }.finish_warming();
+    let warming = attached(handle).finish_warming();
 
     assert_eq!(warming, 1, "the commit spawned no warming pass");
     // SAFETY: attached above, detached exactly once.
@@ -107,8 +105,7 @@ fn a_dropped_acknowledgement_lands_the_commit_and_reports_it_unknown() {
     // SAFETY: `err.message` is freed exactly once.
     unsafe { crate::abi::moraine_error_free(err.message) };
 
-    // SAFETY: attached above and not yet detached.
-    let catalog = unsafe { &*handle };
+    let catalog = attached(handle);
     let head = catalog
         .block_on(async { catalog.catalog.reads().read_scope().await })
         .unwrap()
@@ -129,8 +126,7 @@ fn a_commit_registering_no_data_files_warms_nothing() {
     let lake = TempDir::new("commit-warm-none");
     let data = TempDir::new("commit-warm-none-data");
     let handle = attach_with_data_path(lake.path(), data.path());
-    // SAFETY: attached above and not yet detached.
-    unsafe { &*handle }.finish_warming();
+    attached(handle).finish_warming();
 
     let tx = begin(handle);
     let mut arena = StrArena::new();
@@ -139,8 +135,7 @@ fn a_commit_registering_no_data_files_warms_nothing() {
     stage(tx, 11, 0, &[u64_cell(1), u64_cell(1), u64_cell(1)]);
     commit(tx);
 
-    // SAFETY: still attached.
-    let warming = unsafe { &*handle }.finish_warming();
+    let warming = attached(handle).finish_warming();
 
     assert_eq!(warming, 0);
     // SAFETY: attached above, detached exactly once.
