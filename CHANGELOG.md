@@ -7,6 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0](https://github.com/morainedb/moraine/compare/v0.10.0...v0.11.0) - 2026-12-05
+
+### Added
+
+- capture DuckLake DDL for typed commits ([#524](https://github.com/morainedb/moraine/pull/524))
+- commit replayable requests against a client baseline ([#523](https://github.com/morainedb/moraine/pull/523))
+- *(maintenance)* share scheduling decisions and pass definitions ([#509](https://github.com/morainedb/moraine/pull/509))
+- persist maintenance coverage by kind ([#506](https://github.com/morainedb/moraine/pull/506))
+- order orphan deletion against file publication ([#504](https://github.com/morainedb/moraine/pull/504))
+- *(catalog)* reuse protected log views and open incremental successors ([#503](https://github.com/morainedb/moraine/pull/503))
+- *(duckdb)* complete an index key from a column every row holds one value in ([#498](https://github.com/morainedb/moraine/pull/498))
+- *(duckdb)* delete by complete key sets without a scan ([#497](https://github.com/morainedb/moraine/pull/497))
+- trust an index whose every entry the catalog derived itself ([#496](https://github.com/morainedb/moraine/pull/496))
+- [**breaking**] make the metadata catalog read-only ([#525](https://github.com/morainedb/moraine/pull/525))
+- *(duckdb)* locate UPDATE and DELETE over a transaction's inlined rows ([#495](https://github.com/morainedb/moraine/pull/495))
+
+### Fixed
+
+- *(commits)* preserve prepared maintenance across races ([#542](https://github.com/morainedb/moraine/pull/542))
+- *(tests)* read the second open's own cache tally ([#533](https://github.com/morainedb/moraine/pull/533))
+
+### Other
+
+- *(index)* [**breaking**] derive index entries through the commit path ([#543](https://github.com/morainedb/moraine/pull/543))
+- *(benchmarks)* restamp the AWS tables for the typed commit route ([#529](https://github.com/morainedb/moraine/pull/529))
+- read DuckLake catalog metadata without SQL ([#521](https://github.com/morainedb/moraine/pull/521))
+- *(reads)* warm every written segment inside the open ([#532](https://github.com/morainedb/moraine/pull/532))
+- *(reads)* warm every written segment at attach ([#530](https://github.com/morainedb/moraine/pull/530))
+- *(reads)* retain WAL sessions across scope advances ([#522](https://github.com/morainedb/moraine/pull/522))
+- *(reads)* reuse migration validation within pinned views ([#517](https://github.com/morainedb/moraine/pull/517))
+- *(reads)* load global options only once ([#516](https://github.com/morainedb/moraine/pull/516))
+- [**breaking**] move commit-log maintenance policy out of core ([#511](https://github.com/morainedb/moraine/pull/511))
+- *(reads)* retain completed views as replay seeds ([#510](https://github.com/morainedb/moraine/pull/510))
+- *(catalog)* [**breaking**] remove commit-store inspection API ([#508](https://github.com/morainedb/moraine/pull/508))
+- clarify provider maintenance ownership ([#507](https://github.com/morainedb/moraine/pull/507))
+- *(catalog)* [**breaking**] remove unused provider maintenance options ([#505](https://github.com/morainedb/moraine/pull/505))
+- *(duckdb)* isolate CLI results from diagnostic logs ([#545](https://github.com/morainedb/moraine/pull/545))
+- *(abi)* share the entry points' pointer checks and guarded writes ([#528](https://github.com/morainedb/moraine/pull/528))
+- pair DuckDB with the DuckLake REST interfaces ([#519](https://github.com/morainedb/moraine/pull/519))
+- serve the metadata tables from cursors alone ([#526](https://github.com/morainedb/moraine/pull/526))
+
 ## [0.10.0](https://github.com/morainedb/moraine/compare/v0.9.2...v0.10.0) - 2026-11-19
 
 ### Added
