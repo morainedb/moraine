@@ -557,11 +557,11 @@ fn int_key(value: u64) -> IndexKeyValue {
 }
 
 /// `count` distinct present unique keys spread across the whole index, so
-/// no two probes of one phase share a block; `salt` shifts a phase off the
+/// no two probes of one phase share a block; `shift` moves a phase off the
 /// keys another phase touched.
-fn spread_keys(count: u64, salt: u64) -> Vec<u64> {
+fn spread_keys(count: u64, shift: u64) -> Vec<u64> {
     (0..count)
-        .map(|position| (position * (INDEX_LOOKUP_ENTRIES / count) + salt) % INDEX_LOOKUP_ENTRIES)
+        .map(|position| (position * (INDEX_LOOKUP_ENTRIES / count) + shift) % INDEX_LOOKUP_ENTRIES)
         .collect()
 }
 
@@ -834,7 +834,7 @@ async fn measure_index_lookup_latency_against_the_endpoint() {
     let mut after_warm = PhaseSamples::default();
 
     for repeat in 0..INDEX_LOOKUP_REPEATS as u64 {
-        let salt = repeat * 97;
+        let shift = repeat * 97;
         let attach_start = Instant::now();
         let reader = Catalog::open_read_only(store.clone(), options.clone())
             .await
@@ -844,7 +844,7 @@ async fn measure_index_lookup_latency_against_the_endpoint() {
             reader.object_store_tally().main_gets,
         );
 
-        let key = spread_keys(1, salt + 1)[0];
+        let key = spread_keys(1, shift + 1)[0];
         let (elapsed, gets, rows) = timed(
             &reader,
             reader.index_lookup(fixture.table, fixture.unique, &[int_key(key)]),
@@ -853,7 +853,7 @@ async fn measure_index_lookup_latency_against_the_endpoint() {
         assert_eq!(rows.unwrap(), vec![key]);
         cold_first.push(elapsed, gets);
 
-        let key = spread_keys(1, salt + 3)[0];
+        let key = spread_keys(1, shift + 3)[0];
         let (elapsed, gets, rows) = timed(
             &reader,
             reader.index_lookup(fixture.table, fixture.unique, &[int_key(key)]),
@@ -862,7 +862,7 @@ async fn measure_index_lookup_latency_against_the_endpoint() {
         assert_eq!(rows.unwrap(), vec![key]);
         warm_second.push(elapsed, gets);
 
-        for key in spread_keys(INDEX_LOOKUP_STEADY_KEYS, salt + 5) {
+        for key in spread_keys(INDEX_LOOKUP_STEADY_KEYS, shift + 5) {
             let (elapsed, gets, rows) = timed(
                 &reader,
                 reader.index_lookup(fixture.table, fixture.unique, &[int_key(key)]),
@@ -872,7 +872,7 @@ async fn measure_index_lookup_latency_against_the_endpoint() {
             steady.push(elapsed, gets);
         }
 
-        let group = spread_keys(1, salt + 7)[0] / INDEX_LOOKUP_ROWS_PER_GROUP;
+        let group = spread_keys(1, shift + 7)[0] / INDEX_LOOKUP_ROWS_PER_GROUP;
         let (elapsed, gets, rows) = timed(
             &reader,
             reader.index_lookup(fixture.table, fixture.non_unique, &[int_key(group)]),
@@ -881,7 +881,7 @@ async fn measure_index_lookup_latency_against_the_endpoint() {
         assert_eq!(rows.unwrap().len() as u64, INDEX_LOOKUP_ROWS_PER_GROUP);
         non_unique.push(elapsed, gets);
 
-        let keys: Vec<Vec<IndexKeyValue>> = spread_keys(INDEX_LOOKUP_IN_LIST_KEYS, salt + 11)
+        let keys: Vec<Vec<IndexKeyValue>> = spread_keys(INDEX_LOOKUP_IN_LIST_KEYS, shift + 11)
             .into_iter()
             .map(|key| vec![int_key(key)])
             .collect();
@@ -894,7 +894,7 @@ async fn measure_index_lookup_latency_against_the_endpoint() {
         in_list.push(elapsed, gets);
 
         let lower =
-            spread_keys(1, salt + 13)[0].min(INDEX_LOOKUP_ENTRIES - INDEX_LOOKUP_RANGE_ENTRIES);
+            spread_keys(1, shift + 13)[0].min(INDEX_LOOKUP_ENTRIES - INDEX_LOOKUP_RANGE_ENTRIES);
         let (elapsed, gets, rows) = timed(
             &reader,
             reader.index_range(
@@ -909,7 +909,7 @@ async fn measure_index_lookup_latency_against_the_endpoint() {
         assert_eq!(rows.unwrap().len() as u64, INDEX_LOOKUP_RANGE_ENTRIES);
         range.push(elapsed, gets);
 
-        let row_ids = spread_keys(INDEX_LOOKUP_IN_LIST_KEYS, salt + 17);
+        let row_ids = spread_keys(INDEX_LOOKUP_IN_LIST_KEYS, shift + 17);
         let (elapsed, gets, candidates) = timed(
             &reader,
             Box::pin(reader.locate_row_ids(None, "", fixture.table, row_ids.clone())),
@@ -927,7 +927,7 @@ async fn measure_index_lookup_latency_against_the_endpoint() {
         warmed.unwrap();
         warm_burst.push(elapsed, gets);
 
-        let key = spread_keys(1, salt + 19)[0];
+        let key = spread_keys(1, shift + 19)[0];
         let (elapsed, gets, rows) = timed(
             &reader,
             reader.index_lookup(fixture.table, fixture.unique, &[int_key(key)]),
@@ -1125,18 +1125,18 @@ async fn seed_located_lookup_measurement(
 }
 
 /// `LOCATED_IDS_PER_CALL` present row ids, half from dense files and half
-/// from sparse ones, shifted by `salt` so repetitions touch different rows.
-fn located_ids(dense_starts: &[u64], salt: u64) -> Vec<u64> {
+/// from sparse ones, offset by `shift` so repetitions touch different rows.
+fn located_ids(dense_starts: &[u64], shift: u64) -> Vec<u64> {
     let half = LOCATED_IDS_PER_CALL / 2;
     let dense = (0..half).map(|position| {
-        let file = (position * 5 + salt) % LOCATED_DENSE_FILES;
-        let ordinal = (position * 131 + salt * 7) % LOCATED_ROWS_PER_FILE;
+        let file = (position * 5 + shift) % LOCATED_DENSE_FILES;
+        let ordinal = (position * 131 + shift * 7) % LOCATED_ROWS_PER_FILE;
         dense_starts[usize::try_from(file).unwrap()] + ordinal
     });
     let sparse = (0..LOCATED_IDS_PER_CALL - half).map(|position| {
         let file =
-            LOCATED_DENSE_FILES + (position * 5 + salt) % (LOCATED_FILES - LOCATED_DENSE_FILES);
-        let ordinal = (position * 131 + salt * 7) % LOCATED_ROWS_PER_FILE;
+            LOCATED_DENSE_FILES + (position * 5 + shift) % (LOCATED_FILES - LOCATED_DENSE_FILES);
+        let ordinal = (position * 131 + shift * 7) % LOCATED_ROWS_PER_FILE;
         u64::try_from(sparse_row_ids(file)[usize::try_from(ordinal).unwrap()]).unwrap()
     });
     dense.chain(sparse).collect()
@@ -1266,8 +1266,8 @@ async fn measure_located_lookup_latency_against_the_endpoint() {
     let mut first_summaries = None;
 
     for repeat in 0..LOCATED_REPEATS as u64 {
-        let salt = repeat * 97;
-        let ids = located_ids(&dense_starts, salt);
+        let shift = repeat * 97;
+        let ids = located_ids(&dense_starts, shift);
 
         let attach_start = Instant::now();
         let reader = Catalog::open_read_only(store.clone(), options.clone())
