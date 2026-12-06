@@ -139,6 +139,16 @@ pub(crate) fn attach_with_data_path(dir: &Path, data_dir: &Path) -> *mut Moraine
     handle
 }
 
+/// Borrows the catalog behind a handle one of the attach helpers above
+/// returned. The borrow must end before the handle is detached.
+pub(crate) fn attached<'handle>(
+    handle: *mut MoraineCatalogHandle,
+) -> &'handle MoraineCatalogHandle {
+    // SAFETY: the attach helpers above return a live handle or fail the test,
+    // and the caller detaches only after its last use of the borrow.
+    unsafe { &*handle }
+}
+
 /// The committed rows of `table_kind`, read through a fresh cursor as one
 /// page; the kind must fit a page. The caller frees the rows.
 pub(crate) fn committed_page<Row>(

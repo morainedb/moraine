@@ -14,7 +14,7 @@ use object_store::{aws::AmazonS3Builder, local::LocalFileSystem};
 use super::*;
 use crate::{
     staged::moraine_tx_commit,
-    test_support::{TempDir, attach_ok, begin},
+    test_support::{TempDir, attach_ok, attached, begin},
 };
 
 #[test]
@@ -935,8 +935,7 @@ fn a_data_path_recorded_after_attach_is_adopted_on_first_use() {
     // SAFETY: `err.message` is null or just written; `as_ref` allows null.
     let message = unsafe { err.message.as_ref() };
     assert_eq!(code, codes::OK, "attach failed: {message:?}");
-    // SAFETY: a live handle from the attach above.
-    let handle_ref = unsafe { &*handle };
+    let handle_ref = attached(handle);
 
     let before = handle_ref
         .data_files()
@@ -1032,8 +1031,7 @@ fn an_encrypted_lake_resolves_no_data_store() {
     // SAFETY: `err.message` is null or just written; `as_ref` allows null.
     let message = unsafe { err.message.as_ref() };
     assert_eq!(code, codes::OK, "attach failed: {message:?}");
-    // SAFETY: a live handle from the attach above.
-    let handle_ref = unsafe { &*handle };
+    let handle_ref = attached(handle);
 
     let files = handle_ref
         .data_files()
@@ -1080,8 +1078,7 @@ fn a_recorded_data_path_containing_the_store_is_refused_on_adoption() {
     // SAFETY: `err.message` is null or just written; `as_ref` allows null.
     let message = unsafe { err.message.as_ref() };
     assert_eq!(code, codes::OK, "attach failed: {message:?}");
-    // SAFETY: a live handle from the attach above.
-    let handle_ref = unsafe { &*handle };
+    let handle_ref = attached(handle);
 
     let parent = dir
         .path()
@@ -1345,8 +1342,7 @@ fn maintenance_status_roundtrips_through_the_abi() {
     };
     assert_eq!(code, codes::OK, "record failed");
 
-    // SAFETY: the handle remains live until the detach below.
-    let handle_ref = unsafe { &*handle };
+    let handle_ref = attached(handle);
     let progress = handle_ref
         .block_on(handle_ref.catalog.reads().maintenance_state())
         .unwrap();
@@ -2118,8 +2114,7 @@ fn scoped_snapshot_and_schema_listing_do_not_retain_a_catalog_view() {
         return;
     };
     let handle = attach_ok(Path::new(&directory));
-    // SAFETY: the attached handle remains live throughout this test.
-    let catalog = unsafe { &*handle };
+    let catalog = attached(handle);
     let before = catalog.catalog.reads().memory_tally().projection_bytes;
     let mut snapshot = ptr::null_mut();
     let mut error = MoraineError::default();
@@ -2459,8 +2454,7 @@ fn cancellable_block_on_completes_when_probe_never_fires() {
     seed(dir.path());
     let handle = attach_ok(dir.path());
 
-    // SAFETY: `handle` came from `attach_ok` and is still attached.
-    let handle_ref = unsafe { &*handle };
+    let handle_ref = attached(handle);
     // SAFETY: `probe_never` is callable with a null context from any
     // thread.
     let result = unsafe {
@@ -2481,8 +2475,7 @@ fn cancellable_block_on_with_null_probe_completes() {
     seed(dir.path());
     let handle = attach_ok(dir.path());
 
-    // SAFETY: `handle` came from `attach_ok` and is still attached.
-    let handle_ref = unsafe { &*handle };
+    let handle_ref = attached(handle);
     // SAFETY: a `None` probe never dereferences `probe_ctx`.
     let result = unsafe {
         handle_ref.block_on_cancellable(None, ptr::null_mut(), async {
@@ -2514,8 +2507,7 @@ fn cancellable_block_on_cancels_pending_future_when_probe_fires() {
 
     let calls = AtomicU64::new(0);
 
-    // SAFETY: `handle` came from `attach_ok` and is still attached.
-    let handle_ref = unsafe { &*handle };
+    let handle_ref = attached(handle);
     // SAFETY: `calls` outlives the call; the probe only reads it
     // atomically.
     let result: Result<(), AbiError> = unsafe {
@@ -2547,8 +2539,7 @@ fn an_interrupt_after_the_result_is_known_still_reports_it() {
     let handle = attach_ok(dir.path());
 
     let interrupted = AtomicBool::new(false);
-    // SAFETY: `handle` came from `attach_ok` and is still attached.
-    let handle_ref = unsafe { &*handle };
+    let handle_ref = attached(handle);
     // SAFETY: `interrupted` outlives the call; the probe only reads it
     // atomically.
     let result: Result<u32, AbiError> = unsafe {
@@ -2582,8 +2573,7 @@ fn cancellation_after_durability_reports_an_unknown_commit_outcome() {
     let dir = TempDir::new("unknown-after-durability");
     seed(dir.path());
     let handle = attach_ok(dir.path());
-    // SAFETY: the handle remains attached throughout the call.
-    let catalog = unsafe { &*handle };
+    let catalog = attached(handle);
     let interrupted = AtomicBool::new(false);
     // SAFETY: the probe context remains live for the duration of the call.
     let result: Result<(), AbiError> = unsafe {
@@ -2661,8 +2651,7 @@ fn probe_cancels_a_staged_commit_and_nothing_lands() {
 /// The head this handle reports, for the cases that assert a commit
 /// left it alone.
 fn snapshot_id_of(handle: *mut MoraineCatalogHandle) -> u64 {
-    // SAFETY: `handle` is attached for the duration of the caller.
-    let handle_ref = unsafe { &*handle };
+    let handle_ref = attached(handle);
     handle_ref
         .block_on(async {
             Ok::<_, moraine::Error>(
@@ -2748,9 +2737,8 @@ fn concurrent_reads_on_one_handle_cancel_independently() {
 
     let interrupted = std::thread::spawn(move || {
         let handle = handle_address as *mut MoraineCatalogHandle;
-        // SAFETY: the handle outlives both threads — it is detached
-        // only after they are joined.
-        let handle_ref = unsafe { &*handle };
+        // The handle is detached only after both threads are joined.
+        let handle_ref = attached(handle);
         // SAFETY: `probe_always` accepts a null context.
         let result: Result<(), AbiError> = unsafe {
             handle_ref.block_on_cancellable(
@@ -2765,8 +2753,7 @@ fn concurrent_reads_on_one_handle_cancel_independently() {
 
     let survivor = std::thread::spawn(move || {
         let handle = handle_address as *mut MoraineCatalogHandle;
-        // SAFETY: as above.
-        let handle_ref = unsafe { &*handle };
+        let handle_ref = attached(handle);
         // SAFETY: `probe_never` accepts a null context.
         unsafe {
             handle_ref.block_on_cancellable(Some(probe_never), ptr::null_mut(), async move {
