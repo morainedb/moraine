@@ -2648,6 +2648,82 @@ fn probe_cancels_a_staged_commit_and_nothing_lands() {
     unsafe { moraine_detach(handle) };
 }
 
+/// A dry run records nothing, so cancelling it is a plain interrupt.
+#[test]
+fn a_cancelled_dry_run_raise_is_a_plain_interrupt() {
+    let dir = TempDir::new("raise-dry-run-cancelled");
+    seed(dir.path());
+    let handle = attach_ok(dir.path());
+
+    let mut from = ptr::null_mut();
+    let mut to = ptr::null_mut();
+    let mut err = MoraineError::default();
+    // SAFETY: `handle` is live; the out-params are local slots;
+    // `probe_always` accepts a null context.
+    let code = unsafe {
+        moraine_raise_catalog_version(
+            handle,
+            true,
+            Some(probe_always),
+            ptr::null_mut(),
+            &raw mut from,
+            &raw mut to,
+            &raw mut err,
+        )
+    };
+    assert_eq!(code, codes::INTERRUPTED);
+    assert!(from.is_null() && to.is_null());
+    // SAFETY: populated by the failed call above, freed exactly once.
+    unsafe { moraine_error_free(err.message) };
+
+    // SAFETY: freed exactly once.
+    unsafe { moraine_detach(handle) };
+}
+
+/// A raise cancelled once it has begun may have landed, so it reports an
+/// unknown outcome rather than a plain interrupt.
+#[test]
+fn a_raise_cancelled_after_it_began_reports_an_unknown_outcome() {
+    unsafe extern "C" fn from_the_second_poll(context: *mut c_void) -> bool {
+        // SAFETY: the test passes a live counter.
+        unsafe { &*context.cast::<AtomicU64>() }.fetch_add(1, Ordering::SeqCst) >= 1
+    }
+
+    let dir = TempDir::new("raise-cancelled");
+    seed(dir.path());
+    let handle = attach_ok(dir.path());
+    let before = snapshot_id_of(handle);
+
+    let polls = AtomicU64::new(0);
+    moraine_fault_stall_next_commit(5_000);
+    let mut from = ptr::null_mut();
+    let mut to = ptr::null_mut();
+    let mut err = MoraineError::default();
+    // SAFETY: `handle` is live; the out-params are local slots; the probe
+    // context outlives the call.
+    let code = unsafe {
+        moraine_raise_catalog_version(
+            handle,
+            false,
+            Some(from_the_second_poll),
+            (&raw const polls).cast_mut().cast(),
+            &raw mut from,
+            &raw mut to,
+            &raw mut err,
+        )
+    };
+    assert_eq!(code, codes::COMMIT_OUTCOME_UNKNOWN);
+    assert!(from.is_null() && to.is_null());
+    // SAFETY: populated by the failed call above, freed exactly once.
+    unsafe { moraine_error_free(err.message) };
+
+    // The stall held the raise before it submitted, so nothing landed.
+    assert_eq!(snapshot_id_of(handle), before);
+
+    // SAFETY: freed exactly once.
+    unsafe { moraine_detach(handle) };
+}
+
 /// The head this handle reports, for the cases that assert a commit
 /// left it alone.
 fn snapshot_id_of(handle: *mut MoraineCatalogHandle) -> u64 {
