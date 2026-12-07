@@ -201,8 +201,7 @@ operation is schema-changing, and carries it forward otherwise.
 
 Tags on tables and views bump because DuckLake models them as alterations. A
 sort-key change marks the table altered for conflict detection and does not
-bump, matching DuckLake. On the staged-row path DuckLake computes
-`schema_version` itself and moraine stores the value it authored.
+bump, matching DuckLake.
 
 ## Entry paths
 
@@ -219,54 +218,26 @@ closure, re-allocates ids from the advanced counters, and re-stages.
 batch with one snapshot per member. The verb surface is specified in [the
 public API](0002-public-api.md).
 
-### Staged-row path
+### Maintenance path
 
-The extension drives moraine with row-level operations against the
-`ducklake_*` tables. DuckLake authors the catalog mechanics itself: it reads
-the counters from the snapshot row, computes the new ids and `schema_version`,
-and stamps the new snapshot id into every row it stages. Moraine translates
-each row onto the keyed layout. Ids, counters, and `schema_version` are stored
-as DuckLake wrote them.
+Snapshot expiry and scheduled-file removal arrive as the request operations
+`ExpireSnapshots` and `RemoveScheduledFiles`, alone in their request. The
+core plans the cascade [maintenance](0010-maintenance.md) specifies as row
+operations against the `ducklake_*` row shapes, an internal form that
+`StagedTransaction` translates onto the keyed layout. No client authors rows:
+the row form has no entry point over the ABI.
 
-A staged commit is checked before translation: a stamped snapshot id at or
-below the head it is measured against is a lost race and returns
-`CommitConflict`.
-
-A data-only staged commit joins the forming batch and is rebased onto the head
-it lands on. Data-only means the parsed change set creates, alters, or drops
-no schema, table, view, or macro and carries no unknown kind. The rebase moves
-every head-derived value by the distance the head moved, which is the
-arithmetic DuckLake's own retry performs:
-
-- The snapshot id, and every `begin_snapshot` stamped equal to it, moves to
-  the premise head plus one.
-- File ids allocated from `next_file_id` move by the premise's advance of that
-  counter.
-- For a table an earlier commit also appended to, `row_id_start` on data
-  files, `row_id` on inlined rows, and the written `next_row_id` move by that
-  table's advance. The table statistics row is re-derived as the member's
-  delta over the premise, with column statistics merged by minimum and
-  maximum.
-
-The base for the rebase is the view the rows were authored against, handed in
-when the transaction opens. The rebase is refused for every other shape, and
-for a member that appends rows without carrying its table's statistics row. A
-refused member commits as a batch of one, and a lost race there surfaces as
-`CommitConflict` for DuckLake to re-drive.
-
-A head-preserving staged commit, such as expiry or cleanup, derives nothing
-from the head. Losing the head race is moraine's to re-drive, up to
-`MAX_HEAD_PRESERVING_ATTEMPTS` of 10 with the commit backoff, re-staged
-against the head it finds.
+A maintenance commit derives nothing from the head: it mints no snapshot,
+`sys/head` keeps its snapshot id while its batch count advances, and a
+`ducklake_snapshot` insert or any versioned-entity insert or update in it is
+refused with `Error::Constraint`. Losing the head race is moraine's to
+re-drive, up to `MAX_HEAD_PRESERVING_ATTEMPTS` of 10 with the commit backoff,
+the same rows re-translated against the head it finds.
 
 A member whose own race is lost while staging declines: a `CommitConflict`
 raised during staging leaves the forming batch as it found it, and only that
 caller gets the error. Any other error from a member poisons the batch,
 because a half-staged member cannot be unstaged.
-
-A lone staged commit that loses its race tells the coalescer, and arrivals
-hold for `RETRY_YIELD` of 250 ms before staging. Without the yield a session
-committing without pause would beat every DuckLake retry of a schema change.
 
 ## Group commit
 
@@ -504,9 +475,8 @@ surface](0006-extension-surface.md).
   wire-parsed deletes.
 - Concurrent same-name creates: one lands, the other's closure re-run returns
   `AlreadyExists`.
-- A data-only staged commit that loses a benign race lands rebased, equal to a
-  sequential commit of the same rows after the winner, and a refused shape
-  returns `CommitConflict` with the store unchanged.
+- A maintenance request that loses the head race lands re-driven against the
+  new head and mints no snapshot.
 - Every schema-changing verb increments `schema_version` and every data-only
   verb carries it forward, differential against a stock DuckLake catalog.
 - A commit whose future is dropped at any await never strands the members
@@ -535,8 +505,7 @@ an unknown outcome retains them.
 Statistics in a request carry the row the client read at its baseline beside
 the row it computed. Publication stores the computed row when the premise still
 shows the baseline; otherwise it applies the client's difference to the
-premise's counts and widens the premise's bounds by column type, as the
-staged-row rebase does.
+premise's counts and widens the premise's bounds by column type.
 
 All changes of one client transaction publish atomically. The existing group
 commit contract still assigns each member its own snapshot; adopting the REST

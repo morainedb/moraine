@@ -30,12 +30,12 @@ boundary also recorded in [RFC 0007](rfcs/0007-read-path-and-caching.md).
 ### Admit concurrent metadata committers
 
 DuckLake's serialized metadata connection currently leaves no independent
-committer for moraine's staged-row path to batch with. The upstream request is
+committer for moraine's commit path to batch with. The upstream request is
 a supported concurrency model in which independent metadata transactions can
 commit concurrently and resolve conflicts through DuckLake's commit protocol.
 
-Once available, moraine can revisit allowing a staged-row transaction to lead
-a batch containing compatible commits. This is an optimization; correctness
+Once available, moraine can revisit allowing a DuckLake commit to lead a
+batch containing compatible commits. This is an optimization; correctness
 does not depend on it.
 
 Owner: [RFC 0003](rfcs/0003-commit-protocol.md).
