@@ -1,10 +1,12 @@
-//! Interrupting a statement cancels the metadata read it is blocked in.
+//! Interrupting a statement cancels the metadata read or commit it is
+//! blocked in.
 //!
 //! DuckLake issues its metadata SQL on a connection it creates and never
 //! hands out, so that context's own interrupt flag is one nobody can set.
 //! The registered metadata manager records the driving context on it, and a
 //! read blocked in the core polls that instead — without the hop a blocked
-//! read could only end by finishing.
+//! read could only end by finishing. A commit cancelled once it has begun may
+//! still land, so it reports an unknown outcome and keeps its files.
 
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
@@ -15,12 +17,12 @@ use std::{
 
 use crate::helpers::*;
 
-/// How long the armed read stalls: far longer than cancellation needs, so a
+/// How long an armed fault stalls: far longer than cancellation needs, so a
 /// statement that ends early can only have observed the interrupt. The
-/// statement deadline is an hour, so nothing else can end the read first.
+/// statement deadline is an hour, so nothing else can end the call first.
 const STALL: Duration = Duration::from_mins(1);
 
-/// How long the session is given to report the cancelled read.
+/// How long the session is given to report the cancelled call.
 const DEADLINE: Duration = Duration::from_secs(20);
 
 struct Session(Child);
@@ -115,6 +117,106 @@ fn interrupting_a_statement_cancels_the_metadata_read_it_blocked_on() {
         !remainder.contains("count_star()"),
         "the stalled read answered instead of being cancelled: {remainder}"
     );
+}
+
+/// The interrupt reaches a commit that has begun: the session ends on the
+/// failed statement, the Parquet it wrote stays on disk for reconciliation,
+/// and nothing landed, since the stall precedes the submit. The shell prints
+/// nothing once interrupted, so the outcome code itself is pinned by the
+/// unit tests.
+#[test]
+#[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
+fn interrupting_a_statement_after_its_commit_began_keeps_the_written_parquet() {
+    let store = TempDir::new("cancel-commit-store");
+    let data = TempDir::new("cancel-commit-data");
+    run_ducklake_sql(
+        store.path(),
+        data.path(),
+        "CREATE TABLE lake.main.t(a BIGINT);",
+    );
+    assert!(parquet_files_under(data.path()).is_empty());
+
+    let mut session = Session(
+        cli_command()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("failed to spawn duckdb CLI"),
+    );
+    let output = read_lines(session.0.stdout.take().expect("piped stdout"));
+
+    write_statements(
+        &mut session,
+        &format!(
+            "SET threads=1;\n{}\nATTACH 'ducklake:moraine:{}' AS lake (DATA_PATH '{}');\n\
+             SET ducklake_default_data_inlining_row_limit = 0;\n\
+             SELECT count(*) FROM lake.main.t;\nSELECT 'warm';\n",
+            load_statement(),
+            store.path().display(),
+            data.path().display(),
+        ),
+    );
+    wait_for_line(&output, "warm", DEADLINE).expect("wait for warm-up");
+
+    write_statements(
+        &mut session,
+        &format!(
+            "CALL moraine_fault_stall_next_commit({});\n\
+             INSERT INTO lake.main.t SELECT range FROM range(1000);\n",
+            STALL.as_millis(),
+        ),
+    );
+    // The Parquet is written before the commit begins, and the stall is the
+    // first thing the commit awaits once it has.
+    std::thread::sleep(Duration::from_secs(2));
+
+    let interrupted_at = Instant::now();
+    assert!(
+        Command::new("kill")
+            .args(["-INT", &session.0.id().to_string()])
+            .status()
+            .expect("failed to signal the session")
+            .success()
+    );
+
+    drop(session.0.stdin.take());
+    let status = wait_for_exit(&mut session);
+    assert!(
+        interrupted_at.elapsed() < STALL / 2,
+        "the session outlasted the stall, so the interrupt never reached the blocked commit"
+    );
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "the interrupted session must exit on the failed statement"
+    );
+
+    let remainder = output
+        .into_iter()
+        .map(|line| line.expect("read session output"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        remainder.contains(&STALL.as_millis().to_string()),
+        "the arming never ran: {remainder}"
+    );
+
+    let files = parquet_files_under(data.path());
+    assert_eq!(
+        files.len(),
+        1,
+        "the Parquet the insert wrote must survive the unknown outcome: {files:?}"
+    );
+
+    // The stall held the commit before it submitted, so cancellation dropped
+    // it and no snapshot references the retained file.
+    let rows = csv_rows(&run_ducklake_sql(
+        store.path(),
+        data.path(),
+        "SELECT count(*) FROM lake.main.t;",
+    ));
+    assert_eq!(rows, vec![vec!["0".to_string()]]);
 }
 
 fn write_statements(session: &mut Session, sql: &str) {

@@ -164,7 +164,11 @@ duckdb::ErrorData MoraineTransactionManager::CommitTransaction(duckdb::ClientCon
 	// driving session armed is read from that session.
 	auto parent_state = context.registered_state->Get<ParentContextState>(ParentContextState::KEY);
 	auto parent = parent_state ? parent_state->parent.lock() : nullptr;
-	if (TakeMoraineDroppedCommitAck(parent ? *parent : context)) {
+	auto &faults = parent ? *parent : context;
+	if (auto stall = TakeMoraineCommitStall(faults)) {
+		moraine_fault_stall_next_commit(stall);
+	}
+	if (TakeMoraineDroppedCommitAck(faults)) {
 		moraine_fault_drop_next_commit_ack();
 	}
 	// Cancellation before polling submits nothing. Once the call starts,

@@ -2,7 +2,6 @@ use std::{
     ffi::c_void,
     ptr,
     sync::atomic::{AtomicUsize, Ordering},
-    time::Duration,
 };
 
 use moraine::OptionScope;
@@ -470,6 +469,7 @@ fn a_submit_cancelled_after_it_began_reports_an_unknown_outcome() {
         // SAFETY: the test passes a live counter.
         unsafe { &*context.cast::<AtomicUsize>() }.fetch_add(1, Ordering::SeqCst) >= 2
     }
+
     let lake = TempDir::new("commit-request-cancelled");
     let handle = attach_ok(lake.path());
     let mut arena = StrArena::new();
@@ -490,7 +490,7 @@ fn a_submit_cancelled_after_it_began_reports_an_unknown_outcome() {
         codes::OK
     );
     let polls = AtomicUsize::new(0);
-    crate::runtime::stall_next_commit_after_it_begins(Duration::from_secs(5));
+    crate::abi::moraine_fault_stall_next_commit(5_000);
     let mut receipt = MoraineCommitReceipt::default();
     let mut err = MoraineError::default();
     // SAFETY: both handles are live; outputs are valid local slots; the
@@ -508,6 +508,7 @@ fn a_submit_cancelled_after_it_began_reports_an_unknown_outcome() {
     };
     assert_eq!(code, codes::COMMIT_OUTCOME_UNKNOWN, "{}", message(&err));
     // SAFETY: freed once each; detached once.
+
     unsafe {
         crate::abi::moraine_error_free(err.message);
         moraine_commit_request_free(options);
