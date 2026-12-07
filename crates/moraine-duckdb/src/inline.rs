@@ -6,7 +6,7 @@
 //! per-table Arrow schema and the `ducklake_inlined_data_tables`
 //! projection. Same conventions as [`crate::dumps`]: `catch_unwind`/null
 //! discipline via [`guard`](crate::abi), owned-first, one `_free` per
-//! array. Write-side staging lives in [`crate::staged`].
+//! array. Writes go through [`crate::commit_request`].
 //!
 //! A window is two parallel arrays: the [`MoraineInlineRow`]s and the
 //! deduplicated [`MoraineInlineChunk`]s their `chunk_index` points into.
@@ -959,12 +959,11 @@ pub unsafe extern "C" fn moraine_inline_file_deletes_free(
 mod tests {
     use std::ptr;
 
-    use moraine::ffi_support::staged::RowOperation;
+    use moraine::ffi_support::staged::{RowOperation, StagedTransaction};
 
     use super::*;
     use crate::{
         abi::moraine_detach,
-        staged::MoraineTxHandle,
         test_support::{
             StrArena, TempDir, attach_ok, begin, commit, i64_cell, null_cell, stage,
             stage_operation, u64_cell,
@@ -1080,9 +1079,9 @@ mod tests {
         let dir = TempDir::new("registered");
         let handle = attach_ok(dir.path());
 
-        let tx = begin(handle);
+        let mut tx = begin(handle);
         stage_operation(
-            tx,
+            &mut tx,
             RowOperation::InlineSchema {
                 table_id: 1,
                 schema_version: 0,
@@ -1091,7 +1090,7 @@ mod tests {
         );
         assert_eq!(registered_table_count(handle), 0);
 
-        commit(tx);
+        commit(handle, tx);
         assert_eq!(registered_table_count(handle), 1);
 
         // SAFETY: `handle` came from `attach_ok` above and is detached
@@ -1115,7 +1114,7 @@ mod tests {
 
     /// Stages the `ducklake_snapshot` + `ducklake_snapshot_changes` pair
     /// every commit needs, regardless of what else is staged alongside it.
-    fn stage_snapshot(tx: *mut MoraineTxHandle, arena: &mut StrArena, snapshot_id: u64) {
+    fn stage_snapshot(tx: &mut StagedTransaction, arena: &mut StrArena, snapshot_id: u64) {
         stage(
             tx,
             0,
@@ -1210,10 +1209,10 @@ mod tests {
         let dir = TempDir::new("scan-windows");
         let handle = attach_ok(dir.path());
 
-        let tx = begin(handle);
+        let mut tx = begin(handle);
         let mut arena = StrArena::new();
         stage_operation(
-            tx,
+            &mut tx,
             RowOperation::InlineSchema {
                 table_id: 1,
                 schema_version: 0,
@@ -1222,7 +1221,7 @@ mod tests {
         );
         for chunk in 0..2u64 {
             stage_operation(
-                tx,
+                &mut tx,
                 RowOperation::InlineInsert {
                     table_id: 1,
                     schema_version: 0,
@@ -1233,8 +1232,8 @@ mod tests {
                 },
             );
         }
-        stage_snapshot(tx, &mut arena, 1);
-        commit(tx);
+        stage_snapshot(&mut tx, &mut arena, 1);
+        commit(handle, tx);
 
         // SAFETY: `handle` is attached.
         let cursor = unsafe {
@@ -1304,11 +1303,11 @@ mod tests {
         let dir = TempDir::new("scan");
         let handle = attach_ok(dir.path());
 
-        let tx = begin(handle);
+        let mut tx = begin(handle);
         let mut arena = StrArena::new();
         let schema_bytes = b"schema";
         stage_operation(
-            tx,
+            &mut tx,
             RowOperation::InlineSchema {
                 table_id: 1,
                 schema_version: 0,
@@ -1318,7 +1317,7 @@ mod tests {
 
         let body = b"chunk-body";
         stage_operation(
-            tx,
+            &mut tx,
             RowOperation::InlineInsert {
                 table_id: 1,
                 schema_version: 0,
@@ -1328,8 +1327,8 @@ mod tests {
                 arrow_body: body.to_vec().into(),
             },
         );
-        stage_snapshot(tx, &mut arena, 1);
-        commit(tx);
+        stage_snapshot(&mut tx, &mut arena, 1);
+        commit(handle, tx);
 
         // SAFETY: `handle` is attached.
         let (rows, len, chunks, chunks_len) = unsafe { scan_all(handle, 1, 0, 1) };
@@ -1408,9 +1407,9 @@ mod tests {
 
         // Tombstone row 0; a `Table` scan at snapshot 2 must no longer
         // return it.
-        let inline_delete_tx = begin(handle);
+        let mut inline_delete_tx = begin(handle);
         stage_operation(
-            inline_delete_tx,
+            &mut inline_delete_tx,
             RowOperation::InlineInlineDelete {
                 table_id: 1,
                 row_id: 0,
@@ -1418,8 +1417,8 @@ mod tests {
             },
         );
         let mut inline_delete_arena = StrArena::new();
-        stage_snapshot(inline_delete_tx, &mut inline_delete_arena, 2);
-        commit(inline_delete_tx);
+        stage_snapshot(&mut inline_delete_tx, &mut inline_delete_arena, 2);
+        commit(handle, inline_delete_tx);
 
         // SAFETY: `handle` is attached.
         let (rows2, len2, chunks2, chunks_len2) = unsafe { scan_all(handle, 1, 0, 2) };
@@ -1433,9 +1432,9 @@ mod tests {
 
         // Flush: every chunk begun at or before snapshot 2 is removed,
         // along with its consumed inline delete.
-        let flush_tx = begin(handle);
+        let mut flush_tx = begin(handle);
         stage_operation(
-            flush_tx,
+            &mut flush_tx,
             RowOperation::InlineFlushDelete {
                 table_id: 1,
                 schema_version: 0,
@@ -1443,8 +1442,8 @@ mod tests {
             },
         );
         let mut flush_arena = StrArena::new();
-        stage_snapshot(flush_tx, &mut flush_arena, 3);
-        commit(flush_tx);
+        stage_snapshot(&mut flush_tx, &mut flush_arena, 3);
+        commit(handle, flush_tx);
 
         // SAFETY: `handle` is attached.
         let (rows3, len3, chunks3, chunks_len3) = unsafe { scan_all(handle, 1, 0, 3) };

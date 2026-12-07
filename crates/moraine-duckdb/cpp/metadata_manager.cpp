@@ -63,48 +63,6 @@ MoraineMetadataManager::PrepareOrphanDeletion(const duckdb::vector<duckdb::DuckL
 	return result;
 }
 
-void MoraineMetadataManager::DeleteSnapshots(const duckdb::vector<duckdb::DuckLakeSnapshotInfo> &snapshots) {
-	auto &context = *transaction.GetConnection().context;
-	auto &catalog = ResolveMoraineCatalog(context, transaction.GetCatalog().MetadataDatabaseName());
-	auto &moraine_transaction = catalog.GetCatalogTransaction(context).transaction->Cast<MoraineTransaction>();
-	std::vector<uint64_t> ids;
-	duckdb::unordered_set<duckdb::idx_t> expired_next_file_ids;
-	for (auto &snapshot : snapshots) {
-		ids.push_back(snapshot.id);
-		expired_next_file_ids.insert(snapshot.next_file_id);
-	}
-	uint64_t *mappings = nullptr;
-	size_t mapping_count = 0;
-	MoraineError error {};
-	if (moraine_tx_expire_snapshots(moraine_transaction.StagedTx(), ids.data(), ids.size(), &mappings, &mapping_count,
-	                                moraine_shim_is_interrupted, &context, &error) != MORAINE_OK) {
-		ThrowMoraineError(error);
-	}
-	std::vector<uint64_t> reclaimed(mappings, mappings + mapping_count);
-	moraine_u64_list_free(mappings, mapping_count);
-	for (auto mapping : reclaimed) {
-		transaction.DeferNameMapCacheInvalidation(duckdb::MappingIndex(mapping));
-	}
-	transaction.GetCatalog().InvalidateTableStatsCaches(expired_next_file_ids);
-	ClearCache();
-}
-
-void MoraineMetadataManager::RemoveFilesScheduledForCleanup(
-    const duckdb::vector<duckdb::DuckLakeFileForCleanup> &files) {
-	auto &context = *transaction.GetConnection().context;
-	auto &catalog = ResolveMoraineCatalog(context, transaction.GetCatalog().MetadataDatabaseName());
-	auto &moraine_transaction = catalog.GetCatalogTransaction(context).transaction->Cast<MoraineTransaction>();
-	std::vector<uint64_t> ids;
-	for (auto &file : files) {
-		ids.push_back(file.id.index);
-	}
-	MoraineError error {};
-	if (moraine_tx_remove_scheduled_files(moraine_transaction.StagedTx(), ids.data(), ids.size(), &error) !=
-	    MORAINE_OK) {
-		ThrowMoraineError(error);
-	}
-}
-
 void MoraineMetadataManager::FlushChangesServerSide(duckdb::DuckLakeTransaction &flush_transaction,
                                                     duckdb::DuckLakeSnapshot transaction_snapshot,
                                                     const duckdb::TransactionChangeInformation &transaction_changes,
@@ -122,7 +80,7 @@ duckdb::unique_ptr<duckdb::DuckLakeSnapshot> MoraineMetadataManager::GetSnapshot
 	auto &moraine_transaction = catalog.GetCatalogTransaction(context).transaction->Cast<MoraineTransaction>();
 	uint64_t snapshot_id = 0;
 	uint64_t batch_seq = 0;
-	if (moraine_transaction.StagedTxIfOpen() || !moraine_transaction.SnapshotStamp(snapshot_id, batch_seq)) {
+	if (!moraine_transaction.SnapshotStamp(snapshot_id, batch_seq)) {
 		return duckdb::DuckLakeMetadataManager::GetSnapshot();
 	}
 

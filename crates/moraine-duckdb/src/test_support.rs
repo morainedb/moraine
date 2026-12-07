@@ -1,23 +1,22 @@
 //! Shared scaffolding for the crate's FFI unit tests: temp directories,
-//! attach/transaction drivers, and staged-row cell constructors.
+//! attach drivers, row seeding, and request cell constructors.
 
 use std::{
-    ffi::{CStr, CString, c_void},
+    ffi::{CStr, CString},
     path::{Path, PathBuf},
     ptr,
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use moraine::ffi_support::staged::{Cell, RowOperation, TableKind};
+use moraine::ffi_support::staged::{
+    Cell, RowOperation, StagedTransaction, TableKind, staged_begin,
+};
 
 use crate::{
-    abi::{moraine_attach_with_wal_store, moraine_snapshot_scoped},
+    abi::moraine_attach_with_wal_store,
+    commit_request::MoraineCell,
     error::{MoraineError, codes},
-    metadata_cursor::{
-        MoraineMetadataCursor, moraine_metadata_cursor_free, moraine_metadata_cursor_open,
-    },
-    runtime::{MoraineCatalogHandle, MoraineInterruptProbe, MoraineSnapshotHandle},
-    staged::{MoraineCell, MoraineTxHandle, moraine_tx_begin, moraine_tx_commit},
+    runtime::MoraineCatalogHandle,
 };
 
 /// A directory under the OS temp dir, unique per call, removed on drop.
@@ -149,144 +148,32 @@ pub(crate) fn attached<'handle>(
     unsafe { &*handle }
 }
 
-/// The committed rows of `table_kind`, read through a fresh cursor as one
-/// page; the kind must fit a page. The caller frees the rows.
-pub(crate) fn committed_page<Row>(
-    handle: *mut MoraineCatalogHandle,
-    table_kind: i32,
-    next: unsafe extern "C" fn(
-        *mut MoraineMetadataCursor,
-        *mut *mut Row,
-        *mut usize,
-        MoraineInterruptProbe,
-        *mut c_void,
-        *mut MoraineError,
-    ) -> i32,
-) -> (*mut Row, usize) {
-    let mut cursor: *mut MoraineMetadataCursor = ptr::null_mut();
-    let mut err = MoraineError::default();
-    // SAFETY: `handle` is attached; outputs are valid local slots.
-    let code = unsafe {
-        moraine_metadata_cursor_open(
-            handle,
-            table_kind,
-            u64::MAX,
-            u64::MAX,
-            &raw mut cursor,
-            None,
-            ptr::null_mut(),
-            &raw mut err,
-        )
-    };
-    assert_eq!(code, codes::OK, "cursor open failed");
-    let mut rows: *mut Row = ptr::null_mut();
-    let mut len: usize = 0;
-    // SAFETY: `cursor` is open; outputs are valid local slots.
-    let code = unsafe {
-        next(
-            cursor,
-            &raw mut rows,
-            &raw mut len,
-            None,
-            ptr::null_mut(),
-            &raw mut err,
-        )
-    };
-    assert_eq!(code, codes::OK, "cursor page failed");
-    let mut rest: *mut Row = ptr::null_mut();
-    let mut rest_len: usize = 0;
-    // SAFETY: as above; the kind fits one page, so this page is empty.
-    let code = unsafe {
-        next(
-            cursor,
-            &raw mut rest,
-            &raw mut rest_len,
-            None,
-            ptr::null_mut(),
-            &raw mut err,
-        )
-    };
-    assert_eq!(code, codes::OK);
-    assert_eq!(rest_len, 0, "the kind did not fit one page");
-    // SAFETY: the cursor is freed exactly once; the page stays the caller's.
-    unsafe { moraine_metadata_cursor_free(cursor) };
-    (rows, len)
+/// Opens a row-staging transaction on the attached catalog's writer, for
+/// seeding rows the request route does not author.
+pub(crate) fn begin(handle: *mut MoraineCatalogHandle) -> StagedTransaction {
+    let handle_ref = attached(handle);
+    let files = handle_ref
+        .data_files()
+        .expect("test setup: resolve the data path");
+    let writer = handle_ref
+        .catalog
+        .writer()
+        .expect("test setup: a read-write attach");
+    handle_ref
+        .block_on(staged_begin(writer, files.store, files.prefix, None))
+        .expect("test setup: begin a staged transaction")
 }
 
-/// Opens a staged-row transaction pinned to a fresh snapshot, which its
-/// metadata cursors read at. The caller frees the snapshot after the
-/// transaction ends.
-pub(crate) fn begin_pinned(
-    handle: *mut MoraineCatalogHandle,
-) -> (*mut MoraineTxHandle, *mut MoraineSnapshotHandle) {
-    let mut snapshot: *mut MoraineSnapshotHandle = ptr::null_mut();
-    let mut err = MoraineError::default();
-    // SAFETY: `handle` is attached; outputs are valid local slots.
-    let code = unsafe {
-        moraine_snapshot_scoped(
-            handle,
-            &raw mut snapshot,
-            None,
-            ptr::null_mut(),
-            &raw mut err,
-        )
-    };
-    assert_eq!(code, codes::OK, "snapshot failed");
-    let mut tx: *mut MoraineTxHandle = ptr::null_mut();
-    // SAFETY: `handle` and `snapshot` are live; outputs are valid local slots.
-    let code = unsafe {
-        moraine_tx_begin(
-            handle,
-            snapshot,
-            &raw mut tx,
-            None,
-            ptr::null_mut(),
-            &raw mut err,
-        )
-    };
-    assert_eq!(code, codes::OK, "begin failed");
-    (tx, snapshot)
-}
-
-/// Opens a staged-row transaction and asserts success.
-pub(crate) fn begin(handle: *mut MoraineCatalogHandle) -> *mut MoraineTxHandle {
-    let mut tx: *mut MoraineTxHandle = ptr::null_mut();
-    let mut err = MoraineError::default();
-    // SAFETY: `handle` is attached; outputs are valid local slots.
-    let code = unsafe {
-        moraine_tx_begin(
-            handle,
-            ptr::null(),
-            &raw mut tx,
-            None,
-            ptr::null_mut(),
-            &raw mut err,
-        )
-    };
-    // SAFETY: `err.message` is null or was just written by `moraine_tx_begin`.
-    assert_eq!(code, codes::OK, "begin failed: {:?}", unsafe {
-        err.message.as_ref()
-    });
-    assert!(!tx.is_null());
-    tx
-}
-
-/// Stages one row operation on the transaction's core state and asserts
-/// success.
-pub(crate) fn stage_operation(tx: *mut MoraineTxHandle, operation: RowOperation) {
-    // SAFETY: `tx` is a live handle from `moraine_tx_begin`.
-    let tx = unsafe { &*tx };
-    tx.lock()
-        .expect("test setup: lock the staged transaction")
-        .try_stage(operation)
-        .expect("test setup: stage a row");
+/// Stages one row operation and asserts success.
+pub(crate) fn stage_operation(tx: &mut StagedTransaction, operation: RowOperation) {
+    tx.try_stage(operation).expect("test setup: stage a row");
 }
 
 /// Stages one row of `table_kind` (`TableKind`'s discriminant order) as an
 /// insert (`0`), delete (`1`), end-snapshot update (`2`), or
 /// begin-snapshot update (`3`).
 pub(crate) fn stage(
-    tx: *mut MoraineTxHandle,
+    tx: &mut StagedTransaction,
     table_kind: i32,
     operation_kind: i32,
     cells: &[MoraineCell],
@@ -321,18 +208,15 @@ pub(crate) fn stage(
     stage_operation(tx, operation);
 }
 
-/// Commits a staged transaction, asserting success and returning the
-/// minted snapshot id.
-pub(crate) fn commit(tx: *mut MoraineTxHandle) -> u64 {
-    let mut id: u64 = 0;
-    let mut err = MoraineError::default();
-    // SAFETY: `tx` is live; outputs are valid local slots.
-    let code = unsafe { moraine_tx_commit(tx, &raw mut id, None, ptr::null_mut(), &raw mut err) };
-    // SAFETY: `err.message` is null or was just written by `moraine_tx_commit`.
-    assert_eq!(code, codes::OK, "commit failed: {:?}", unsafe {
-        err.message.as_ref()
-    });
-    id
+/// Commits seeded rows on the handle's runtime, asserting success and
+/// returning the minted snapshot id.
+pub(crate) fn commit(handle: *mut MoraineCatalogHandle, tx: StagedTransaction) -> u64 {
+    let handle_ref = attached(handle);
+    handle_ref
+        .block_on(tx.commit_reporting())
+        .expect("test setup: commit the seeded rows")
+        .snapshot_id
+        .get()
 }
 
 pub(crate) fn u64_cell(v: u64) -> MoraineCell {
@@ -376,7 +260,7 @@ pub(crate) fn null_cell() -> MoraineCell {
 }
 
 /// Owns the `CString`s a string cell borrows from, so the cells stay
-/// valid for the `moraine_tx_stage` call that reads them.
+/// valid for the request call that reads them.
 pub(crate) struct StrArena(Vec<CString>);
 
 impl StrArena {

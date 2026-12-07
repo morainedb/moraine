@@ -12,10 +12,7 @@ use moraine::{ColumnDef, DataFile};
 use object_store::{aws::AmazonS3Builder, local::LocalFileSystem};
 
 use super::*;
-use crate::{
-    staged::moraine_tx_commit,
-    test_support::{TempDir, attach_ok, attached, begin},
-};
+use crate::test_support::{TempDir, attach_ok, attached};
 
 #[test]
 fn empty_s3_configuration_uses_the_environment() {
@@ -2647,25 +2644,49 @@ fn cancellation_after_durability_reports_an_unknown_commit_outcome() {
     unsafe { moraine_detach(handle) };
 }
 
-/// The staged-row commit honors its probe, and a commit refused before
-/// it ran leaves the catalog exactly where it was.
+/// The request commit honors its probe, and a commit refused before it
+/// ran leaves the catalog exactly where it was.
 #[test]
-fn probe_cancels_a_staged_commit_and_nothing_lands() {
-    let dir = TempDir::new("probe-tx-commit");
+fn probe_cancels_a_request_commit_and_nothing_lands() {
+    use crate::commit_request::{
+        MoraineCommitReceipt, MoraineCommitRequestHandle, moraine_commit_request_add,
+        moraine_commit_request_free, moraine_commit_request_new, moraine_commit_request_submit,
+    };
+    let dir = TempDir::new("probe-request-commit");
     seed(dir.path());
     let handle = attach_ok(dir.path());
     let before = snapshot_id_of(handle);
 
-    let tx = begin(handle);
-    let mut snapshot_id = 0u64;
+    let mut request: *mut MoraineCommitRequestHandle = ptr::null_mut();
     let mut err = MoraineError::default();
-    // SAFETY: `tx` came from `begin` and is consumed exactly once;
-    // the out-params are local slots; `probe_always` accepts a null
-    // context.
+    // SAFETY: valid local output slots.
+    let code = unsafe { moraine_commit_request_new(&raw mut request, &raw mut err) };
+    assert_eq!(code, codes::OK);
+    let name = c"sales";
+    let cells = [
+        crate::test_support::u64_cell(1),
+        crate::commit_request::MoraineCell {
+            kind: 4,
+            u64_value: 0,
+            i64_value: 0,
+            bool_value: false,
+            str_value: name.as_ptr(),
+        },
+    ];
+    // SAFETY: `request` is live; `cells` is a valid slice for the call.
     let code = unsafe {
-        moraine_tx_commit(
-            tx,
-            &raw mut snapshot_id,
+        moraine_commit_request_add(request, 0, cells.as_ptr(), cells.len(), &raw mut err)
+    };
+    assert_eq!(code, codes::OK);
+    let mut receipt = MoraineCommitReceipt::default();
+    // SAFETY: both handles are live; the out-params are local slots;
+    // `probe_always` accepts a null context.
+    let code = unsafe {
+        moraine_commit_request_submit(
+            handle,
+            request,
+            before,
+            &raw mut receipt,
             Some(probe_always),
             ptr::null_mut(),
             &raw mut err,
@@ -2681,8 +2702,11 @@ fn probe_cancels_a_staged_commit_and_nothing_lands() {
         "an interrupted commit must not advance head"
     );
 
-    // SAFETY: freed exactly once.
-    unsafe { moraine_detach(handle) };
+    // SAFETY: freed exactly once each.
+    unsafe {
+        moraine_commit_request_free(request);
+        moraine_detach(handle);
+    }
 }
 
 /// A dry run records nothing, so cancelling it is a plain interrupt.
