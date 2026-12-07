@@ -1040,13 +1040,16 @@ pub unsafe extern "C" fn moraine_raise_catalog_version(
         }
         // SAFETY: caller contract for `handle`.
         let handle_ref = unsafe { &*handle };
+        let raise = handle_ref.catalog.writer()?.raise_catalog_version(dry_run);
+        // A dry run records nothing, so cancelling it is a plain interrupt;
+        // a real raise may have landed once polled.
         // SAFETY: caller contract for `probe`/`probe_ctx`.
         let raised = unsafe {
-            handle_ref.block_on_cancellable(
-                probe,
-                probe_ctx,
-                handle_ref.catalog.writer()?.raise_catalog_version(dry_run),
-            )
+            if dry_run {
+                handle_ref.block_on_cancellable(probe, probe_ctx, raise)
+            } else {
+                handle_ref.block_on_commit(probe, probe_ctx, raise)
+            }
         }?;
         let from = to_c_string(raised.from)?.into_raw();
         let to = to_c_string(raised.to)?.into_raw();

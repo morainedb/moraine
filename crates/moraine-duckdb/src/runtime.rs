@@ -304,10 +304,15 @@ impl MoraineCatalogHandle {
         AbiError: From<E>,
     {
         let started = std::cell::Cell::new(false);
+        let stall = crate::abi::take_commit_stall();
+
         // SAFETY: forwarded caller contract.
         let result = unsafe {
             self.block_on_cancellable(probe, probe_ctx, async {
                 started.set(true);
+                if !stall.is_zero() {
+                    tokio::time::sleep(stall).await;
+                }
                 future.await
             })
         };
