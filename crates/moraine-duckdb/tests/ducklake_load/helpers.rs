@@ -96,19 +96,12 @@ pub fn with_catalog(dir: &Path, f: impl AsyncFnOnce(&Catalog)) {
 }
 
 /// Deregisters one inlined table version, as the flush cleanup of an emptied
-/// version does, through the core's staged transaction.
+/// version does.
 pub fn deregister_inline_table(dir: &Path, table_id: u64, schema_version: u64) {
-    use moraine::ffi_support::staged::{RowOperation, staged_begin};
     with_catalog(dir, async |catalog| {
-        let mut tx = staged_begin(catalog, None, String::new(), None)
+        moraine::ffi_support::deregister_inline_table_version(catalog, table_id, schema_version)
             .await
-            .expect("test setup: begin a staged transaction");
-        tx.try_stage(RowOperation::InlineSchemaDrop {
-            table_id,
-            schema_version,
-        })
-        .expect("test setup: stage the deregistration");
-        tx.commit().await.expect("test setup: commit");
+            .expect("test setup: deregister the version");
     });
 }
 

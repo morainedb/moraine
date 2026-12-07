@@ -49,7 +49,7 @@ batch by these rules.
 | `ducklake_files_scheduled_for_deletion` insert | Put `current/gcfile` keyed by the row's `data_file_id`. A delete by `data_file_id` removes the key. No moraine-allocated id exists. |
 | `ducklake_snapshot` delete | Delete the `snapshot` key. Deleting the head snapshot is refused with `Error::Constraint`. The paired `ducklake_snapshot_changes` delete is a validated no-op, since the two tables are one record. |
 | Versioned-entity delete | Names one version by entity id and `end_snapshot`. `NULL` deletes the `current` key, a value deletes that `history` key. This is a hard prune and nothing moves to history. |
-| Inlined-version delete (`RowOperation::InlineRowsDelete`) | Groups the `(row_id, begin_snapshot)` selections per table, removes wholly selected chunks, and rewrites partially selected chunks as contiguous surviving row-id runs in the existing chunk encodings. A missing requested version fails the transaction. Prefix drains staged in the same transaction combine with the selections first. |
+| Inlined-version delete (`RowOperation::InlineRowsDelete`) | Groups the `(row_id, begin_snapshot)` selections per table, removes wholly selected chunks, and rewrites partially selected chunks as contiguous surviving row-id runs in the existing chunk encodings. A missing requested version fails the transaction. |
 | Embedded-row delete (`ducklake_column_tag`, `ducklake_partition_column`, `ducklake_sort_expression`, `ducklake_file_partition_value`, `ducklake_name_mapping`) | Validated no-op. The row rides its parent record and leaves with it in the same batch. A delete whose parent is still live and not dying in the batch is refused. |
 | `ducklake_column_mapping` delete | Hard delete keyed `(mapping_id, table_id)`, the one unversioned kind on this path. |
 | `ducklake_schema_versions` delete | Deletes the `schema_version` key for `(table_id, begin_snapshot)`. DuckLake issues it only in dead-table cleanup, so schema-version rows outlive the snapshots that wrote them. |
@@ -121,21 +121,15 @@ commit conflict, including when DuckLake opens its metadata transaction after
 the replacement committed. The client must retry against the new file layout;
 a successful commit must never leave a deletion pointing only at retired input.
 
-### Row-id validation
+### Row ids across a compaction
 
-Before a compaction lands, the commit reads the row ids of the files it
-registers and of the files it hard-deletes or ends, and compares them
-(`crates/moraine/src/transaction/staged/row_id_invariants.rs`). A file
-registered below the minted snapshot or rebased onto it is an output. A
-merge's outputs must carry the same multiset of row ids as its sources. A
-rewrite's outputs may carry fewer, and none the sources lacked. A
-difference is refused with `Error::Corruption` and the sources stay live.
-A commit with no data store to read from skips the check.
-
-The bundled DuckLake carries
-`patches/ducklake/0007-fix-keep-the-row-ids-a-merged-file-carries.patch`, under
-which a merge always writes the row-id column. The commit also validates row ids
-before accepting the replacement files.
+A merge's outputs carry the same multiset of row ids as its sources, and a
+rewrite's outputs carry a subset of theirs: the bundled DuckLake carries
+`patches/ducklake/0007-fix-keep-the-row-ids-a-merged-file-carries.patch`,
+under which a merge always writes the row-id column. The catalog takes the
+registered files as the compaction describes them and does not read their
+row ids back; what it derives from them (index entries, row-id bounds) it
+derives from the files it is handed.
 
 ### Conflict grain
 

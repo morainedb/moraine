@@ -1,22 +1,16 @@
-//! The staged-row commit path: DuckLake authors rows over the ABI instead
-//! of driving [`crate::transaction::Transaction`]'s verbs, and this module
-//! turns the accumulated rows into one atomic store write.
+//! The row-form commit path: the expiry planner authors its cascade as
+//! rows of the `ducklake_*` tables, and this module turns the accumulated
+//! rows into one atomic store write. No client stages rows.
 //!
-//! Three rules bound this path: every value DuckLake supplies is stored
-//! **verbatim** except one interpreted convention (an `UPDATE` setting
-//! `end_snapshot` becomes current-delete + history-write); one commit is one
+//! Every value a row supplies is stored **verbatim**; one commit is one
 //! atomic batch, reusing [`super::commit::diff_writes`]; and a lost race at
-//! commit is **never retried** — DuckLake authored the ids and counters in
-//! the batch. The loser's error always carries the substring `conflict`
-//! (via [`Error::CommitConflict`]'s `Display`), the wire contract
-//! DuckLake's retry loop scans for.
+//! commit is **never retried** here — the caller re-plans against the head
+//! it finds. The loser's error always carries the substring `conflict` (via
+//! [`Error::CommitConflict`]'s `Display`).
 //!
 //! Translation applies every staged row to a cloned working
 //! [`CatalogSnapshot`], then diffs it against the unmodified base exactly
-//! as a verb-path commit diffs its closure's output. An `UPDATE ... SET
-//! end_snapshot` row's value is validated, not trusted: DuckLake always
-//! sets it to this commit's own new snapshot id — the value `diff_writes`
-//! stamps on its own — so a mismatch is drift caught loudly.
+//! as a verb-path commit diffs its closure's output.
 
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -27,7 +21,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use bytes::Bytes;
 #[cfg(test)]
 use slatedb::DbTransaction;
 use tracing::{debug, warn};
@@ -61,17 +54,14 @@ mod decode;
 mod delete_targets;
 pub(crate) mod dependencies;
 mod expiry;
-pub use expiry::ExpiryReport;
 pub(crate) mod index_upkeep;
 pub(crate) mod inline;
 mod memory;
 mod overlay;
-pub(crate) mod paging;
 pub(crate) mod rebase;
 use rebase::Rebase;
 
 use crate::transaction::operations::ChangeSet;
-mod row_id_invariants;
 #[cfg(test)]
 mod tests;
 
@@ -191,10 +181,6 @@ pub enum TableKind {
     FileVariantStats,
 }
 
-/// The column one `ducklake_file_variant_stats` row describes:
-/// `(table_id, data_file_id, column_id)`.
-pub type StatsColumn = (u64, u64, u64);
-
 impl TableKind {
     /// Every kind, in wire-discriminant order (`ALL[i] as i32 == i`).
     pub const ALL: [Self; 28] = [
@@ -260,8 +246,8 @@ pub enum Cell {
     Str(String),
 }
 
-/// One staged row mutation, DuckLake-authored. `cells` are positional, in
-/// the exact `ducklake_*` column order pinned in
+/// One staged row mutation. `cells` are positional, in the exact
+/// `ducklake_*` column order pinned in
 /// `crates/moraine-duckdb/cpp/metadata_tables.cpp`.
 #[derive(Debug, Clone)]
 pub enum RowOperation {
@@ -285,99 +271,6 @@ pub enum RowOperation {
         /// only — see [`Self::Insert`]'s `cells` for the full row shape).
         cells: Vec<Cell>,
     },
-    /// An `UPDATE ... SET end_snapshot = <v>` row: the one lifecycle
-    /// convention this path interprets — ends the live version (moves it
-    /// to `history`). Defined only for the six versioned kinds.
-    UpdateSetEnd {
-        /// The row's table.
-        table: TableKind,
-        /// The ended row's key columns, in table order, followed by the
-        /// new `end_snapshot` value.
-        cells: Vec<Cell>,
-    },
-    /// An `UPDATE ... SET begin_snapshot = <v>` row: rebases a data
-    /// file's visibility window in place. DuckLake issues it only during
-    /// a delete-rewrite, against the replacement file the same
-    /// transaction just inserted — any other target is a shape error.
-    UpdateSetBegin {
-        /// The row's table (only `ducklake_data_file`).
-        table: TableKind,
-        /// The rebased row's key columns, followed by the new
-        /// `begin_snapshot` value.
-        cells: Vec<Cell>,
-    },
-    /// `inline/schema`: the Arrow IPC schema for one `(table_id,
-    /// schema_version)`, written once at inline-table creation, stored
-    /// verbatim.
-    InlineSchema {
-        /// Owning table.
-        table_id: u64,
-        /// Schema version the layout is pinned to.
-        schema_version: u64,
-        /// The Arrow IPC schema message, verbatim.
-        arrow_schema: Vec<u8>,
-    },
-    /// `inline/insert`: one Arrow record-batch chunk of inlined rows.
-    /// `chunk_seq` is not carried here — translation allocates it, so
-    /// several `InlineInsert`s staged in one commit against the same
-    /// `(table_id, schema_version, begin_snapshot)` land as sequential
-    /// chunks in stage order.
-    InlineInsert {
-        /// Owning table.
-        table_id: u64,
-        /// Schema version the chunk was written under.
-        schema_version: u64,
-        /// Commit snapshot of the insert, DuckLake-authored verbatim.
-        begin_snapshot: u64,
-        /// The chunk's first row id; later rows are dense from here.
-        row_id_start: u64,
-        /// Row count carried by `arrow_body`.
-        row_count: u64,
-        /// The user-column cells, encoded as one Arrow IPC record-batch
-        /// body, shared with index upkeep without copying. Convert an owned
-        /// `Vec<u8>` with `.into()` to transfer its allocation.
-        arrow_body: Bytes,
-    },
-    /// `inline/inline_delete`: tombstones one inlined-insert row.
-    InlineInlineDelete {
-        /// Owning table.
-        table_id: u64,
-        /// The tombstoned row.
-        row_id: u64,
-        /// The commit snapshot the row ends at.
-        end_snapshot: u64,
-    },
-    /// `inline/file_delete`: an inlined delete against a Parquet-file row.
-    InlineFileDelete {
-        /// Owning table.
-        table_id: u64,
-        /// Targeted data file.
-        data_file_id: u64,
-        /// Deleted row.
-        row_id: u64,
-        /// The commit snapshot the delete takes effect at.
-        begin_snapshot: u64,
-    },
-    /// Removes one live `inline/file_delete` record, issued once a flush
-    /// has materialized that inlined deletion into a real delete file.
-    InlineFileDeleteRemove {
-        /// Owning table.
-        table_id: u64,
-        /// The data file the removed deletion targeted.
-        data_file_id: u64,
-        /// The row the removed deletion killed.
-        row_id: u64,
-    },
-    /// Removes every `inline/file_delete` record for `table_id`: the
-    /// table-wide form of
-    /// [`InlineFileDeleteRemove`](Self::InlineFileDeleteRemove),
-    /// staged when a clear matched every record rather than a subset. One
-    /// operation however many records go, where the per-record form costs
-    /// one each and a flush's clear is the whole backlog.
-    InlineFileDeleteClear {
-        /// Owning table.
-        table_id: u64,
-    },
     /// Removes every `inline/file_delete` record for `table_id` and the
     /// existence marker with them, so `ducklake_inlined_delete_<table_id>`
     /// stops resolving. Staged by that table's drop.
@@ -394,26 +287,6 @@ pub enum RowOperation {
         schema_version: u64,
         /// Selected `(row_id, begin_snapshot)` identities.
         rows: Vec<(u64, u64)>,
-    },
-    /// Removes every `inline/insert` chunk begun at or before
-    /// `flush_snapshot` for `(table_id, schema_version)`, plus the
-    /// `inline/inline_delete` tombstones on those chunks' rows.
-    InlineFlushDelete {
-        /// Owning table.
-        table_id: u64,
-        /// Schema version being flushed.
-        schema_version: u64,
-        /// Chunks begun at or before this snapshot are flushed.
-        flush_snapshot: u64,
-    },
-    /// Removes every `inline/*` record for `table_id`: schema, chunks,
-    /// and tombstones. Nothing stages this today — a dropped table's
-    /// records are reclaimed by the maintenance sweep once it leaves both
-    /// live state and history, so a read below the drop still resolves
-    /// them.
-    InlineDrop {
-        /// The dropped table.
-        table_id: u64,
     },
     /// Removes only the `inline/schema` record for one `(table_id,
     /// schema_version)`, leaving other schema versions' `inline/*` records
@@ -432,12 +305,10 @@ fn corrupt_row(table: TableKind, detail: impl std::fmt::Display) -> Error {
     Error::Corruption(format!("staged row for {table:?}: {detail}"))
 }
 
-/// A staged-row transaction: one SlateDB transaction opened by
-/// `begin` (crate-internal; [`crate::ffi_support::staged::staged_begin`]
-/// is the entry point outside this crate), accumulating [`RowOperation`]s via
-/// [`stage`](Self::stage) until [`commit`](Self::commit) translates and
-/// lands them all in one atomic batch, or [`rollback`](Self::rollback)
-/// discards them.
+/// A row-form transaction: one SlateDB transaction opened by `begin`,
+/// accumulating [`RowOperation`]s via [`stage`](Self::stage) until
+/// [`commit`](Self::commit) translates and lands them all in one atomic
+/// batch, or [`rollback`](Self::rollback) discards them.
 pub struct StagedTransaction {
     diagnostic_id: u64,
     db_tx: Arc<CommitSession>,
@@ -457,11 +328,6 @@ pub struct StagedTransaction {
     memory: Arc<crate::store::cache::CacheCounters>,
     /// Where the commit joins concurrent ones; `None` commits alone.
     commits: Option<Arc<commit::Coalescer>>,
-    /// The view the caller authored its rows against, when it read one
-    /// before this transaction opened. A batch rebases the rows from it;
-    /// absent, the transaction's own view stands in.
-    read_view: Option<Arc<CatalogSnapshot>>,
-    read_scope: Option<crate::ReadOnlyCatalog>,
 }
 
 impl StagedTransaction {
@@ -479,7 +345,6 @@ impl StagedTransaction {
         data_reads: Arc<data_file::DataStoreCounters>,
         memory: Arc<crate::store::cache::CacheCounters>,
         commits: Option<Arc<commit::Coalescer>>,
-        read_view: Option<Arc<CatalogSnapshot>>,
     ) -> Self {
         Self {
             diagnostic_id: next_diagnostic_id(),
@@ -493,14 +358,27 @@ impl StagedTransaction {
             data_reads,
             memory,
             commits,
-            read_view,
-            read_scope: None,
         }
     }
 
-    pub(crate) fn with_read_scope(mut self, scope: crate::ReadOnlyCatalog) -> Self {
-        self.read_scope = Some(scope);
-        self
+    /// Opens a transaction at `catalog`'s head. `data_store` (with its
+    /// bucket-relative `data_prefix`) is the `DATA_PATH` store index
+    /// maintenance scoped-reads registered files from; `None` skips it.
+    pub(crate) async fn begin_at_head(
+        catalog: &crate::Catalog,
+        data_store: Option<DataStore>,
+        data_prefix: String,
+    ) -> Result<Self> {
+        Ok(Self::begin(
+            catalog.begin_commit_session().await?,
+            Arc::clone(catalog.projections()),
+            Some(catalog.store()),
+            data_store,
+            data_prefix,
+            catalog.data_reads(),
+            catalog.cache_counters(),
+            Some(Arc::clone(catalog.commits())),
+        ))
     }
 
     /// As [`begin`](Self::begin), but with a throwaway, never-served
@@ -520,7 +398,6 @@ impl StagedTransaction {
             Arc::default(),
             Arc::default(),
             None,
-            None,
         )
     }
 
@@ -538,7 +415,6 @@ impl StagedTransaction {
             Arc::default(),
             catalog.cache_counters(),
             Some(Arc::clone(catalog.commits())),
-            None,
         )
     }
 
@@ -559,7 +435,6 @@ impl StagedTransaction {
             Arc::default(),
             Arc::default(),
             None,
-            None,
         )
     }
 
@@ -579,30 +454,6 @@ impl StagedTransaction {
     /// refusal.
     pub fn try_stage(&mut self, op: RowOperation) -> Result<()> {
         self.staging.push(&mut self.ops, op)
-    }
-
-    /// The tables this transaction registers new data files against,
-    /// ascending and deduplicated. Only inserts count — ending a file's
-    /// visibility window registers nothing. A row too malformed to decode
-    /// is left out rather than raised; [`commit`](Self::commit) rejects it.
-    #[must_use]
-    pub fn tables_with_staged_data_files(&self) -> Vec<TableId> {
-        let mut tables: Vec<TableId> = self
-            .ops
-            .iter()
-            .filter_map(|op| match op {
-                RowOperation::Insert {
-                    table: TableKind::DataFile,
-                    cells,
-                } => decode::decode_data_file(cells).ok(),
-                _ => None,
-            })
-            .map(|file| TableId::new(file.table_id))
-            .collect();
-        tables.sort_unstable();
-        tables.dedup();
-
-        tables
     }
 
     /// Discards every staged row without writing anything.
@@ -646,12 +497,7 @@ impl StagedTransaction {
     }
 
     fn read_handle(&self) -> ReadHandle<'_> {
-        match &self.read_scope {
-            Some(scope) => scope
-                .pinned_read_handle()
-                .unwrap_or_else(|| self.db_tx.handle()),
-            None => self.db_tx.handle(),
-        }
+        self.db_tx.handle()
     }
 
     /// The versions a reader keeping only rows live at `filter_snapshot`
@@ -731,25 +577,6 @@ impl StagedTransaction {
         overlay::overlay_versioned(&self.ops, committed)
     }
 
-    /// As [`visible_versioned`](Self::visible_versioned), narrowed to one
-    /// table. The overlay runs over the narrowed rows, so a staged row
-    /// naming another table finds no version to end or drop and is dropped
-    /// if it inserts: the rows the whole dump would show for this table,
-    /// in the same order.
-    async fn visible_versioned_of<T: overlay::Versioned + overlay::TableScoped>(
-        &self,
-        table_id: u64,
-        filter_snapshot: Option<u64>,
-    ) -> Result<Vec<T>> {
-        let versions = self.versions_for(filter_snapshot).await?;
-        let committed = self
-            .committed_rows(T::RECORD, versions, Some(table_id), T::from_record)
-            .await?;
-        let mut rows = overlay::overlay_versioned(&self.ops, committed)?;
-        rows.retain(|row| row.table_id() == table_id);
-        Ok(rows)
-    }
-
     /// `T`'s rows as this transaction sees them: the committed rows at its
     /// read point with its own staged rows over them.
     async fn visible_unversioned<T: overlay::Unversioned>(&self) -> Result<Vec<T>> {
@@ -793,36 +620,6 @@ impl StagedTransaction {
         self.visible_versioned(None).await
     }
 
-    /// As [`visible_data_files`](Self::visible_data_files), for a caller
-    /// that keeps a row only while `filter_snapshot < end_snapshot` (or it
-    /// is null) — the shape every DuckLake read of this table carries.
-    ///
-    /// # Errors
-    ///
-    /// As [`visible_data_files`](Self::visible_data_files).
-    pub async fn visible_data_files_live_at(
-        &self,
-        filter_snapshot: Option<u64>,
-    ) -> Result<Vec<proto::DataFileValue>> {
-        self.visible_versioned(filter_snapshot).await
-    }
-
-    /// As [`visible_data_files`](Self::visible_data_files), narrowed to one
-    /// table and, where `filter_snapshot` is given, to the versions live at
-    /// it. The two narrowings compose: a read carrying both pays for
-    /// neither the other tables nor the ended versions.
-    ///
-    /// # Errors
-    ///
-    /// As [`visible_data_files`](Self::visible_data_files).
-    pub async fn visible_data_files_of(
-        &self,
-        table_id: u64,
-        filter_snapshot: Option<u64>,
-    ) -> Result<Vec<proto::DataFileValue>> {
-        self.visible_versioned_of(table_id, filter_snapshot).await
-    }
-
     /// `ducklake_delete_file` rows as this transaction sees them.
     ///
     /// # Errors
@@ -830,34 +627,6 @@ impl StagedTransaction {
     /// Returns an error if the scan fails or a staged row is malformed.
     pub async fn visible_delete_files(&self) -> Result<Vec<proto::DeleteFileValue>> {
         self.visible_versioned(None).await
-    }
-
-    /// As [`visible_delete_files`](Self::visible_delete_files), for a caller
-    /// that keeps a row only while `filter_snapshot < end_snapshot` (or it
-    /// is null).
-    ///
-    /// # Errors
-    ///
-    /// As [`visible_delete_files`](Self::visible_delete_files).
-    pub async fn visible_delete_files_live_at(
-        &self,
-        filter_snapshot: Option<u64>,
-    ) -> Result<Vec<proto::DeleteFileValue>> {
-        self.visible_versioned(filter_snapshot).await
-    }
-
-    /// As [`visible_delete_files`](Self::visible_delete_files), narrowed as
-    /// [`visible_data_files_of`](Self::visible_data_files_of) is.
-    ///
-    /// # Errors
-    ///
-    /// As [`visible_delete_files`](Self::visible_delete_files).
-    pub async fn visible_delete_files_of(
-        &self,
-        table_id: u64,
-        filter_snapshot: Option<u64>,
-    ) -> Result<Vec<proto::DeleteFileValue>> {
-        self.visible_versioned_of(table_id, filter_snapshot).await
     }
 
     /// `ducklake_column` rows as this transaction sees them.
@@ -869,19 +638,6 @@ impl StagedTransaction {
         self.visible_versioned(None).await
     }
 
-    /// As [`visible_columns`](Self::visible_columns), for a caller that keeps
-    /// a row only while `filter_snapshot < end_snapshot` (or it is null).
-    ///
-    /// # Errors
-    ///
-    /// As [`visible_columns`](Self::visible_columns).
-    pub async fn visible_columns_live_at(
-        &self,
-        filter_snapshot: Option<u64>,
-    ) -> Result<Vec<proto::ColumnValue>> {
-        self.visible_versioned(filter_snapshot).await
-    }
-
     /// `ducklake_table` rows as this transaction sees them.
     ///
     /// # Errors
@@ -889,28 +645,6 @@ impl StagedTransaction {
     /// Returns an error if the scan fails or a staged row is malformed.
     pub async fn visible_tables(&self) -> Result<Vec<proto::TableValue>> {
         self.visible_versioned(None).await
-    }
-
-    /// As [`visible_tables`](Self::visible_tables), for a caller that keeps a
-    /// row only while `filter_snapshot < end_snapshot` (or it is null).
-    ///
-    /// # Errors
-    ///
-    /// As [`visible_tables`](Self::visible_tables).
-    pub async fn visible_tables_live_at(
-        &self,
-        filter_snapshot: Option<u64>,
-    ) -> Result<Vec<proto::TableValue>> {
-        self.visible_versioned(filter_snapshot).await
-    }
-
-    /// `ducklake_file_column_stats` rows as this transaction sees them.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the scan fails or a staged row is malformed.
-    pub async fn visible_file_column_stats(&self) -> Result<Vec<proto::FileColumnStatsValue>> {
-        self.visible_unversioned().await
     }
 
     /// As [`visible_file_column_stats`](Self::visible_file_column_stats),
@@ -945,19 +679,6 @@ impl StagedTransaction {
         self.visible_versioned(None).await
     }
 
-    /// As [`visible_views`](Self::visible_views), for a caller that keeps a
-    /// row only while `filter_snapshot < end_snapshot` (or it is null).
-    ///
-    /// # Errors
-    ///
-    /// As [`visible_views`](Self::visible_views).
-    pub async fn visible_views_live_at(
-        &self,
-        filter_snapshot: Option<u64>,
-    ) -> Result<Vec<proto::ViewValue>> {
-        self.visible_versioned(filter_snapshot).await
-    }
-
     /// `ducklake_partition_info` rows as this transaction sees them.
     ///
     /// # Errors
@@ -965,20 +686,6 @@ impl StagedTransaction {
     /// Returns an error if the scan fails or a staged row is malformed.
     pub async fn visible_partition_info(&self) -> Result<Vec<proto::PartitionValue>> {
         self.visible_versioned(None).await
-    }
-
-    /// As [`visible_partition_info`](Self::visible_partition_info), for a
-    /// caller that keeps a row only while `filter_snapshot < end_snapshot`
-    /// (or it is null).
-    ///
-    /// # Errors
-    ///
-    /// As [`visible_partition_info`](Self::visible_partition_info).
-    pub async fn visible_partition_info_live_at(
-        &self,
-        filter_snapshot: Option<u64>,
-    ) -> Result<Vec<proto::PartitionValue>> {
-        self.visible_versioned(filter_snapshot).await
     }
 
     /// `ducklake_sort_info` rows as this transaction sees them.
@@ -990,20 +697,6 @@ impl StagedTransaction {
         self.visible_versioned(None).await
     }
 
-    /// As [`visible_sort_info`](Self::visible_sort_info), for a caller that
-    /// keeps a row only while `filter_snapshot < end_snapshot` (or it is
-    /// null).
-    ///
-    /// # Errors
-    ///
-    /// As [`visible_sort_info`](Self::visible_sort_info).
-    pub async fn visible_sort_info_live_at(
-        &self,
-        filter_snapshot: Option<u64>,
-    ) -> Result<Vec<proto::SortValue>> {
-        self.visible_versioned(filter_snapshot).await
-    }
-
     /// `ducklake_macro` rows as this transaction sees them.
     ///
     /// # Errors
@@ -1011,15 +704,6 @@ impl StagedTransaction {
     /// Returns an error if the scan fails or a staged row is malformed.
     pub async fn visible_macros(&self) -> Result<Vec<proto::MacroValue>> {
         self.visible_versioned(None).await
-    }
-
-    /// `ducklake_table_stats` rows as this transaction sees them.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the scan fails or a staged row is malformed.
-    pub async fn visible_table_stats(&self) -> Result<Vec<proto::TableStatsValue>> {
-        self.visible_unversioned().await
     }
 
     /// `ducklake_table_column_stats` rows as this transaction sees them.
@@ -1087,82 +771,6 @@ impl StagedTransaction {
         overlay::overlay_option_scopes(&self.ops, committed)
     }
 
-    /// The rows this transaction staged for one embedded child kind,
-    /// decoded and paired with the parent each names. Deletes need no
-    /// counterpart: an embedded row is only removed alongside its parent,
-    /// which the parent's overlay already drops.
-    fn staged_children<T>(
-        &self,
-        kind: TableKind,
-        decode: impl Fn(&[Cell]) -> Result<T>,
-    ) -> Result<Vec<T>> {
-        self.ops
-            .iter()
-            .filter_map(|op| match op {
-                RowOperation::Insert { table, cells } if *table == kind => Some(decode(cells)),
-                _ => None,
-            })
-            .collect()
-    }
-
-    /// The `ducklake_partition_column` rows this transaction staged, each
-    /// with its spec's id. See [`staged_children`](Self::staged_children).
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if a staged row is malformed.
-    pub fn staged_partition_columns(&self) -> Result<Vec<(u64, proto::PartitionColumn)>> {
-        self.staged_children(TableKind::PartitionColumn, decode::decode_partition_column)
-    }
-
-    /// The `ducklake_file_partition_value` rows this transaction staged,
-    /// each with its `(table_id, data_file_id)`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if a staged row is malformed.
-    pub fn staged_file_partition_values(
-        &self,
-    ) -> Result<Vec<((u64, u64), proto::FilePartitionValue)>> {
-        self.staged_children(
-            TableKind::FilePartitionValue,
-            decode::decode_file_partition_value,
-        )
-    }
-
-    /// The `ducklake_file_variant_stats` rows this transaction staged,
-    /// each with the column it describes.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if a staged row is malformed.
-    pub fn staged_file_variant_stats(&self) -> Result<Vec<(StatsColumn, proto::FileVariantStats)>> {
-        self.staged_children(
-            TableKind::FileVariantStats,
-            decode::decode_file_variant_stats,
-        )
-    }
-
-    /// The `ducklake_sort_expression` rows this transaction staged, each
-    /// with its spec's id.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if a staged row is malformed.
-    pub fn staged_sort_expressions(&self) -> Result<Vec<(u64, proto::SortExpression)>> {
-        self.staged_children(TableKind::SortExpression, decode::decode_sort_expression)
-    }
-
-    /// The `ducklake_column_tag` rows this transaction staged, each with
-    /// its `(table_id, column_id)`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if a staged row is malformed.
-    pub fn staged_column_tags(&self) -> Result<Vec<((u64, u64), proto::ColumnTag)>> {
-        self.staged_children(TableKind::ColumnTag, decode::decode_column_tag_row)
-    }
-
     /// The view-column tags visible to this transaction, with each view's id.
     ///
     /// # Errors
@@ -1188,36 +796,6 @@ impl StagedTransaction {
         })
         .collect();
         overlay::overlay_view_column_tags(&self.ops, rows)
-    }
-
-    /// The `ducklake_macro_impl` rows this transaction staged, each with
-    /// its macro's id.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if a staged row is malformed.
-    pub fn staged_macro_impls(&self) -> Result<Vec<(u64, proto::MacroImplementation)>> {
-        self.staged_children(TableKind::MacroImpl, decode::decode_macro_impl)
-    }
-
-    /// The `ducklake_macro_parameters` rows this transaction staged, each
-    /// with its `(macro_id, impl_id)`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if a staged row is malformed.
-    pub fn staged_macro_parameters(&self) -> Result<Vec<((u64, u64), proto::MacroParameter)>> {
-        self.staged_children(TableKind::MacroParameters, decode::decode_macro_parameter)
-    }
-
-    /// The `ducklake_name_mapping` rows this transaction staged, each with
-    /// its mapping's id.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if a staged row is malformed.
-    pub fn staged_name_mappings(&self) -> Result<Vec<(u64, proto::NameMapping)>> {
-        self.staged_children(TableKind::NameMapping, decode::decode_name_mapping)
     }
 
     /// The `schema_version` records as this transaction sees them, as
@@ -1256,16 +834,6 @@ impl StagedTransaction {
         records.extend(inserted);
 
         Ok(records)
-    }
-
-    /// `ducklake_files_scheduled_for_deletion` rows as this transaction
-    /// sees them.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the scan fails or a staged row is malformed.
-    pub async fn visible_scheduled_deletions(&self) -> Result<Vec<proto::GcFileValue>> {
-        self.visible_unversioned().await
     }
 
     /// Translates every staged row and lands them in one atomic batch.
@@ -1317,8 +885,6 @@ impl StagedTransaction {
             data_reads,
             memory,
             commits,
-            read_view,
-            read_scope,
         } = self;
         let durability = catalog_store
             .as_deref()
@@ -1362,21 +928,12 @@ impl StagedTransaction {
         };
         phases.head_view = phase_started.elapsed();
         let mints_snapshot = mints_snapshot(&ops);
-        let authored_snapshot = match (&read_view, &read_scope) {
-            (Some(view), _) => Some(view.snapshot.snapshot_id),
-            (None, Some(scope)) => match scope.pinned_read_handle() {
-                Some(handle) => read::read_head(handle).await?.map(|head| head.snapshot_id),
-                None => None,
-            },
-            (None, None) => None,
-        };
         let context = StagingContext {
             diagnostic_id,
             projections: Arc::clone(&projections),
             data_store,
             data_prefix,
             data_reads,
-            authored_snapshot,
         };
         let size = StagedSize {
             rows: staged_rows,
@@ -1400,27 +957,16 @@ impl StagedTransaction {
         let store = catalog_store.as_deref();
         if let (Some(ours), Some(commits), Some(db)) = (ours, commits.as_ref(), store) {
             // The transaction's own read view is spent: the batch's carries
-            // the writes. The rows were stamped against the view the caller
-            // read, which may predate this transaction's own.
+            // the writes.
             commit::rollback(db_tx);
-            let authored = if let Some(view) = read_view {
-                view
-            } else if let Some(scope) = read_scope {
-                let session = scope.begin_read().await?;
-                let view = dependencies::load(session.handle(), &ops).await;
-                session.finish();
-                Arc::new(view?)
-            } else {
-                base
-            };
             let member = StagedMember {
                 _staging: staging,
                 ours,
                 base_head: proto::HeadValue {
-                    snapshot_id: authored.snapshot.snapshot_id,
-                    batch_seq: authored.batch_seq,
+                    snapshot_id: base.snapshot.snapshot_id,
+                    batch_seq: base.batch_seq,
                 },
-                base: authored,
+                base,
                 ops,
                 context,
                 report: std::sync::Mutex::new(None),
@@ -1610,9 +1156,6 @@ struct StagingContext {
     data_store: Option<DataStore>,
     data_prefix: String,
     data_reads: Arc<data_file::DataStoreCounters>,
-    /// The snapshot the caller read its rows at, when it read one before
-    /// this transaction opened; a head past it is a race the rows lost.
-    authored_snapshot: Option<u64>,
 }
 
 /// One commit's rows translated and staged onto a transaction.
@@ -1637,8 +1180,7 @@ async fn stage_rows(
     phases: &mut CommitPhases,
 ) -> Result<RowsStaged> {
     db_tx.reserve_translation(memory::authored_bytes(ops).saturating_mul(4))?;
-    let ops = rebase.inline_ops(ops);
-    delete_targets::validate(base, &ops, rebase)?;
+    delete_targets::validate(base, ops, rebase)?;
     let store = context.data_store.as_ref();
     let read_metrics = Arc::new(data_file::ScopedReadMetrics::reporting_to(Arc::clone(
         &context.data_reads,
@@ -1653,17 +1195,17 @@ async fn stage_rows(
     // poisoned definition rides the writes it produces.)
     let inline = async {
         let phase_started = Instant::now();
-        let (writes, drained) = reporting_phase(
+        let writes = reporting_phase(
             "translate-inline",
-            translate_inline(db_tx, projections, &ops),
+            translate_inline(db_tx, projections, ops),
         )
         .await?;
-        Ok::<_, Error>((writes, drained, phase_started.elapsed()))
+        Ok::<_, Error>((writes, phase_started.elapsed()))
     };
     let maintenance = async {
         let phase_started = Instant::now();
         let entries = reporting_phase("index-maintenance", async {
-            let inputs = index_upkeep::MaintenanceInputs::from_rows(&ops, rebase)?;
+            let inputs = index_upkeep::MaintenanceInputs::from_rows(ops, rebase)?;
             stage_index_maintenance(
                 db_tx,
                 base,
@@ -1678,33 +1220,10 @@ async fn stage_rows(
         .await?;
         Ok::<_, Error>((entries, phase_started.elapsed()))
     };
-    let ((inline_writes, drained, inline_elapsed), (entries, maintenance_elapsed)) =
+    let ((inline_writes, inline_elapsed), (entries, maintenance_elapsed)) =
         futures::try_join!(inline, maintenance)?;
     phases.inline = inline_elapsed;
     phases.index_maintenance = maintenance_elapsed;
-
-    // Neither a flush nor a compaction derives entries, so this is where
-    // their files are held to the rows they re-home.
-    let premise = row_id_invariants::Premise {
-        base,
-        authored_snapshot: context.authored_snapshot,
-    };
-    let flushed_bounds = reporting_phase(
-        "flushed-row-ids",
-        row_id_invariants::verify_flushed_row_ids(
-            &premise,
-            &ops,
-            &drained,
-            store,
-            &context.data_prefix,
-        ),
-    )
-    .await?;
-    let compacted_bounds = reporting_phase(
-        "compacted-row-ids",
-        row_id_invariants::verify_compacted_row_ids(&premise, &ops, store, &context.data_prefix),
-    )
-    .await?;
 
     let StagedEntries {
         poisoned,
@@ -1724,14 +1243,12 @@ async fn stage_rows(
 
     let phase_started = Instant::now();
     let (result_id, mut writes) =
-        translate_batch(base, &ops, &poisoned, &deferred, mints_snapshot, rebase)?;
+        translate_batch(base, ops, &poisoned, &deferred, mints_snapshot, rebase)?;
     phases.translate = phase_started.elapsed();
     let phase_started = Instant::now();
     // Directory repairs go ahead of the inline writes, so a flush
     // draining a repaired chunk still deletes its locator.
     writes.extend(locator_writes);
-    writes.extend(flushed_bounds);
-    writes.extend(compacted_bounds);
     // A maintenance batch stamps the head too, reusing the standing
     // snapshot id.
     writes.push(commit::head_stamp(result_id, base.batch_seq));
@@ -2053,33 +1570,14 @@ const MAX_HEAD_PRESERVING_ATTEMPTS: usize = 10;
 /// a slow commit rather than to a backlog nothing can drain. An
 /// inlined-delete table's drop is unsplittable the same way: the table
 /// sets how many records go, not the caller's snapshot batch.
-///
-/// The per-record
-/// [`InlineFileDeleteRemove`](RowOperation::InlineFileDeleteRemove)
-/// is deliberately not exempt. Now that a clear stages table-wide, it is
-/// reachable only from a filtered delete — which a caller can split, which
-/// is what the ceiling asks for.
 fn exempt_from_staged_cost(ops: &[RowOperation]) -> bool {
-    ops.iter().any(|op| {
-        matches!(
-            op,
-            RowOperation::InlineFlushDelete { .. }
-                | RowOperation::InlineFileDeleteClear { .. }
-                | RowOperation::InlineFileDeleteTableDrop { .. }
-        )
-    })
+    ops.iter()
+        .any(|op| matches!(op, RowOperation::InlineFileDeleteTableDrop { .. }))
 }
 
-/// What `ops` costs against [`MAX_STAGED_COST_PER_COMMIT`]. An update both
-/// ends the live version and writes what replaces it, so it counts twice.
+/// What `ops` costs against [`MAX_STAGED_COST_PER_COMMIT`]: one per row.
 fn staged_cost(ops: &[RowOperation]) -> usize {
-    ops.iter().fold(0, |cost, op| {
-        let weight = match op {
-            RowOperation::UpdateSetEnd { .. } | RowOperation::UpdateSetBegin { .. } => 2,
-            _ => 1,
-        };
-        cost.saturating_add(weight)
-    })
+    ops.len()
 }
 
 /// The refusal for an oversized batch. Its text must avoid DuckLake's
@@ -2208,16 +1706,9 @@ fn translate(
     let hard_deleted = collect_hard_deletes(ops)?;
     let mut touched = commit::Touched::default();
 
-    let phases: [fn(&RowOperation) -> bool; 3] = [
-        |op| {
-            !is_inline_op(op)
-                && !matches!(
-                    op,
-                    RowOperation::Insert { .. } | RowOperation::UpdateSetBegin { .. }
-                )
-        },
+    let phases: [fn(&RowOperation) -> bool; 2] = [
+        |op| !is_inline_op(op) && !matches!(op, RowOperation::Insert { .. }),
         |op| matches!(op, RowOperation::Insert { .. }),
-        |op| matches!(op, RowOperation::UpdateSetBegin { .. }),
     ];
     for phase in phases {
         for op in ops.iter().filter(|op| phase(op)) {
@@ -2225,7 +1716,6 @@ fn translate(
                 base,
                 &mut state,
                 op,
-                new_id,
                 rebase,
                 &mut children,
                 &mut direct,
@@ -2368,7 +1858,6 @@ fn translate_maintenance(
             base,
             &mut state,
             op,
-            head,
             &rebase,
             &mut children,
             &mut direct,

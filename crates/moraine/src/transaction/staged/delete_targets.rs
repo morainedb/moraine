@@ -29,13 +29,6 @@ pub(super) fn validate(
                 rebase.delete_file(&mut file);
                 targets.insert((file.table_id, file.data_file_id));
             }
-            RowOperation::InlineFileDelete {
-                table_id,
-                data_file_id,
-                ..
-            } => {
-                targets.insert((*table_id, *data_file_id));
-            }
             _ => {}
         }
     }

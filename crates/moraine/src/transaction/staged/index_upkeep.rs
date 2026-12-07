@@ -14,7 +14,7 @@ use futures::{
 use tokio::sync::OnceCell;
 
 use super::{
-    Arc, CatalogSnapshot, Cell, ColumnInfo, DataStore, Error, HashMap, HashSet, IndexInfo,
+    Arc, CatalogSnapshot, ColumnInfo, DataStore, Error, HashMap, HashSet, IndexInfo,
     InlineOperation, ReadHandle, Result, RowOperation, StagedEntries, StagedIndexEntry, TableId,
     TableKind, commit, data_file,
     decode::{Cursor, decode_data_file, decode_delete_file},
@@ -95,7 +95,6 @@ impl<'a> MaintenanceInputs<'a> {
             compacted: scope.compacted,
             deleted_from: scope.deleted_from,
             mappings: pending_mappings(ops)?,
-            pending_schemas: pending_inline_schemas(ops),
             ..Self::default()
         };
         for op in ops {
@@ -125,44 +124,6 @@ impl<'a> MaintenanceInputs<'a> {
                     rebase.delete_file(&mut file);
                     inputs.delete_files.push(file);
                 }
-                RowOperation::InlineFileDelete {
-                    table_id,
-                    data_file_id,
-                    row_id,
-                    ..
-                } => inputs
-                    .inline_file_deletes
-                    .push((*table_id, *data_file_id, *row_id)),
-                RowOperation::InlineInlineDelete {
-                    table_id, row_id, ..
-                } => inputs.inline_deletes.push((*table_id, *row_id)),
-                RowOperation::UpdateSetEnd {
-                    table: TableKind::DataFile,
-                    cells,
-                } => {
-                    let (table_id, data_file_id) = ended_data_file(cells)?;
-                    inputs
-                        .ended_data_files
-                        .push((table_id, rebase.file_id(data_file_id)));
-                }
-                RowOperation::InlineInsert {
-                    table_id,
-                    schema_version,
-                    begin_snapshot,
-                    row_id_start,
-                    row_count,
-                    arrow_body,
-                    ..
-                } => inputs.inline_chunks.push((
-                    *table_id,
-                    InlineChunk {
-                        schema_version: *schema_version,
-                        begin_snapshot: *begin_snapshot,
-                        row_id_start: *row_id_start,
-                        row_count: *row_count,
-                        body: InlineBody::Borrowed(arrow_body),
-                    },
-                )),
                 _ => {}
             }
         }
@@ -909,15 +870,6 @@ fn plan_deletes(
     Ok(plan)
 }
 
-/// The `(table, data file)` an `UpdateSetEnd` or `UpdateSetBegin` over
-/// `ducklake_data_file` names.
-pub(super) fn ended_data_file(cells: &[Cell]) -> Result<(u64, u64)> {
-    let mut cursor = Cursor::new(TableKind::DataFile, cells);
-    let table_id = cursor.u64()?;
-    let data_file_id = cursor.u64()?;
-    Ok((table_id, data_file_id))
-}
-
 /// Plans entry additions without reading their bytes.
 fn plan_adds(
     base: &CatalogSnapshot,
@@ -1054,21 +1006,6 @@ fn staged_inline_chunks(inputs: &MaintenanceInputs<'_>) -> HashMap<u64, Vec<Inli
     chunks
 }
 
-/// The inline schemas this commit registers, for a chunk whose
-/// `inline/schema` record is not committed yet (the first insert).
-pub(super) fn pending_inline_schemas(ops: &[RowOperation]) -> HashMap<(u64, u64), &[u8]> {
-    ops.iter()
-        .filter_map(|op| match op {
-            RowOperation::InlineSchema {
-                table_id,
-                schema_version,
-                arrow_schema,
-            } => Some(((*table_id, *schema_version), arrow_schema.as_slice())),
-            _ => None,
-        })
-        .collect()
-}
-
 /// The index entries for one inline chunk's rows: every row when `held` is
 /// `None` (an insert), or removals for just those rows when it is `Some`.
 async fn inline_chunk_index_entries(
@@ -1198,7 +1135,6 @@ impl InlineChunk<'_> {
 
 #[derive(Clone)]
 enum InlineBody<'a> {
-    Borrowed(&'a Bytes),
     Slice(&'a [u8]),
     Owned(Bytes),
 }
@@ -1206,7 +1142,6 @@ enum InlineBody<'a> {
 impl InlineBody<'_> {
     fn into_bytes(self) -> Bytes {
         match self {
-            Self::Borrowed(body) => body.clone(),
             Self::Slice(body) => Bytes::copy_from_slice(body),
             Self::Owned(body) => body,
         }
@@ -1812,28 +1747,6 @@ pub(super) fn index_positions(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn staged_inline_chunks_keep_the_staged_allocation() {
-        let body = vec![1, 2, 3, 4];
-        let pointer = body.as_ptr();
-        let operations = vec![RowOperation::InlineInsert {
-            table_id: 1,
-            schema_version: 0,
-            begin_snapshot: 1,
-            row_id_start: 0,
-            row_count: 1,
-            arrow_body: body.into(),
-        }];
-        let inputs = MaintenanceInputs::from_rows(&operations, &Rebase::none()).unwrap();
-        let mut chunks = staged_inline_chunks(&inputs);
-        let bytes = chunks.get_mut(&1).unwrap().pop().unwrap().body.into_bytes();
-        assert_eq!(bytes.as_ptr(), pointer);
-        drop(chunks);
-        drop(inputs);
-        drop(operations);
-        assert_eq!(bytes.as_ref(), &[1, 2, 3, 4]);
-    }
 
     #[test]
     fn owned_inline_body_keeps_its_allocation() {

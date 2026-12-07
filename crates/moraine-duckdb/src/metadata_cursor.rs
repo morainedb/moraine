@@ -5,8 +5,8 @@ use std::{ffi::c_void, sync::Mutex};
 
 pub use file_changes::*;
 use moraine::ffi_support::{
+    TableKind,
     metadata_cursor::{MetadataCursor, MetadataPage, SnapshotSelection},
-    staged::TableKind,
 };
 
 use crate::{

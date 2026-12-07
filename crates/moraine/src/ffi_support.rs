@@ -17,10 +17,7 @@
 //! every function here can return [`crate::Error::Migration`] however it would
 //! otherwise have succeeded.
 //!
-//! All of them report **committed** state. A caller inside an open staged
-//! transaction that must see its own uncommitted rows asks that transaction
-//! instead — [`staged::StagedTransaction`]'s `visible_*` family, which
-//! overlays the staged rows onto the same records these functions scan.
+//! All of them report **committed** state.
 
 use std::collections::BTreeMap;
 
@@ -67,8 +64,32 @@ pub mod index;
 pub mod inline;
 #[doc(hidden)]
 pub mod metadata_cursor;
+
+// The row vocabulary the ABI's request cells and metadata cursors share.
 #[doc(hidden)]
-pub mod staged;
+pub use crate::transaction::staged::{Cell, TableKind};
+
+/// Removes the registration of one inlined table version, leaving any rows
+/// under it in place, as an interrupted flush cleanup once did. A test seam.
+///
+/// # Errors
+///
+/// Returns an error if the commit fails.
+#[doc(hidden)]
+pub async fn deregister_inline_table_version(
+    catalog: &crate::Catalog,
+    table_id: u64,
+    schema_version: u64,
+) -> Result<()> {
+    use crate::transaction::staged::{RowOperation, StagedTransaction};
+
+    let mut tx = StagedTransaction::begin_at_head(catalog, None, String::new()).await?;
+    tx.try_stage(RowOperation::InlineSchemaDrop {
+        table_id,
+        schema_version,
+    })?;
+    tx.commit().await.map(|_| ())
+}
 
 // Re-exported so the ABI crate can name the record types its dumps convert
 // from.
@@ -1706,10 +1727,10 @@ mod tests {
     /// Expires every snapshot below the head and, when `records`, the
     /// schema-version records too, staged the way DuckLake stages them.
     async fn expire_snapshots_below_head(catalog: &Catalog, records: bool) {
-        use crate::transaction::staged::{Cell, RowOperation, TableKind};
+        use crate::transaction::staged::{Cell, RowOperation, StagedTransaction, TableKind};
 
         let head = catalog.materialized().await.unwrap().current_snapshot().id;
-        let mut tx = staged::staged_begin(catalog, None, String::new(), None)
+        let mut tx = StagedTransaction::begin_at_head(catalog, None, String::new())
             .await
             .unwrap();
         for snapshot in dump_snapshots(catalog).await.unwrap() {

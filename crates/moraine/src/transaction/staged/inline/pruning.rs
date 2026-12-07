@@ -6,8 +6,8 @@ use std::{
 };
 
 use super::{
-    CommitSession, DrainedRows, Error, InlineKey, InlineOperation, Key, ProjectionCache, Result,
-    RowOperation, commit, inline_chunk_range_delete, inline_chunk_range_write, inline_insert_write,
+    CommitSession, Error, InlineKey, InlineOperation, Key, ProjectionCache, Result, RowOperation,
+    commit, inline_chunk_range_delete, inline_chunk_range_write, inline_insert_write,
     materialize_inline_rows, proto, prune_removed_tombstones, reconcile_chunk_directory,
     store_inline,
 };
@@ -32,43 +32,30 @@ pub(super) fn selections(ops: &[RowOperation]) -> BTreeMap<u64, BTreeSet<(u64, u
     selections
 }
 
-/// Combines exact selections and flush prefixes before rewriting any chunk.
+/// Rewrites the chunks holding `selected` without those rows.
 pub(super) async fn translate(
     db_tx: &CommitSession,
     projections: &std::sync::RwLock<ProjectionCache>,
     table_id: u64,
     selected: &BTreeSet<(u64, u64, u64)>,
-    ops: &[RowOperation],
-) -> Result<(Vec<commit::StagedWrite>, DrainedRows)> {
+) -> Result<Vec<commit::StagedWrite>> {
     let (chunks, ranges, tombstones) = futures::try_join!(
         store_inline::scan_inline_chunks(db_tx.handle(), table_id),
         store_inline::scan_inline_chunk_ranges(db_tx.handle(), table_id),
         store_inline::scan_inline_deletes(db_tx.handle(), table_id),
     )?;
-    let (prefixes, mut sequences) = prefixes_and_sequences(table_id, ops, &chunks)?;
+    let mut sequences = chunk_sequences(&chunks)?;
     let rows = materialize_inline_rows(&chunks, &tombstones);
     let mut removed = HashSet::new();
     let mut found = BTreeSet::new();
-    let mut drained = DrainedRows::new();
     for row in &rows {
         let InlineOperation::Insert { schema_version, .. } = chunks[row.chunk].0 else {
             continue;
         };
         let identity = (schema_version, row.row_id, row.begin_snapshot);
-        let exact = selected.contains(&identity);
-        if exact {
+        if selected.contains(&identity) {
             found.insert(identity);
-        }
-        if exact
-            || prefixes
-                .get(&schema_version)
-                .is_some_and(|prefix| row.begin_snapshot <= *prefix)
-        {
             removed.insert((row.chunk, row.offset_in_chunk));
-            drained
-                .entry((table_id, schema_version))
-                .or_default()
-                .push(row.row_id);
         }
     }
     if let Some(missing) = selected.difference(&found).next() {
@@ -94,43 +81,17 @@ pub(super) async fn translate(
         &tombstones,
         &mut writes,
     );
-    Ok((writes, drained))
+    Ok(writes)
 }
 
 type ChunkSequences = BTreeMap<(u64, u64), u64>;
 type Chunk = (InlineOperation, proto::InlineChunkValue);
 type ChunkWrites = (Vec<commit::StagedWrite>, BTreeSet<InlineOperation>);
 
-fn prefixes_and_sequences(
-    table_id: u64,
-    ops: &[RowOperation],
-    chunks: &[Chunk],
-) -> Result<(BTreeMap<u64, u64>, ChunkSequences)> {
-    let mut prefixes: BTreeMap<u64, u64> = BTreeMap::new();
+/// The next chunk sequence per `(schema_version, begin_snapshot)`, one
+/// past the highest chunk already stored.
+fn chunk_sequences(chunks: &[Chunk]) -> Result<ChunkSequences> {
     let mut sequences: BTreeMap<(u64, u64), u64> = BTreeMap::new();
-    for op in ops {
-        match op {
-            RowOperation::InlineFlushDelete {
-                table_id: table,
-                schema_version,
-                flush_snapshot,
-            } if *table == table_id => {
-                let prefix = prefixes.entry(*schema_version).or_default();
-                *prefix = (*prefix).max(*flush_snapshot);
-            }
-            RowOperation::InlineInsert {
-                table_id: table,
-                schema_version,
-                begin_snapshot,
-                ..
-            } if *table == table_id => {
-                *sequences
-                    .entry((*schema_version, *begin_snapshot))
-                    .or_default() += 1;
-            }
-            _ => {}
-        }
-    }
     for (op, _) in chunks {
         if let InlineOperation::Insert {
             schema_version,
@@ -146,7 +107,7 @@ fn prefixes_and_sequences(
             *sequence = (*sequence).max(next);
         }
     }
-    Ok((prefixes, sequences))
+    Ok(sequences)
 }
 
 async fn rewrite_chunks(

@@ -52,9 +52,8 @@ struct MetadataTableSpec {
 	int32_t scope_column = -1;
 	// Allows lifecycle filters to skip ended versions at the pinned head.
 	bool live_narrowable = false;
-	// Pages the kind through a metadata cursor, at the transaction's read
-	// point with its staged rows overlaid. Preserve field order: table specs
-	// use positional initializers.
+	// Pages the kind through a metadata cursor at the transaction's read
+	// point. Preserve field order: table specs use positional initializers.
 	MetadataPageProvider page_provider = nullptr;
 	// A bounded prefix of synthetic rows, replayed with the same read handle.
 	MetadataRowProvider fixed_page_provider = nullptr;

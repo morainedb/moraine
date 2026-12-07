@@ -3,15 +3,14 @@
 
 mod pruning;
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashSet};
 
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt, stream};
 
 use super::{
-    EntityKey, Error, HashMap, InlineKey, InlineOperation, Key, Result, RowOperation, TableKind,
-    commit, decode::decode_hard_delete, materialize_inline_rows, proto,
-    row_id_invariants::DrainedRows, store_inline, value,
+    EntityKey, Error, InlineKey, InlineOperation, Key, Result, RowOperation, TableKind, commit,
+    decode::decode_hard_delete, materialize_inline_rows, proto, store_inline, value,
 };
 use crate::{
     catalog::{
@@ -23,25 +22,6 @@ use crate::{
 
 /// Independent per-table inline scans kept in flight during translation.
 const INLINE_TRANSLATION_CONCURRENCY: usize = 8;
-
-/// Allocates `inline/insert` chunk sequence numbers within one commit: the
-/// first [`RowOperation::InlineInsert`] staged for a given `(table_id,
-/// schema_version, begin_snapshot)` gets `chunk_seq` `0`, the next `1`,
-/// and so on.
-#[derive(Default)]
-pub(super) struct ChunkSeqAllocator(HashMap<(u64, u64, u64), u64>);
-
-impl ChunkSeqAllocator {
-    fn next(&mut self, table_id: u64, schema_version: u64, begin_snapshot: u64) -> u64 {
-        let seq = self
-            .0
-            .entry((table_id, schema_version, begin_snapshot))
-            .or_insert(0);
-        let allocated = *seq;
-        *seq += 1;
-        allocated
-    }
-}
 
 /// Removes every `inline/insert` chunk begun at or before `flush_snapshot`
 /// for `(table_id, schema_version)` and the tombstones no surviving version
@@ -267,41 +247,6 @@ fn reconcile_chunk_directory(
     Ok(())
 }
 
-/// Removes the named live `inline/file_delete` records, refusing any the
-/// table does not carry. Takes a table's whole batch so the liveness
-/// check costs one prefix scan.
-pub(super) async fn translate_inline_file_delete_removals(
-    db_tx: &CommitSession,
-    table_id: u64,
-    removals: &[(u64, u64)],
-) -> Result<Vec<commit::StagedWrite>> {
-    let live: HashSet<(u64, u64)> =
-        store_inline::scan_inline_file_deletes(db_tx.handle(), table_id)
-            .await?
-            .into_iter()
-            .map(|(data_file_id, row_id, _)| (data_file_id, row_id))
-            .collect();
-
-    let mut writes = vec![inline_file_delete_table_write(table_id)];
-    for &(data_file_id, row_id) in removals {
-        if !live.contains(&(data_file_id, row_id)) {
-            return Err(Error::Corruption(format!(
-                "no live inlined file-delete ({table_id}, {data_file_id}, {row_id}) to remove"
-            )));
-        }
-        writes.push((
-            Key::Inline(InlineKey::Live(InlineOperation::FileDelete {
-                table_id,
-                data_file_id,
-                row_id,
-            }))
-            .encode(),
-            None,
-        ));
-    }
-    Ok(writes)
-}
-
 /// The `(table_id, data_file_id)` of every data file this commit
 /// hard-deletes (not merely ends) from the catalog.
 fn gather_pruned_data_files(ops: &[RowOperation]) -> Result<BTreeSet<(u64, u64)>> {
@@ -360,9 +305,10 @@ async fn translate_pruned_file_delete_cascade(
     .await
 }
 
-/// Removes every `inline/file_delete` record for `table_id`, the way a
-/// clear that matched all of them would one at a time.
-pub(super) async fn translate_inline_file_delete_clear(
+/// Removes `table_id`'s `inline/file_delete` records and the existence
+/// marker with them, so the name resolves to nothing rather than to an
+/// empty table. Its other `inline/*` records are the sweep's.
+pub(super) async fn translate_inline_file_delete_table_drop(
     db_tx: &CommitSession,
     table_id: u64,
     writes: &mut Vec<commit::StagedWrite>,
@@ -375,90 +321,6 @@ pub(super) async fn translate_inline_file_delete_clear(
                 data_file_id,
                 row_id,
             }))
-            .encode(),
-            None,
-        ));
-    }
-
-    Ok(())
-}
-
-/// Removes `table_id`'s `inline/file_delete` records and the existence
-/// marker with them, so the name resolves to nothing rather than to an
-/// empty table. Its other `inline/*` records are the sweep's.
-pub(super) async fn translate_inline_file_delete_table_drop(
-    db_tx: &CommitSession,
-    table_id: u64,
-    writes: &mut Vec<commit::StagedWrite>,
-) -> Result<()> {
-    translate_inline_file_delete_clear(db_tx, table_id, writes).await?;
-    writes.push((
-        Key::Inline(InlineKey::FileDeleteTable { table_id }).encode(),
-        None,
-    ));
-    Ok(())
-}
-
-/// Removes every `inline/*` record for `table_id`: schema, chunks, and
-/// tombstones, read from `db_tx`'s current (pre-commit) state.
-pub(super) async fn translate_inline_drop(
-    db_tx: &CommitSession,
-    table_id: u64,
-    writes: &mut Vec<commit::StagedWrite>,
-) -> Result<()> {
-    let (chunks, ranges, inline_deletes, file_deletes, schemas, dropped_schemas) = futures::try_join!(
-        store_inline::scan_inline_chunks(db_tx.handle(), table_id),
-        store_inline::scan_inline_chunk_ranges(db_tx.handle(), table_id),
-        store_inline::scan_inline_deletes(db_tx.handle(), table_id),
-        store_inline::scan_inline_file_deletes(db_tx.handle(), table_id),
-        store_inline::scan_inline_schemas(db_tx.handle(), table_id),
-        store_inline::scan_inline_dropped_schemas(db_tx.handle(), table_id),
-    )?;
-
-    for (op, _) in chunks {
-        writes.push((Key::Inline(InlineKey::Live(op)).encode(), None));
-    }
-    for (row_id_end, operation) in ranges {
-        writes.push((chunk_range_key(table_id, row_id_end, operation)?, None));
-    }
-    for (row_id, record) in inline_deletes {
-        writes.push((
-            Key::Inline(InlineKey::RowTombstone {
-                table_id,
-                row_id,
-                end_snapshot: record.end_snapshot,
-            })
-            .encode(),
-            None,
-        ));
-    }
-    for (data_file_id, row_id, _) in file_deletes {
-        writes.push((
-            Key::Inline(InlineKey::Live(InlineOperation::FileDelete {
-                table_id,
-                data_file_id,
-                row_id,
-            }))
-            .encode(),
-            None,
-        ));
-    }
-    for (schema_version, _) in schemas {
-        writes.push((
-            Key::Inline(InlineKey::Schema {
-                table_id,
-                schema_version,
-            })
-            .encode(),
-            None,
-        ));
-    }
-    for schema_version in dropped_schemas {
-        writes.push((
-            Key::Inline(InlineKey::SchemaDropped {
-                table_id,
-                schema_version,
-            })
             .encode(),
             None,
         ));
@@ -753,55 +615,20 @@ pub(crate) fn inline_file_delete_write(
     )
 }
 
-/// The batch's `InlineFileDeleteRemove` ops grouped by table.
-fn gather_file_delete_removals(ops: &[RowOperation]) -> BTreeMap<u64, Vec<(u64, u64)>> {
-    let mut removals: BTreeMap<u64, Vec<(u64, u64)>> = BTreeMap::new();
-    for op in ops {
-        if let RowOperation::InlineFileDeleteRemove {
-            table_id,
-            data_file_id,
-            row_id,
-        } = op
-        {
-            removals
-                .entry(*table_id)
-                .or_default()
-                .push((*data_file_id, *row_id));
-        }
-    }
-    removals
-}
-
 /// Translates every staged inline op into direct `inline/*` key writes, a
 /// separate pass from `translate` since inline records are never diffed.
 /// `db_tx` is read at its pre-commit state, before any of this commit's
 /// own writes are staged onto it.
-#[allow(clippy::too_many_lines)]
 pub(super) async fn translate_inline(
     db_tx: &CommitSession,
     projections: &std::sync::RwLock<ProjectionCache>,
     ops: &[RowOperation],
-) -> Result<(Vec<commit::StagedWrite>, DrainedRows)> {
+) -> Result<Vec<commit::StagedWrite>> {
     let mut writes = Vec::new();
-    let mut chunk_seqs = ChunkSeqAllocator::default();
-    // One existence marker per table per commit.
-    let mut file_delete_tables: HashSet<u64> = HashSet::new();
-    let selections = pruning::selections(ops);
-    let mut pruned_inline = Vec::new();
-    for (&table_id, selection) in &selections {
-        pruned_inline.push(pruning::translate(db_tx, projections, table_id, selection, ops).await?);
+    for (&table_id, selection) in &pruning::selections(ops) {
+        writes.extend(pruning::translate(db_tx, projections, table_id, selection).await?);
     }
 
-    let removals = async {
-        stream::iter(gather_file_delete_removals(ops).into_iter().map(
-            |(table_id, removals)| async move {
-                translate_inline_file_delete_removals(db_tx, table_id, &removals).await
-            },
-        ))
-        .buffer_unordered(INLINE_TRANSLATION_CONCURRENCY)
-        .try_collect::<Vec<_>>()
-        .await
-    };
     let pruned = gather_pruned_data_files(ops)?;
     let cascade = async {
         if pruned.is_empty() {
@@ -810,52 +637,11 @@ pub(super) async fn translate_inline(
             translate_pruned_file_delete_cascade(db_tx, &pruned).await
         }
     };
-    // Flushes and drops name a table and scan `db_tx` for the keys to
-    // remove; they run together and land last.
-    let table_scoped: Vec<&RowOperation> = ops
-        .iter()
-        .filter(|op| {
-            if let RowOperation::InlineFlushDelete { table_id, .. } = op
-                && selections.contains_key(table_id)
-            {
-                return false;
-            }
-            matches!(
-                op,
-                RowOperation::InlineFlushDelete { .. }
-                    | RowOperation::InlineDrop { .. }
-                    | RowOperation::InlineSchemaDrop { .. }
-                    | RowOperation::InlineFileDeleteClear { .. }
-                    | RowOperation::InlineFileDeleteTableDrop { .. }
-            )
-        })
-        .collect();
-    let scoped = stream::iter(table_scoped.into_iter().map(|op| async move {
+    // Drops name a table and scan `db_tx` for the keys to remove; they
+    // run together and land last.
+    let scoped = stream::iter(ops.iter().map(|op| async move {
         let mut writes = Vec::new();
-        let mut drained = None;
         match op {
-            RowOperation::InlineFlushDelete {
-                table_id,
-                schema_version,
-                flush_snapshot,
-            } => {
-                let rows = translate_inline_flush_delete(
-                    db_tx,
-                    projections,
-                    *table_id,
-                    *schema_version,
-                    *flush_snapshot,
-                    &mut writes,
-                )
-                .await?;
-                drained = Some(((*table_id, *schema_version), rows));
-            }
-            RowOperation::InlineDrop { table_id } => {
-                translate_inline_drop(db_tx, *table_id, &mut writes).await?;
-            }
-            RowOperation::InlineFileDeleteClear { table_id } => {
-                translate_inline_file_delete_clear(db_tx, *table_id, &mut writes).await?;
-            }
             RowOperation::InlineFileDeleteTableDrop { table_id } => {
                 translate_inline_file_delete_table_drop(db_tx, *table_id, &mut writes).await?;
             }
@@ -866,121 +652,17 @@ pub(super) async fn translate_inline(
                 translate_inline_schema_drop(db_tx, *table_id, *schema_version, &mut writes)
                     .await?;
             }
-            _ => {}
+            RowOperation::Insert { .. }
+            | RowOperation::Delete { .. }
+            | RowOperation::InlineRowsDelete { .. } => {}
         }
-        Ok::<_, Error>((writes, drained))
+        Ok::<_, Error>(writes)
     }))
     .buffer_unordered(INLINE_TRANSLATION_CONCURRENCY)
     .try_collect::<Vec<_>>();
 
-    let (removal_writes, cascade_writes, scoped_writes) =
-        futures::try_join!(removals, cascade, scoped)?;
-    writes.extend(removal_writes.into_iter().flatten());
+    let (cascade_writes, scoped_writes) = futures::try_join!(cascade, scoped)?;
     writes.extend(cascade_writes);
-
-    for op in ops {
-        match op {
-            RowOperation::InlineSchema {
-                table_id,
-                schema_version,
-                arrow_schema,
-            } => {
-                writes.push(inline_schema_write(
-                    *table_id,
-                    *schema_version,
-                    arrow_schema,
-                ));
-                writes.push(inline_schema_undrop_write(*table_id, *schema_version));
-            }
-            RowOperation::InlineInsert {
-                table_id,
-                schema_version,
-                begin_snapshot,
-                row_id_start,
-                row_count,
-                arrow_body,
-            } => {
-                let chunk_seq = chunk_seqs.next(*table_id, *schema_version, *begin_snapshot);
-                // The locator scan bounds itself by the widest chunk a table
-                // holds; raising it here keeps that bound sound for the
-                // chunk this commit is about to add.
-                projection::note_inline_chunk_width(
-                    projections,
-                    *table_id,
-                    row_count.saturating_sub(1),
-                );
-                writes.push(inline_insert_write(
-                    *table_id,
-                    *schema_version,
-                    *begin_snapshot,
-                    chunk_seq,
-                    *row_id_start,
-                    *row_count,
-                    arrow_body.clone(),
-                ));
-                writes.push(inline_chunk_range_write(
-                    *table_id,
-                    *schema_version,
-                    *begin_snapshot,
-                    chunk_seq,
-                    *row_id_start,
-                    *row_count,
-                )?);
-            }
-            RowOperation::InlineInlineDelete {
-                table_id,
-                row_id,
-                end_snapshot,
-            } => writes.push(inline_inline_delete_write(
-                *table_id,
-                *row_id,
-                *end_snapshot,
-            )),
-            RowOperation::InlineFileDelete {
-                table_id,
-                data_file_id,
-                row_id,
-                begin_snapshot,
-            } => {
-                if file_delete_tables.insert(*table_id) {
-                    writes.push(inline_file_delete_table_write(*table_id));
-                }
-                let write =
-                    inline_file_delete_write(*table_id, *data_file_id, *row_id, *begin_snapshot);
-                writes.push(write);
-            }
-            // Removals, flushes and drops are handled above; entity ops
-            // belong to `translate`.
-            RowOperation::InlineSchemaDrop { .. }
-            | RowOperation::InlineFlushDelete { .. }
-            | RowOperation::InlineRowsDelete { .. }
-            | RowOperation::InlineDrop { .. }
-            | RowOperation::InlineFileDeleteRemove { .. }
-            | RowOperation::InlineFileDeleteClear { .. }
-            | RowOperation::InlineFileDeleteTableDrop { .. }
-            | RowOperation::Insert { .. }
-            | RowOperation::Delete { .. }
-            | RowOperation::UpdateSetEnd { .. }
-            | RowOperation::UpdateSetBegin { .. } => {}
-        }
-    }
-
-    let mut drained: DrainedRows = DrainedRows::new();
-    for (pruned, rows) in pruned_inline {
-        writes.extend(pruned);
-        drained.extend(rows);
-    }
-    for (scoped, flushed) in scoped_writes {
-        writes.extend(scoped);
-        // DuckLake names a drain twice, once as the flush finalizes and
-        // once more at commit; the fuller of the two stands.
-        if let Some((version, rows)) = flushed {
-            let entry = drained.entry(version).or_default();
-            if rows.len() > entry.len() {
-                *entry = rows;
-            }
-        }
-    }
-
-    Ok((writes, drained))
+    writes.extend(scoped_writes.into_iter().flatten());
+    Ok(writes)
 }

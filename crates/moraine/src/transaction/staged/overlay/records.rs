@@ -32,10 +32,6 @@ macro_rules! versioned_fields {
         fn end_snapshot(&self) -> Option<u64> {
             self.end_snapshot
         }
-
-        fn set_end_snapshot(&mut self, end: u64) {
-            self.end_snapshot = Some(end);
-        }
     };
 }
 
@@ -47,10 +43,6 @@ impl Versioned for proto::DataFileValue {
             data_file_id
         }
     );
-
-    fn set_begin_snapshot(&mut self, begin: u64) {
-        self.begin_snapshot = begin;
-    }
 
     /// Partition values ride a child table of their own, so a staged file
     /// carries none here — the `ducklake_data_file` projection does not

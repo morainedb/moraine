@@ -93,20 +93,17 @@ impl StagingMemory {
 
 pub(super) fn payload_bytes(op: &RowOperation) -> usize {
     match op {
-        RowOperation::Insert { cells, .. }
-        | RowOperation::Delete { cells, .. }
-        | RowOperation::UpdateSetEnd { cells, .. }
-        | RowOperation::UpdateSetBegin { cells, .. } => cells.iter().fold(
-            cells.capacity().saturating_mul(size_of::<Cell>()),
-            |bytes, cell| {
-                bytes.saturating_add(match cell {
-                    Cell::Str(value) => value.capacity(),
-                    _ => 0,
-                })
-            },
-        ),
-        RowOperation::InlineSchema { arrow_schema, .. } => arrow_schema.capacity(),
-        RowOperation::InlineInsert { arrow_body, .. } => arrow_body.len(),
+        RowOperation::Insert { cells, .. } | RowOperation::Delete { cells, .. } => {
+            cells.iter().fold(
+                cells.capacity().saturating_mul(size_of::<Cell>()),
+                |bytes, cell| {
+                    bytes.saturating_add(match cell {
+                        Cell::Str(value) => value.capacity(),
+                        _ => 0,
+                    })
+                },
+            )
+        }
         RowOperation::InlineRowsDelete { rows, .. } => {
             rows.capacity().saturating_mul(size_of::<(u64, u64)>())
         }
@@ -128,10 +125,7 @@ pub(super) fn metadata_bytes(ops: &[RowOperation]) -> u64 {
         .filter(|op| {
             matches!(
                 op,
-                RowOperation::Insert { .. }
-                    | RowOperation::Delete { .. }
-                    | RowOperation::UpdateSetEnd { .. }
-                    | RowOperation::UpdateSetBegin { .. }
+                RowOperation::Insert { .. } | RowOperation::Delete { .. }
             )
         })
         .fold(0_u64, |bytes, op| {

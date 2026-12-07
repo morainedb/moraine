@@ -11,13 +11,13 @@ use super::{
     corrupt_row,
     decode::{
         Cursor, StatsKey, decode_column, decode_column_mapping, decode_column_tag_row,
-        decode_data_file, decode_delete_file, decode_delete_key, decode_end,
-        decode_file_column_stats, decode_file_partition_value, decode_file_variant_stats,
-        decode_gc_file_row, decode_hard_delete, decode_macro, decode_macro_impl,
-        decode_macro_parameter, decode_metadata, decode_metadata_key, decode_name_mapping,
-        decode_partition_column, decode_partition_info, decode_schema, decode_sort_expression,
-        decode_sort_info, decode_table, decode_table_column_stats, decode_table_stats,
-        decode_tag_row, decode_view, decode_view_column_tag_row, table_value,
+        decode_data_file, decode_delete_file, decode_delete_key, decode_file_column_stats,
+        decode_file_partition_value, decode_file_variant_stats, decode_gc_file_row,
+        decode_hard_delete, decode_macro, decode_macro_impl, decode_macro_parameter,
+        decode_metadata, decode_metadata_key, decode_name_mapping, decode_partition_column,
+        decode_partition_info, decode_schema, decode_sort_expression, decode_sort_info,
+        decode_table, decode_table_column_stats, decode_table_stats, decode_tag_row, decode_view,
+        decode_view_column_tag_row, table_value,
     },
     proto,
     rebase::Rebase,
@@ -168,15 +168,12 @@ pub(super) fn collect_child_rows(ops: &[RowOperation], rebase: &Rebase) -> Resul
     Ok(children)
 }
 
-/// Applies one staged row to the working snapshot. `new_id` is this
-/// commit's own snapshot id, the only value an `UpdateSetEnd` row's
-/// `end_snapshot` cell may carry.
+/// Applies one staged row to the working snapshot.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply_op(
     base: &CatalogSnapshot,
     state: &mut CatalogSnapshot,
     op: &RowOperation,
-    new_id: u64,
     rebase: &Rebase,
     children: &mut ChildRows,
     direct: &mut Vec<commit::StagedWrite>,
@@ -187,26 +184,12 @@ pub(super) fn apply_op(
         RowOperation::Insert { table, cells } => {
             apply_insert(base, state, *table, cells, rebase, children, touched)
         }
-        RowOperation::UpdateSetEnd { table, cells } => {
-            apply_update_set_end(state, *table, cells, new_id, rebase, touched)
-        }
-        RowOperation::UpdateSetBegin { table, cells } => {
-            apply_update_set_begin(base, state, *table, cells, new_id, rebase, touched)
-        }
         RowOperation::Delete { table, cells } => {
             apply_delete(state, *table, cells, direct, hard_deleted, touched)
         }
         // Inline ops are translated by `translate_inline`, not the diff.
-        RowOperation::InlineSchema { .. }
-        | RowOperation::InlineInsert { .. }
-        | RowOperation::InlineInlineDelete { .. }
-        | RowOperation::InlineFileDelete { .. }
-        | RowOperation::InlineFileDeleteRemove { .. }
-        | RowOperation::InlineFileDeleteClear { .. }
-        | RowOperation::InlineFileDeleteTableDrop { .. }
-        | RowOperation::InlineFlushDelete { .. }
+        RowOperation::InlineFileDeleteTableDrop { .. }
         | RowOperation::InlineRowsDelete { .. }
-        | RowOperation::InlineDrop { .. }
         | RowOperation::InlineSchemaDrop { .. } => Ok(()),
     }
 }
@@ -215,16 +198,8 @@ pub(super) fn apply_op(
 pub(super) fn is_inline_op(op: &RowOperation) -> bool {
     matches!(
         op,
-        RowOperation::InlineSchema { .. }
-            | RowOperation::InlineInsert { .. }
-            | RowOperation::InlineInlineDelete { .. }
-            | RowOperation::InlineFileDelete { .. }
-            | RowOperation::InlineFileDeleteRemove { .. }
-            | RowOperation::InlineFileDeleteClear { .. }
-            | RowOperation::InlineFileDeleteTableDrop { .. }
-            | RowOperation::InlineFlushDelete { .. }
+        RowOperation::InlineFileDeleteTableDrop { .. }
             | RowOperation::InlineRowsDelete { .. }
-            | RowOperation::InlineDrop { .. }
             | RowOperation::InlineSchemaDrop { .. }
     )
 }
@@ -637,290 +612,6 @@ pub(super) fn apply_insert(
             apply_tag_insert(state, table, cells, touched)?;
         }
     }
-    Ok(())
-}
-
-/// Ends the first entry of `entries` matching `is_match`, in place;
-/// `false` means none matched.
-pub(super) fn end_live_entry<E>(
-    entries: &mut [E],
-    is_match: impl Fn(&E) -> bool,
-    set_end: impl Fn(&mut E),
-) -> bool {
-    for entry in entries.iter_mut() {
-        if is_match(entry) {
-            set_end(entry);
-            return true;
-        }
-    }
-    false
-}
-
-/// Rejects a set-end cell whose `end_snapshot` is not this commit's own
-/// snapshot id.
-pub(super) fn check_end_snapshot(table: TableKind, end_snapshot: u64, new_id: u64) -> Result<()> {
-    if end_snapshot == new_id {
-        Ok(())
-    } else {
-        Err(corrupt_row(
-            table,
-            format!(
-                "end_snapshot {end_snapshot} does not match this commit's snapshot id {new_id}"
-            ),
-        ))
-    }
-}
-
-/// Ends a `ducklake_tag` row: the live entry named by `(object_id, key)`
-/// gets its `end_snapshot` set, in place — containers never move to
-/// history.
-pub(super) fn apply_tag_set_end(
-    state: &mut CatalogSnapshot,
-    cells: &[Cell],
-    new_id: u64,
-    touched: &mut Touched,
-) -> Result<()> {
-    let mut c = Cursor::new(TableKind::Tag, cells);
-    let object_id = c.u64()?;
-    let key = c.string()?;
-    let end_snapshot = c.u64()?;
-    c.finish()?;
-    check_end_snapshot(TableKind::Tag, end_snapshot, new_id)?;
-
-    touched.touch(EntityKey::Tag { object_id });
-    let ended = state.tags.get_mut(&object_id).is_some_and(|container| {
-        end_live_entry(
-            &mut Arc::make_mut(container).entries,
-            |e| e.key == key && e.end_snapshot.is_none(),
-            |e| e.end_snapshot = Some(new_id),
-        )
-    });
-    if ended {
-        Ok(())
-    } else {
-        Err(corrupt_row(
-            TableKind::Tag,
-            format!("no live tag entry ({object_id}, {key:?}) to end"),
-        ))
-    }
-}
-
-/// Ends a `ducklake_column_tag` row: the live entry named by
-/// `(table_id, column_id, key)` on the current column record.
-pub(super) fn apply_column_tag_set_end(
-    state: &mut CatalogSnapshot,
-    cells: &[Cell],
-    new_id: u64,
-    touched: &mut Touched,
-) -> Result<()> {
-    let mut c = Cursor::new(TableKind::ColumnTag, cells);
-    let table_id = c.u64()?;
-    let column_id = c.u64()?;
-    let key = c.string()?;
-    let end_snapshot = c.u64()?;
-    c.finish()?;
-    check_end_snapshot(TableKind::ColumnTag, end_snapshot, new_id)?;
-
-    touched.touch(EntityKey::Column {
-        table_id,
-        column_id,
-    });
-    let ended = state
-        .columns
-        .get_mut(&table_id)
-        .and_then(|cols| cols.get_mut(&column_id))
-        .is_some_and(|column| {
-            end_live_entry(
-                &mut Arc::make_mut(column).tags,
-                |t| t.key == key && t.end_snapshot.is_none(),
-                |t| t.end_snapshot = Some(new_id),
-            )
-        });
-    if ended {
-        Ok(())
-    } else {
-        Err(corrupt_row(
-            TableKind::ColumnTag,
-            format!("no live column tag ({table_id}, {column_id}, {key:?}) to end"),
-        ))
-    }
-}
-
-/// Ends a live view-column tag without ending its containing view.
-fn apply_view_column_tag_set_end(
-    state: &mut CatalogSnapshot,
-    cells: &[Cell],
-    new_id: u64,
-    touched: &mut Touched,
-) -> Result<()> {
-    let mut cursor = Cursor::new(TableKind::ViewColumnTag, cells);
-    let view_id = cursor.u64()?;
-    let column_name = cursor.string()?;
-    let key = cursor.string()?;
-    let end_snapshot = cursor.u64()?;
-    cursor.finish()?;
-    check_end_snapshot(TableKind::ViewColumnTag, end_snapshot, new_id)?;
-    let ended = state.views.get_mut(&view_id).is_some_and(|view| {
-        end_live_entry(
-            &mut Arc::make_mut(view).column_tags,
-            |tag| tag.column_name == column_name && tag.key == key && tag.end_snapshot.is_none(),
-            |tag| tag.end_snapshot = Some(end_snapshot),
-        )
-    });
-    if !ended {
-        return Err(corrupt_row(
-            TableKind::ViewColumnTag,
-            format!("no live view column tag ({view_id}, {column_name:?}, {key:?}) to end"),
-        ));
-    }
-    touched.touch(EntityKey::View { view_id });
-    Ok(())
-}
-
-pub(super) fn apply_update_set_end(
-    state: &mut CatalogSnapshot,
-    table: TableKind,
-    cells: &[Cell],
-    new_id: u64,
-    rebase: &Rebase,
-    touched: &mut Touched,
-) -> Result<()> {
-    match table {
-        TableKind::Tag => return apply_tag_set_end(state, cells, new_id, touched),
-        TableKind::ColumnTag => return apply_column_tag_set_end(state, cells, new_id, touched),
-        TableKind::ViewColumnTag => {
-            return apply_view_column_tag_set_end(state, cells, new_id, touched);
-        }
-        _ => {}
-    }
-
-    let (key, end_snapshot) = decode_end(table, cells)?;
-    let key = rebase.entity_key(key);
-    let end_snapshot = rebase.snapshot(end_snapshot);
-    check_end_snapshot(table, end_snapshot, new_id)?;
-    touched.touch(key);
-    // End only the one row named, never a cascade: a rename ends the table
-    // row but keeps its columns live.
-    let ended = match key {
-        EntityKey::Schema { schema_id } => state.schemas.remove(&schema_id).is_some(),
-        EntityKey::Table { table_id } => state.tables.remove(&table_id).is_some(),
-        EntityKey::View { view_id } => state.views.remove(&view_id).is_some(),
-        EntityKey::Column {
-            table_id,
-            column_id,
-        } => state
-            .columns
-            .get_mut(&table_id)
-            .is_some_and(|columns| columns.remove(&column_id).is_some()),
-        EntityKey::File {
-            table_id,
-            data_file_id,
-        } => state
-            .data_files
-            .get_mut(&table_id)
-            .is_some_and(|files| files.remove(&data_file_id).is_some()),
-        EntityKey::DeleteFile {
-            table_id,
-            delete_file_id,
-        } => {
-            let live = state
-                .delete_files
-                .get(&table_id)
-                .is_some_and(|files| files.contains_key(&delete_file_id));
-            if live {
-                state.delete_delete_file(table_id, delete_file_id);
-            }
-            live
-        }
-        EntityKey::Partition {
-            table_id,
-            partition_id,
-        } => {
-            let live = state
-                .partitions
-                .get(&table_id)
-                .is_some_and(|specs| specs.contains_key(&partition_id));
-            state.delete_partition(table_id, partition_id);
-            live
-        }
-        EntityKey::Sort { table_id, sort_id } => {
-            let live = state
-                .sorts
-                .get(&table_id)
-                .is_some_and(|specs| specs.contains_key(&sort_id));
-            state.delete_sort(table_id, sort_id);
-            live
-        }
-        EntityKey::Macro { macro_id } => state.macros.remove(&macro_id).is_some(),
-        // decode_end only ever returns the keys matched above.
-        _ => return Err(corrupt_row(table, "unreachable entity key")),
-    };
-    if !ended {
-        return Err(corrupt_row(
-            table,
-            format!("no live row to end for {key:?}"),
-        ));
-    }
-
-    Ok(())
-}
-
-/// Rebases a data file's `begin_snapshot` in place. The target must have
-/// been inserted by this same transaction (absent from `base`).
-pub(super) fn apply_update_set_begin(
-    base: &CatalogSnapshot,
-    state: &mut CatalogSnapshot,
-    table: TableKind,
-    cells: &[Cell],
-    new_id: u64,
-    rebase: &Rebase,
-    touched: &mut Touched,
-) -> Result<()> {
-    if table != TableKind::DataFile {
-        return Err(Error::Constraint(format!(
-            "update_set_begin is not defined for {table:?}"
-        )));
-    }
-    let mut c = Cursor::new(table, cells);
-    let table_id = c.u64()?;
-    let data_file_id = rebase.file_id(c.u64()?);
-    let begin_snapshot = rebase.snapshot(c.u64()?);
-    c.finish()?;
-    if begin_snapshot != new_id {
-        return Err(corrupt_row(
-            table,
-            format!(
-                "begin_snapshot {begin_snapshot} does not match this commit's snapshot id {new_id}"
-            ),
-        ));
-    }
-    if base
-        .data_files
-        .get(&table_id)
-        .is_some_and(|files| files.contains_key(&data_file_id))
-    {
-        return Err(corrupt_row(
-            table,
-            format!("file ({table_id}, {data_file_id}) predates this commit and cannot be rebased"),
-        ));
-    }
-
-    touched.touch(EntityKey::File {
-        table_id,
-        data_file_id,
-    });
-    let Some(file) = state
-        .data_files
-        .get_mut(&table_id)
-        .and_then(|files| files.get_mut(&data_file_id))
-    else {
-        return Err(corrupt_row(
-            table,
-            format!("no data file ({table_id}, {data_file_id}) to rebase"),
-        ));
-    };
-    let file = Arc::make_mut(file);
-    file.begin_snapshot = begin_snapshot;
     Ok(())
 }
 
