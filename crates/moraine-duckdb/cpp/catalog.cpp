@@ -156,9 +156,26 @@ MoraineCatalog &ResolveMoraineCatalog(duckdb::ClientContext &context, const duck
 	return ResolveMoraineCatalog(context, catalog_name.GetIdentifierName());
 }
 
+namespace {
+
+// Interrupted, or past the statement's `max_execution_time`. DuckDB enforces
+// the deadline only where its own operators check in, so a call blocked in
+// the core has to ask for it.
+bool IsInterruptedOrOutOfTime(duckdb::ClientContext &context) {
+	try {
+		context.BlockingInterruptCheck();
+	} catch (duckdb::InterruptException &) {
+		return true;
+	}
+
+	return false;
+}
+
+} // namespace
+
 extern "C" bool moraine_shim_is_interrupted(void *client_context) {
 	auto &context = *static_cast<duckdb::ClientContext *>(client_context);
-	if (context.IsInterrupted()) {
+	if (IsInterruptedOrOutOfTime(context)) {
 		return true;
 	}
 	// A commit reaches this catalog on the metadata connection DuckLake
@@ -168,7 +185,7 @@ extern "C" bool moraine_shim_is_interrupted(void *client_context) {
 	// a stalled commit cannot be cancelled at all.
 	auto parent_state = context.registered_state->Get<ParentContextState>(ParentContextState::KEY);
 	auto parent = parent_state ? parent_state->parent.lock() : nullptr;
-	if (parent && parent->IsInterrupted()) {
+	if (parent && IsInterruptedOrOutOfTime(*parent)) {
 		return true;
 	}
 	auto stall = TakeMoraineReadStall(parent ? *parent : context);

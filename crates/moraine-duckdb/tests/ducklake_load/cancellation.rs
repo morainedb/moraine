@@ -1,5 +1,5 @@
-//! Interrupting a statement cancels the metadata read or commit it is
-//! blocked in.
+//! Interrupting a statement, or its `max_execution_time` passing, cancels the
+//! metadata read or commit it is blocked in.
 //!
 //! DuckLake issues its metadata SQL on a connection it creates and never
 //! hands out, so that context's own interrupt flag is one nobody can set.
@@ -119,16 +119,59 @@ fn interrupting_a_statement_cancels_the_metadata_read_it_blocked_on() {
     );
 }
 
-/// The interrupt reaches a commit that has begun: the session ends on the
-/// failed statement, the Parquet it wrote stays on disk for reconciliation,
-/// and nothing landed, since the stall precedes the submit. The shell prints
-/// nothing once interrupted, so the outcome code itself is pinned by the
-/// unit tests.
+/// How long a deadline-driven statement may run before the stalled call is
+/// cancelled: long enough for the statement to reach the stall first.
+const EXECUTION_TIME: Duration = Duration::from_secs(3);
+
+/// A read blocked in the core honors `max_execution_time`, which DuckDB
+/// itself enforces only where its own operators check in.
 #[test]
 #[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
-fn interrupting_a_statement_after_its_commit_began_keeps_the_written_parquet() {
-    let store = TempDir::new("cancel-commit-store");
-    let data = TempDir::new("cancel-commit-data");
+fn a_stalled_read_ends_at_the_execution_deadline() {
+    let store = TempDir::new("deadline-read-store");
+    let data = TempDir::new("deadline-read-data");
+    run_ducklake_sql(
+        store.path(),
+        data.path(),
+        "CREATE TABLE lake.main.t(a BIGINT); INSERT INTO lake.main.t VALUES (1);",
+    );
+
+    let started = Instant::now();
+    let output = run_ducklake_sql_expect_err(
+        store.path(),
+        data.path(),
+        &format!(
+            "SET max_execution_time = {};\n\
+             CALL moraine_fault_stall_next_read({});\n\
+             SELECT count(*) FROM lake.main.t;",
+            EXECUTION_TIME.as_millis(),
+            STALL.as_millis(),
+        ),
+    );
+    assert!(
+        started.elapsed() < STALL / 2,
+        "the session outlasted the stall, so the deadline never reached the blocked read"
+    );
+    assert!(
+        output.contains("INTERRUPT Error"),
+        "the read must end as interrupted: {output}"
+    );
+    assert!(
+        !output.contains("count_star()"),
+        "the stalled read answered instead of being cancelled: {output}"
+    );
+}
+
+/// The deadline passes after the commit has begun, so the statement reports
+/// the outcome as unknown rather than a plain interrupt and the Parquet it
+/// wrote stays on disk. The stall precedes the submit, so nothing landed.
+/// An autocommit commits after its statement's deadline is cleared, so the
+/// commit under test is an explicit `COMMIT`.
+#[test]
+#[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
+fn a_commit_cancelled_at_the_execution_deadline_reports_an_unknown_outcome() {
+    let store = TempDir::new("deadline-commit-store");
+    let data = TempDir::new("deadline-commit-data");
     run_ducklake_sql(
         store.path(),
         data.path(),
@@ -136,70 +179,28 @@ fn interrupting_a_statement_after_its_commit_began_keeps_the_written_parquet() {
     );
     assert!(parquet_files_under(data.path()).is_empty());
 
-    let mut session = Session(
-        cli_command()
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("failed to spawn duckdb CLI"),
-    );
-    let output = read_lines(session.0.stdout.take().expect("piped stdout"));
-
-    write_statements(
-        &mut session,
+    let started = Instant::now();
+    let output = run_ducklake_sql_expect_err(
+        store.path(),
+        data.path(),
         &format!(
-            "SET threads=1;\n{}\nATTACH 'ducklake:moraine:{}' AS lake (DATA_PATH '{}');\n\
-             SET ducklake_default_data_inlining_row_limit = 0;\n\
-             SELECT count(*) FROM lake.main.t;\nSELECT 'warm';\n",
-            load_statement(),
-            store.path().display(),
-            data.path().display(),
-        ),
-    );
-    wait_for_line(&output, "warm", DEADLINE).expect("wait for warm-up");
-
-    write_statements(
-        &mut session,
-        &format!(
-            "CALL moraine_fault_stall_next_commit({});\n\
-             INSERT INTO lake.main.t SELECT range FROM range(1000);\n",
+            "SET ducklake_default_data_inlining_row_limit = 0;\n\
+             SET max_execution_time = {};\n\
+             CALL moraine_fault_stall_next_commit({});\n\
+             BEGIN;\n\
+             INSERT INTO lake.main.t SELECT range FROM range(1000);\n\
+             COMMIT;",
+            EXECUTION_TIME.as_millis(),
             STALL.as_millis(),
         ),
     );
-    // The Parquet is written before the commit begins, and the stall is the
-    // first thing the commit awaits once it has.
-    std::thread::sleep(Duration::from_secs(2));
-
-    let interrupted_at = Instant::now();
     assert!(
-        Command::new("kill")
-            .args(["-INT", &session.0.id().to_string()])
-            .status()
-            .expect("failed to signal the session")
-            .success()
+        started.elapsed() < STALL / 2,
+        "the session outlasted the stall, so the deadline never reached the blocked commit"
     );
-
-    drop(session.0.stdin.take());
-    let status = wait_for_exit(&mut session);
     assert!(
-        interrupted_at.elapsed() < STALL / 2,
-        "the session outlasted the stall, so the interrupt never reached the blocked commit"
-    );
-    assert_eq!(
-        status.code(),
-        Some(1),
-        "the interrupted session must exit on the failed statement"
-    );
-
-    let remainder = output
-        .into_iter()
-        .map(|line| line.expect("read session output"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(
-        remainder.contains(&STALL.as_millis().to_string()),
-        "the arming never ran: {remainder}"
+        output.contains("DuckLake commit outcome unknown; files retained for reconciliation"),
+        "the cancelled commit must report an unknown outcome: {output}"
     );
 
     let files = parquet_files_under(data.path());

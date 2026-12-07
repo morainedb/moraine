@@ -534,9 +534,12 @@ re-entrant FFI chain and no nested `block_on`.
 
 DuckDB offers no interrupt callback to a storage
 extension, only `ClientContext::IsInterrupted()`, an atomic load any thread may
-perform. Every cancellable entry point therefore takes a trailing
-`MoraineInterruptProbe probe, void *probe_ctx` pair, and the shim passes
-`moraine_shim_is_interrupted` with the `ClientContext`. A null probe makes the
+perform, and `BlockingInterruptCheck()`, which also throws once the statement's
+`max_execution_time` has passed. Every cancellable entry point therefore takes a
+trailing `MoraineInterruptProbe probe, void *probe_ctx` pair, and the shim
+passes `moraine_shim_is_interrupted` with the `ClientContext`; the probe reports
+an interrupt or an expired deadline alike, since DuckDB enforces the deadline
+only where its own operators check in. A null probe makes the
 call non-cancellable. `block_on_cancellable_within` races the core future in a
 `biased` `tokio::select!` against a loop that ticks the probe every
 `INTERRUPT_POLL_INTERVAL` of 100 ms, with the probe branch first so a standing
@@ -549,7 +552,7 @@ DuckLake runs its metadata SQL on a connection it creates and never hands out,
 so that context's flag cannot be set by a user. `MoraineMetadataManager::Query`
 and `AttachMetadata` record the driving context on that connection as
 `ParentContextState`, and `moraine_shim_is_interrupted` reads the driver's flag
-when the connection's own is clear.
+and deadline when the connection's own are clear.
 
 A cancelled read returns `INTERRUPTED` and the handle stays usable. An attach is
 cancellable as well, in <!-- site:omit -->
