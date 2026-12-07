@@ -5,9 +5,10 @@
 //! behind. They run in sequence because they contend for the machine and
 //! would otherwise measure each other.
 
+#[cfg(unix)]
+use std::os::unix::process::CommandExt as _;
 use std::{
     fs,
-    os::unix::process::CommandExt as _,
     path::{Path, PathBuf},
     process::Command,
     time::{Duration, Instant},
@@ -550,12 +551,14 @@ fn run_step(step: &Step, xtask: &Path, output: &Path) -> anyhow::Result<bool> {
     }
 
     // Its own process group, so a harness that has to be stopped takes
-    // the servers and sessions it started with it.
-    let mut child = command
+    // the servers and sessions it started with it. Windows has no equivalent.
+    let command = command
         .current_dir(workspace_root())
         .stdout(file)
-        .stderr(errors)
-        .process_group(0)
+        .stderr(errors);
+    #[cfg(unix)]
+    command.process_group(0);
+    let mut child = command
         .spawn()
         .with_context(|| format!("running {}", step.name))?;
     let status = wait_for(&mut child, step)?;
