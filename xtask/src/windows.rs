@@ -53,6 +53,10 @@ fn query(cli: &Path, sql: &str) -> anyhow::Result<String> {
     duckdb::command_output(Command::new(cli).args(["-unsigned", "-csv", "-noheader", "-c", sql]))
 }
 
+fn has_result(output: &str, expected: &str) -> bool {
+    output.lines().any(|line| line.trim() == expected)
+}
+
 fn round_trip(cli: &Path, extension: &Path) -> anyhow::Result<()> {
     let root = std::env::temp_dir().join(format!("moraine-windows-smoke-{}", std::process::id()));
     fs::create_dir(&root).context("creating the Windows smoke-test directory")?;
@@ -72,18 +76,22 @@ fn round_trip(cli: &Path, extension: &Path) -> anyhow::Result<()> {
     )?;
     let actual = query(
         cli,
-        &format!("{attach} SELECT count(*), sum(i), max(value) FROM lake.t;"),
+        &format!(
+            "{attach} SELECT 'moraine-windows-smoke', count(*), sum(i), max(value) FROM lake.t;"
+        ),
     )?;
     ensure!(
-        actual.trim() == "5000,12497500,x999",
+        has_result(&actual, "moraine-windows-smoke,5000,12497500,x999"),
         "fresh-process read returned {actual:?}"
     );
     let files = query(
         cli,
-        &format!("{attach} SELECT count(*) FROM ducklake_list_files('lake', 't');"),
+        &format!(
+            "{attach} SELECT 'moraine-windows-files', count(*) FROM ducklake_list_files('lake', 't');"
+        ),
     )?;
     ensure!(
-        files.trim() == "1",
+        has_result(&files, "moraine-windows-files,1"),
         "expected one persisted Parquet file, got {files:?}"
     );
     fs::remove_dir_all(&root).context("removing the Windows smoke-test directory")?;
@@ -97,6 +105,21 @@ fn round_trip(cli: &Path, extension: &Path) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn result_rows_allow_diagnostics_but_require_the_exact_data() {
+        let expected = "moraine-windows-smoke,5000,12497500,x999";
+        let output = format!("WARNING:\r\nslow catalog open\r\n\r\n{expected}\n");
+        assert!(has_result(&output, expected));
+        assert!(!has_result(
+            &output,
+            "moraine-windows-smoke,4999,12497500,x999"
+        ));
+        assert!(!has_result(
+            &format!("WARNING: expected {expected}\n"),
+            expected
+        ));
+    }
 
     #[test]
     fn system_imports_do_not_require_a_dynamic_crt() {

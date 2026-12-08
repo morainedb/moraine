@@ -23,7 +23,10 @@ jobs:
       VCPKG_TARGET_TRIPLET: x64-windows-static
       RUSTFLAGS: ''
       CARGO_ENCODED_RUSTFLAGS: ''
-      EXT_RELEASE_FLAGS: '-DBUILD_UNITTESTS=OFF'
+      EXT_RELEASE_FLAGS: >-
+        -DBUILD_UNITTESTS=OFF
+        -DCMAKE_C_COMPILER_LAUNCHER=sccache
+        -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
     steps:
       - uses: actions/checkout@v7
         with:
@@ -36,6 +39,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           cache-on-failure: true
+          cache-all-crates: true
           workspaces: |
             . -> target
             . -> build/release/cargo/build
