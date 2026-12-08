@@ -4,6 +4,7 @@
 use std::{
     ffi::c_void,
     future::Future,
+    pin::Pin,
     sync::{Arc, Mutex, PoisonError, RwLock},
     time::Duration,
 };
@@ -284,8 +285,9 @@ impl MoraineCatalogHandle {
         AbiError: From<E>,
     {
         let _guard = enter_handle(self.log_id);
+        let mut future = Box::pin(future);
         // SAFETY: forwarded caller contract.
-        unsafe { block_on_cancellable_in(&self.runtime, probe, probe_ctx, Box::pin(future)) }
+        unsafe { block_on_pinned(&self.runtime, probe, probe_ctx, future.as_mut()) }
     }
 
     /// Cancels before polling with certainty; after polling, the commit may
@@ -303,20 +305,20 @@ impl MoraineCatalogHandle {
     where
         AbiError: From<E>,
     {
+        let _guard = enter_handle(self.log_id);
+        let future = Box::pin(future);
         let started = std::cell::Cell::new(false);
         let stall = crate::abi::take_commit_stall();
-        let future = Box::pin(future);
 
+        let future = std::pin::pin!(async {
+            started.set(true);
+            if !stall.is_zero() {
+                tokio::time::sleep(stall).await;
+            }
+            future.await
+        });
         // SAFETY: forwarded caller contract.
-        let result = unsafe {
-            self.block_on_cancellable(probe, probe_ctx, async {
-                started.set(true);
-                if !stall.is_zero() {
-                    tokio::time::sleep(stall).await;
-                }
-                future.await
-            })
-        };
+        let result = unsafe { block_on_pinned(&self.runtime, probe, probe_ctx, future) };
         result.map_err(|error| {
             if started.get() && error.code == crate::error::codes::INTERRUPTED {
                 <AbiError as From<moraine::Error>>::from(moraine::Error::CommitOutcomeUnknown(
@@ -346,6 +348,25 @@ pub(crate) unsafe fn block_on_cancellable_in<T, E>(
 where
     AbiError: From<E>,
 {
+    let mut future = Box::pin(future);
+    // SAFETY: forwarded caller contract.
+    unsafe { block_on_pinned(runtime, probe, probe_ctx, future.as_mut()) }
+}
+
+/// Borrows an entry point's pinned future without allocating another box.
+///
+/// # Safety
+///
+/// As [`block_on_cancellable_in`].
+unsafe fn block_on_pinned<T, E>(
+    runtime: &Runtime,
+    probe: MoraineInterruptProbe,
+    probe_ctx: *mut c_void,
+    future: Pin<&mut impl Future<Output = Result<T, E>>>,
+) -> Result<T, AbiError>
+where
+    AbiError: From<E>,
+{
     // Checked before the first poll: a future that completes immediately
     // must not win over an already-pending interrupt.
     if let Some(probe) = probe {
@@ -370,14 +391,14 @@ unsafe fn block_on_cancellable_within<T, E>(
     runtime: &Runtime,
     probe: MoraineInterruptProbe,
     probe_ctx: *mut c_void,
-    future: impl Future<Output = Result<T, E>>,
+    future: Pin<&mut impl Future<Output = Result<T, E>>>,
     deadline: Duration,
 ) -> Result<T, AbiError>
 where
     AbiError: From<E>,
 {
     let stall = crate::abi::take_read_stall();
-    runtime.block_on(async {
+    runtime.block_on(Box::pin(async {
         let probe_fired = async {
             let Some(probe) = probe else {
                 return std::future::pending::<()>().await;
@@ -412,7 +433,7 @@ where
             result = stalled => result.map_err(AbiError::from),
             () = tokio::time::sleep(deadline) => Err(AbiError::timed_out(deadline)),
         }
-    })
+    }))
 }
 
 /// How long a cancelled attach waits for its abandoned runtime to wind
@@ -505,7 +526,7 @@ mod deadline_tests {
                 &runtime,
                 None,
                 std::ptr::null_mut(),
-                std::future::pending::<Result<(), crate::error::AbiError>>(),
+                std::pin::pin!(std::future::pending::<Result<(), crate::error::AbiError>>()),
                 DEADLINE,
             )
         };
@@ -622,5 +643,75 @@ mod tests {
             "a huge host thread count is capped"
         );
         const { assert!(MIN_WORKER_THREADS >= 2) };
+    }
+
+    /// The stack of a host's worker thread: DuckDB runs a statement's
+    /// pipeline, `COMMIT` included, on threads with the platform's default,
+    /// 512 KiB on macOS.
+    const WORKER_STACK: usize = 512 * 1024;
+
+    /// A future whose state is a quarter of that stack.
+    #[allow(
+        clippy::large_stack_arrays,
+        reason = "the array is the future's large state under test"
+    )]
+    async fn a_large_future() -> Result<u64, moraine::Error> {
+        let state = std::hint::black_box([1_u8; WORKER_STACK / 4]);
+        tokio::task::yield_now().await;
+        Ok(state.iter().map(|&byte| u64::from(byte)).sum())
+    }
+
+    /// Each blocking entry point supports a large future on a worker-sized
+    /// stack.
+    #[test]
+    fn large_futures_complete_on_worker_sized_stacks() {
+        type Entry = fn(&MoraineCatalogHandle) -> Result<u64, crate::error::AbiError>;
+        let entries: [Entry; 4] = [
+            |catalog| {
+                catalog
+                    .block_on(a_large_future())
+                    .map_err(crate::error::AbiError::from)
+            },
+            |catalog| {
+                // SAFETY: no probe, so `probe_ctx` is never dereferenced.
+                unsafe {
+                    catalog.block_on_cancellable(None, std::ptr::null_mut(), a_large_future())
+                }
+            },
+            |catalog| {
+                // SAFETY: no probe, so `probe_ctx` is never dereferenced.
+                unsafe {
+                    super::block_on_cancellable_in(
+                        &catalog.runtime,
+                        None,
+                        std::ptr::null_mut(),
+                        a_large_future(),
+                    )
+                }
+            },
+            |catalog| {
+                // SAFETY: no probe, so `probe_ctx` is never dereferenced.
+                unsafe { catalog.block_on_commit(None, std::ptr::null_mut(), a_large_future()) }
+            },
+        ];
+
+        let lake = TempDir::new("large-future");
+        let handle = attach_ok(lake.path());
+        let catalog = attached(handle);
+
+        for entry in entries {
+            let sum = std::thread::scope(|scope| {
+                std::thread::Builder::new()
+                    .stack_size(WORKER_STACK)
+                    .spawn_scoped(scope, || entry(catalog))
+                    .unwrap()
+                    .join()
+                    .unwrap()
+            })
+            .unwrap();
+            assert_eq!(sum, (WORKER_STACK / 4) as u64);
+        }
+        // SAFETY: attached above, detached exactly once.
+        unsafe { moraine_detach(handle) };
     }
 }
