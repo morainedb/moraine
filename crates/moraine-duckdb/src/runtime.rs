@@ -262,7 +262,7 @@ impl MoraineCatalogHandle {
     /// calling thread emits to this handle.
     pub(crate) fn block_on<F: Future>(&self, future: F) -> F::Output {
         let _guard = enter_handle(self.log_id);
-        self.runtime.block_on(future)
+        self.runtime.block_on(Box::pin(future))
     }
 
     /// Runs `future` on the handle's runtime unless cancelled first by
@@ -285,7 +285,7 @@ impl MoraineCatalogHandle {
     {
         let _guard = enter_handle(self.log_id);
         // SAFETY: forwarded caller contract.
-        unsafe { block_on_cancellable_in(&self.runtime, probe, probe_ctx, future) }
+        unsafe { block_on_cancellable_in(&self.runtime, probe, probe_ctx, Box::pin(future)) }
     }
 
     /// Cancels before polling with certainty; after polling, the commit may
@@ -303,6 +303,7 @@ impl MoraineCatalogHandle {
     where
         AbiError: From<E>,
     {
+        let future = Box::pin(future);
         let started = std::cell::Cell::new(false);
         let stall = crate::abi::take_commit_stall();
 
@@ -372,7 +373,15 @@ where
     }
 
     // SAFETY: forwarded caller contract.
-    unsafe { block_on_cancellable_within(runtime, probe, probe_ctx, future, STATEMENT_DEADLINE) }
+    unsafe {
+        block_on_cancellable_within(
+            runtime,
+            probe,
+            probe_ctx,
+            Box::pin(future),
+            STATEMENT_DEADLINE,
+        )
+    }
 }
 
 /// [`block_on_cancellable_in`], with the deadline named so a test can
@@ -392,7 +401,7 @@ where
     AbiError: From<E>,
 {
     let stall = crate::abi::take_read_stall();
-    runtime.block_on(async {
+    runtime.block_on(Box::pin(async {
         let probe_fired = async {
             let Some(probe) = probe else {
                 return std::future::pending::<()>().await;
@@ -427,7 +436,7 @@ where
             result = stalled => result.map_err(AbiError::from),
             () = tokio::time::sleep(deadline) => Err(AbiError::timed_out(deadline)),
         }
-    })
+    }))
 }
 
 /// How long a cancelled attach waits for its abandoned runtime to wind
@@ -637,5 +646,47 @@ mod tests {
             "a huge host thread count is capped"
         );
         const { assert!(MIN_WORKER_THREADS >= 2) };
+    }
+
+    /// The stack of a host's worker thread: DuckDB runs a statement's
+    /// pipeline, `COMMIT` included, on threads with the platform's default,
+    /// 512 KiB on macOS.
+    const WORKER_STACK: usize = 512 * 1024;
+
+    /// A future whose state is a quarter of that stack.
+    #[allow(
+        clippy::large_stack_arrays,
+        reason = "the array is the future's large state under test"
+    )]
+    async fn a_large_future() -> Result<u64, moraine::Error> {
+        let state = std::hint::black_box([1_u8; WORKER_STACK / 4]);
+        tokio::task::yield_now().await;
+        Ok(state.iter().map(|&byte| u64::from(byte)).sum())
+    }
+
+    /// Waiting on a commit keeps one copy of its future, so a commit whose
+    /// state is a quarter of a worker's stack completes on that worker.
+    #[test]
+    fn a_large_commit_future_completes_on_a_worker_sized_stack() {
+        let lake = TempDir::new("large-future");
+        let handle = attach_ok(lake.path());
+        let catalog = attached(handle);
+
+        let sum = std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(WORKER_STACK)
+                .spawn_scoped(scope, || {
+                    // SAFETY: no probe, so `probe_ctx` is never dereferenced.
+                    unsafe { catalog.block_on_commit(None, std::ptr::null_mut(), a_large_future()) }
+                })
+                .unwrap()
+                .join()
+                .unwrap()
+        })
+        .unwrap();
+
+        assert_eq!(sum, (WORKER_STACK / 4) as u64);
+        // SAFETY: attached above, detached exactly once.
+        unsafe { moraine_detach(handle) };
     }
 }
