@@ -778,6 +778,7 @@ async fn a_store_stamped_for_the_log_is_refused_without_a_provider() {
             format_version: FORMAT_WITH_COMMIT_LOG,
             writer_version: "test".to_string(),
             commit_log_batch_origin: None,
+            schema_versions_complete: false,
         }),
     )
     .await

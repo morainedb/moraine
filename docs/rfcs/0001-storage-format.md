@@ -124,7 +124,7 @@ It has no lifecycle and no `history` mirror.
 
 | Key | Components | Contents |
 |---|---|---|
-| `sys/format` | none | `format_version`, the writer's moraine version<!-- site:omit -->, and the commit-log batch origin when the store is a commit-log catalog<!-- /site:omit --> |
+| `sys/format` | none | `format_version`, the writer's moraine version, `schema_versions_complete`<!-- site:omit -->, and the commit-log batch origin when the store is a commit-log catalog<!-- /site:omit --> |
 | `sys/head` | none | Latest committed `snapshot_id` and `batch_seq`, the count of batches landed. Every batch rewrites it, so it is the write-write conflict anchor and the stamp a reader validates a cut against |
 | `sys/migration` | none | `{from_format, to_format, cursor}`, present only mid-migration |
 | `sys/maintenance_status` | none | The last 16 completed maintenance passes |
@@ -136,6 +136,14 @@ It has no lifecycle and no `history` mirror.
 | `name` | `kind, parent, name, entity_id` | Empty value. `kind` 0 is a schema with `parent` 0. `kind` 1 is a table with `parent` its schema id |
 | `delete_target` | `table_id, data_file_id, delete_file_id` | Empty value. A `(table_id, data_file_id)` prefix lists the current delete files targeting one data file |
 | `orphan_deletion` | `path` | Empty value. Reserves an object identity permanently; the empty path marks that reservations exist |
+
+`schema_versions_complete` says every snapshot's schema change has its own
+`schema_version` key. A bootstrap sets it, and every rewrite of `sys/format`
+carries it. A store without it may hold snapshots whose schema-version rows
+exist only in the snapshot record's `schema_changed_table_ids`, so readers
+derive rows from a walk of the snapshots; a store with it is read from the
+`schema_version` keys alone. A rewrite by a binary that drops the field costs
+that walk again and loses nothing.
 
 The `name` and `delete_target` subspaces are directories over `current`. The
 commit that changes a current schema, table, or delete file deletes the old

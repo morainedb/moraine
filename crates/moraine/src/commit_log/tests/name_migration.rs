@@ -22,6 +22,7 @@ async fn legacy_store(format_version: u64) -> Arc<InMemory> {
             format_version,
             writer_version: "legacy".into(),
             commit_log_batch_origin: None,
+            schema_versions_complete: false,
         }),
     )
     .await

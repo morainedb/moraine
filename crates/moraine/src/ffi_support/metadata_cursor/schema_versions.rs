@@ -36,6 +36,11 @@ pub(super) struct Cursor {
     phase: Phase,
     missing_legacy: bool,
     current_version: u64,
+    /// The store records every schema change under its own key, so the
+    /// legacy snapshot walk can yield nothing and is skipped.
+    complete: bool,
+    /// `current_version` holds the newest visible snapshot's version.
+    current_version_read: bool,
 }
 
 impl Cursor {
@@ -44,6 +49,9 @@ impl Cursor {
             Some(table) => SchemaVersionCursor::open_table(handle.clone(), table).await?,
             None => SchemaVersionCursor::open(handle.clone()).await?,
         };
+        let complete = crate::store::read::read_format(handle.borrow())
+            .await?
+            .is_some_and(|format| format.schema_versions_complete);
         Ok(Self {
             handle,
             table,
@@ -53,6 +61,8 @@ impl Cursor {
             files: None,
             phase: Phase::Stored,
             missing_legacy: false,
+            complete,
+            current_version_read: false,
             current_version: 0,
         })
     }
@@ -72,6 +82,11 @@ impl Cursor {
                             },
                             memory,
                         )));
+                    }
+                    if self.complete {
+                        self.files = Some(FileFloors::open(self.handle.clone(), self.table).await?);
+                        self.phase = Phase::Floors;
+                        continue;
                     }
                     self.snapshots =
                         Some(OwnedSnapshotCursor::open(self.handle.clone(), None).await?);
@@ -148,7 +163,11 @@ impl Cursor {
         }
     }
 
-    async fn floor(&self, table_id: u64, begin_snapshot: u64) -> Result<Option<SchemaVersionRow>> {
+    async fn floor(
+        &mut self,
+        table_id: u64,
+        begin_snapshot: u64,
+    ) -> Result<Option<SchemaVersionRow>> {
         let mut first = schema_versions::first(self.handle.borrow(), table_id).await?;
         if first.is_some_and(|(begin, _)| begin <= begin_snapshot) {
             return Ok(None);
@@ -167,6 +186,15 @@ impl Cursor {
         }
         if first.is_some_and(|(begin, _)| begin <= begin_snapshot) {
             return Ok(None);
+        }
+        if first.is_none() && self.complete && !self.current_version_read {
+            // The skipped walk is what set the current version; a table
+            // with files but no stored row is rare enough to pay it here.
+            let mut snapshots = OwnedSnapshotCursor::open(self.handle.clone(), None).await?;
+            while let Some((snapshot, _memory)) = snapshots.next().await? {
+                self.current_version = snapshot.schema_version;
+            }
+            self.current_version_read = true;
         }
         Ok(Some(SchemaVersionRow {
             table_id,
@@ -248,11 +276,108 @@ mod tests {
         Catalog, CatalogOptions,
         ffi_support::{self, TableKind, metadata_cursor::MetadataCursor},
         store::{
-            key::{EntityKey, Key},
-            proto::{DataFileValue, SchemaVersionValue, SnapshotValue},
+            key::{EntityKey, Key, SysKey},
+            proto::{DataFileValue, FormatValue, SchemaVersionValue, SnapshotValue},
+            read::read_format,
             value::encode_value,
         },
+        transaction::commit::MAX_FORMAT_VERSION,
     };
+
+    /// Writes 70 snapshots, two of which name tables in
+    /// `schema_changed_table_ids`, stored rows at snapshot 5, and data files
+    /// whose floors predate them; `complete` is the store's format flag.
+    async fn seed(complete: bool) -> Catalog {
+        let catalog = Catalog::open(
+            Arc::new(object_store::memory::InMemory::new()),
+            CatalogOptions::default(),
+        )
+        .await
+        .unwrap();
+        let write = catalog.begin_write_tx().unwrap();
+        write
+            .put(
+                Key::Sys(SysKey::Format).encode(),
+                encode_value(&FormatValue {
+                    format_version: MAX_FORMAT_VERSION,
+                    writer_version: String::new(),
+                    commit_log_batch_origin: None,
+                    schema_versions_complete: complete,
+                }),
+            )
+            .unwrap();
+        for snapshot_id in 1..=70 {
+            let ids = match snapshot_id {
+                2 => vec![2],
+                5 => vec![1, 1, 4],
+                _ => Vec::new(),
+            };
+            write
+                .put(
+                    Key::Snapshot { snapshot_id }.encode(),
+                    encode_value(&SnapshotValue {
+                        snapshot_id,
+                        schema_version: snapshot_id,
+                        schema_changed_table_ids: ids,
+                        ..Default::default()
+                    }),
+                )
+                .unwrap();
+        }
+        for table_id in std::iter::once(1).chain(100..300) {
+            write
+                .put(
+                    Key::SchemaVersion {
+                        table_id,
+                        begin_snapshot: 5,
+                    }
+                    .encode(),
+                    encode_value(&SchemaVersionValue { schema_version: 99 }),
+                )
+                .unwrap();
+        }
+        for (table_id, begin_snapshot, end_snapshot) in
+            [(1, 1, None), (1, 0, Some(1)), (2, 1, None), (3, 5, None)]
+        {
+            let entity = EntityKey::File {
+                table_id,
+                data_file_id: begin_snapshot,
+            };
+            let key =
+                end_snapshot.map_or_else(|| Key::current(entity), |end| Key::history(entity, end));
+            write
+                .put(
+                    key.encode(),
+                    encode_value(&DataFileValue {
+                        table_id,
+                        data_file_id: begin_snapshot,
+                        begin_snapshot,
+                        end_snapshot,
+                        ..Default::default()
+                    }),
+                )
+                .unwrap();
+        }
+        catalog.commit_write_tx(write).await.unwrap();
+        catalog
+    }
+
+    async fn scoped_rows(catalog: &Catalog, table_id: u64) -> Vec<(u64, u64)> {
+        let mut cursor =
+            MetadataCursor::open(catalog, TableKind::SchemaVersions, Some(table_id), None)
+                .await
+                .unwrap();
+        let mut rows: Vec<_> = cursor
+            .schema_versions()
+            .await
+            .unwrap()
+            .records
+            .into_iter()
+            .map(|row| (row.begin_snapshot, row.schema_version))
+            .collect();
+        rows.sort_unstable();
+        rows
+    }
 
     async fn assert_table_scope(
         catalog: &Catalog,
@@ -329,66 +454,7 @@ mod tests {
 
     #[tokio::test]
     async fn pages_merge_stored_legacy_and_file_floor_rows() {
-        let catalog = Catalog::open(
-            Arc::new(object_store::memory::InMemory::new()),
-            CatalogOptions::default(),
-        )
-        .await
-        .unwrap();
-        let write = catalog.begin_write_tx().unwrap();
-        for snapshot_id in 1..=70 {
-            let ids = match snapshot_id {
-                2 => vec![2],
-                5 => vec![1, 1, 4],
-                _ => Vec::new(),
-            };
-            write
-                .put(
-                    Key::Snapshot { snapshot_id }.encode(),
-                    encode_value(&SnapshotValue {
-                        snapshot_id,
-                        schema_version: snapshot_id,
-                        schema_changed_table_ids: ids,
-                        ..Default::default()
-                    }),
-                )
-                .unwrap();
-        }
-        for table_id in std::iter::once(1).chain(100..300) {
-            write
-                .put(
-                    Key::SchemaVersion {
-                        table_id,
-                        begin_snapshot: 5,
-                    }
-                    .encode(),
-                    encode_value(&SchemaVersionValue { schema_version: 99 }),
-                )
-                .unwrap();
-        }
-        for (table_id, begin_snapshot, end_snapshot) in
-            [(1, 1, None), (1, 0, Some(1)), (2, 1, None), (3, 5, None)]
-        {
-            let entity = EntityKey::File {
-                table_id,
-                data_file_id: begin_snapshot,
-            };
-            let key =
-                end_snapshot.map_or_else(|| Key::current(entity), |end| Key::history(entity, end));
-            write
-                .put(
-                    key.encode(),
-                    encode_value(&DataFileValue {
-                        table_id,
-                        data_file_id: begin_snapshot,
-                        begin_snapshot,
-                        end_snapshot,
-                        ..Default::default()
-                    }),
-                )
-                .unwrap();
-        }
-        catalog.commit_write_tx(write).await.unwrap();
+        let catalog = seed(false).await;
         let expected = ffi_support::dump_schema_versions(&catalog).await.unwrap();
         let mut cursor = MetadataCursor::open(&catalog, TableKind::SchemaVersions, None, None)
             .await
@@ -416,5 +482,40 @@ mod tests {
             [(0, 99), (5, 99)]
         );
         catalog.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_bootstrapped_store_records_complete_schema_versions() {
+        let catalog = Catalog::open(
+            Arc::new(object_store::memory::InMemory::new()),
+            CatalogOptions::default(),
+        )
+        .await
+        .unwrap();
+        let read = catalog.begin_write_tx().unwrap();
+        let format = read_format(crate::store::handle::ReadHandle::Tx(&read))
+            .await
+            .unwrap()
+            .unwrap();
+        read.rollback();
+        assert!(format.schema_versions_complete);
+        catalog.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_complete_store_reads_stored_rows_and_floors_without_snapshot_rows() {
+        let legacy = seed(false).await;
+        let complete = seed(true).await;
+
+        assert_eq!(scoped_rows(&legacy, 1).await, [(0, 99), (5, 99)]);
+        assert_eq!(scoped_rows(&complete, 1).await, [(0, 99), (5, 99)]);
+        assert_eq!(scoped_rows(&legacy, 2).await, [(1, 2), (2, 2)]);
+        assert_eq!(scoped_rows(&complete, 2).await, [(1, 70)]);
+        assert_eq!(scoped_rows(&legacy, 4).await, [(5, 5)]);
+        assert!(scoped_rows(&complete, 4).await.is_empty());
+        assert_eq!(scoped_rows(&complete, 100).await, [(5, 99)]);
+
+        legacy.close().await.unwrap();
+        complete.close().await.unwrap();
     }
 }

@@ -1746,6 +1746,7 @@ impl Catalog {
                 format_version: demoted_format,
                 writer_version: env!("CARGO_PKG_VERSION").to_string(),
                 commit_log_batch_origin: None,
+                schema_versions_complete: format.schema_versions_complete,
             }),
         );
         drop(
