@@ -1295,6 +1295,7 @@ fn snapshot_record(
     schema_changed_table_ids: Vec<u64>,
     ours: &ChangeSet,
     commit_info: super::verbs::CommitInfo,
+    commit_batch_seq: u64,
 ) -> proto::SnapshotValue {
     proto::SnapshotValue {
         snapshot_id,
@@ -1309,7 +1310,7 @@ fn snapshot_record(
         schema_changed_table_ids,
         deleted_data_file_ids: ours.deleted_data_file_ids.iter().copied().collect(),
         deletes_untargeted_files: ours.deletes_untargeted_files,
-        commit_batch_seq: None,
+        commit_batch_seq: Some(commit_batch_seq),
     }
 }
 
@@ -1487,15 +1488,15 @@ fn seal_snapshot(
     let ours = ChangeSet::from_operations(operations);
     let changelog = changelog_writes(new_id, writes);
 
-    let mut snapshot = snapshot_record(
+    let snapshot = snapshot_record(
         new_id,
         schema_version,
         counters,
         schema_changed_table_ids,
         &ours,
         commit_info,
+        base.batch_seq.saturating_add(1),
     );
-    snapshot.commit_batch_seq = Some(base.batch_seq.saturating_add(1));
     writes.extend(changelog);
     writes.push((
         Key::Snapshot {

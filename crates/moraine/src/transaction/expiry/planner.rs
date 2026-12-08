@@ -1,4 +1,7 @@
-//! Request-local expiry plans reused only across verified append batches.
+//! Request-local expiry plans reused only across verified append batches
+//! (an unbroken chain of batch sequences whose snapshots record inserts
+//! alone, as the change-set grammar counts them, and leave every planned
+//! key's value unchanged).
 
 use bytes::Bytes;
 
