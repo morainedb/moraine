@@ -276,6 +276,7 @@ void ThrowMoraineError(MoraineError &err) {
 		                          message);
 	case MORAINE_CORRUPTION:
 	case MORAINE_STORE:
+	case MORAINE_STORAGE_UNAVAILABLE:
 	case MORAINE_FENCED:
 	case MORAINE_MIGRATION:
 	// An attach that lost the store-creation race. Grouped here rather than
@@ -807,10 +808,15 @@ duckdb::unique_ptr<duckdb::Catalog> MoraineCatalog::Attach(duckdb::optional_ptr<
 	// for the day.
 	// On a committer it keeps the reader's checkpoint alive rather than
 	// its view fresh: every query refreshes the reader itself.
+	// `STORAGE_TIMEOUT_MS` is how long the attach and each statement on it
+	// wait on stores that answer nothing before failing; 0 on the ABI means
+	// "not given" (two minutes), so an explicit zero (wait without bound) is
+	// mapped to the ABI's sentinel (UINT64_MAX).
 	bool encrypted = false;
 	uint64_t flush_interval_ms = 0;
 	bool flush_on_commit = false;
 	uint64_t reader_poll_interval_ms = 0;
+	uint64_t storage_timeout_ms = 0;
 	std::string cache_dir;
 	uint64_t cache_size_bytes = 0;
 	uint64_t cache_memory_bytes = 0;
@@ -860,6 +866,9 @@ duckdb::unique_ptr<duckdb::Catalog> MoraineCatalog::Attach(duckdb::optional_ptr<
 			flush_on_commit = option.second.GetValue<bool>();
 		} else if (name == "reader_poll_interval_ms") {
 			reader_poll_interval_ms = option.second.GetValue<uint64_t>();
+		} else if (name == "storage_timeout_ms") {
+			uint64_t requested = option.second.GetValue<uint64_t>();
+			storage_timeout_ms = requested == 0 ? UINT64_MAX : requested;
 		} else if (name == "cache_dir") {
 			cache_dir = option.second.GetValue<std::string>();
 		} else if (name == "cache_size") {
@@ -924,8 +933,8 @@ duckdb::unique_ptr<duckdb::Catalog> MoraineCatalog::Attach(duckdb::optional_ptr<
 	    reader_poll_interval_ms, cache_dir.empty() ? nullptr : cache_dir.c_str(), cache_size_bytes, cache_memory_bytes,
 	    static_cast<uint32_t>(cache_auxiliary_percent), cache_puts, cache_compaction_puts,
 	    data_path.empty() ? nullptr : data_path.c_str(), wal_path.empty() ? nullptr : &wal,
-	    checkpoint.empty() ? nullptr : checkpoint.c_str(), host_threads, moraine_shim_is_interrupted, &context, &handle,
-	    &err);
+	    checkpoint.empty() ? nullptr : checkpoint.c_str(), host_threads, storage_timeout_ms,
+	    moraine_shim_is_interrupted, &context, &handle, &err);
 	// Drained on both exits: the open's own events (and a failed open's)
 	// would otherwise sit buffered until some later commit — or forever, on
 	// a read-only attach that never commits.

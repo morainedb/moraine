@@ -2039,13 +2039,15 @@ async fn an_empty_selection_reads_nothing() {
 /// Bytes are the observable proxy. They do not fall as far as the decode
 /// does: a selective read still pays for the page index it needs to skip
 /// pages with, and for the column's dictionary page, which any page of
-/// the chunk needs to decode. Measured ≈3x here; the assertion leaves
-/// room, since the point is that the selection reaches the reader at all.
+/// the chunk needs to decode. The selected pages sit further apart than
+/// the distance a range batch coalesces across, so the bytes follow the
+/// pages. The assertion leaves room, since the point is that the
+/// selection reaches the reader at all.
 #[tokio::test]
 async fn selective_read_costs_a_fraction_of_a_full_read() {
-    const ROWS: usize = 400_000;
+    const ROWS: usize = 1_000_000;
     let path = Path::from("paged.parquet");
-    let wanted: RowPositions = [7, 200_000, 399_999].into_iter().collect();
+    let wanted: RowPositions = [7, 500_000, 999_999].into_iter().collect();
 
     let full_store = Arc::new(CountingStore::new());
     write_paged_fixture(full_store.as_ref(), &path, ROWS).await;

@@ -279,6 +279,42 @@ fn ducklake_attach_flush_on_commit_option_is_applied() {
     );
 }
 
+/// `STORAGE_TIMEOUT_MS` end to end: `ATTACH (META_STORAGE_TIMEOUT_MS
+/// 5000)` → DuckLake's `META_` passthrough → this shim's inner attach →
+/// the handle's storage watch, and an explicit zero → its unbounded
+/// sentinel. A local store answers inside any timeout, so the assertion
+/// is that both spellings are accepted, commits land, and a plain
+/// re-attach reads them back.
+#[test]
+#[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
+fn ducklake_attach_storage_timeout_option_is_applied() {
+    let dir = TempDir::new("storage-timeout-store");
+    let data_dir = TempDir::new("storage-timeout-data");
+
+    run_ducklake_sql_with_options(
+        dir.path(),
+        data_dir.path(),
+        ", META_STORAGE_TIMEOUT_MS 5000",
+        "CREATE TABLE lake.main.t(id BIGINT); \
+         INSERT INTO lake.main.t VALUES (1), (2);",
+    );
+    run_ducklake_sql_with_options(
+        dir.path(),
+        data_dir.path(),
+        ", META_STORAGE_TIMEOUT_MS 0",
+        "INSERT INTO lake.main.t VALUES (3);",
+    );
+
+    assert_eq!(
+        csv_rows(&run_ducklake_sql(
+            dir.path(),
+            data_dir.path(),
+            "SELECT count(*) FROM lake.main.t;",
+        )),
+        vec![vec!["3".to_string()]]
+    );
+}
+
 /// The cache options end to end: `ATTACH (META_CACHE_DIR '…',
 /// META_CACHE_SIZE 67108864, META_CACHE_PUTS true)` → DuckLake's `META_`
 /// passthrough → this shim's inner attach → the store's on-disk object

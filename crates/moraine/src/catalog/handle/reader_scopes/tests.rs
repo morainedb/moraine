@@ -3,7 +3,7 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -462,6 +462,173 @@ async fn a_reader_that_cannot_write_a_checkpoint_is_refused_with_guidance() {
     assert!(message.contains("checkpoint"), "{message}");
     let admin = slatedb::admin::AdminBuilder::new("", objects.clone()).build();
     assert!(admin.list_checkpoints(None).await.unwrap().is_empty());
+}
+
+/// Refuses or fails writes on cue, once a reader is already open over it.
+#[derive(Debug)]
+struct FaultedWrites {
+    inner: Arc<InMemory>,
+    refuse: AtomicBool,
+    failures: AtomicUsize,
+    writes: AtomicU64,
+}
+
+impl FaultedWrites {
+    fn new(inner: Arc<InMemory>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            refuse: AtomicBool::new(false),
+            failures: AtomicUsize::new(0),
+            writes: AtomicU64::new(0),
+        })
+    }
+
+    fn writes(&self) -> u64 {
+        self.writes.load(Ordering::SeqCst)
+    }
+
+    /// Counts the write, refusing it while refusals are on and failing it
+    /// while failures remain.
+    fn admit(&self, location: &Path) -> object_store::Result<()> {
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        if self.refuse.load(Ordering::SeqCst) {
+            return Err(refused(location));
+        }
+        let failing = self
+            .failures
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok();
+        if failing {
+            return Err(object_store::Error::Generic {
+                store: "FaultedWrites",
+                source: "connection reset".into(),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl std::fmt::Display for FaultedWrites {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "FaultedWrites")
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for FaultedWrites {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        self.admit(location)?;
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.admit(location)?;
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &Path,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        self.inner.get_opts(location, options).await
+    }
+
+    async fn get_ranges(
+        &self,
+        location: &Path,
+        ranges: &[std::ops::Range<u64>],
+    ) -> object_store::Result<Vec<bytes::Bytes>> {
+        self.inner.get_ranges(location, ranges).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, object_store::Result<Path>>,
+    ) -> BoxStream<'static, object_store::Result<Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: CopyOptions,
+    ) -> object_store::Result<()> {
+        self.admit(from)?;
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+/// A reader generation opened after the attach is refused its checkpoint
+/// on the store's first answer: a refusal is terminal, not retried.
+#[tokio::test]
+async fn a_later_reader_generation_is_refused_a_checkpoint_without_a_retry() {
+    let faulted = FaultedWrites::new(store_left_by_a_vanished_writer().await);
+    let reader = Catalog::open_read_only(faulted.clone(), reader_options(Duration::ZERO))
+        .await
+        .unwrap();
+
+    faulted.refuse.store(true, Ordering::SeqCst);
+    let before = faulted.writes();
+    let refused = reader
+        .index_read_scope()
+        .await
+        .expect_err("a reader that cannot keep a checkpoint is refused");
+
+    assert!(refused.to_string().contains("manifest/"), "{refused}");
+    assert_eq!(
+        faulted.writes() - before,
+        1,
+        "the refusal is terminal on the store's first answer"
+    );
+    faulted.refuse.store(false, Ordering::SeqCst);
+    reader.close().await.unwrap();
+}
+
+/// A reader generation open outlasts transient write failures, as every
+/// other operation on an opened catalog does.
+#[tokio::test]
+async fn a_reader_generation_open_outlasts_transient_write_failures() {
+    let faulted = FaultedWrites::new(store_left_by_a_vanished_writer().await);
+    let reader = Catalog::open_read_only(faulted.clone(), reader_options(Duration::ZERO))
+        .await
+        .unwrap();
+
+    faulted.failures.store(3, Ordering::SeqCst);
+    let scope = reader
+        .index_read_scope()
+        .await
+        .expect("three failed writes are within an opened catalog's patience");
+
+    assert_eq!(
+        global_option(scope.reads(), "probe")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("survives")
+    );
+    drop(scope);
+    reader.close().await.unwrap();
 }
 
 /// Providers that do not opt into reuse still open distinct protected views.

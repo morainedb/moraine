@@ -118,14 +118,19 @@ impl ReaderScopes {
         commit_log_provider(&self.options).is_some()
     }
 
-    /// The builder every scope reader opens through. Its poll interval is the
-    /// read window: a reader that re-pointed mid-scope would advance state a
-    /// transaction had already started reading.
-    fn builder(&self) -> StoreBuilder<'_> {
+    /// The builder every scope reader opens through, with the opening state
+    /// the caller marks once the open succeeds, so that a store refusing the
+    /// reader's credentials fails the open instead of retrying it. Its poll
+    /// interval is the read window: a reader that re-pointed mid-scope would
+    /// advance state a transaction had already started reading.
+    fn builder(&self) -> (StoreBuilder<'_>, Arc<retry::opening::Opening>) {
+        let opening = Arc::new(retry::opening::Opening::default());
         let builder = StoreBuilder::from_retrying_stores(
             &self.options.path,
-            self.objects.clone(),
-            self.wal_objects.clone(),
+            opening.wrap(self.objects.clone()),
+            self.wal_objects
+                .as_ref()
+                .map(|wal| opening.wrap(wal.clone())),
         )
         .counters(self.counters.clone())
         .poll_interval(READ_WINDOW)
@@ -136,7 +141,7 @@ impl ReaderScopes {
         .cache_auxiliary_percent(self.options.cache_auxiliary_percent)
         .cache_puts(self.options.cache_puts)
         .cache_compaction_puts(self.options.cache_compaction_puts);
-        builder.reader_session(self.session().cloned())
+        (builder.reader_session(self.session().cloned()), opening)
     }
 
     fn session(&self) -> Option<&Arc<dyn crate::ReaderSession>> {
@@ -188,13 +193,16 @@ impl ReaderScopes {
             }
         }
 
-        let (reader, counters) = match self
-            .builder()
+        let (builder, opening) = self.builder();
+        let (reader, counters) = match builder
             .reader_mode(slatedb::DbReaderMode::ManagedCheckpoint)
             .open_fixed_reader()
             .await
         {
-            Ok((opened, counters)) => (CheckpointReader::fixed(opened), counters),
+            Ok((opened, counters)) => {
+                opening.mark_opened();
+                (CheckpointReader::fixed(opened), counters)
+            }
             Err(Error::Store(error)) if refused_a_write(&error) => {
                 return Err(checkpoint_refused(&self.options.path, &error));
             }
@@ -247,9 +255,11 @@ impl ReaderScopes {
                 if session.can_reuse(reader).await? {
                     return Ok(latest.clone());
                 }
+                let (builder, opening) = self.builder();
                 if let Some((successor, _)) =
-                    Box::pin(self.builder().open_incremental_reader(reader)).await?
+                    Box::pin(builder.open_incremental_reader(reader)).await?
                 {
+                    opening.mark_opened();
                     let successor = CheckpointReader::fixed(successor);
                     session.can_reuse(successor.reader()).await?;
                     readers.latest = Some(successor.clone());
@@ -270,7 +280,9 @@ impl ReaderScopes {
             }
         }
         // Distinct fixed views are bounded by the replay-memory budget.
-        let (reader, _) = self.builder().open_fixed_reader().await?;
+        let (builder, opening) = self.builder();
+        let (reader, _) = builder.open_fixed_reader().await?;
+        opening.mark_opened();
         let reader = CheckpointReader::fixed(reader);
         session.can_reuse(reader.reader()).await?;
         readers.latest = Some(reader.clone());

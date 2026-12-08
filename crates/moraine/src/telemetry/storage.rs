@@ -59,13 +59,16 @@ pub(crate) async fn get(
 static RANGE_BATCHES: AtomicU64 = AtomicU64::new(0);
 static RANGE_BYTES: AtomicU64 = AtomicU64::new(0);
 
+/// Counts one batch of `ranges` read from `store` by `fetch`, whose
+/// requests report themselves through [`get`].
 pub(crate) async fn ranges(
     store: &dyn ObjectStore,
     path: &Path,
     ranges: &[std::ops::Range<u64>],
+    fetch: impl Future<Output = object_store::Result<Vec<bytes::Bytes>>>,
 ) -> object_store::Result<Vec<bytes::Bytes>> {
     RANGE_BATCHES.fetch_add(1, Ordering::Relaxed);
-    let result = store.get_ranges(path, ranges).await;
+    let result = fetch.await;
     if let Ok(bytes) = &result {
         RANGE_BYTES.fetch_add(
             bytes.iter().map(|bytes| bytes.len() as u64).sum::<u64>(),

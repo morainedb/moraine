@@ -89,6 +89,7 @@ live with the owning document.
 | `FLUSH_INTERVAL_MS` | `CatalogOptions::flush_interval`, zero maps to continuous flush | 100 |
 | `FLUSH_ON_COMMIT` | `CatalogOptions::flush_on_commit` | `false` |
 | `READER_POLL_INTERVAL_MS` | `CatalogOptions::reader_poll_interval` | 10000 |
+| `STORAGE_TIMEOUT_MS` | the handle's `StorageWatch`, see [the read path](0007-read-path-and-caching.md#the-statements-storage-timeout); zero waits without bound | 120000 |
 | `CHECKPOINT` | `CatalogOptions::checkpoint`, read-only attach only | unset |
 | `CACHE_DIR`, `CACHE_SIZE`, `CACHE_MEMORY`, `CACHE_AUXILIARY_PERCENT` | the cache settings below, which these stand in for on the first attach; accepted for existing attaches | the settings |
 | `CACHE_PUTS` | `CatalogOptions::cache_puts` | `true` |
@@ -518,7 +519,8 @@ through `moraine_error_free`. The codes are defined in
 | 13 | `SNAPSHOT_EXPIRED` | `Error::SnapshotExpired` | `CatalogException` |
 | 14 | `UNSUPPORTED` | `Error::Unsupported` | `NotImplementedException` |
 | 15 | `OPEN_RACED` | `Error::OpenRaced`, attaching again adopts the store | `IOException` |
-| 16 | `COMMIT_OUTCOME_UNKNOWN` | `Error::CommitOutcomeUnknown`, or a commit cancelled after its first poll | `IOException` with `commit_outcome=unknown` |
+| 16 | `COMMIT_OUTCOME_UNKNOWN` | `Error::CommitOutcomeUnknown`, or a commit cancelled or given up on for storage after its first poll | `IOException` with `commit_outcome=unknown` |
+| 17 | `STORAGE_UNAVAILABLE` | the call waited its storage timeout on stores that answered nothing; the message names the last failure or the requests pending | `IOException` |
 
 Codes 4 and 10 both raise `TransactionException` because DuckLake's retry
 decision reads the text, and the two texts differ in whether they carry a retry
@@ -554,10 +556,14 @@ only where its own operators check in. A null probe makes the
 call non-cancellable. `block_on_cancellable_within` races the core future in a
 `biased` `tokio::select!` against a loop that ticks the probe every
 `INTERRUPT_POLL_INTERVAL` of 100 ms, with the probe branch first so a standing
-interrupt wins a tie. A third branch, `STATEMENT_DEADLINE` of one hour, reports
-`INTERRUPTED` for a call that outruns it. The probe is per call, so one
-connection's interrupt cannot cancel another's query on the same handle. The
-signal is level-triggered and nothing consumes it.
+interrupt wins a tie. A third branch polls the handle's `StorageWatch` on the
+same tick and reports `STORAGE_UNAVAILABLE` once the attach's stores have
+answered nothing for its timeout, as [the read
+path](0007-read-path-and-caching.md#the-statements-storage-timeout) specifies.
+A fourth, `STATEMENT_DEADLINE` of one hour, reports `INTERRUPTED` for a call
+that outruns it. The probe is per call, so one connection's interrupt cannot
+cancel another's query on the same handle. The signal is level-triggered and
+nothing consumes it.
 
 DuckLake runs its metadata SQL on a connection it creates and never hands out,
 so that context's flag cannot be set by a user. `MoraineMetadataManager::Query`
@@ -567,13 +573,10 @@ and deadline when the connection's own are clear.
 
 During `Catalog::open` and `Catalog::open_read_only`, authentication and
 authorization refusals from actual object-store operations fail the open without
-SlateDB retries. The catalog and separate WAL store share a per-open state;
-listing, reads (including response bodies), and writes preserve the original
-error under SlateDB's non-retryable marker. No credential-probe request is made.
-Transient transport failures retain normal retries. Once catalog initialization
-succeeds, that open's wrappers restore normal retry classification for later
-reader generations and background tasks. Failed or cancelled opens never
-enable normal auth retries. One open cannot change another's policy.
+SlateDB retries, and transient transport failures retain normal retries. Which
+layer retries which storage failure, and what a caller does once a budget is
+spent, is specified in [the read
+path](0007-read-path-and-caching.md#storage-retries).
 
 A cancelled read returns `INTERRUPTED` and the handle stays usable. An attach is
 cancellable as well, in <!-- site:omit -->
@@ -583,8 +586,9 @@ runtime is wound down with a `CANCELLED_ATTACH_SHUTDOWN` deadline of 5 seconds.
 `moraine_detach` takes no probe. A commit cancelled before its future is first
 polled returns `INTERRUPTED` and submitted nothing. A commit cancelled after
 that returns `COMMIT_OUTCOME_UNKNOWN` while any submitted write continues on its
-own task. The cancel-safety contract, including the shielded batch write and
-what a caller does with an unknown outcome, is specified in
+own task; a commit given up on for storage after that point reports the same,
+for the same reason. The cancel-safety contract, including the shielded batch
+write and what a caller does with an unknown outcome, is specified in
 [the commit protocol](0003-commit-protocol.md).
 
 Every entry point wraps its body, `block_on` included, in `catch_unwind` through

@@ -6,7 +6,7 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{Arc, Mutex, PoisonError, RwLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use moraine::{Catalog, CatalogSnapshot, ReadOnlyCatalog, SnapshotId, TableId};
@@ -20,6 +20,7 @@ use crate::{
     abi::{DataSource, adopt_data_root, lake_is_encrypted},
     error::AbiError,
     logging::{HandleId, enter_handle, tag_thread_for_handle},
+    storage_health::{StorageHealth, StorageStall},
 };
 
 /// A C-side cancellation probe polled while a cancellable call's core
@@ -38,6 +39,31 @@ pub(crate) const STATEMENT_DEADLINE: Duration = Duration::from_hours(1);
 /// interrupt cancels before the future does any work.
 const INTERRUPT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
+/// How long a call waits on storage that answers nothing before giving up,
+/// when the attach names no timeout.
+pub(crate) const DEFAULT_STORAGE_TIMEOUT: Duration = Duration::from_mins(2);
+
+/// The stores an attach reaches and how long a call may wait on them
+/// answering nothing. Shared with the read aliases of the handle.
+#[derive(Clone)]
+pub(crate) struct StorageWatch {
+    pub(crate) health: Arc<StorageHealth>,
+    pub(crate) timeout: Duration,
+}
+
+impl StorageWatch {
+    /// The watch an attach's `storage_timeout_ms` asks for: `0` takes
+    /// [`DEFAULT_STORAGE_TIMEOUT`], and `u64::MAX` watches nothing.
+    pub(crate) fn from_milliseconds(health: Arc<StorageHealth>, milliseconds: u64) -> Option<Self> {
+        let timeout = match milliseconds {
+            0 => DEFAULT_STORAGE_TIMEOUT,
+            u64::MAX => return None,
+            given => Duration::from_millis(given),
+        };
+        Some(Self { health, timeout })
+    }
+}
+
 /// An attached catalog: owns the tokio runtime created at `ATTACH` and
 /// the [`Catalog`] handle opened on it. Every FFI entry point `block_on`s
 /// through `runtime`.
@@ -52,6 +78,9 @@ pub struct MoraineCatalogHandle {
     pub(crate) log_id: HandleId,
     /// The `DATA_PATH` store, shared with read aliases of this handle.
     pub(crate) data: Arc<DataSlot>,
+    /// Ends a cancellable call once its stores have answered nothing for
+    /// the timeout. `None` on a handle without one.
+    pub(crate) storage: Option<StorageWatch>,
     /// Stopped before closing the catalog it reads. The flag records
     /// whether the worker was started with a data store.
     warming: Mutex<Option<(Worker, bool)>>,
@@ -142,6 +171,7 @@ impl MoraineCatalogHandle {
             catalog,
             log_id,
             data: Arc::new(DataSlot::empty()),
+            storage: None,
             warming: Mutex::new(None),
         }
     }
@@ -187,6 +217,7 @@ impl MoraineCatalogHandle {
             catalog: AttachedCatalog::Reader(reads),
             log_id: self.log_id,
             data: Arc::clone(&self.data),
+            storage: self.storage.clone(),
             warming: Mutex::new(None),
         }
     }
@@ -287,11 +318,20 @@ impl MoraineCatalogHandle {
         let _guard = enter_handle(self.log_id);
         let mut future = Box::pin(future);
         // SAFETY: forwarded caller contract.
-        unsafe { block_on_pinned(&self.runtime, probe, probe_ctx, future.as_mut()) }
+        unsafe {
+            block_on_pinned(
+                &self.runtime,
+                probe,
+                probe_ctx,
+                future.as_mut(),
+                self.storage.as_ref(),
+            )
+        }
     }
 
     /// Cancels before polling with certainty; after polling, the commit may
-    /// have landed.
+    /// have landed. A storage timeout after polling is the same: the write
+    /// continues on its own task and may still land.
     ///
     /// # Safety
     ///
@@ -318,11 +358,23 @@ impl MoraineCatalogHandle {
             future.await
         });
         // SAFETY: forwarded caller contract.
-        let result = unsafe { block_on_pinned(&self.runtime, probe, probe_ctx, future) };
+        let result = unsafe {
+            block_on_pinned(
+                &self.runtime,
+                probe,
+                probe_ctx,
+                future,
+                self.storage.as_ref(),
+            )
+        };
         result.map_err(|error| {
-            if started.get() && error.code == crate::error::codes::INTERRUPTED {
+            let gave_up = matches!(
+                error.code,
+                crate::error::codes::INTERRUPTED | crate::error::codes::STORAGE_UNAVAILABLE
+            );
+            if started.get() && gave_up {
                 <AbiError as From<moraine::Error>>::from(moraine::Error::CommitOutcomeUnknown(
-                    "the caller stopped waiting".into(),
+                    format!("the caller stopped waiting: {}", error.message),
                 ))
             } else {
                 error
@@ -331,7 +383,8 @@ impl MoraineCatalogHandle {
     }
 }
 
-/// Runs `future` on `runtime` unless `probe` cancels it first. Cancellation
+/// Runs `future` on `runtime` unless `probe` cancels it first, or the
+/// stores `storage` watches answer nothing for its timeout. Cancellation
 /// is per call, not per handle: concurrent calls on one handle cancel
 /// independently.
 ///
@@ -344,13 +397,14 @@ pub(crate) unsafe fn block_on_cancellable_in<T, E>(
     probe: MoraineInterruptProbe,
     probe_ctx: *mut c_void,
     future: impl Future<Output = Result<T, E>>,
+    storage: Option<&StorageWatch>,
 ) -> Result<T, AbiError>
 where
     AbiError: From<E>,
 {
     let mut future = Box::pin(future);
     // SAFETY: forwarded caller contract.
-    unsafe { block_on_pinned(runtime, probe, probe_ctx, future.as_mut()) }
+    unsafe { block_on_pinned(runtime, probe, probe_ctx, future.as_mut(), storage) }
 }
 
 /// Borrows an entry point's pinned future without allocating another box.
@@ -363,6 +417,7 @@ unsafe fn block_on_pinned<T, E>(
     probe: MoraineInterruptProbe,
     probe_ctx: *mut c_void,
     future: Pin<&mut impl Future<Output = Result<T, E>>>,
+    storage: Option<&StorageWatch>,
 ) -> Result<T, AbiError>
 where
     AbiError: From<E>,
@@ -378,7 +433,16 @@ where
     }
 
     // SAFETY: forwarded caller contract.
-    unsafe { block_on_cancellable_within(runtime, probe, probe_ctx, future, STATEMENT_DEADLINE) }
+    unsafe {
+        block_on_cancellable_within(
+            runtime,
+            probe,
+            probe_ctx,
+            future,
+            STATEMENT_DEADLINE,
+            storage,
+        )
+    }
 }
 
 /// [`block_on_cancellable_in`], with the deadline named so a test can
@@ -393,6 +457,7 @@ unsafe fn block_on_cancellable_within<T, E>(
     probe_ctx: *mut c_void,
     future: Pin<&mut impl Future<Output = Result<T, E>>>,
     deadline: Duration,
+    storage: Option<&StorageWatch>,
 ) -> Result<T, AbiError>
 where
     AbiError: From<E>,
@@ -423,6 +488,24 @@ where
             future.await
         };
 
+        // Measured from this call, so a call that begins during an outage
+        // waits its own timeout rather than inheriting the outage's age.
+        let storage_lost = async {
+            let Some(watch) = storage else {
+                return std::future::pending::<StorageStall>().await;
+            };
+            let since = Instant::now();
+            let mut ticks = tokio::time::interval(INTERRUPT_POLL_INTERVAL);
+            loop {
+                ticks.tick().await;
+                if let Some(stall) = watch.health.stall(since)
+                    && stall.waited >= watch.timeout
+                {
+                    return stall;
+                }
+            }
+        };
+
         // `biased`: a cancellation signal wins whenever ready, even if
         // the core future is also immediately ready. The deadline comes
         // last, so a call that finishes on the same poll reports its own
@@ -431,6 +514,7 @@ where
             biased;
             () = probe_fired => Err(AbiError::interrupted()),
             result = stalled => result.map_err(AbiError::from),
+            stall = storage_lost => Err(AbiError::storage_unavailable(&stall)),
             () = tokio::time::sleep(deadline) => Err(AbiError::timed_out(deadline)),
         }
     }))
@@ -507,10 +591,19 @@ pub(crate) fn new_runtime(log_id: HandleId, requested: usize) -> std::io::Result
 
 #[cfg(test)]
 mod deadline_tests {
-    use std::time::Duration;
+    use std::{sync::Arc, time::Duration};
 
-    use super::{block_on_cancellable_within, new_runtime};
-    use crate::{error::codes, logging::allocate_handle_id};
+    use object_store::{ObjectStoreExt, PutPayload, memory::InMemory, path::Path};
+
+    use super::{
+        AttachedCatalog, MoraineCatalogHandle, StorageWatch, block_on_cancellable_within,
+        new_runtime,
+    };
+    use crate::{
+        error::codes,
+        logging::allocate_handle_id,
+        storage_health::{StorageHealth, tests::Unanswering},
+    };
 
     const DEADLINE: Duration = Duration::from_millis(50);
 
@@ -528,6 +621,7 @@ mod deadline_tests {
                 std::ptr::null_mut(),
                 std::pin::pin!(std::future::pending::<Result<(), crate::error::AbiError>>()),
                 DEADLINE,
+                None,
             )
         };
 
@@ -538,6 +632,127 @@ mod deadline_tests {
             "the error names the deadline it hit: {}",
             error.message
         );
+    }
+
+    const STORAGE_TIMEOUT: Duration = Duration::from_millis(50);
+
+    /// A call whose stores answer nothing for the storage timeout is given
+    /// up on with the stall named, well before the statement deadline.
+    #[test]
+    fn a_call_waiting_on_storage_that_answers_nothing_is_given_up_on() {
+        let runtime = new_runtime(allocate_handle_id(), 2).unwrap();
+        let health = Arc::new(StorageHealth::default());
+        let store = health.observe(Unanswering::hanging());
+        let hanging = runtime.spawn(async move { store.get(&Path::from("manifest")).await });
+        let watch = StorageWatch {
+            health,
+            timeout: STORAGE_TIMEOUT,
+        };
+
+        // SAFETY: no probe, so `probe_ctx` is never dereferenced.
+        let result: Result<(), _> = unsafe {
+            block_on_cancellable_within(
+                &runtime,
+                None,
+                std::ptr::null_mut(),
+                std::pin::pin!(std::future::pending::<Result<(), crate::error::AbiError>>()),
+                Duration::from_secs(30),
+                Some(&watch),
+            )
+        };
+
+        let error = result.expect_err("a call on unanswering storage must be given up on");
+        assert_eq!(error.code, codes::STORAGE_UNAVAILABLE, "{}", error.message);
+        assert!(
+            error.message.contains("storage unavailable for")
+                && error.message.contains("1 request pending, none answered"),
+            "the error names the stall: {}",
+            error.message
+        );
+        hanging.abort();
+    }
+
+    /// Storage that answers leaves a slow call to the statement deadline.
+    #[test]
+    fn a_call_on_answering_storage_is_left_to_its_deadline() {
+        let runtime = new_runtime(allocate_handle_id(), 2).unwrap();
+        let health = Arc::new(StorageHealth::default());
+        let store = health.observe(Arc::new(InMemory::new()));
+        runtime
+            .block_on(store.put(&Path::from("manifest"), PutPayload::from_static(b"x")))
+            .unwrap();
+        let watch = StorageWatch {
+            health,
+            timeout: STORAGE_TIMEOUT,
+        };
+
+        // SAFETY: no probe, so `probe_ctx` is never dereferenced.
+        let result: Result<(), _> = unsafe {
+            block_on_cancellable_within(
+                &runtime,
+                None,
+                std::ptr::null_mut(),
+                std::pin::pin!(std::future::pending::<Result<(), crate::error::AbiError>>()),
+                STORAGE_TIMEOUT * 4,
+                Some(&watch),
+            )
+        };
+
+        let error = result.expect_err("a pending call must hit the deadline");
+        assert_eq!(error.code, codes::INTERRUPTED, "{}", error.message);
+    }
+
+    /// A handle's storage timeout reaches every call on it: a read reports
+    /// the stall, and a commit that had begun reports its outcome unknown,
+    /// since its write may still land.
+    #[test]
+    fn a_handles_storage_timeout_ends_its_reads_and_commits() {
+        let runtime = new_runtime(allocate_handle_id(), 2).unwrap();
+        let catalog = runtime
+            .block_on(moraine::Catalog::open(
+                Arc::new(InMemory::new()),
+                moraine::CatalogOptions::default(),
+            ))
+            .unwrap();
+        let mut handle = MoraineCatalogHandle::new(
+            runtime,
+            AttachedCatalog::Writer(catalog),
+            allocate_handle_id(),
+        );
+        // Watched apart from the lake's own stores, whose background
+        // answers would make the hanging read a slow one.
+        let health = Arc::new(StorageHealth::default());
+        handle.storage = Some(StorageWatch {
+            health: Arc::clone(&health),
+            timeout: STORAGE_TIMEOUT,
+        });
+        let store = health.observe(Unanswering::hanging());
+        let hanging = handle
+            .runtime
+            .spawn(async move { store.get(&Path::from("manifest")).await });
+
+        // SAFETY: no probe, so `probe_ctx` is never dereferenced.
+        let read: Result<(), _> = unsafe {
+            handle.block_on_cancellable(
+                None,
+                std::ptr::null_mut(),
+                std::future::pending::<Result<(), crate::error::AbiError>>(),
+            )
+        };
+        assert_eq!(read.unwrap_err().code, codes::STORAGE_UNAVAILABLE);
+
+        // SAFETY: as above.
+        let commit: Result<(), _> = unsafe {
+            handle.block_on_commit(
+                None,
+                std::ptr::null_mut(),
+                std::future::pending::<Result<(), crate::error::AbiError>>(),
+            )
+        };
+        assert_eq!(commit.unwrap_err().code, codes::COMMIT_OUTCOME_UNKNOWN);
+
+        hanging.abort();
+        handle.block_on(handle.catalog.reads().close()).unwrap();
     }
 }
 
@@ -686,6 +901,7 @@ mod tests {
                         None,
                         std::ptr::null_mut(),
                         a_large_future(),
+                        catalog.storage.as_ref(),
                     )
                 }
             },

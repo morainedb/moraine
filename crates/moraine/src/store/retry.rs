@@ -1,12 +1,19 @@
-//! Reads taken again when the transport under them fails.
+//! Reads taken again when their body dies under them.
 //!
-//! [`retrying`] runs a read until it settles, and a caller that owns its
-//! own reads — a data file's — calls it directly. The store SlateDB is
-//! handed does not own its reads, so [`Store`] wraps it, covering the one
-//! read SlateDB's own retries leave out.
+//! The store's own client retries a request that fails before any body
+//! arrives, so nothing here does: a second owner of that failure would
+//! multiply its budget. A body that dies or ends short after the headers
+//! arrived is the one failure that client never sees, and [`retrying`]
+//! takes such a read again. A caller that owns its own reads, a data
+//! file's, calls it directly; the store SlateDB is handed does not, so
+//! [`Store`] wraps it.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
+use bytes::Bytes;
 use futures::{StreamExt, stream, stream::BoxStream};
 use object_store::{
     CopyOptions, GetOptions, GetResult, GetResultPayload, ListResult, MultipartUpload, ObjectMeta,
@@ -15,6 +22,8 @@ use object_store::{
 use tracing::warn;
 
 pub(crate) mod opening;
+#[cfg(test)]
+pub(crate) mod test_stores;
 
 /// Attempts one read is given before its error surfaces; the first is not
 /// a retry.
@@ -27,10 +36,29 @@ const BASE_READ_DELAY: Duration = Duration::from_millis(100);
 /// Ceiling on one retry's delay.
 const MAX_READ_DELAY: Duration = Duration::from_secs(2);
 
-/// Runs `attempt` until it succeeds, fails terminally, or spends
-/// [`MAX_READ_ATTEMPTS`]. An attempt must yield the bytes themselves, so
-/// that a body dying partway fails the attempt and not the read. `what`
-/// names the read in the retry warning.
+/// Where a read attempt failed, which decides whose failure it is.
+#[derive(Debug)]
+pub(crate) enum Failure {
+    /// Before any body arrived. The store's own client retries these, so
+    /// the error surfaces as it came.
+    Request(object_store::Error),
+    /// While the body streamed, or in a body that ended short of what the
+    /// store said it served. Nothing below sees that, so the read is taken
+    /// again.
+    Body(object_store::Error),
+}
+
+impl Failure {
+    fn into_error(self) -> object_store::Error {
+        match self {
+            Self::Request(error) | Self::Body(error) => error,
+        }
+    }
+}
+
+/// Runs `attempt` until it succeeds, fails on its request, fails its body
+/// terminally, or spends [`MAX_READ_ATTEMPTS`]. `what` names the read in
+/// the retry warnings.
 pub(crate) async fn retrying<T, F, Fut>(
     what: &str,
     location: &Path,
@@ -38,26 +66,59 @@ pub(crate) async fn retrying<T, F, Fut>(
 ) -> object_store::Result<T>
 where
     F: Fn() -> Fut,
-    Fut: Future<Output = object_store::Result<T>>,
+    Fut: Future<Output = Result<T, Failure>>,
 {
+    let started = Instant::now();
     for spent in 1..MAX_READ_ATTEMPTS {
         match attempt().await {
             Ok(read) => return Ok(read),
-            Err(error) if transient(&error) => {
+            Err(Failure::Body(error)) if transient(&error) => {
                 let delay = read_backoff(spent);
                 warn!(
                     %location,
                     attempt = spent,
                     delay_ms = delay.as_millis(),
                     error = %error,
-                    "{what} failed on a transient store error; retrying"
+                    "{what} lost its body partway; taking it again"
                 );
                 tokio::time::sleep(delay).await;
             }
-            Err(error) => return Err(error),
+            Err(failure) => return Err(failure.into_error()),
         }
     }
-    attempt().await
+    attempt().await.map_err(|failure| {
+        let error = failure.into_error();
+        warn!(
+            %location,
+            attempts = MAX_READ_ATTEMPTS,
+            elapsed_ms = started.elapsed().as_millis(),
+            error = %error,
+            "{what} spent every attempt; reporting the last error"
+        );
+        error
+    })
+}
+
+/// Drains `result`'s body as one read attempt: a body that fails partway,
+/// or that ends short of the range the store said it was serving, is a
+/// [`Failure::Body`].
+pub(crate) async fn body(result: GetResult, location: &Path) -> Result<Bytes, Failure> {
+    let served = result.range.end.saturating_sub(result.range.start);
+    let bytes = result.bytes().await.map_err(Failure::Body)?;
+
+    // Nothing below reports a body that simply stopped early: the
+    // collector takes the served length as a capacity hint alone.
+    if bytes.len() as u64 != served {
+        return Err(Failure::Body(object_store::Error::Generic {
+            store: "moraine",
+            source: format!(
+                "read of {location} ended after {} of the {served} bytes it served",
+                bytes.len()
+            )
+            .into(),
+        }));
+    }
+    Ok(bytes)
 }
 
 /// How long to wait after a read's `spent`th attempt: exponential from
@@ -69,7 +130,7 @@ fn read_backoff(spent: u32) -> Duration {
         .min(MAX_READ_DELAY)
 }
 
-/// Whether `error` is worth another attempt: everything except the
+/// Whether a body failure is worth another attempt: everything except the
 /// terminal answers a store gives about the object itself, the operation,
 /// or the credentials.
 fn transient(error: &object_store::Error) -> bool {
@@ -96,11 +157,10 @@ fn transient(error: &object_store::Error) -> bool {
 ///
 /// For the store SlateDB is handed, and shaped to complement the retries
 /// SlateDB wraps it in: those drain a ranged read's body inside the
-/// attempt but leave an unranged one — the manifest read every commit
-/// takes — to be drained after the attempt returns, where a dying body is
-/// nobody's retry. Ranged and metadata-only reads therefore pass straight
-/// through, since retrying them here would multiply every request the
-/// layer above already retries.
+/// attempt but leave an unranged one, the manifest read every commit
+/// takes, to be drained after the attempt returns, where a dying body is
+/// nobody's retry. Ranged and metadata-only reads pass straight through,
+/// and so does every failure before a body, which the layer above retries.
 #[derive(Debug)]
 pub(crate) struct Store {
     inner: Arc<dyn ObjectStore>,
@@ -112,31 +172,18 @@ impl Store {
         Arc::new(Self { inner })
     }
 
-    /// One read attempt, body included: a body that fails partway
-    /// through, or that ends short of the range the store said it was
-    /// serving, fails this attempt rather than the caller's read.
-    async fn read(&self, location: &Path, options: GetOptions) -> object_store::Result<GetResult> {
-        let result = crate::telemetry::storage::get(self.inner.as_ref(), location, options).await?;
+    /// One read attempt, body included, so that a body failing partway
+    /// fails this attempt rather than the caller's read.
+    async fn read(&self, location: &Path, options: GetOptions) -> Result<GetResult, Failure> {
+        let result = crate::telemetry::storage::get(self.inner.as_ref(), location, options)
+            .await
+            .map_err(Failure::Request)?;
 
         let meta = result.meta.clone();
         let range = result.range.clone();
         let attributes = result.attributes.clone();
         let extensions = result.extensions.clone();
-        let bytes = result.bytes().await?;
-
-        // Nothing below reports a body that simply stopped early: the
-        // collector takes the served length as a capacity hint alone.
-        let served = range.end.saturating_sub(range.start);
-        if bytes.len() as u64 != served {
-            return Err(object_store::Error::Generic {
-                store: "moraine",
-                source: format!(
-                    "read of {location} ended after {} of the {served} bytes it served",
-                    bytes.len()
-                )
-                .into(),
-            });
-        }
+        let bytes = body(result, location).await?;
 
         Ok(GetResult {
             payload: GetResultPayload::Stream(stream::once(async move { Ok(bytes) }).boxed()),
@@ -221,164 +268,21 @@ impl ObjectStore for Store {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
+    use std::sync::Arc;
 
     use bytes::Bytes;
-    use futures::{StreamExt, stream};
-    use object_store::{
-        GetOptions, GetResult, GetResultPayload, ObjectStore, ObjectStoreExt, PutPayload,
-        memory::InMemory, path::Path,
+    use object_store::{GetOptions, ObjectStore, ObjectStoreExt, memory::InMemory, path::Path};
+
+    use super::{
+        MAX_READ_ATTEMPTS, Store,
+        test_stores::{DroppedBodies, FailingRequests, PAYLOAD},
     };
-
-    use super::{MAX_READ_ATTEMPTS, Store};
-
-    const PAYLOAD: &[u8] = b"the body the transport drops halfway through";
-
-    /// A store that answers its first `failures` reads with a partial
-    /// body: one chunk, then either the error a dropped connection raises
-    /// or — when `silent` — a clean end short of what it served.
-    #[derive(Debug)]
-    struct DroppedBodies {
-        inner: Arc<dyn ObjectStore>,
-        failures: AtomicUsize,
-        reads: AtomicUsize,
-        silent: bool,
-    }
-
-    impl DroppedBodies {
-        fn new(failures: usize) -> Arc<Self> {
-            Arc::new(Self {
-                inner: Arc::new(InMemory::new()),
-                failures: AtomicUsize::new(failures),
-                reads: AtomicUsize::new(0),
-                silent: false,
-            })
-        }
-
-        /// Bodies that stop early without raising anything.
-        fn silent(failures: usize) -> Arc<Self> {
-            Arc::new(Self {
-                silent: true,
-                ..Arc::into_inner(Self::new(failures)).expect("the arc is unshared")
-            })
-        }
-
-        fn reads(&self) -> usize {
-            self.reads.load(Ordering::SeqCst)
-        }
-    }
-
-    impl std::fmt::Display for DroppedBodies {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(f, "DroppedBodies({})", self.inner)
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl ObjectStore for DroppedBodies {
-        async fn put_opts(
-            &self,
-            location: &Path,
-            payload: PutPayload,
-            opts: object_store::PutOptions,
-        ) -> object_store::Result<object_store::PutResult> {
-            self.inner.put_opts(location, payload, opts).await
-        }
-
-        async fn put_multipart_opts(
-            &self,
-            location: &Path,
-            opts: object_store::PutMultipartOptions,
-        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
-            self.inner.put_multipart_opts(location, opts).await
-        }
-
-        async fn get_opts(
-            &self,
-            location: &Path,
-            options: GetOptions,
-        ) -> object_store::Result<GetResult> {
-            self.reads.fetch_add(1, Ordering::SeqCst);
-            let result =
-                crate::telemetry::storage::get(self.inner.as_ref(), location, options).await?;
-            let dropping = self
-                .failures
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
-                    left.checked_sub(1)
-                })
-                .is_ok();
-            if !dropping {
-                return Ok(result);
-            }
-
-            let first = Ok(Bytes::copy_from_slice(&PAYLOAD[..1]));
-            let body: Vec<object_store::Result<Bytes>> = if self.silent {
-                vec![first]
-            } else {
-                vec![
-                    first,
-                    Err(object_store::Error::Generic {
-                        store: "DroppedBodies",
-                        source: "connection closed before the body ended".into(),
-                    }),
-                ]
-            };
-            Ok(GetResult {
-                payload: GetResultPayload::Stream(stream::iter(body).boxed()),
-                ..result
-            })
-        }
-
-        fn delete_stream(
-            &self,
-            locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
-        ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
-            self.inner.delete_stream(locations)
-        }
-
-        fn list(
-            &self,
-            prefix: Option<&Path>,
-        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
-        {
-            self.inner.list(prefix)
-        }
-
-        async fn list_with_delimiter(
-            &self,
-            prefix: Option<&Path>,
-        ) -> object_store::Result<object_store::ListResult> {
-            self.inner.list_with_delimiter(prefix).await
-        }
-
-        async fn copy_opts(
-            &self,
-            from: &Path,
-            to: &Path,
-            options: object_store::CopyOptions,
-        ) -> object_store::Result<()> {
-            self.inner.copy_opts(from, to, options).await
-        }
-    }
-
-    async fn written(store: &Arc<DroppedBodies>) -> Path {
-        let path = Path::from("body");
-        store
-            .inner
-            .put(&path, PutPayload::from_static(PAYLOAD))
-            .await
-            .expect("the in-memory write cannot fail");
-        path
-    }
 
     /// A body that dies mid-stream is re-read, not reported.
     #[tokio::test(start_paused = true)]
     async fn a_read_whose_body_dies_partway_is_taken_again() {
         let flaky = DroppedBodies::new(2);
-        let path = written(&flaky).await;
+        let path = flaky.written().await;
         let store = Store::wrap(Arc::clone(&flaky) as Arc<dyn ObjectStore>);
 
         let read = store.get(&path).await.expect("the read must survive");
@@ -393,7 +297,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_body_that_never_settles_surfaces_its_error() {
         let flaky = DroppedBodies::new(usize::MAX);
-        let path = written(&flaky).await;
+        let path = flaky.written().await;
         let store = Store::wrap(Arc::clone(&flaky) as Arc<dyn ObjectStore>);
 
         let error = store.get(&path).await.expect_err("the body never settles");
@@ -403,6 +307,30 @@ mod tests {
             "the store's own error must survive the retries: {error}"
         );
         assert_eq!(flaky.reads(), MAX_READ_ATTEMPTS as usize);
+    }
+
+    /// A failure before any body arrives is the layer below's to retry:
+    /// the wrapper reports it as it came, after one attempt.
+    #[tokio::test(start_paused = true)]
+    async fn a_failure_before_the_body_is_left_to_the_layer_below() {
+        let failing = FailingRequests::new(usize::MAX);
+        let path = failing.written().await;
+        let store = Store::wrap(Arc::clone(&failing) as Arc<dyn ObjectStore>);
+
+        let error = store
+            .get(&path)
+            .await
+            .expect_err("the request never succeeds");
+
+        assert!(
+            error.to_string().contains("connection refused"),
+            "the store's own error must surface: {error}"
+        );
+        assert_eq!(
+            failing.requests(),
+            1,
+            "a failure before the body is not this layer's to retry"
+        );
     }
 
     /// A missing object is an answer, not a failure: it is not retried.
@@ -428,7 +356,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_body_that_ends_short_is_taken_again() {
         let flaky = DroppedBodies::silent(2);
-        let path = written(&flaky).await;
+        let path = flaky.written().await;
         let store = Store::wrap(Arc::clone(&flaky) as Arc<dyn ObjectStore>);
 
         let read = store.get(&path).await.expect("the read must survive");
@@ -443,7 +371,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_ranged_read_is_left_to_the_layer_above() {
         let flaky = DroppedBodies::new(usize::MAX);
-        let path = written(&flaky).await;
+        let path = flaky.written().await;
         let store = Store::wrap(Arc::clone(&flaky) as Arc<dyn ObjectStore>);
 
         let read = store

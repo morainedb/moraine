@@ -270,7 +270,11 @@ The write that holds the slot is bounded by `FLIGHT_WRITE_DEADLINE` of five
 minutes. A write still pending at the deadline is reported as
 `CommitOutcomeUnknown` to every member, since it may still land. The
 durability wait after the slot is released is unbounded. Both report a stall
-every `STALL_INTERVAL` of 10 seconds in the log.
+every `STALL_INTERVAL` of 10 seconds in the log. The store retries the
+transport failures under either wait without bound, as [the read
+path](0007-read-path-and-caching.md#storage-retries) specifies; the caller's
+own wait is bounded by its storage timeout there, which a commit past its
+first poll reports as `CommitOutcomeUnknown`.
 
 The batch is the unit of failure. A member that fails discards the batch and
 its other members re-run. A lost race re-runs every member, each classifying

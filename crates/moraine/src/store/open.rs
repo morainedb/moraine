@@ -304,8 +304,7 @@ impl<'a> StoreBuilder<'a> {
     }
 
     /// Opens the reader in `mode` instead of the mode the open derives from
-    /// its checkpoint and session, with bounded store retries so a refused
-    /// write fails instead of stalling. Reader only.
+    /// its checkpoint and session. Reader only.
     pub(crate) fn reader_mode(mut self, mode: DbReaderMode) -> Self {
         self.reader_mode = Some(mode);
         self
@@ -407,9 +406,6 @@ impl<'a> StoreBuilder<'a> {
             manifest_poll_interval: self.poll_interval,
             // A managed checkpoint must outlive two polls.
             checkpoint_lifetime: defaults.checkpoint_lifetime.max(self.poll_interval * 3),
-            // SlateDB retries a refused write without bound; a mode the caller
-            // chose gives up after one retry, so the refusal reaches them.
-            object_store_max_retries: self.reader_mode.map(|_| 1),
             ..defaults
         };
         let counters = self.take_counters();
