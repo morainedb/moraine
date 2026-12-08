@@ -1,7 +1,10 @@
 //! Request-local expiry plans reused only across verified append batches
-//! (an unbroken chain of batch sequences whose snapshots record inserts
-//! alone, as the change-set grammar counts them, and leave every planned
-//! key's value unchanged).
+//! (every intervening snapshot carries the next batch sequence or its
+//! group's, keeps the schema version, and has a change set of only
+//! `inserted_into_table` and `inlined_insert` entries: data-file
+//! registration, inlined inserts, and index-build steps, while stats and
+//! name-mapping writes leave no entry; every planned key must also still
+//! hold the value the plan read).
 
 use bytes::Bytes;
 
