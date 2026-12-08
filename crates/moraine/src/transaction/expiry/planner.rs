@@ -1,10 +1,9 @@
-//! Request-local expiry plans, reused across a lost head race only when
-//! every batch between the two heads was an append: each minted a snapshot
-//! carrying its batch sequence (grouped members share one), kept the schema
-//! version, and changed nothing beyond `inserted_into_table` and
-//! `inlined_insert` tables. A maintenance batch mints no snapshot, so it
-//! breaks the sequence chain and forces a re-plan. Every planned key must
-//! also still hold the value the plan read.
+//! Caches one expiry request's plan across lost head races.
+//!
+//! The cached plan lands as is when every commit since it was planned only
+//! inserted or deleted data and every key it writes is unchanged. Anything
+//! else in between (maintenance, schema changes, compaction, flushes) plans
+//! again from the new head.
 
 use bytes::Bytes;
 
@@ -151,8 +150,7 @@ impl Cached {
             } else if batch != sequence || offset == 1 {
                 return Ok(false);
             }
-            if snapshot.schema_version != self.schema_version
-                || !append_only(&snapshot.changes_made)
+            if snapshot.schema_version != self.schema_version || !data_only(&snapshot.changes_made)
             {
                 return Ok(false);
             }
@@ -175,15 +173,21 @@ impl Cached {
     }
 }
 
-fn append_only(changes: &str) -> bool {
+fn data_only(changes: &str) -> bool {
     let parsed = ChangeSet::parse(changes);
     let allowed = ChangeSet {
         inserted_tables: parsed.inserted_tables.clone(),
         inlined_insert_tables: parsed.inlined_insert_tables.clone(),
         file_insert_tables: parsed.file_insert_tables.clone(),
+        deleted_from_tables: parsed.deleted_from_tables.clone(),
+        inlined_delete_tables: parsed.inlined_delete_tables.clone(),
+        file_delete_tables: parsed.file_delete_tables.clone(),
+        deleted_data_file_ids: parsed.deleted_data_file_ids.clone(),
+        deletes_untargeted_files: parsed.deletes_untargeted_files,
         ..Default::default()
     };
-    parsed == allowed && !parsed.inserted_tables.is_empty()
+    parsed == allowed
+        && !(parsed.inserted_tables.is_empty() && parsed.deleted_from_tables.is_empty())
 }
 
 #[cfg(test)]

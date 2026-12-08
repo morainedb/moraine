@@ -61,7 +61,7 @@ async fn grouped_appends_cover_one_batch_and_allow_reuse() {
 }
 
 #[tokio::test]
-async fn changed_values_and_non_append_changes_refuse_reuse() {
+async fn changed_values_and_schema_changes_refuse_reuse() {
     let catalog = open().await;
     let table = seed_bigint_table(&catalog).await;
     let writes = vec![(
@@ -140,5 +140,49 @@ async fn large_and_inline_plans_are_not_cached() {
             .await
             .is_none()
     );
+    catalog.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn deletes_and_updates_allow_reuse_while_compaction_refuses() {
+    let catalog = open().await;
+    let table = seed_bigint_table(&catalog).await;
+    let target = register_file(&catalog, table, "target.parquet").await;
+    let dropped = register_file(&catalog, table, "dropped.parquet").await;
+    let compacted = register_file(&catalog, table, "compacted.parquet").await;
+    let cached = capture(&catalog, &schedule_removal(&[999])).await.unwrap();
+
+    catalog
+        .commit(async |tx| {
+            tx.register_delete_file(
+                table,
+                parquet_delete_file("delete.parquet", target, 1, ParquetSize::recorded(256, 32)),
+            )
+            .await
+            .map(|_| ())
+        })
+        .await
+        .unwrap();
+    assert!(valid(&catalog, &cached).await, "a delete keeps the plan");
+
+    catalog
+        .commit(async |tx| {
+            tx.drop_data_file(table, dropped).await?;
+            tx.register_data_file(
+                table,
+                parquet_file("rewritten.parquet", 10, ParquetSize::recorded(1024, 64)),
+            )
+            .await
+            .map(|_| ())
+        })
+        .await
+        .unwrap();
+    assert!(valid(&catalog, &cached).await, "an update keeps the plan");
+
+    catalog
+        .commit(async |tx| tx.expire_data_file(table, compacted).await)
+        .await
+        .unwrap();
+    assert!(!valid(&catalog, &cached).await, "a compaction re-plans");
     catalog.close().await.unwrap();
 }

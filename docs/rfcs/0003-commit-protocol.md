@@ -239,7 +239,8 @@ read view; it does not cache or rebase writes itself.
 The expiry planner may retain one request-local plan under an 8 MiB working
 memory reservation. Oversized plans and plans touching inline keys are not
 cached. Reuse requires at most 64 intervening snapshots, unchanged schema
-version, append-only change sets, and unchanged values for every written key.
+version, data-only change sets (inserts and deletes, including the pair an
+update makes), and unchanged values for every written key.
 Validation compares values one at a time rather than retaining a second set.
 Inline pruning always re-plans because its chunk and tombstone dependencies
 extend beyond its writes. Other mutations, missing history, unknown metadata,
@@ -254,12 +255,18 @@ snapshot and batch counts is insufficient: a group can mint two snapshots in
 one batch and conceal a maintenance batch in equal aggregate counts. Older
 snapshots without the optional sequence never authorize reuse.
 
-For the reusable subset, ended versions cannot become visible to later
-appends. Schema-version changes and non-append changes force re-planning,
-protecting the table/schema paths used for deletion scheduling. Existing keys
-rewritten by the cascade are checked explicitly; new append keys cannot revive
-expired versions. This permission is specific to expiry and schedule removal,
-not a general write-set validation contract.
+For the reusable subset, every version the plan removes ended at or before
+the head it was planned against, and no snapshot a later commit mints falls
+inside that version's visibility range, so it stays dead. An insert adds live
+records. A delete adds delete-file or tombstone records, ends live versions at
+the new head, and removes or schedules only a live delete file. None of those
+is a record the plan removes, and a dead table or file is invisible to the
+commit that would have to name it. Schema changes alter the table and schema
+paths that deletion scheduling reads, and compactions, delete rewrites, and
+inline flushes rewrite file records wholesale, so each forces a re-plan.
+Existing keys the cascade rewrites are checked explicitly. This permission is
+specific to expiry and schedule removal, not a general write-set validation
+contract.
 
 A member whose own race is lost while staging declines: a `CommitConflict`
 raised during staging leaves the forming batch as it found it, and only that
