@@ -2366,7 +2366,12 @@ impl Catalog {
         }
 
         let reclaimed_mappings = std::sync::Mutex::new(Vec::new());
-        commit::commit_head_preserving(
+        // Expiry judges only versions that ended at or before the head it
+        // plans against, and a schedule removal only rows it names, so a
+        // lost race to snapshot-minting commits that touched none of its
+        // keys keeps the plan: it would otherwise be planned again, from a
+        // scan of the whole catalog, as long as commits keep arriving.
+        commit::commit_head_preserving_rebasing(
             &self.store,
             self.projections(),
             &self.cache_counters(),

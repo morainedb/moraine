@@ -1160,7 +1160,9 @@ use group::Outcome;
 pub(crate) use group::{
     Batch, Coalescer, DemandGroup, DemandMember, ScopedMember, StageOnto, Staging,
 };
-pub(crate) use head_preserving::{HeadPreservingAttempt, commit_head_preserving};
+pub(crate) use head_preserving::{
+    HeadPreservingAttempt, commit_head_preserving, commit_head_preserving_rebasing,
+};
 
 /// What a batch's durable write did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
