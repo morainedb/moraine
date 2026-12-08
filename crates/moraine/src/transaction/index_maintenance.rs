@@ -165,10 +165,10 @@ pub(crate) struct IndexMaintenanceMetrics {
 }
 
 impl IndexMaintenanceMetrics {
-    /// Logs one commit's index upkeep, reported only when that commit
-    /// touched an index: twenty-odd fields of zeroes on every other commit
-    /// would bury the commit's own summary.
-    pub(crate) fn report_derived(&self, elapsed: Duration) {
+    /// Logs one commit's index upkeep under the commit's `transaction_id`,
+    /// reported only when that commit touched an index: twenty-odd fields
+    /// of zeroes on every other commit would bury the commit's own summary.
+    pub(crate) fn report_derived(&self, elapsed: Duration, transaction_id: u64) {
         let touched_an_index = self.additions > 0
             || self.deletions > 0
             || self.guard_reads > 0
@@ -177,6 +177,7 @@ impl IndexMaintenanceMetrics {
             return;
         }
         debug!(
+            transaction_id,
             index_maintenance_ms = milliseconds(elapsed),
             index_delete_derivation_ms = milliseconds(self.deletion_derivation),
             index_add_derivation_ms = milliseconds(self.addition_derivation),

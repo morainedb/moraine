@@ -2111,3 +2111,90 @@ async fn indexed_files_and_deletes_resolve_trailing_data_prefixes() {
         catalog.close().await.unwrap();
     }
 }
+
+/// The upkeep event names the commit it derived for: it shares a
+/// transaction id with that commit's staged event, which names the
+/// snapshot.
+#[test]
+fn an_upkeep_event_shares_its_commits_transaction_id() {
+    use std::sync::Mutex;
+
+    use tracing::field::{Field, Visit};
+    use tracing_subscriber::{Layer, layer::SubscriberExt};
+
+    #[derive(Debug, Default)]
+    struct CommitEvent {
+        message: String,
+        transaction_id: Option<u64>,
+        snapshot: Option<u64>,
+    }
+
+    impl Visit for CommitEvent {
+        fn record_u64(&mut self, field: &Field, value: u64) {
+            match field.name() {
+                "transaction_id" => self.transaction_id = Some(value),
+                "snapshot" => self.snapshot = Some(value),
+                _ => {}
+            }
+        }
+
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.message = format!("{value:?}");
+            }
+        }
+    }
+
+    struct Capture(Arc<Mutex<Vec<CommitEvent>>>);
+
+    impl<S: tracing::Subscriber> Layer<S> for Capture {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut record = CommitEvent::default();
+            event.record(&mut record);
+            if record.message == "index upkeep derived" || record.message == "commit staged" {
+                self.0.lock().unwrap().push(record);
+            }
+        }
+    }
+
+    let records = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::registry().with(Capture(Arc::clone(&records)));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    // A second registered dispatcher keeps another test's subscriber-less
+    // thread from fixing these callsites as uninteresting.
+    let _second_dispatcher = tracing::Dispatch::new(tracing_subscriber::registry());
+    let landed = tracing::subscriber::with_default(subscriber, || {
+        tracing::callsite::rebuild_interest_cache();
+        runtime.block_on(async {
+            let (catalog, _) = catalog_with_indexed_inline_table(false).await;
+            register_indexed_data_file(&catalog, &[1, 2, 3]).await;
+            catalog.materialized().await.unwrap().current_snapshot().id
+        })
+    });
+
+    let records = records.lock().unwrap();
+    let upkeep: Vec<&CommitEvent> = records
+        .iter()
+        .filter(|record| record.message == "index upkeep derived")
+        .collect();
+    assert_eq!(upkeep.len(), 1, "{records:?}");
+    let transaction_id = upkeep[0]
+        .transaction_id
+        .expect("the upkeep event names its transaction");
+    let staged: Vec<&CommitEvent> = records
+        .iter()
+        .filter(|record| {
+            record.message == "commit staged" && record.transaction_id == Some(transaction_id)
+        })
+        .collect();
+    assert_eq!(staged.len(), 1, "{records:?}");
+    assert_eq!(staged[0].snapshot, Some(landed.get()));
+}
