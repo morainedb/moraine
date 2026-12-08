@@ -5125,6 +5125,139 @@ fn log_options(
     }
 }
 
+/// A second table `s2`.`u`, shaped like the folder's `t`.
+async fn second_table(catalog: &crate::catalog::Catalog) -> crate::catalog::TableId {
+    use crate::catalog::ColumnDef;
+    let table = std::cell::Cell::new(None);
+    catalog
+        .commit_materialized(|tx| {
+            let schema = tx.create_schema("s2")?;
+            let column = |name: &str| ColumnDef {
+                name: name.into(),
+                column_type: "BIGINT".into(),
+                nulls_allowed: true,
+                ..Default::default()
+            };
+            let created = tx.create_table(schema, "u", &[column("a"), column("b")])?;
+            table.set(Some(created));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    table.get().unwrap()
+}
+
+/// Appends a ten-row file `path` to `table` through the typed verb.
+async fn append(
+    catalog: &crate::catalog::Catalog,
+    table: crate::catalog::TableId,
+    path: &str,
+) -> crate::catalog::SnapshotId {
+    catalog
+        .commit(async |tx| {
+            tx.register_data_file(table, bulk_file(path, 10)).await?;
+            Ok(())
+        })
+        .await
+        .unwrap()
+}
+
+/// Differential: two typed appends to one table landing concurrently under
+/// a commit log leave the table as the second would have if authored after
+/// the first: row ids dense, counters advanced, statistics summed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_appends_to_one_table_under_a_commit_log_rebase_row_ids_and_stats() {
+    use crate::commit_log::test_log::TestProvider;
+
+    let (concurrent, table) =
+        folder_with_table(Arc::new(InMemory::new()), Arc::new(TestProvider::default())).await;
+    let (first, second) = tokio::join!(
+        append(&concurrent, table, "a.parquet"),
+        append(&concurrent, table, "b.parquet")
+    );
+    let mut landed = [first.get(), second.get()];
+    landed.sort_unstable();
+    assert_eq!(landed, [2, 3], "each mints a snapshot of its own");
+
+    let (sequential, same_table) =
+        folder_with_table(Arc::new(InMemory::new()), Arc::new(TestProvider::default())).await;
+    assert_eq!(same_table, table);
+    append(&sequential, table, "a.parquet").await;
+    append(&sequential, table, "b.parquet").await;
+
+    let (concurrent_head, sequential_head) = (
+        concurrent.materialized().await.unwrap(),
+        sequential.materialized().await.unwrap(),
+    );
+    assert_eq!(concurrent_head.snapshot.snapshot_id, 3);
+    assert_eq!(
+        concurrent_head.snapshot.next_file_id,
+        sequential_head.snapshot.next_file_id
+    );
+    assert_eq!(
+        concurrent_head.table_stats.get(&table.get()),
+        sequential_head.table_stats.get(&table.get())
+    );
+    let mut concurrent_files: Vec<_> = concurrent_head.data_files[&table.get()]
+        .values()
+        .map(|file| (file.path.clone(), file.row_id_start))
+        .collect();
+    let mut sequential_files: Vec<_> = sequential_head.data_files[&table.get()]
+        .values()
+        .map(|file| (file.path.clone(), file.row_id_start))
+        .collect();
+    concurrent_files.sort();
+    sequential_files.sort();
+    assert_eq!(concurrent_files, sequential_files);
+    let mut starts: Vec<Option<u64>> = concurrent_files.iter().map(|(_, start)| *start).collect();
+    starts.sort_unstable();
+    assert_eq!(
+        starts,
+        [Some(0), Some(10)],
+        "row ids stay dense across the race"
+    );
+    concurrent.close().await.unwrap();
+    sequential.close().await.unwrap();
+}
+
+/// Two typed appends to different tables landing concurrently under a
+/// commit log both land, each in its own consecutive snapshot, with each
+/// table's statistics its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_appends_to_disjoint_tables_under_a_commit_log_both_land() {
+    use crate::commit_log::test_log::TestProvider;
+
+    let (catalog, first_table) =
+        folder_with_table(Arc::new(InMemory::new()), Arc::new(TestProvider::default())).await;
+    let second_table = second_table(&catalog).await;
+    let head_before = catalog.materialized().await.unwrap().snapshot.snapshot_id;
+
+    let (first, second) = tokio::join!(
+        append(&catalog, first_table, "a.parquet"),
+        append(&catalog, second_table, "b.parquet")
+    );
+    let mut landed = [first.get(), second.get()];
+    landed.sort_unstable();
+    assert_eq!(landed, [head_before + 1, head_before + 2]);
+
+    let head = catalog.materialized().await.unwrap();
+    assert_eq!(head.snapshot.snapshot_id, head_before + 2);
+    let mut files: Vec<u64> = head.data_files[&first_table.get()]
+        .keys()
+        .chain(head.data_files[&second_table.get()].keys())
+        .copied()
+        .collect();
+    files.sort_unstable();
+    assert_eq!(
+        files.len(),
+        2,
+        "both files landed under distinct ids: {files:?}"
+    );
+    assert_eq!(head.table_stats[&first_table.get()].record_count, 10);
+    assert_eq!(head.table_stats[&second_table.get()].record_count, 10);
+    catalog.close().await.unwrap();
+}
+
 /// Polls `check` until it holds or five seconds pass.
 async fn settles(mut check: impl AsyncFnMut() -> bool) -> bool {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
