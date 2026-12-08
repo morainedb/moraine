@@ -32,20 +32,21 @@ jobs:
           arch: x64
       - run: choco install make ninja --yes --no-progress
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-on-failure: true
       - run: cmake -P test/cmake/msvc-runtime.cmake
       - run: cargo test -p xtask windows --locked
-      - run: cargo test -p moraine-duckdb --lib data_path --locked
       - name: Build without CRT overrides
-        shell: bash
         run: |
-          set -o pipefail
-          cargo xtask build-extension 2>&1 | tee windows-build.log
-          if grep -E 'LNK4098|LNK2038' windows-build.log; then
-            echo 'MSVC reported incompatible runtime libraries' >&2
+          cargo xtask build-extension 2>&1 | Tee-Object -FilePath windows-build.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (Select-String -Path windows-build.log -Pattern 'LNK4098|LNK2038') {
+            Write-Error 'MSVC reported incompatible runtime libraries'
             exit 1
-          fi
+          }
       - name: Inspect CRT imports and read local data in fresh processes
         run: cargo xtask check-windows-extension
+      - run: cargo test -p moraine-duckdb --lib data_path --locked
       - uses: actions/upload-artifact@v7
         if: always()
         with:
