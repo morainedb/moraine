@@ -259,10 +259,7 @@ impl MoraineCatalogHandle {
     }
 
     /// Runs `future` on the handle's runtime, attributing events the
-    /// calling thread emits to this handle. Every entry point boxes the
-    /// future before any frame holds it: a debug build copies a by-value
-    /// future into each frame that moves or polls it, and a request future
-    /// runs to tens of kilobytes on the host's statement stack.
+    /// calling thread emits to this handle.
     pub(crate) fn block_on<F: Future>(&self, future: F) -> F::Output {
         let _guard = enter_handle(self.log_id);
         self.runtime.block_on(Box::pin(future))
