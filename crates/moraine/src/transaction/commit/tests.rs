@@ -5458,13 +5458,8 @@ async fn reopen(object_store: &Arc<InMemory>) -> Db {
     .0
 }
 
-/// A writer that stops without closing leaves its memtable to the log, and
-/// a memtable short of its size threshold never moves the replay point. The
-/// next open replays it and writes it out, so the replay point moves past
-/// it and the open after that does not read it again: without the write-out
-/// every open would replay the whole log since the store last reached a
-/// sorted-string table, which under repeated failovers grows with
-/// everything written.
+/// An open writes out the memtable it replayed, so the open after it does
+/// not replay the same log again.
 #[tokio::test]
 async fn an_open_writes_out_what_it_replayed_so_the_next_open_does_not_replay_it_again() {
     let object_store: Arc<InMemory> = Arc::new(InMemory::new());

@@ -369,6 +369,13 @@ open returns, so the catalog store carries the stamp and the name from the
 moment the catalog exists. Otherwise an open handed the wrong store would find
 no catalog and bootstrap a second one over the first.
 
+A writer open on a store that keeps its own log writes out, in the background,
+the memtable it replayed. Nothing else moves the replay point short of the
+memtable's size threshold or a close, so a writer that stops without closing
+would otherwise leave every log file since the last sorted-string table to
+every open after it. A store on a commit log folds its own tail and is left
+alone.
+
 `Catalog::move_wal_store` requires the catalog to be detached from every
 process. It moves the log in two opens and returns a `WalStoreMove`:
 

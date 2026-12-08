@@ -326,14 +326,10 @@ pub(crate) async fn flush_memtable(db: &Db) -> Result<()> {
 }
 
 /// Writes out, in the background, the memtable an open filled by replaying
-/// the log. Until a memtable reaches its size threshold nothing moves the
-/// replay point, so a writer that stops without closing leaves every log
-/// file since the last sorted-string table to the next open, which reads
-/// each one again; under repeated failovers the replay, and the open, grow
-/// with everything written since. Writing the replayed memtable out bounds
-/// the next open's replay to what this writer writes itself. An open that
-/// replayed nothing has an empty memtable, which the flush leaves alone.
-/// Best-effort: a flush that fails leaves the replay as it was.
+/// the log, so the next open replays only what this writer writes. Nothing
+/// else moves the replay point short of the memtable's size threshold or a
+/// close. An empty memtable is left alone; a flush that fails leaves the
+/// replay as it was.
 fn flush_replayed_log(db: &Db) {
     let db = db.clone();
     tokio::spawn(async move {
@@ -352,7 +348,7 @@ fn flush_replayed_log(db: &Db) {
                 }
             }
             Err(error) => {
-                debug!(%error, "could not write out the replayed memtable");
+                warn!(%error, "could not write out the replayed memtable; the next open replays it again");
             }
         }
     });
