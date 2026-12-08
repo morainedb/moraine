@@ -28,13 +28,9 @@ impl Opening {
         })
     }
 
-    /// Restores normal retry classification only after successful
-    /// initialization.
-    pub(crate) fn finish<T>(&self, result: crate::Result<T>) -> crate::Result<T> {
-        if result.is_ok() {
-            self.opened.store(true, Ordering::Relaxed);
-        }
-        result
+    /// Restores normal retries after the caller finishes initialization.
+    pub(crate) fn mark_opened(&self) {
+        self.opened.store(true, Ordering::Relaxed);
     }
 
     fn classify(&self, error: object_store::Error) -> object_store::Error {

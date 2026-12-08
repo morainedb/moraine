@@ -1439,7 +1439,9 @@ impl Catalog {
     /// ```
     pub async fn open(object_store: Arc<dyn ObjectStore>, options: CatalogOptions) -> Result<Self> {
         let (opening, object_store, options) = opening_stores(object_store, options);
-        opening.finish(Self::open_inner(object_store, options).await)
+        let catalog = Self::open_inner(object_store, options).await?;
+        opening.mark_opened();
+        Ok(catalog)
     }
 
     async fn open_inner(
@@ -1800,7 +1802,9 @@ impl Catalog {
         options: CatalogOptions,
     ) -> Result<ReadOnlyCatalog> {
         let (opening, object_store, options) = opening_stores(object_store, options);
-        opening.finish(Self::open_reader_catalog(object_store, options, false, None).await)
+        let catalog = Self::open_reader_catalog(object_store, options, false, None).await?;
+        opening.mark_opened();
+        Ok(catalog)
     }
 
     /// Opens the base reader and transaction-scope factory. Native readers
