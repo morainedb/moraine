@@ -9,35 +9,41 @@ use crate::{
     transaction::{commit, fixtures::*},
 };
 
-async fn capture(catalog: &Catalog, writes: &[StagedWrite]) -> Option<Cached> {
+async fn hold(catalog: &Catalog, writes: &[StagedWrite]) -> Result<Option<Plan>> {
     let store = catalog.store();
     let session = store.begin_commit_session().await.unwrap();
     let head = commit::header(session.handle()).await.unwrap();
-    Cached::capture(
+    let outcome = Plan::hold(
         &HeadPreservingAttempt {
             session: &session,
             head: &head,
             transaction_id: 0,
         },
-        writes,
-        &ExpiryReport::default(),
+        writes.to_vec(),
+        true,
     )
-    .await
-    .unwrap()
+    .await?;
+    Ok(match outcome {
+        Held::Plan(plan) => Some(plan),
+        Held::Unheld(_) => None,
+    })
 }
 
-async fn valid(catalog: &Catalog, cached: &Cached) -> bool {
+async fn capture(catalog: &Catalog, writes: &[StagedWrite]) -> Option<Plan> {
+    hold(catalog, writes).await.unwrap()
+}
+
+async fn valid(catalog: &Catalog, plan: &Plan) -> bool {
     let store = catalog.store();
     let session = store.begin_commit_session().await.unwrap();
     let head = commit::header(session.handle()).await.unwrap();
-    cached
-        .valid(&HeadPreservingAttempt {
-            session: &session,
-            head: &head,
-            transaction_id: 0,
-        })
-        .await
-        .unwrap()
+    plan.valid(&HeadPreservingAttempt {
+        session: &session,
+        head: &head,
+        transaction_id: 0,
+    })
+    .await
+    .unwrap()
 }
 
 #[tokio::test]
@@ -69,10 +75,16 @@ async fn changed_values_and_schema_changes_refuse_reuse() {
             table_id: table.get(),
         })
         .encode(),
-        None,
+        Some(vec![1]),
     )];
     let cached = capture(&catalog, &writes).await.unwrap();
-    assert!(cached.prior.iter().flatten().all(Bytes::is_unique));
+    assert!(
+        cached
+            .prior_values
+            .iter()
+            .filter_map(|(_, prior)| prior.as_ref())
+            .all(Bytes::is_unique)
+    );
     register_file(&catalog, table, "new.parquet").await;
     assert!(!valid(&catalog, &cached).await);
     let cached = capture(&catalog, &schedule_removal(&[999])).await.unwrap();
@@ -114,7 +126,7 @@ async fn absent_batch_provenance_refuses_reuse() {
 }
 
 #[tokio::test]
-async fn large_and_inline_plans_are_not_cached() {
+async fn inline_plans_are_not_held() {
     let catalog = open().await;
     let inline = vec![(
         Key::Inline(InlineKey::Schema {
@@ -125,21 +137,7 @@ async fn large_and_inline_plans_are_not_cached() {
         None,
     )];
     assert!(capture(&catalog, &inline).await.is_none());
-    let large = vec![(
-        Key::current(EntityKey::TableStats { table_id: 1 }).encode(),
-        Some(vec![0; usize::try_from(CACHE_BYTES).unwrap()]),
-    )];
-    assert!(capture(&catalog, &large).await.is_none());
-    let write = catalog.begin_write_tx().unwrap();
-    write
-        .put(&large[0].0, vec![0; usize::try_from(CACHE_BYTES).unwrap()])
-        .unwrap();
-    catalog.commit_write_tx(write).await.unwrap();
-    assert!(
-        capture(&catalog, &[(large[0].0.clone(), None)])
-            .await
-            .is_none()
-    );
+    assert!(capture(&catalog, &schedule_removal(&[999])).await.is_some());
     catalog.close().await.unwrap();
 }
 
@@ -184,5 +182,39 @@ async fn deletes_and_updates_allow_reuse_while_compaction_refuses() {
         .await
         .unwrap();
     assert!(!valid(&catalog, &cached).await, "a compaction re-plans");
+    catalog.close().await.unwrap();
+}
+
+/// Reordering keeps the last write planned for a key, held or not.
+#[tokio::test]
+async fn a_key_written_twice_keeps_its_last_write() {
+    let catalog = open().await;
+    let key = Key::current(EntityKey::TableStats { table_id: 7 }).encode();
+    let writes = vec![(key.clone(), None), (key.clone(), Some(vec![1]))];
+    let kept = capture(&catalog, &writes).await.unwrap();
+    assert_eq!(kept.writes, vec![(key.clone(), Some(vec![1]))]);
+
+    let store = catalog.store();
+    let session = store.begin_commit_session().await.unwrap();
+    let head = commit::header(session.handle()).await.unwrap();
+    let attempt = HeadPreservingAttempt {
+        session: &session,
+        head: &head,
+        transaction_id: 0,
+    };
+    let inline = Key::Inline(InlineKey::Schema {
+        table_id: 1,
+        schema_version: 1,
+    })
+    .encode();
+    let writes = vec![
+        (inline.clone(), Some(vec![2])),
+        (key.clone(), None),
+        (inline.clone(), None),
+    ];
+    match Plan::hold(&attempt, writes, true).await.unwrap() {
+        Held::Unheld(writes) => assert_eq!(writes, vec![(key, None), (inline, None)]),
+        Held::Plan(_) => panic!("an inline plan is not held"),
+    }
     catalog.close().await.unwrap();
 }

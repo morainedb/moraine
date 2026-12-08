@@ -519,20 +519,3 @@ async fn an_expiry_of_a_dead_schema_keeps_the_surviving_schemas_options() {
     assert_eq!(schema_options, vec![Some(kept.get())]);
     catalog.close().await.unwrap();
 }
-
-#[test]
-fn a_plan_above_the_write_ceiling_is_refused_as_splittable() {
-    let files: Vec<u64> = (0..=u64::try_from(MAX_WRITES_PER_MAINTENANCE_COMMIT).unwrap()).collect();
-    let writes = schedule_removal(&files);
-
-    let refused = admit_plan(&writes).unwrap_err();
-    assert!(matches!(refused, Error::Constraint(_)), "{refused}");
-    let text = refused.to_string();
-    assert!(text.contains(" writes, above the "), "{text}");
-    assert!(
-        text.ends_with(" a single commit allows. Split the work into several smaller commits."),
-        "{text}"
-    );
-
-    admit_plan(&writes[1..]).unwrap();
-}
