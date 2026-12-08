@@ -259,10 +259,13 @@ impl MoraineCatalogHandle {
     }
 
     /// Runs `future` on the handle's runtime, attributing events the
-    /// calling thread emits to this handle.
+    /// calling thread emits to this handle. Every entry point boxes the
+    /// future before any frame holds it: a debug build copies a by-value
+    /// future into each frame that moves or polls it, and a request future
+    /// runs to tens of kilobytes on the host's statement stack.
     pub(crate) fn block_on<F: Future>(&self, future: F) -> F::Output {
         let _guard = enter_handle(self.log_id);
-        self.runtime.block_on(future)
+        self.runtime.block_on(Box::pin(future))
     }
 
     /// Runs `future` on the handle's runtime unless cancelled first by
@@ -285,7 +288,7 @@ impl MoraineCatalogHandle {
     {
         let _guard = enter_handle(self.log_id);
         // SAFETY: forwarded caller contract.
-        unsafe { block_on_cancellable_in(&self.runtime, probe, probe_ctx, future) }
+        unsafe { block_on_cancellable_in(&self.runtime, probe, probe_ctx, Box::pin(future)) }
     }
 
     /// Cancels before polling with certainty; after polling, the commit may
@@ -305,6 +308,7 @@ impl MoraineCatalogHandle {
     {
         let started = std::cell::Cell::new(false);
         let stall = crate::abi::take_commit_stall();
+        let future = Box::pin(future);
 
         // SAFETY: forwarded caller contract.
         let result = unsafe {

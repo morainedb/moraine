@@ -810,6 +810,42 @@ fn an_expiry_request_crosses_the_boundary_and_reports_reclaimed_mappings() {
     }
 }
 
+/// Narrower than the test harness's own 2 MiB: a drop-table submit needs
+/// about 1.1 MiB of it in a debug build, and over 2 MiB when the wrappers
+/// hold the request future by value.
+const NARROW_STATEMENT_STACK: usize = 1536 * 1024;
+
+/// A request's wrappers hold its future by pointer, so one copy of it
+/// rides the statement stack rather than one per frame.
+#[test]
+fn a_request_submits_on_a_narrow_statement_stack() {
+    let lake = TempDir::new("commit-request-stack");
+    let path = lake.path().to_path_buf();
+    std::thread::Builder::new()
+        .stack_size(NARROW_STATEMENT_STACK)
+        .spawn(move || {
+            let handle = attach_ok(&path);
+            let mut arena = StrArena::new();
+            let table = seed_table(handle, &mut arena);
+            let (_, mut registered) = register_file(handle, &mut arena, table, "f.parquet", None);
+            let drop = new_request();
+            assert_eq!(add(drop, 5, &[u64_cell(table)]), codes::OK);
+            let (code, mut dropped, err) = submit(handle, drop, head(handle));
+            assert_eq!(code, codes::OK, "{}", message(&err));
+
+            // SAFETY: each receipt and request freed exactly once; detached once.
+            unsafe {
+                moraine_commit_receipt_free(&raw mut registered);
+                moraine_commit_receipt_free(&raw mut dropped);
+                moraine_commit_request_free(drop);
+                moraine_detach(handle);
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
 /// Scheduled deletions this handle's catalog holds, as file ids.
 fn scheduled_files(handle: *mut MoraineCatalogHandle) -> Vec<u64> {
     let handle_ref = attached(handle);
