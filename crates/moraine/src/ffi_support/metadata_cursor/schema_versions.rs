@@ -36,9 +36,8 @@ pub(super) struct Cursor {
     files: Option<FileFloors>,
     phase: Phase,
     missing_legacy: bool,
-    current_version: u64,
+    current_version: Option<u64>,
     complete: bool,
-    current_version_read: bool,
 }
 
 impl Cursor {
@@ -60,8 +59,7 @@ impl Cursor {
             phase: Phase::Stored,
             missing_legacy: false,
             complete,
-            current_version_read: false,
-            current_version: 0,
+            current_version: None,
         })
     }
 
@@ -149,7 +147,7 @@ impl Cursor {
             let Some((mut snapshot, memory)) = snapshots.next().await? else {
                 return Ok(None);
             };
-            self.current_version = snapshot.schema_version;
+            self.current_version = Some(snapshot.schema_version);
             snapshot.schema_changed_table_ids.sort_unstable();
             snapshot.schema_changed_table_ids.dedup();
             self.legacy = Some(LegacyRows {
@@ -185,18 +183,19 @@ impl Cursor {
         if first.is_some_and(|(begin, _)| begin <= begin_snapshot) {
             return Ok(None);
         }
-        if first.is_none() && self.complete && !self.current_version_read {
+        if first.is_none() && self.complete && self.current_version.is_none() {
             // A file without any surviving schema row needs the current version.
             let mut snapshots = OwnedSnapshotCursor::open(self.handle.clone(), None).await?;
+            let mut current_version = 0;
             while let Some((snapshot, _memory)) = snapshots.next().await? {
-                self.current_version = snapshot.schema_version;
+                current_version = snapshot.schema_version;
             }
-            self.current_version_read = true;
+            self.current_version = Some(current_version);
         }
         Ok(Some(SchemaVersionRow {
             table_id,
             begin_snapshot,
-            schema_version: first.map_or(self.current_version, |(_, version)| version),
+            schema_version: first.map_or(self.current_version.unwrap_or(0), |(_, version)| version),
         }))
     }
 }
