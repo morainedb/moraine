@@ -34,13 +34,7 @@ impl Opening {
     }
 
     fn classify(&self, error: object_store::Error) -> object_store::Error {
-        if !self.opened.load(Ordering::Relaxed)
-            && matches!(
-                &error,
-                object_store::Error::PermissionDenied { .. }
-                    | object_store::Error::Unauthenticated { .. }
-            )
-        {
+        if !self.opened.load(Ordering::Relaxed) && refuses_auth(&error) {
             object_store::Error::Generic {
                 store: "moraine",
                 source: Box::new(NonRetryable(Box::new(error))),
@@ -58,6 +52,33 @@ impl Opening {
         stream
             .map(move |result| result.map_err(|error| opening.classify(error)))
             .boxed()
+    }
+}
+
+/// Whether the store refused the request's credentials.
+///
+/// `object_store`'s S3 client maps a 401 or 403 to `Unauthenticated` or
+/// `PermissionDenied` for most requests, but reports a list as `Generic`
+/// around its private request error. That error's status is not public, so
+/// it is read from the message the status-carrying variant prints.
+fn refuses_auth(error: &object_store::Error) -> bool {
+    match error {
+        object_store::Error::PermissionDenied { .. }
+        | object_store::Error::Unauthenticated { .. } => true,
+        object_store::Error::Generic { source, .. } => {
+            let mut current: Option<&(dyn std::error::Error + 'static)> = Some(source.as_ref());
+            while let Some(error) = current {
+                let message = error.to_string();
+                if ["401", "403"].iter().any(|status| {
+                    message.starts_with(&format!("Server returned non-2xx status code: {status} "))
+                }) {
+                    return true;
+                }
+                current = error.source();
+            }
+            false
+        }
+        _ => false,
     }
 }
 

@@ -338,3 +338,82 @@ async fn opening_does_not_retry_an_auth_error_in_a_read_body() {
     assert!(format!("{error:?}").contains("permission fault"));
     assert_eq!(store.refusals.load(Ordering::SeqCst), 1);
 }
+
+/// Serves `status` to every request, as an S3 endpoint does to a request
+/// signed with a key it refuses, and counts the requests.
+async fn refusing_endpoint(status: &'static str) -> (String, Arc<AtomicUsize>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let requests = Arc::new(AtomicUsize::new(0));
+    let counted = requests.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let counted = counted.clone();
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                let mut buffer = [0_u8; 4096];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    match socket.read(&mut buffer).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(read) => request.extend_from_slice(&buffer[..read]),
+                    }
+                }
+                counted.fetch_add(1, Ordering::SeqCst);
+                let body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+                    <Error><Code>SignatureDoesNotMatch</Code></Error>";
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/xml\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    (endpoint, requests)
+}
+
+/// `object_store`'s S3 client reports a refused list as `Generic`, not
+/// `PermissionDenied` or `Unauthenticated`, and a fresh store's open
+/// begins with a list.
+#[tokio::test]
+async fn opening_stops_when_s3_refuses_a_list() {
+    for status in ["403 Forbidden", "401 Unauthorized"] {
+        let (endpoint, requests) = refusing_endpoint(status).await;
+        let store: Arc<dyn ObjectStore> = Arc::new(
+            object_store::aws::AmazonS3Builder::new()
+                .with_endpoint(endpoint)
+                .with_allow_http(true)
+                .with_bucket_name("lake")
+                .with_region("us-east-1")
+                .with_access_key_id("key")
+                .with_secret_access_key("refused")
+                .build()
+                .unwrap(),
+        );
+        for read_only in [false, true] {
+            let opened = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                if read_only {
+                    Catalog::open_read_only(store.clone(), options())
+                        .await
+                        .map(drop)
+                } else {
+                    Catalog::open(store.clone(), options()).await.map(drop)
+                }
+            })
+            .await;
+            let Ok(result) = opened else {
+                panic!(
+                    "{status}: opening (read_only: {read_only}) retried a refused list; \
+                     {} requests",
+                    requests.load(Ordering::SeqCst)
+                );
+            };
+            assert!(result.is_err(), "{status}: a refused store must not open");
+        }
+    }
+}
