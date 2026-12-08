@@ -22,10 +22,9 @@ Reuse of fetched bytes is the block cache's job, described below.
 
 **Writer scopes.** A read-write handle reads through a SlateDB `DbSnapshot`
 taken at scope open. The snapshot pins the writer's view without loading any
-catalog entity. A staged transaction overlays its pending rows on that fixed
-view, and coalesced commits fold earlier members' pending writes into each
-member's premises. Nothing a committer reads is cached past the operation that
-read it.
+catalog entity. Coalesced commits fold earlier members' pending writes
+into each member's premises. Nothing a committer reads is cached past the
+operation that read it.
 
 **Single-writer reader scopes.** An independent reader cannot take a
 `DbSnapshot`, so it reads through a `DbReader` of its own.
@@ -159,7 +158,7 @@ agree even when another connection commits between them.
 
 A cursor over the two snapshot tables opens at a floor, the first snapshot id
 it reads, which the shim pushes from a `snapshot_id` comparison against a
-constant, inside a staged transaction as well. DuckLake's commit-time conflict
+constant. DuckLake's commit-time conflict
 check bounds both of its arms by the transaction's start snapshot, and the
 shim answers DuckLake's head lookup from the stamp the metadata transaction
 pinned, so neither reads every retained snapshot.
@@ -218,7 +217,7 @@ snapshot id, and the core compares it against the head inside the same
 consistent read that serves the scan. The shim recognizes the filter shape and
 consumes nothing: DuckLake keeps applying its filter, so an over-generous
 recognition costs a wider read and never a wrong row. The narrowing applies
-only inside a staged transaction, whose read point is pinned. A plain reader
+only inside a metadata transaction, whose read point is pinned. A plain reader
 resolves its head per scan and does not narrow.
 
 ## Block cache
