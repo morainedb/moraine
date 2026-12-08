@@ -72,6 +72,14 @@ first chunk for that version. It is stored, never derived from the
 catalog's column metadata, so a chunk decodes identically however the
 DuckLake-type to Arrow-type mapping changes later.
 
+A version's schema is fixed once its first chunk is written; a commit staging
+a different one for that version is refused. The comparison ignores the zone
+labels of timestamps: DuckDB renders a `TIMESTAMPTZ` with the session's
+`TimeZone` setting, which is display state over values that are UTC instants
+either way, and records written under one session zone must keep accepting
+rows from another. The extension encodes the label as `UTC` so the bytes
+agree across sessions.
+
 Buffer compression stays off. SlateDB's block compression reclaims
 cross-chunk redundancy at rest.
 

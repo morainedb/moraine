@@ -2,12 +2,12 @@
 //! it. Inline chunks carry no row-id column; ids are dense from the chunk's
 //! recorded start.
 
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::Arc};
 
 use arrow::{
     array::RecordBatch,
     buffer::Buffer,
-    datatypes::SchemaRef,
+    datatypes::{DataType, Field, Fields, Schema, SchemaRef},
     ipc::{
         reader::{StreamReader, read_record_batch},
         root_as_message,
@@ -40,6 +40,65 @@ pub(crate) fn decode_inline_schema(schema_ipc: Bytes) -> Result<SchemaRef> {
             .map_err(corrupt("inline schema"))?
             .schema(),
     )
+}
+
+/// Whether `staged` is the schema `recorded` holds: byte for byte, or
+/// differing only in the zone labels of its timestamps. The zone on a zoned
+/// timestamp is session display state; the values are UTC instants either
+/// way. Bytes that decode as no schema agree with nothing.
+pub(crate) fn inline_schemas_agree(recorded: &[u8], staged: &[u8]) -> bool {
+    if recorded == staged {
+        return true;
+    }
+    let decoded = |bytes: &[u8]| {
+        decode_inline_schema(Bytes::copy_from_slice(bytes))
+            .ok()
+            .map(|schema| without_time_zones(&schema))
+    };
+    match (decoded(recorded), decoded(staged)) {
+        (Some(recorded), Some(staged)) => recorded == staged,
+        _ => false,
+    }
+}
+
+/// `schema` with every timestamp's zone label erased, through nested types.
+fn without_time_zones(schema: &Schema) -> Schema {
+    fn field(field: &Field) -> Field {
+        field.clone().with_data_type(data_type(field.data_type()))
+    }
+    fn fields(fields: &Fields) -> Fields {
+        fields.iter().map(|inner| Arc::new(field(inner))).collect()
+    }
+    fn data_type(of: &DataType) -> DataType {
+        match of {
+            DataType::Timestamp(unit, Some(_)) => DataType::Timestamp(*unit, None),
+            DataType::List(inner) => DataType::List(Arc::new(field(inner))),
+            DataType::ListView(inner) => DataType::ListView(Arc::new(field(inner))),
+            DataType::LargeList(inner) => DataType::LargeList(Arc::new(field(inner))),
+            DataType::LargeListView(inner) => DataType::LargeListView(Arc::new(field(inner))),
+            DataType::FixedSizeList(inner, size) => {
+                DataType::FixedSizeList(Arc::new(field(inner)), *size)
+            }
+            DataType::Struct(inner) => DataType::Struct(fields(inner)),
+            DataType::Map(inner, sorted) => DataType::Map(Arc::new(field(inner)), *sorted),
+            DataType::Union(inner, mode) => DataType::Union(
+                inner
+                    .iter()
+                    .map(|(id, inner)| (id, Arc::new(field(inner))))
+                    .collect(),
+                *mode,
+            ),
+            DataType::Dictionary(key, value) => {
+                DataType::Dictionary(key.clone(), Box::new(data_type(value)))
+            }
+            DataType::RunEndEncoded(ends, values) => {
+                DataType::RunEndEncoded(Arc::new(field(ends)), Arc::new(field(values)))
+            }
+            other => other.clone(),
+        }
+    }
+
+    Schema::new_with_metadata(fields(schema.fields()), schema.metadata().clone())
 }
 
 /// Decodes an inline-insert Arrow body — `[u32-le message length][record-

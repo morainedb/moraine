@@ -114,6 +114,53 @@ fn ducklake_inline_data_round_trip_through_flush() {
 /// projection, and the Arrow IPC inline path carries the values. Read
 /// back through scalar extractors so the comma-splitting `csv_rows`
 /// never sees a nested value's internal commas.
+/// Inlined `TIMESTAMPTZ` rows commit from sessions whose `TimeZone` differs
+/// from the one that registered the table, and read back as the same
+/// instants.
+#[test]
+#[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
+fn ducklake_inlined_timestamptz_accepts_inserts_from_another_time_zone() {
+    let dir = TempDir::new("inline-tz-store");
+    let data_dir = TempDir::new("inline-tz-data");
+    let store = dir.path();
+    let data_path = data_dir.path();
+
+    run_ducklake_sql(
+        store,
+        data_path,
+        "SET TimeZone = 'UTC'; \
+         CREATE TABLE lake.main.events (id BIGINT, occurred TIMESTAMPTZ); \
+         INSERT INTO lake.main.events VALUES (1, TIMESTAMPTZ '2024-01-01 00:00:00+00');",
+    );
+    run_ducklake_sql(
+        store,
+        data_path,
+        "SET TimeZone = 'America/New_York'; \
+         INSERT INTO lake.main.events VALUES (2, TIMESTAMPTZ '2024-01-01 01:00:00+00');",
+    );
+    run_ducklake_sql(
+        store,
+        data_path,
+        "SET TimeZone = 'Etc/UTC'; \
+         INSERT INTO lake.main.events VALUES (3, TIMESTAMPTZ '2024-01-01 02:00:00+00');",
+    );
+
+    let rows = csv_rows(&run_ducklake_sql(
+        store,
+        data_path,
+        "SET TimeZone = 'UTC'; \
+         SELECT id, occurred::VARCHAR FROM lake.main.events ORDER BY id;",
+    ));
+    assert_eq!(
+        rows,
+        vec![
+            vec!["1", "2024-01-01 00:00:00+00"],
+            vec!["2", "2024-01-01 01:00:00+00"],
+            vec!["3", "2024-01-01 02:00:00+00"],
+        ]
+    );
+}
+
 #[test]
 #[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
 fn ducklake_inline_nested_types_round_trip_through_flush() {
