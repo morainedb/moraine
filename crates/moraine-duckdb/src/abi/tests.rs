@@ -2721,9 +2721,13 @@ fn a_cancelled_dry_run_raise_is_a_plain_interrupt() {
 /// unknown outcome rather than a plain interrupt.
 #[test]
 fn a_raise_cancelled_after_it_began_reports_an_unknown_outcome() {
-    unsafe extern "C" fn from_the_second_poll(context: *mut c_void) -> bool {
-        // SAFETY: the test passes a live counter.
-        unsafe { &*context.cast::<AtomicU64>() }.fetch_add(1, Ordering::SeqCst) >= 1
+    // Counting polls would race the interrupt interval's first tick, which
+    // can fire before the commit future is polled once; after the first
+    // interval the commit has certainly begun its stall.
+    unsafe extern "C" fn once_the_commit_has_begun(context: *mut c_void) -> bool {
+        // SAFETY: the test passes a live start instant.
+        unsafe { &*context.cast::<std::time::Instant>() }.elapsed()
+            >= std::time::Duration::from_millis(50)
     }
 
     let dir = TempDir::new("raise-cancelled");
@@ -2731,7 +2735,7 @@ fn a_raise_cancelled_after_it_began_reports_an_unknown_outcome() {
     let handle = attach_ok(dir.path());
     let before = snapshot_id_of(handle);
 
-    let polls = AtomicU64::new(0);
+    let started = std::time::Instant::now();
     moraine_fault_stall_next_commit(5_000);
     let mut from = ptr::null_mut();
     let mut to = ptr::null_mut();
@@ -2742,8 +2746,8 @@ fn a_raise_cancelled_after_it_began_reports_an_unknown_outcome() {
         moraine_raise_catalog_version(
             handle,
             false,
-            Some(from_the_second_poll),
-            (&raw const polls).cast_mut().cast(),
+            Some(once_the_commit_has_begun),
+            (&raw const started).cast_mut().cast(),
             &raw mut from,
             &raw mut to,
             &raw mut err,
