@@ -30,7 +30,7 @@ use crate::{
         read as store_read,
     },
     telemetry::milliseconds,
-    transaction::{commit, maintenance_status, staged::inline::inline_schema_undrop_write},
+    transaction::{commit, inline::writes::inline_schema_undrop_write, maintenance_status},
 };
 
 /// Batches between two progress records of one dead-range sweep.
@@ -662,7 +662,7 @@ impl Catalog {
     pub(super) async fn index_head(&self) -> Result<crate::CatalogSnapshot> {
         let scope = self.index_read_scope().await?;
         let session = scope.reads().begin_read().await?;
-        let mut view = crate::transaction::staged::dependencies::header(session.handle()).await?;
+        let mut view = commit::header(session.handle()).await?;
         let mut records = session
             .handle()
             .scan_prefix(

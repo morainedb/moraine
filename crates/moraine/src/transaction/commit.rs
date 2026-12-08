@@ -853,6 +853,20 @@ pub(crate) async fn read_head_id(tx: ReadHandle<'_>) -> Result<u64> {
     Ok(read_head_value(tx).await?.snapshot_id)
 }
 
+/// The head's snapshot record and batch count, with no entity decoded.
+pub(crate) async fn header(handle: ReadHandle<'_>) -> Result<CatalogSnapshot> {
+    refuse_mid_migration(handle).await?;
+    let head = read_head_value(handle).await?;
+    let snapshot = read::read_snapshot(handle, head.snapshot_id)
+        .await?
+        .ok_or_else(|| Error::Corruption("catalog head has no snapshot".into()))?;
+    Ok(CatalogSnapshot {
+        snapshot,
+        batch_seq: head.batch_seq,
+        ..CatalogSnapshot::default()
+    })
+}
+
 /// The head write every batch carries: the snapshot id it leaves at head
 /// (unchanged for a maintenance batch) and a batch count one above the one
 /// standing. `sys/head` is the single conflict anchor.
@@ -1139,12 +1153,14 @@ pub(crate) type StagedWrite = (Vec<u8>, Option<Vec<u8>>);
 mod diff;
 mod fold;
 mod group;
+pub(crate) mod head_preserving;
 use diff::diff_options;
-pub(crate) use diff::{Touched, diff_touched, diff_writes};
+pub(crate) use diff::diff_writes;
 use group::Outcome;
 pub(crate) use group::{
     Batch, Coalescer, DemandGroup, DemandMember, ScopedMember, StageOnto, Staging,
 };
+pub(crate) use head_preserving::{HeadPreservingAttempt, commit_head_preserving};
 
 /// What a batch's durable write did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1344,7 +1360,7 @@ fn derive_index_entries<'a>(
     base: &'a CatalogSnapshot,
     derive: &'a DeriveContext,
 ) -> futures::future::BoxFuture<'a, Result<Option<index_maintenance::StagedEntries>>> {
-    use crate::transaction::staged::index_upkeep;
+    use crate::transaction::index_upkeep;
 
     Box::pin(async move {
         let inputs = index_upkeep::MaintenanceInputs::from_transaction(parts, base);

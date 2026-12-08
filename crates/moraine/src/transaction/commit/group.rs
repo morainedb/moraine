@@ -113,7 +113,7 @@ pub(crate) enum Staging {
 }
 
 /// Something that can stage itself onto a forming batch: a slice of verb
-/// closures, or a staged-row member.
+/// closures, or a request member.
 pub(crate) trait StageOnto {
     async fn stage_onto(
         &self,
@@ -338,7 +338,7 @@ impl Batch {
 
     async fn open(db: &Store, _projections: &std::sync::RwLock<ProjectionCache>) -> Result<Self> {
         let db_tx = db.begin_commit_session().await?;
-        let base = match crate::transaction::staged::dependencies::header(db_tx.handle()).await {
+        let base = match super::header(db_tx.handle()).await {
             Ok(base) => Arc::new(base),
             Err(err) => {
                 db_tx.rollback();

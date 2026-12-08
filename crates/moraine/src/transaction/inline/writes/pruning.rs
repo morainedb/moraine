@@ -6,34 +6,15 @@ use std::{
 };
 
 use super::{
-    CommitSession, Error, InlineKey, InlineOperation, Key, ProjectionCache, Result, RowOperation,
-    commit, inline_chunk_range_delete, inline_chunk_range_write, inline_insert_write,
+    CommitSession, Error, InlineKey, InlineOperation, Key, ProjectionCache, Result, commit,
+    inline_chunk_range_delete, inline_chunk_range_write, inline_insert_write,
     materialize_inline_rows, proto, prune_removed_tombstones, reconcile_chunk_directory,
     store_inline,
 };
 use crate::data_file::{decode_inline_schema, slice_inline_batch};
 
-/// Selected `(schema_version, row_id, begin_snapshot)` identities per table.
-pub(super) fn selections(ops: &[RowOperation]) -> BTreeMap<u64, BTreeSet<(u64, u64, u64)>> {
-    let mut selections: BTreeMap<u64, BTreeSet<(u64, u64, u64)>> = BTreeMap::new();
-    for op in ops {
-        if let RowOperation::InlineRowsDelete {
-            table_id,
-            schema_version,
-            rows,
-        } = op
-        {
-            selections.entry(*table_id).or_default().extend(
-                rows.iter()
-                    .map(|&(row_id, begin)| (*schema_version, row_id, begin)),
-            );
-        }
-    }
-    selections
-}
-
 /// Rewrites the chunks holding `selected` without those rows.
-pub(super) async fn translate(
+pub(crate) async fn translate(
     db_tx: &CommitSession,
     projections: &std::sync::RwLock<ProjectionCache>,
     table_id: u64,

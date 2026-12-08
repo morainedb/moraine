@@ -472,9 +472,9 @@ typedef struct MoraineMemoryTally {
   uint64_t cache_block_bytes;
   // Process-wide parsed Parquet metadata occupancy.
   uint64_t auxiliary_metadata_bytes;
-  // Equality-index entries derived by the last staged-row commit.
+  // Equality-index entries derived by the last commit.
   uint64_t last_commit_index_entries;
-  // Encoded bytes in the last staged-row commit batch.
+  // Encoded bytes in the last commit's batch.
   uint64_t last_commit_staged_bytes;
 } MoraineMemoryTally;
 

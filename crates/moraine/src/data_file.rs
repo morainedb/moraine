@@ -14,7 +14,7 @@ mod columns;
 mod data_store;
 mod delete_file;
 mod entries;
-mod inline_batch;
+pub(crate) mod inline_batch;
 mod inline_rows;
 mod located_rows;
 mod metrics;
@@ -63,10 +63,6 @@ use parquet::{
 };
 
 pub use crate::data_file::data_store::DataStore;
-#[cfg(test)]
-pub(crate) use crate::data_file::inline_batch::{
-    inline_batch_decode_count, inline_schema_decode_count,
-};
 pub(crate) use crate::data_file::{
     auxiliary_cache::{
         install as install_auxiliary, occupancy as auxiliary_occupancy, row_summary_occupancy,

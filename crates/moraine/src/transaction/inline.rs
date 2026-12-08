@@ -6,6 +6,10 @@ use std::collections::{HashMap, HashSet};
 
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt, stream};
+use writes::{
+    inline_chunk_range_write, inline_inline_delete_write, inline_insert_write,
+    inline_schema_undrop_write, inline_schema_write, translate_inline_flush_delete,
+};
 
 use crate::{
     catalog::projection::ProjectionCache,
@@ -14,15 +18,10 @@ use crate::{
         inline as store_inline,
         key::{InlineKey, InlineOperation, Key},
     },
-    transaction::{
-        commit::StagedWrite,
-        session::CommitSession,
-        staged::inline::{
-            inline_chunk_range_write, inline_inline_delete_write, inline_insert_write,
-            inline_schema_undrop_write, inline_schema_write, translate_inline_flush_delete,
-        },
-    },
+    transaction::{commit::StagedWrite, session::CommitSession},
 };
+
+pub(crate) mod writes;
 
 /// One inline-subspace mutation staged by a commit closure.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -200,13 +199,7 @@ async fn deregister_emptied_version(
     if remaining {
         return Ok(());
     }
-    crate::transaction::staged::inline::translate_inline_schema_drop(
-        db_tx,
-        table_id,
-        schema_version,
-        writes,
-    )
-    .await
+    writes::translate_inline_schema_drop(db_tx, table_id, schema_version, writes).await
 }
 
 /// Stages an inserted chunk's body and its row-id range.
@@ -321,10 +314,7 @@ async fn drop_empty_superseded_versions(
             && !with_rows.contains(&version)
             && !registering.contains(&(table_id, version))
         {
-            crate::transaction::staged::inline::translate_inline_schema_drop(
-                db_tx, table_id, version, writes,
-            )
-            .await?;
+            writes::translate_inline_schema_drop(db_tx, table_id, version, writes).await?;
         }
     }
     Ok(())

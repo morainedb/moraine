@@ -1,23 +1,25 @@
-//! Inline-data translation: turning staged inline operations into their
-//! `inline/*` store writes.
+//! The `inline/*` store writes: record builders and the translations that
+//! read a table's inline records to decide what goes.
 
-mod pruning;
+pub(crate) mod pruning;
 
 use std::collections::{BTreeSet, HashSet};
 
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt, stream};
 
-use super::{
-    EntityKey, Error, InlineKey, InlineOperation, Key, Result, RowOperation, TableKind, commit,
-    decode::decode_hard_delete, materialize_inline_rows, proto, store_inline, value,
-};
 use crate::{
     catalog::{
-        inline::{InlineRow, materialize_locator_rows},
+        inline::{InlineRow, materialize_inline_rows, materialize_locator_rows},
         projection::{self, ProjectionCache},
     },
-    transaction::session::CommitSession,
+    error::{Error, Result},
+    store::{
+        inline as store_inline,
+        key::{InlineKey, InlineOperation, Key},
+        proto, value,
+    },
+    transaction::{commit, session::CommitSession},
 };
 
 /// Independent per-table inline scans kept in flight during translation.
@@ -247,33 +249,10 @@ fn reconcile_chunk_directory(
     Ok(())
 }
 
-/// The `(table_id, data_file_id)` of every data file this commit
-/// hard-deletes (not merely ends) from the catalog.
-fn gather_pruned_data_files(ops: &[RowOperation]) -> Result<BTreeSet<(u64, u64)>> {
-    let mut pruned = BTreeSet::new();
-    for op in ops {
-        if let RowOperation::Delete {
-            table: TableKind::DataFile,
-            cells,
-        } = op
-            && let (
-                EntityKey::File {
-                    table_id,
-                    data_file_id,
-                },
-                _,
-            ) = decode_hard_delete(TableKind::DataFile, cells)?
-        {
-            pruned.insert((table_id, data_file_id));
-        }
-    }
-    Ok(pruned)
-}
-
 /// Removes the live `inline/file_delete` records targeting any data file
 /// this commit prunes. A pruned file carrying no inlined deletion is the
 /// ordinary case, not an error.
-async fn translate_pruned_file_delete_cascade(
+pub(crate) async fn translate_pruned_file_delete_cascade(
     db_tx: &CommitSession,
     pruned: &BTreeSet<(u64, u64)>,
 ) -> Result<Vec<commit::StagedWrite>> {
@@ -308,7 +287,7 @@ async fn translate_pruned_file_delete_cascade(
 /// Removes `table_id`'s `inline/file_delete` records and the existence
 /// marker with them, so the name resolves to nothing rather than to an
 /// empty table. Its other `inline/*` records are the sweep's.
-pub(super) async fn translate_inline_file_delete_table_drop(
+pub(crate) async fn translate_inline_file_delete_table_drop(
     db_tx: &CommitSession,
     table_id: u64,
     writes: &mut Vec<commit::StagedWrite>,
@@ -615,54 +594,5 @@ pub(crate) fn inline_file_delete_write(
     )
 }
 
-/// Translates every staged inline op into direct `inline/*` key writes, a
-/// separate pass from `translate` since inline records are never diffed.
-/// `db_tx` is read at its pre-commit state, before any of this commit's
-/// own writes are staged onto it.
-pub(super) async fn translate_inline(
-    db_tx: &CommitSession,
-    projections: &std::sync::RwLock<ProjectionCache>,
-    ops: &[RowOperation],
-) -> Result<Vec<commit::StagedWrite>> {
-    let mut writes = Vec::new();
-    for (&table_id, selection) in &pruning::selections(ops) {
-        writes.extend(pruning::translate(db_tx, projections, table_id, selection).await?);
-    }
-
-    let pruned = gather_pruned_data_files(ops)?;
-    let cascade = async {
-        if pruned.is_empty() {
-            Ok(Vec::new())
-        } else {
-            translate_pruned_file_delete_cascade(db_tx, &pruned).await
-        }
-    };
-    // Drops name a table and scan `db_tx` for the keys to remove; they
-    // run together and land last.
-    let scoped = stream::iter(ops.iter().map(|op| async move {
-        let mut writes = Vec::new();
-        match op {
-            RowOperation::InlineFileDeleteTableDrop { table_id } => {
-                translate_inline_file_delete_table_drop(db_tx, *table_id, &mut writes).await?;
-            }
-            RowOperation::InlineSchemaDrop {
-                table_id,
-                schema_version,
-            } => {
-                translate_inline_schema_drop(db_tx, *table_id, *schema_version, &mut writes)
-                    .await?;
-            }
-            RowOperation::Insert { .. }
-            | RowOperation::Delete { .. }
-            | RowOperation::InlineRowsDelete { .. } => {}
-        }
-        Ok::<_, Error>(writes)
-    }))
-    .buffer_unordered(INLINE_TRANSLATION_CONCURRENCY)
-    .try_collect::<Vec<_>>();
-
-    let (cascade_writes, scoped_writes) = futures::try_join!(cascade, scoped)?;
-    writes.extend(cascade_writes);
-    writes.extend(scoped_writes.into_iter().flatten());
-    Ok(writes)
-}
+#[cfg(test)]
+mod tests;

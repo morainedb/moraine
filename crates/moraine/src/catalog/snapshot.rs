@@ -1180,33 +1180,6 @@ impl CatalogSnapshot {
         );
     }
 
-    /// Drops the variant entries every column of `data_file_id` carries,
-    /// returning the columns that held any. A delete against
-    /// `ducklake_file_variant_stats` reaches rows that live inside their
-    /// column's record, so it edits those records rather than removing any.
-    pub(crate) fn clear_file_variant_stats(
-        &mut self,
-        table_id: u64,
-        data_file_id: u64,
-    ) -> Vec<u64> {
-        let Some(per_table) = self.file_column_stats.get_mut(&table_id) else {
-            return Vec::new();
-        };
-        let columns: Vec<u64> = per_table
-            .iter()
-            .filter(|((file, _), value)| *file == data_file_id && !value.variant_stats.is_empty())
-            .map(|((_, column_id), _)| *column_id)
-            .collect();
-        for column_id in &columns {
-            if let Some(value) = per_table.get_mut(&(data_file_id, *column_id)) {
-                // The record set shares this value: clearing copies it into
-                // this generation and leaves the scan's copy alone.
-                Arc::make_mut(value).variant_stats.clear();
-            }
-        }
-        columns
-    }
-
     pub(crate) fn remove_file_column_stats(
         &mut self,
         table_id: u64,
@@ -2287,5 +2260,33 @@ mod tests {
             !view.options.contains_key(&(2, 1)),
             "table options die with the table"
         );
+    }
+
+    /// Removing a statistics record a second time leaves the live count
+    /// where the first removal put it.
+    #[test]
+    fn repeated_statistics_removals_decrement_the_live_count_once() {
+        let mut state = CatalogSnapshot::default();
+        state.put_table_column_stats(TableColumnStatsValue {
+            table_id: 1,
+            column_id: 2,
+            ..Default::default()
+        });
+        state.put_file_column_stats(FileColumnStatsValue {
+            table_id: 1,
+            data_file_id: 3,
+            column_id: 2,
+            ..Default::default()
+        });
+        assert_eq!(state.live_entity_count(), 2);
+
+        for _ in 0..2 {
+            state.remove_table_column_stats(1, 2);
+            assert_eq!(state.live_entity_count(), 1);
+        }
+        for _ in 0..2 {
+            state.remove_file_column_stats(1, 3, 2);
+            assert_eq!(state.live_entity_count(), 0);
+        }
     }
 }

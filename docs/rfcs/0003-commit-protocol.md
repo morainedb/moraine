@@ -223,17 +223,17 @@ public API](0002-public-api.md).
 
 Snapshot expiry and scheduled-file removal arrive as the request operations
 `ExpireSnapshots` and `RemoveScheduledFiles`, alone in their request. The
-core plans the cascade [maintenance](0010-maintenance.md) specifies as row
-operations against the `ducklake_*` row shapes, an internal form that
-`StagedTransaction` translates onto the keyed layout. No client authors rows:
-the row form has no entry point over the ABI.
+core plans the cascade [maintenance](0010-maintenance.md) specifies directly
+as store writes against the head: key deletes for every record no surviving
+snapshot can see, rewritten container records where an embedded entry dies
+alone, and a schedule record per file. No row form exists between the plan
+and the keyed layout.
 
-A maintenance commit derives nothing from the head: it mints no snapshot,
-`sys/head` keeps its snapshot id while its batch count advances, and a
-`ducklake_snapshot` insert or any versioned-entity insert or update in it is
-refused with `Error::Constraint`. Losing the head race is moraine's to
-re-drive, up to `MAX_HEAD_PRESERVING_ATTEMPTS` of 10 with the commit backoff,
-the same rows re-translated against the head it finds.
+A maintenance commit is head-preserving: it mints no snapshot, and `sys/head`
+keeps its snapshot id while its batch count advances. Expiring the head
+itself is refused with `Error::Constraint`. Losing the head race is moraine's
+to re-drive, up to `MAX_HEAD_PRESERVING_ATTEMPTS` of 10 with the commit
+backoff, the cascade re-planned against the head it finds.
 
 A member whose own race is lost while staging declines: a `CommitConflict`
 raised during staging leaves the forming batch as it found it, and only that

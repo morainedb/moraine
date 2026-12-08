@@ -68,8 +68,7 @@ bool IsTransactionConflict(const duckdb::QueryResult &result) {
 // This refusal happens before the commit is staged; shrinking it is safe.
 bool IsOversizedCommit(const std::string &error) {
 	return error.find("commit stages ") != std::string::npos &&
-	       error.find(" operations, counted as inserts plus twice the updates plus deletes, above the ") !=
-	           std::string::npos &&
+	       error.find(" writes, above the ") != std::string::npos &&
 	       error.find(" a single commit allows. Split the work into several smaller commits.") != std::string::npos &&
 	       duckdb::StringUtil::Lower(error).find("commit outcome unknown") == std::string::npos;
 }

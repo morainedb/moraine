@@ -2,8 +2,10 @@
 //! write, with conflict classification and bounded benign-race retry.
 
 pub(crate) mod commit;
+pub(crate) mod expiry;
 pub(crate) mod file_targets;
 pub(crate) mod index_maintenance;
+pub(crate) mod index_upkeep;
 pub(crate) mod inline;
 pub(crate) mod maintenance_status;
 pub(crate) mod migration;
@@ -15,7 +17,6 @@ pub(crate) mod request;
 pub(crate) mod row_id_bounds;
 pub(crate) mod scoped;
 pub(crate) mod session;
-pub(crate) mod staged;
 pub(crate) mod verbs;
 pub(crate) mod wal_move;
 
@@ -27,6 +28,8 @@ pub use request::{
 };
 pub(crate) use verbs::EncodedIndexEntry;
 pub(crate) mod demand;
+#[cfg(test)]
+pub(crate) mod fixtures;
 pub use wal_move::WalStoreMove;
 
 pub(crate) mod table_read;

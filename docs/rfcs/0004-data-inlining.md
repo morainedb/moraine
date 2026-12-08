@@ -94,8 +94,8 @@ the table's `file_delete_table` marker. The marker is written idempotently
 by every path that stages a deletion into the table or removes one from
 it, so a store written before the marker heals on its first flush.
 
-Expiry prunes exact `(schema_version, row_id, begin_snapshot)` identities
-through `RowOperation::InlineRowsDelete`, rewriting a partial chunk into
+Expiry prunes exact `(schema_version, row_id, begin_snapshot)` identities,
+rewriting a partial chunk into
 surviving dense runs without changing their versions. No flush is required.
 A pruned data file takes the `file_delete` records targeting it with it.
 

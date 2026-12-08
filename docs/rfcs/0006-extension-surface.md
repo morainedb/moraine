@@ -184,8 +184,8 @@ seed it through the `moraine` crate.
 With inlining on, DuckLake creates and drives per-table physical tables named
 `ducklake_inlined_data_<table_id>_<schema_version>` and
 `ducklake_inlined_delete_<table_id>`. The shim recognizes both families by
-pattern in `cpp/inline_tables.cpp` and routes them through the same staged path
-into the `inline/*` keyspace, as specified in
+pattern in `cpp/inline_tables.cpp` and routes them through the same commit
+request into the `inline/*` keyspace, as specified in
 [data inlining](0004-data-inlining.md).
 
 ## Commit routing

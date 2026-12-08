@@ -611,9 +611,9 @@ pub struct MoraineMemoryTally {
     pub cache_block_bytes: u64,
     /// Process-wide parsed Parquet metadata occupancy.
     pub auxiliary_metadata_bytes: u64,
-    /// Equality-index entries derived by the last staged-row commit.
+    /// Equality-index entries derived by the last commit.
     pub last_commit_index_entries: u64,
-    /// Encoded bytes in the last staged-row commit batch.
+    /// Encoded bytes in the last commit's batch.
     pub last_commit_staged_bytes: u64,
 }
 

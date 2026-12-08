@@ -1,8 +1,11 @@
-//! Equality-index upkeep for staged commits: deriving entry adds and
-//! removals from registered files and inline chunks by scoped-reading
-//! them.
+//! Equality-index upkeep for commits: deriving entry adds and removals
+//! from registered files and inline chunks by scoped-reading them.
 
-use std::{collections::BTreeSet, time::Instant};
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    sync::Arc,
+    time::Instant,
+};
 
 use arrow::datatypes::SchemaRef;
 use bytes::Bytes;
@@ -13,14 +16,21 @@ use futures::{
 };
 use tokio::sync::OnceCell;
 
-use super::{
-    Arc, CatalogSnapshot, ColumnInfo, DataStore, Error, HashMap, HashSet, IndexInfo,
-    InlineOperation, ReadHandle, Result, StagedEntries, StagedIndexEntry, TableId, commit,
-    data_file, inline::inline_chunk_range_write, proto, stage_index_entry_stream, store_inline,
-};
 use crate::{
-    catalog::projection::{self, ProjectionCache},
-    transaction::{operations::ChangeSet, session::CommitSession},
+    catalog::{
+        CatalogSnapshot, ColumnInfo, IndexInfo, TableId,
+        projection::{self, ProjectionCache},
+    },
+    data_file::{self, DataStore},
+    error::{Error, Result},
+    store::{handle::ReadHandle, inline as store_inline, key::InlineOperation, proto},
+    transaction::{
+        commit,
+        index_maintenance::{StagedEntries, StagedIndexEntry, stage_index_entry_stream},
+        inline::{InlineStage, writes::inline_chunk_range_write},
+        operations::ChangeSet,
+        session::CommitSession,
+    },
 };
 
 /// How many files one upkeep phase reads at once.
@@ -104,7 +114,7 @@ impl<'a> MaintenanceInputs<'a> {
         inputs.file_changes(state, base);
         for op in &parts.inline_ops {
             match op {
-                super::super::inline::InlineStage::Schema {
+                InlineStage::Schema {
                     table_id,
                     schema_version,
                     arrow_schema,
@@ -113,7 +123,7 @@ impl<'a> MaintenanceInputs<'a> {
                         .pending_schemas
                         .insert((*table_id, *schema_version), arrow_schema.as_slice());
                 }
-                super::super::inline::InlineStage::Insert {
+                InlineStage::Insert {
                     table_id,
                     schema_version,
                     begin_snapshot,
@@ -131,7 +141,7 @@ impl<'a> MaintenanceInputs<'a> {
                         body: InlineBody::Slice(arrow_body),
                     },
                 )),
-                super::super::inline::InlineStage::Tombstone {
+                InlineStage::Tombstone {
                     table_id, row_id, ..
                 } => inputs.inline_deletes.push((*table_id, *row_id)),
                 _ => {}
@@ -1689,71 +1699,4 @@ pub(super) fn index_positions(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn owned_inline_body_keeps_its_allocation() {
-        let body = vec![1, 2, 3, 4];
-        let pointer = body.as_ptr();
-
-        let bytes = InlineBody::Owned(Bytes::from(body)).into_bytes();
-
-        assert_eq!(bytes.as_ptr(), pointer);
-    }
-
-    /// A prefetch that names a version with no schema record does not fail;
-    /// only the chunk that decodes against it does, while the recorded
-    /// versions it fetched are served without another store read.
-    #[tokio::test]
-    async fn prefetch_leaves_missing_schema_errors_to_the_chunk_that_needs_them() {
-        use object_store::memory::InMemory;
-        use slatedb::IsolationLevel;
-
-        use crate::store::{
-            key::{InlineKey, Key},
-            open::StoreBuilder,
-            value,
-        };
-
-        let (db, _) = StoreBuilder::new("t", Arc::new(InMemory::new()))
-            .open_writer()
-            .await
-            .unwrap();
-        let schema = arrow::datatypes::Schema::new(vec![arrow::datatypes::Field::new(
-            "id",
-            arrow::datatypes::DataType::Int64,
-            false,
-        )]);
-        let schema_ipc = super::super::tests::inline_schema_ipc(&schema);
-        let tx = db.begin(IsolationLevel::Snapshot).unwrap();
-        tx.put(
-            Key::Inline(InlineKey::Schema {
-                table_id: 7,
-                schema_version: 1,
-            })
-            .encode(),
-            value::encode_value(&proto::InlineSchemaValue {
-                same_as_version: None,
-                arrow_schema: schema_ipc.into(),
-            }),
-        )
-        .unwrap();
-        tx.commit().await.unwrap();
-
-        let pending = HashMap::new();
-        let cache = InlineSchemaCache::new(&pending);
-        let tx = CommitSession::folder(db.begin(IsolationLevel::Snapshot).unwrap());
-        cache.prefetch(&tx, [(7, 1), (7, 2)]).await;
-
-        let decoded = cache.get(&tx, 7, 1).await.unwrap();
-        assert_eq!(decoded.fields().len(), 1);
-        assert!(matches!(
-            cache.get(&tx, 7, 2).await,
-            Err(Error::Corruption(_))
-        ));
-
-        tx.rollback();
-        db.close().await.unwrap();
-    }
-}
+mod tests;
