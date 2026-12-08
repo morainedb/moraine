@@ -2365,30 +2365,18 @@ impl Catalog {
             }
         }
 
-        let reclaimed_mappings = std::sync::Mutex::new(Vec::new());
         let mut planner = expiry::Planner::new(snapshots, files);
-        commit::commit_head_preserving(
-            &self.store,
-            self.projections(),
-            &self.cache_counters(),
-            async |attempt| {
-                let (writes, report) = planner.plan(attempt, self.projections()).await?;
-                *reclaimed_mappings
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = report.removed_mappings;
-                Ok(writes)
-            },
-        )
-        .await?;
+        let report = planner
+            .land(&self.store, self.projections(), &self.cache_counters())
+            .await?;
 
         Ok(crate::transaction::CommitReceipt {
             snapshot: None,
             created: Vec::new(),
             deferred_indexes: Vec::new(),
             registered_files: Vec::new(),
-            reclaimed_mappings: reclaimed_mappings
-                .into_inner()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+            reclaimed_mappings: report
+                .removed_mappings
                 .into_iter()
                 .map(crate::catalog::MappingId::new)
                 .collect(),

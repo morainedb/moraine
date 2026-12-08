@@ -236,15 +236,21 @@ to re-drive, up to `MAX_HEAD_PRESERVING_ATTEMPTS` of 10 with the commit
 backoff. The retry driver always invokes the planner against the new fixed
 read view; it does not cache or rebase writes itself.
 
-The expiry planner may retain one request-local plan under an 8 MiB working
-memory reservation. Oversized plans and plans touching inline keys are not
-cached. Reuse requires at most 64 intervening snapshots, unchanged schema
-version, data-only change sets (inserts and deletes, including the pair an
-update makes), and unchanged values for every written key.
-Validation compares values one at a time rather than retaining a second set.
-Inline pruning always re-plans because its chunk and tombstone dependencies
-extend beyond its writes. Other mutations, missing history, unknown metadata,
-or insufficient cache memory fall back to planning normally.
+The expiry planner plans a request once and lands it in commits of at most
+`MAX_BYTES_PER_MAINTENANCE_COMMIT` (64 MiB of staged writes), ordered
+snapshot records, then rewrites, then deletes. Once a snapshot record is
+gone, every later write touches a record no snapshot sees, so the plan may
+be cut anywhere. The held plan is charged to the working memory budget. A
+plan touching inline keys is never held, because inline pruning depends on
+chunks and tombstones outside its writes; each of its commits plans afresh,
+skipping schedule rows that already exist.
+
+Between attempts and between commits a held plan is kept while at most 64
+snapshots intervened, all data-only (inserts and deletes, including an
+update's pair) under the same schema version, and every key still to
+rewrite holds its planned value. Deletes are not value-checked: no data
+commit can name a record no snapshot sees. The planner's own commits advance
+the base; anything else plans the remainder again from the new head.
 
 Every newly minted snapshot records its durable `commit_batch_seq`. Members
 of a group share the same sequence. The planner requires the intervening

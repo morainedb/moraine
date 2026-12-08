@@ -267,8 +267,9 @@ SELECT unnest(ids) AS snapshot_id FROM result WHERE raced >= 0
 	}
 }
 
-// Several individually bounded writes leave more obsolete metadata rows than
-// one expiry transaction can remove. The runner must keep each commit bounded.
+// Several individually bounded writes leave a large backlog of obsolete
+// metadata rows. The core lands the whole selection, a single large
+// snapshot included.
 static void CheckExpiryBatches(const std::string &extension, const std::filesystem::path &directory,
                                bool indivisible = false, bool selected = false) {
 	DBConfig config;
@@ -295,9 +296,8 @@ static void CheckExpiryBatches(const std::string &extension, const std::filesyst
 	                      "INSERT INTO lake.history (value) VALUES (99); INSERT INTO lake.history (value) VALUES (99)");
 	// Each generation registers hundreds of one-row files in one snapshot
 	// and empties them in the next, leaving that many dead file rows and a
-	// hundred times as many dead statistics rows. Expiring all three
-	// generations together exceeds the core's 100,000-op cap; the single
-	// generation of the indivisible case exceeds it alone.
+	// hundred times as many dead statistics rows: a selection far above the
+	// 64-snapshot batches the step once issued.
 	const unsigned generations = indivisible ? 1 : 3;
 	const unsigned files_per_generation = indivisible ? 1100 : 400;
 	for (unsigned generation = 0; generation < generations; ++generation) {
@@ -312,44 +312,22 @@ static void CheckExpiryBatches(const std::string &extension, const std::filesyst
 		                      SQLString::ToString((files / "*.parquet").string()) + ")");
 		Query(connection, "DELETE FROM lake.history WHERE value = 1000");
 	}
-	auto refused = connection.Query("CALL ducklake_expire_snapshots('lake', older_than => now())");
-	Require(refused->HasError() && refused->GetError().find("single commit allows") != std::string::npos,
-	        "the fixture did not exceed the real operation cap: " +
-	            (refused->HasError() ? refused->GetError() : "expiry succeeded"));
 	auto report =
 	    Query(connection, "SELECT status, detail FROM moraine_maintenance('lake') WHERE step='expire_snapshots'");
 	auto outcome = report->Fetch();
-	if (indivisible) {
-		Require(outcome->GetValue(0, 0).GetValue<std::string>() == "failed" &&
-		            outcome->GetValue(1, 0).ToString().find("single snapshot exceeds") != std::string::npos,
-		        "oversized single snapshot was not reported clearly");
-		auto pending =
-		    Query(connection, "SELECT work_pending FROM moraine_maintenance_status('lake') LIMIT 1")->Fetch();
-		Require(pending->GetValue(0, 0).GetValue<bool>(), "unfinished expiry was not retained");
-		auto cleanup =
-		    Query(connection, "SELECT status FROM moraine_maintenance_status('lake') WHERE step='cleanup_old_files'")
-		        ->Fetch();
-		Require(cleanup->GetValue(0, 0).ToString() == "skipped", "cleanup ran after incomplete expiry");
-	} else {
-		Require(outcome->GetValue(0, 0).GetValue<std::string>() == "ran",
-		        "batched expiry failed: " + outcome->GetValue(1, 0).ToString());
-	}
+	Require(outcome->GetValue(0, 0).GetValue<std::string>() == "ran",
+	        "expiry above the commit cap failed: " + outcome->GetValue(1, 0).ToString());
 	auto rows = Query(connection, "SELECT count(*), min(value), max(value) FROM lake.history")->Fetch();
 	Require(rows->GetValue(0, 0).GetValue<int64_t>() == 4 && rows->GetValue(1, 0).GetValue<int64_t>() == 99 &&
 	            rows->GetValue(2, 0).GetValue<int64_t>() == 99,
 	        "expiry changed live rows");
 	auto snapshots = Query(connection, "SELECT count(*) FROM ducklake_snapshots('lake')")->Fetch();
-	// The cheap snapshots before an oversized one still expire; the
-	// oversized generation and its delete stay.
-	Require(snapshots->GetValue(0, 0).GetValue<int64_t>() == (indivisible ? 2
-	                                                          : selected  ? 8
-	                                                                      : 1),
-	        "expiry removed the wrong snapshots or lost completed batch progress");
+	// Every selected snapshot expires, the oversized generation included.
+	Require(snapshots->GetValue(0, 0).GetValue<int64_t>() == (selected ? 8 : 1),
+	        "expiry removed the wrong snapshots or lost completed progress");
 	auto files = Query(connection, "SELECT count(*) FROM __ducklake_metadata_lake.ducklake_data_file")->Fetch();
-	Require(files->GetValue(0, 0).GetValue<int64_t>() == (indivisible ? 1100
-	                                                      : selected  ? 400
-	                                                                  : 0),
-	        "expiry left obsolete metadata or failed to roll back an oversized batch");
+	Require(files->GetValue(0, 0).GetValue<int64_t>() == (selected ? 400 : 0),
+	        "expiry left obsolete metadata or lost a commit of its plan");
 	if (selected) {
 		auto protected_snapshots =
 		    Query(connection,
@@ -360,7 +338,7 @@ static void CheckExpiryBatches(const std::string &extension, const std::filesyst
 	}
 }
 
-// A cheap backlog is still split before any commit hits the operation cap.
+// A whole backlog lands in one step.
 static void CheckExpiryPreflight(const std::string &extension, const std::filesystem::path &directory) {
 	DBConfig config;
 	config.SetOptionByName("allow_unsigned_extensions", Value(true));
@@ -378,8 +356,8 @@ static void CheckExpiryPreflight(const std::string &extension, const std::filesy
 	    Query(connection, "SELECT status, detail FROM moraine_maintenance('lake') WHERE step='expire_snapshots'")
 	        ->Fetch();
 	Require(report->GetValue(0, 0).ToString() == "ran" &&
-	            report->GetValue(1, 0).ToString().find("131 selected snapshots in 3 batches") != std::string::npos,
-	        "expiry did not bound its work before the first commit: " + report->GetValue(1, 0).ToString());
+	            report->GetValue(1, 0).ToString().find("expired 131 snapshots") != std::string::npos,
+	        "expiry did not land its whole selection: " + report->GetValue(1, 0).ToString());
 	auto rows = Query(connection, "SELECT count(*) FROM lake.history")->Fetch();
 	Require(rows->GetValue(0, 0).GetValue<int64_t>() == 130, "bounded expiry changed live rows");
 }

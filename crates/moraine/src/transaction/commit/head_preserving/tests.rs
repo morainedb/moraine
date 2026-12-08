@@ -14,7 +14,9 @@ use tracing_subscriber::{layer::Context, prelude::*};
 
 use super::*;
 use crate::{
+    Catalog,
     store::{
+        handle::ReadHandle,
         key::{CurrentKey, Key},
         proto,
         value::encode_value,
@@ -236,7 +238,7 @@ async fn an_expiry_keeps_its_plan_while_a_writer_keeps_committing() {
         &catalog.cache_counters(),
         async |attempt| {
             *transaction_id.lock().unwrap() = Some(attempt.transaction_id);
-            let (writes, _) = planner.plan(attempt, catalog.projections()).await?;
+            let writes = planner.slice(attempt, catalog.projections()).await?;
             // A writer lands three commits while the first attempt plans.
             if plans.fetch_add(1, Ordering::SeqCst) == 0 {
                 for path in ["a.parquet", "b.parquet", "c.parquet"] {
@@ -294,7 +296,7 @@ async fn a_grouped_commit_cannot_hide_intervening_maintenance() {
         &catalog.cache_counters(),
         async |attempt| {
             *transaction_id.lock().unwrap() = Some(attempt.transaction_id);
-            let (writes, _) = planner.plan(attempt, catalog.projections()).await?;
+            let writes = planner.slice(attempt, catalog.projections()).await?;
             if plans.fetch_add(1, Ordering::SeqCst) == 0 {
                 let append: crate::CommitMember<'_> = &|tx: &mut crate::Transaction| {
                     Box::pin(async move {
@@ -353,7 +355,7 @@ async fn an_expiry_keeps_its_plan_while_a_writer_deletes() {
         &catalog.cache_counters(),
         async |attempt| {
             *transaction_id.lock().unwrap() = Some(attempt.transaction_id);
-            let (writes, _) = planner.plan(attempt, catalog.projections()).await?;
+            let writes = planner.slice(attempt, catalog.projections()).await?;
             // A writer deletes and rewrites while the first attempt plans.
             if plans.fetch_add(1, Ordering::SeqCst) == 0 {
                 catalog
@@ -422,6 +424,187 @@ async fn an_expiry_keeps_its_plan_while_a_writer_deletes() {
             .iter()
             .all(|snapshot| snapshot.snapshot_id != seed.created.get()),
         "the expired snapshot is gone"
+    );
+    catalog.close().await.unwrap();
+}
+
+/// Ten files registered one per snapshot and dropped together, then a live
+/// file to move the head on; returns the snapshots to expire, every one
+/// below the head.
+async fn seed_dead_files(catalog: &Catalog) -> (ExpiredFile, Vec<u64>) {
+    let seed = seed_expired_file(catalog).await;
+    let mut files = Vec::new();
+    for index in 0..10 {
+        files.push(register_file(catalog, seed.table, &format!("dead-{index}.parquet")).await);
+    }
+    let dropped = catalog
+        .commit(async |tx| {
+            for file in &files {
+                tx.drop_data_file(seed.table, *file).await?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    register_file(catalog, seed.table, "keep.parquet").await;
+    let expired = (seed.created.get()..=dropped.get()).collect();
+    (seed, expired)
+}
+
+fn scans(events: &CapturedCommitEvents, planner: &crate::transaction::expiry::Planner) -> usize {
+    planner
+        .transaction_ids
+        .iter()
+        .map(|id| {
+            events
+                .matching("scanned committed snapshots for expiry", &id.to_string())
+                .len()
+        })
+        .sum()
+}
+
+async fn head_batch_seq(catalog: &Catalog) -> u64 {
+    let write = catalog.begin_write_tx().unwrap();
+    header(ReadHandle::Tx(&write)).await.unwrap().batch_seq
+}
+
+/// An expiry above the commit size lands in several commits from one scan,
+/// snapshot records first, and reclaims what one commit would have.
+#[tokio::test]
+async fn an_expiry_above_the_commit_size_lands_in_several_commits_from_one_scan() {
+    let events = captured_commit_events();
+    let catalog = open().await;
+    let (seed, expired) = seed_dead_files(&catalog).await;
+    let before = head_batch_seq(&catalog).await;
+    let mut planner =
+        crate::transaction::expiry::Planner::new(expired.clone(), vec![]).with_commit_bytes(2048);
+
+    planner
+        .land(
+            &catalog.store(),
+            catalog.projections(),
+            &catalog.cache_counters(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(scans(events, &planner), 1, "the catalog is scanned once");
+    assert!(
+        head_batch_seq(&catalog).await >= before + 3,
+        "the plan landed in several commits"
+    );
+    let head = catalog.materialized().await.unwrap();
+    assert!(
+        head.scheduled_deletions()
+            .iter()
+            .any(|row| row.data_file_id == seed.file.get()),
+        "the expired file is scheduled for removal"
+    );
+    assert!(
+        crate::ffi_support::dump_snapshots(&catalog)
+            .await
+            .unwrap()
+            .iter()
+            .all(|snapshot| !expired.contains(&snapshot.snapshot_id)),
+        "the expired snapshots are gone"
+    );
+    catalog.close().await.unwrap();
+}
+
+/// Between two commits of one expiry, an append keeps the held plan and a
+/// schema change plans the remainder again.
+#[tokio::test]
+async fn a_schema_change_between_expiry_commits_replans_the_remainder() {
+    let events = captured_commit_events();
+    let catalog = open().await;
+    let (seed, expired) = seed_dead_files(&catalog).await;
+    let table = seed.table;
+    let mut planner =
+        crate::transaction::expiry::Planner::new(expired.clone(), vec![]).with_commit_bytes(2048);
+    let store = catalog.store();
+
+    assert!(
+        !planner
+            .land_next(&store, catalog.projections(), &catalog.cache_counters())
+            .await
+            .unwrap()
+    );
+    register_file(&catalog, table, "live.parquet").await;
+    assert!(
+        !planner
+            .land_next(&store, catalog.projections(), &catalog.cache_counters())
+            .await
+            .unwrap()
+    );
+    assert_eq!(scans(events, &planner), 1, "an append keeps the plan");
+
+    catalog
+        .commit(async |tx| tx.create_schema("later").await.map(|_| ()))
+        .await
+        .unwrap();
+    planner
+        .land(&store, catalog.projections(), &catalog.cache_counters())
+        .await
+        .unwrap();
+    assert_eq!(scans(events, &planner), 2, "a schema change plans again");
+
+    let head = catalog.materialized().await.unwrap();
+    assert!(
+        head.scheduled_deletions()
+            .iter()
+            .any(|row| row.data_file_id == seed.file.get()),
+        "the expired file is scheduled for removal"
+    );
+    assert_eq!(
+        head.data_files[&table.get()].len(),
+        2,
+        "the live files survive"
+    );
+    catalog.close().await.unwrap();
+}
+
+/// A plan that cannot be held still lands in capped commits, planning
+/// afresh for each, and converges on the same state.
+#[tokio::test]
+async fn an_unheld_plan_above_the_commit_size_lands_in_several_commits() {
+    let events = captured_commit_events();
+    let catalog = open().await;
+    let (seed, expired) = seed_dead_files(&catalog).await;
+    let before = head_batch_seq(&catalog).await;
+    let mut planner = crate::transaction::expiry::Planner::new(expired.clone(), vec![])
+        .with_commit_bytes(2048)
+        .without_holding();
+
+    planner
+        .land(
+            &catalog.store(),
+            catalog.projections(),
+            &catalog.cache_counters(),
+        )
+        .await
+        .unwrap();
+
+    let commits = head_batch_seq(&catalog).await - before;
+    assert!(commits >= 2, "the plan landed in several commits");
+    assert_eq!(
+        scans(events, &planner),
+        usize::try_from(commits).unwrap(),
+        "every commit planned afresh"
+    );
+    let head = catalog.materialized().await.unwrap();
+    assert!(
+        head.scheduled_deletions()
+            .iter()
+            .any(|row| row.data_file_id == seed.file.get()),
+        "the expired file is scheduled for removal"
+    );
+    assert!(
+        crate::ffi_support::dump_snapshots(&catalog)
+            .await
+            .unwrap()
+            .iter()
+            .all(|snapshot| !expired.contains(&snapshot.snapshot_id)),
+        "the expired snapshots are gone"
     );
     catalog.close().await.unwrap();
 }
