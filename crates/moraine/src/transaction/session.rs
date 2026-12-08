@@ -198,16 +198,6 @@ impl CommitSession {
         }
     }
 
-    /// Admits translation scratch space before constructing the store batch.
-    pub(crate) fn reserve_translation(&self, bytes: u64) -> Result<()> {
-        let mut staged = self.staged.lock().unwrap_or_else(PoisonError::into_inner);
-        let result = self.admit(&mut staged, bytes);
-        if let Err(error) = &result {
-            staged.failure = Some(error.to_string());
-        }
-        result
-    }
-
     /// Transfers the log batch without copying it, retaining its admission.
     pub(crate) fn take_staged(&mut self) -> Result<(Vec<StagedWrite>, Option<MemoryReservation>)> {
         let staged = self

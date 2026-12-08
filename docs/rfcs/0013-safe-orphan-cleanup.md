@@ -69,6 +69,6 @@ The method does not perform object-store deletion. An empty result is a
 successful no-op; an error authorizes no deletion.
 
 The shared batch submission path checks file and delete-file publications,
-including grouped and staged transactions. Path-changing metadata updates
-also check the files they would redirect. A deletion plan advances the batch
-count without creating a catalog snapshot.
+including grouped commits and head-preserving maintenance. Path-changing
+metadata updates also check the files they would redirect. A deletion plan
+advances the batch count without creating a catalog snapshot.

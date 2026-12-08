@@ -31,7 +31,7 @@ use crate::{
         },
     },
     transaction::{
-        index_maintenance::StagedIndexEntry, inline::InlineStage, operations::Operation, staged,
+        index_maintenance::StagedIndexEntry, inline, inline::InlineStage, operations::Operation,
     },
 };
 
@@ -2661,11 +2661,11 @@ impl Transaction {
         }
         if self.file_delete_tables.insert(table.get()) {
             self.raw_writes
-                .push(staged::inline::inline_file_delete_table_write(table.get()));
+                .push(inline::writes::inline_file_delete_table_write(table.get()));
         }
         for row_id in row_ids {
             self.raw_writes
-                .push(staged::inline::inline_file_delete_write(
+                .push(inline::writes::inline_file_delete_write(
                     table.get(),
                     data_file.get(),
                     *row_id,
@@ -4144,7 +4144,7 @@ mod tests {
     /// The bootstrap `main` schema (id 0) is the catalog's default —
     /// DuckDB resolves unqualified names against it — and must survive
     /// every commit. Only the verb path could drop it; DuckDB refuses the
-    /// SQL-level drop before it ever reaches the staged path.
+    /// SQL-level drop before it ever reaches the core.
     #[test]
     fn bootstrap_main_schema_cannot_be_dropped() {
         let snapshot = SnapshotValue {
@@ -4298,5 +4298,7 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod catalog_tests;
 #[cfg(test)]
 mod fixtures;

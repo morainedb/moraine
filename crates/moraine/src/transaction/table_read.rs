@@ -71,7 +71,7 @@ pub(crate) async fn load_table(
     selection: TableRead,
 ) -> Result<CatalogSnapshot> {
     read::consistent(handle, || async {
-        let mut view = crate::transaction::staged::dependencies::header(handle).await?;
+        let mut view = crate::transaction::commit::header(handle).await?;
         let table_id = table.get();
         point(handle, &mut view, EntityKey::Table { table_id }).await?;
         let schema_id = view

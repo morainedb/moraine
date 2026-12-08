@@ -1,8 +1,8 @@
 //! Commit premises for operations confined to named catalog records.
 
 use super::{
-    commit, names,
-    staged::dependencies::header,
+    commit::{self, header},
+    names,
     table_read::{self, TableRead, point, retain},
 };
 use crate::{
