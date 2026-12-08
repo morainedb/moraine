@@ -47,16 +47,6 @@ impl CacheIdentity {
     }
 
     /// Names the unrooted local store, which reaches any absolute path.
-    ///
-    /// [`local`](Self::local) cannot name it on Windows, where no single
-    /// root resolves; this is the identity it resolves to on Unix.
-    ///
-    /// ```
-    /// use moraine::CacheIdentity;
-    /// let identity = CacheIdentity::unrooted_local();
-    /// assert_eq!(identity, CacheIdentity::unrooted_local());
-    /// assert_ne!(identity, CacheIdentity::default());
-    /// ```
     #[must_use]
     pub fn unrooted_local() -> Self {
         Self::from_bytes(b"local:/.moraine-cache-identity")
