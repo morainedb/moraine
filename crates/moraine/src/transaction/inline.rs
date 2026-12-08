@@ -2,7 +2,7 @@
 //! the `inline` subspace, and its translation into store writes. Inline
 //! records live outside the entity model and are never diffed.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt, stream};
@@ -35,6 +35,9 @@ pub(crate) enum InlineStage {
     /// Removes the inline file deletions dated at or below `flush_snapshot`,
     /// which a delete file written by the flush now carries.
     FileDeleteFlush { table_id: u64, flush_snapshot: u64 },
+    /// Removes the inline file deletions against one data file this commit
+    /// removes outright.
+    FileDeleteRemoval { table_id: u64, data_file_id: u64 },
     /// One chunk of inlined rows.
     Insert {
         table_id: u64,
@@ -359,11 +362,23 @@ pub(crate) async fn stage_inline_writes(
             _ => None,
         })
         .collect();
-    let (recorded, flushes, file_delete_flushes) = futures::try_join!(
+    let removed_files: BTreeSet<(u64, u64)> = ops
+        .iter()
+        .filter_map(|op| match op {
+            InlineStage::FileDeleteRemoval {
+                table_id,
+                data_file_id,
+            } => Some((*table_id, *data_file_id)),
+            _ => None,
+        })
+        .collect();
+    let (recorded, flushes, file_delete_flushes, file_delete_removals) = futures::try_join!(
         recorded_schemas(db_tx, ops),
         translated_flushes(db_tx, projections, ops),
         translated_file_delete_flushes(db_tx, ops),
+        writes::translate_pruned_file_delete_cascade(db_tx, &removed_files),
     )?;
+    writes.extend(file_delete_removals);
     let mut flushes = flushes.into_iter();
     let mut file_delete_flushes = file_delete_flushes.into_iter();
     // Versions whose schema record this batch has already settled.
@@ -424,6 +439,8 @@ pub(crate) async fn stage_inline_writes(
                     ))
                 })?);
             }
+            // Translated together above, one scan per table.
+            InlineStage::FileDeleteRemoval { .. } => {}
         }
     }
 

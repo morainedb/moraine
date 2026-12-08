@@ -99,6 +99,58 @@ async fn a_merge_on_a_partitioned_table_drops_the_sources_partition_values() {
     catalog.close().await.unwrap();
 }
 
+/// A merge takes the inlined deletions against its sources with the
+/// sources: a removed file leaves no `inline/file_delete` records behind.
+#[tokio::test]
+async fn a_merge_removes_the_inlined_deletions_against_its_sources() {
+    let catalog = open().await;
+    let (table, _) = seed_table(&catalog).await;
+    let source = register_file(&catalog, table, "source.parquet").await;
+    let kept = register_file(&catalog, table, "kept.parquet").await;
+    catalog
+        .commit(async |tx| {
+            tx.inline_file_delete(table, source, &[1, 2]).await?;
+            tx.inline_file_delete(table, kept, &[3]).await?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let registered = catalog.materialized().await.unwrap().current_snapshot().id;
+    assert_eq!(
+        inlined_file_deletes(&catalog, table).await,
+        [(source.get(), 1), (source.get(), 2), (kept.get(), 3)]
+    );
+
+    catalog
+        .commit(async |tx| {
+            tx.merge_data_files(
+                table,
+                &[MergedSource {
+                    id: source,
+                    path: "source.parquet".to_string(),
+                    path_is_relative: true,
+                }],
+                &[FlushedDataFile {
+                    file: parquet_file("merged.parquet", 10, recorded_size()),
+                    row_id_start: 0,
+                    begin_snapshot: registered,
+                    partial_max: None,
+                }],
+            )
+            .await?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(
+        inlined_file_deletes(&catalog, table).await,
+        [(kept.get(), 3)],
+        "only the kept file's deletion remains"
+    );
+    catalog.close().await.unwrap();
+}
+
 /// A parameterless macro implementation of `macro_type`.
 fn macro_implementation(sql: &str, macro_type: &str) -> MacroImplementationDef {
     MacroImplementationDef {
