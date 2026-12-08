@@ -2,17 +2,13 @@
 //! lands on, stamping the batch count and nothing else. A lost head race is
 //! re-planned against the new head rather than surfaced.
 
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Instant,
-};
+use std::{sync::Arc, time::Instant};
 
 use tracing::debug;
 
-use super::{HeadTransition, Landed, OwnedLanding, StagedWrite, header, retry_backoff};
+use super::{
+    HeadTransition, Landed, OwnedLanding, StagedWrite, header, next_transaction_id, retry_backoff,
+};
 use crate::{
     catalog::{CatalogSnapshot, SnapshotId, Store, projection::ProjectionCache},
     error::{Error, Result},
@@ -44,11 +40,6 @@ pub(crate) struct HeadPreservingReport {
     pub(crate) snapshot_id: SnapshotId,
     /// Encoded key and value bytes in the committed store batch.
     pub(crate) staged_bytes: u64,
-}
-
-fn next_transaction_id() -> u64 {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Lands the writes `plan` produces against the head, re-planning against

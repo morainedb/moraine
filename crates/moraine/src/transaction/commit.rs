@@ -1351,6 +1351,13 @@ pub(crate) struct DeriveContext {
     pub(crate) deferred: std::sync::Mutex<Vec<u64>>,
 }
 
+/// Joins one staged commit's diagnostic events; unrelated to the commit
+/// log's slot transaction ids.
+pub(crate) fn next_transaction_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Derives the index entries a transaction's writes to indexed tables
 /// left to the commit.
 fn derive_index_entries<'a>(
@@ -1359,6 +1366,7 @@ fn derive_index_entries<'a>(
     parts: &'a TransactionParts,
     base: &'a CatalogSnapshot,
     derive: &'a DeriveContext,
+    transaction_id: u64,
 ) -> futures::future::BoxFuture<'a, Result<Option<index_maintenance::StagedEntries>>> {
     use crate::transaction::index_upkeep;
 
@@ -1388,7 +1396,9 @@ fn derive_index_entries<'a>(
             projections,
         )
         .await?;
-        entries.metrics.report_derived(started.elapsed());
+        entries
+            .metrics
+            .report_derived(started.elapsed(), transaction_id);
         derive
             .deferred
             .lock()
@@ -1505,8 +1515,11 @@ async fn finish_and_stage(
 ) -> Result<Prepared> {
     let head = base.snapshot.snapshot_id;
     let new_id = head + 1;
+    let transaction_id = next_transaction_id();
     let derived = match derive {
-        Some(derive) => derive_index_entries(db_tx, projections, &parts, base, derive).await?,
+        Some(derive) => {
+            derive_index_entries(db_tx, projections, &parts, base, derive, transaction_id).await?
+        }
         _ => None,
     };
     let TransactionParts {
@@ -1573,6 +1586,7 @@ async fn finish_and_stage(
             .record_commit(index_entry_count as u64, staged_bytes.0);
     }
     tracing::debug!(
+        transaction_id,
         snapshot = new_id,
         index_entries = index_entry_count,
         inline_ops = inline_ops.len(),
