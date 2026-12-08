@@ -42,6 +42,88 @@ async fn legacy_store(format_version: u64) -> Arc<InMemory> {
 }
 
 #[tokio::test]
+async fn schema_version_migration_resumes_through_log_slots() {
+    let objects = legacy_store(13).await;
+    let provider = Arc::new(TestProvider::default());
+    let options = CatalogOptions {
+        commit_log: Some(provider.clone()),
+        ..options_at("name-migration")
+    };
+    let catalog = Catalog::open(objects.clone(), options.clone())
+        .await
+        .unwrap();
+    let writes = (1..=300)
+        .map(|snapshot_id| {
+            (
+                Key::Snapshot { snapshot_id }.encode(),
+                Some(value::encode_value(&proto::SnapshotValue {
+                    snapshot_id,
+                    schema_version: snapshot_id,
+                    schema_changed_table_ids: vec![7],
+                    ..Default::default()
+                })),
+            )
+        })
+        .collect();
+    catalog.commit_own_rows_durably(writes).await.unwrap();
+    let session = catalog.begin_read().await.unwrap();
+    let before = read::read_format(session.handle()).await.unwrap().unwrap();
+    session.finish();
+    catalog.close().await.unwrap();
+
+    let sequence = provider.folded_sequence();
+    inject_crash(Some(CrashPoint::AfterStep));
+    assert!(
+        Catalog::migrate(
+            objects.clone(),
+            options.clone(),
+            crate::MigrationRequest::default()
+        )
+        .await
+        .is_err()
+    );
+    assert!(provider.folded_sequence() >= sequence + 2);
+    let report = Catalog::migrate(
+        objects.clone(),
+        options.clone(),
+        crate::MigrationRequest::default(),
+    )
+    .await
+    .unwrap();
+    assert!(report.resumed);
+    assert_eq!((report.from_format, report.to_format), (13, 14));
+    let reader = Catalog::open_read_only(objects.clone(), options.clone())
+        .await
+        .unwrap();
+    let session = reader.begin_read().await.unwrap();
+    let after = read::read_format(session.handle()).await.unwrap().unwrap();
+    assert_eq!(
+        after.commit_log_batch_origin,
+        before.commit_log_batch_origin
+    );
+    let records = read::scan_schema_versions(session.handle()).await.unwrap();
+    assert_eq!(
+        records,
+        (1..=300)
+            .map(|snapshot| (7, snapshot, snapshot))
+            .collect::<Vec<_>>()
+    );
+    session.finish();
+    reader.close().await.unwrap();
+
+    demote(objects.clone(), options).await.unwrap();
+    let catalog = Catalog::open(objects, options_at("name-migration"))
+        .await
+        .unwrap();
+    let session = catalog.begin_read().await.unwrap();
+    let format = read::read_format(session.handle()).await.unwrap().unwrap();
+    assert_eq!(format.format_version, 14);
+    assert!(!commit::uses_commit_log(&format));
+    session.finish();
+    catalog.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn name_migration_resumes_through_log_slots_and_preserves_adoption() {
     let objects = legacy_store(9).await;
     let provider = Arc::new(TestProvider::default());

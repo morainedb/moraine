@@ -62,18 +62,21 @@ pub(crate) const FORMAT_WITH_INLINE_TOMBSTONE_HISTORY: u64 = 9;
 /// the store is their fold. Opening one needs the commit-log library's plugs;
 /// a binary without them must refuse rather than commit past the log.
 pub(crate) const FORMAT_WITH_COMMIT_LOG: u64 = 10;
-/// The highest format this binary understands. It opens any store in
-/// `MIN_FORMAT_VERSION..=MAX_FORMAT_VERSION` and refuses a newer one.
-pub(crate) const MAX_FORMAT_VERSION: u64 = FORMAT_WITH_ORPHAN_DELETION;
-/// File publication honors durable orphan-deletion reservations.
-pub(crate) const FORMAT_WITH_ORPHAN_DELETION: u64 = 13;
 /// Current schemas and tables have an atomic exact-name directory.
 pub(crate) const FORMAT_WITH_NAMES: u64 = 11;
 /// Current delete files have an atomic target-data-file directory.
 pub(crate) const FORMAT_WITH_DELETE_TARGETS: u64 = 12;
+/// File publication honors durable orphan-deletion reservations.
+pub(crate) const FORMAT_WITH_ORPHAN_DELETION: u64 = 13;
+/// Every snapshot schema change has a dedicated schema-version record.
+pub(crate) const FORMAT_WITH_COMPLETE_SCHEMA_VERSIONS: u64 = 14;
+
 /// The lowest format this binary reads directly; a store below it must be
 /// migrated up first. Rises only when a format rewrites the keyspace.
 pub(crate) const MIN_FORMAT_VERSION: u64 = FORMAT_WITH_INLINE_TOMBSTONE_HISTORY;
+/// The highest format this binary understands.
+pub(crate) const MAX_FORMAT_VERSION: u64 = FORMAT_WITH_COMPLETE_SCHEMA_VERSIONS;
+
 /// Bounded internal retries before a benign race is reported as a
 /// conflict.
 pub(crate) const MAX_COMMIT_ATTEMPTS: usize = 10;

@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+mod schema_version_backfill;
 mod tombstone_rewrite;
 
 use object_store::memory::InMemory;

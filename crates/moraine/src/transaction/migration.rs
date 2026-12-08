@@ -18,6 +18,7 @@ mod delete_targets;
 mod inline_tombstones;
 mod names;
 mod orphan_deletion;
+mod schema_versions;
 
 use crate::{
     error::{Error, Result},
@@ -69,6 +70,7 @@ pub(crate) const MIGRATIONS: &[MigrationUnit] = &[
     names::COMMIT_LOG,
     delete_targets::MIGRATION,
     orphan_deletion::MIGRATION,
+    schema_versions::MIGRATION,
 ];
 
 /// What one raise call did.
