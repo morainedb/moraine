@@ -84,6 +84,7 @@ jobs:
           cache-generation: v2-test
           save-on-pull-request: true
       - run: mbx test --workspace --locked
+      - run: cmake -P test/cmake/msvc-runtime.cmake
 
   # The declared MSRV, compiled with the toolchain it names. The version is
   # read out of the workspace manifest rather than repeated here, so the

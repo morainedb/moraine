@@ -25,6 +25,8 @@
 //!   `.github/duckdb-versions` (see `pins.rs`).
 //! - `check-patch-pins` applies the DuckLake patch series to every source
 //!   `patches/ducklake/source-pins` names, which `e2e` also does.
+//! - `check-windows-extension` checks CRT imports and local data persistence
+//!   with the built extension and the built and official Windows CLIs.
 //! - `filter-bench <extension> <results-directory>` measures wide located
 //!   filters against clustered, scattered, and broad matches.
 //! - `check-release-assets <directory>` verifies a release carries a build for
@@ -62,6 +64,7 @@ mod reader_bench;
 mod release;
 mod s3;
 mod sign;
+mod windows;
 
 fn main() -> anyhow::Result<()> {
     let arguments: Vec<String> = std::env::args().skip(2).collect();
@@ -71,6 +74,7 @@ fn main() -> anyhow::Result<()> {
         Some("tidy-cpp") => cpp::tidy(&arguments),
         Some("e2e") => e2e::e2e(),
         Some("build-extension") => e2e::build_extension(),
+        Some("check-windows-extension") => windows::check(),
         Some("bench") => bench::bench(&arguments),
         Some("clickbench") => clickbench::run(&arguments),
         Some("commit-bench") => commit_bench::run(&arguments),
@@ -95,13 +99,13 @@ fn main() -> anyhow::Result<()> {
         Some("community-pr") => community::community_pr(&arguments),
         Some(other) => {
             bail!(
-                "unknown task `{other}`; available: fmt-cpp, tidy-cpp, e2e, build-extension, bench, clickbench, commit-bench, locate-bench, filter-bench, reader-bench, s3, headline, check-pins, \
+                "unknown task `{other}`; available: fmt-cpp, tidy-cpp, e2e, build-extension, check-windows-extension, bench, clickbench, commit-bench, locate-bench, filter-bench, reader-bench, s3, headline, check-pins, \
                  check-patch-pins, check-release-assets, stage-release-assets, sign-release-assets, validate-release-artifact, \
                  version-matrix, bump-duckdb, pin-descriptor, community-pr"
             )
         }
         None => bail!(
-            "usage: cargo xtask <task>; available: fmt-cpp, tidy-cpp, e2e, build-extension, bench, clickbench, commit-bench, locate-bench, filter-bench, reader-bench, s3, headline, check-pins, \
+            "usage: cargo xtask <task>; available: fmt-cpp, tidy-cpp, e2e, build-extension, check-windows-extension, bench, clickbench, commit-bench, locate-bench, filter-bench, reader-bench, s3, headline, check-pins, \
              check-patch-pins, check-release-assets, stage-release-assets, sign-release-assets, validate-release-artifact, \
              version-matrix, bump-duckdb, pin-descriptor, community-pr"
         ),
