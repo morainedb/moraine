@@ -116,6 +116,10 @@ MoraineArrowBytes EncodeInlineSchema(duckdb::ClientContext &context,
 	// UUID as a string, diverging from the Parquet path.
 	auto options = context.GetClientProperties();
 	options.arrow_lossless_conversion = true;
+	// A TIMESTAMPTZ renders as `tsu:<zone>`; the zone is the session's
+	// TimeZone setting, display state that would make the recorded schema
+	// differ by session. The values are UTC instants, so label them so.
+	options.time_zone = "UTC";
 	ArrowSchema c_schema;
 	duckdb::ArrowConverter::ToArrowSchema(&c_schema, types, names, options);
 
@@ -184,6 +188,7 @@ MoraineArrowBytes EncodeInlineChunkRows(duckdb::ClientContext &context, duckdb::
 	// the same value across the inline and data-file paths.
 	auto options = context.GetClientProperties();
 	options.arrow_lossless_conversion = true;
+	options.time_zone = "UTC";
 	ArrowSchema c_schema;
 	duckdb::ArrowConverter::ToArrowSchema(&c_schema, types, names, options);
 	ArrowArray c_array;

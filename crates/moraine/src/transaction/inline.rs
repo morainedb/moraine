@@ -13,6 +13,7 @@ use writes::{
 
 use crate::{
     catalog::projection::ProjectionCache,
+    data_file::inline_batch,
     error::{Error, Result},
     store::{
         inline as store_inline,
@@ -152,7 +153,8 @@ async fn translated_flushes(
 }
 
 /// The schema record a version owes, or nothing when it already has one.
-/// A version's schema is fixed once written; a differing one is refused.
+/// A version's schema is fixed once written; one differing in more than
+/// its timestamps' zone labels is refused.
 fn schema_write_if_new(
     recorded: Option<&Bytes>,
     table_id: u64,
@@ -160,7 +162,7 @@ fn schema_write_if_new(
     arrow_schema: &[u8],
 ) -> Result<Option<StagedWrite>> {
     match recorded {
-        Some(recorded) if recorded == arrow_schema => Ok(None),
+        Some(recorded) if inline_batch::inline_schemas_agree(recorded, arrow_schema) => Ok(None),
         Some(_) => Err(Error::Constraint(format!(
             "table {table_id} already records a different schema for version {schema_version}; \
              a version's schema is fixed once its first chunk is written"
@@ -512,6 +514,85 @@ mod tests {
         );
 
         let conflicting = stage_inline_writes(&tx, &projections, &[schema(1, b"other")]).await;
+        assert!(matches!(conflicting, Err(Error::Constraint(_))));
+
+        tx.rollback();
+        db.close().await.unwrap();
+    }
+
+    /// A staged schema that differs from the recorded one only in the zone
+    /// labels of its timestamps is the recorded schema; one differing in a
+    /// type is refused.
+    #[tokio::test]
+    async fn a_schema_differing_only_in_timestamp_zones_is_the_recorded_one() {
+        use arrow::datatypes::{DataType, Field, Fields, Schema, TimeUnit};
+
+        use crate::transaction::fixtures::inline_schema_ipc;
+
+        let zoned = |zone: &str| {
+            let zone: Arc<str> = Arc::from(zone);
+            Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new(
+                    "occurred",
+                    DataType::Timestamp(TimeUnit::Microsecond, Some(zone.clone())),
+                    true,
+                ),
+                Field::new(
+                    "history",
+                    DataType::List(Arc::new(Field::new(
+                        "item",
+                        DataType::Struct(Fields::from(vec![Field::new(
+                            "at",
+                            DataType::Timestamp(TimeUnit::Microsecond, Some(zone)),
+                            true,
+                        )])),
+                        true,
+                    ))),
+                    true,
+                ),
+            ])
+        };
+
+        let (db, _) = StoreBuilder::new("t", Arc::new(InMemory::new()))
+            .open_writer()
+            .await
+            .unwrap();
+        let tx = db.begin(IsolationLevel::Snapshot).unwrap();
+        tx.put(
+            Key::Inline(InlineKey::Schema {
+                table_id: 7,
+                schema_version: 1,
+            })
+            .encode(),
+            value::encode_value(&proto::InlineSchemaValue {
+                arrow_schema: inline_schema_ipc(&zoned("UTC")).into(),
+                same_as_version: None,
+            }),
+        )
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        let schema = |arrow_schema: Vec<u8>| InlineStage::Schema {
+            table_id: 7,
+            schema_version: 1,
+            arrow_schema,
+        };
+        let tx = CommitSession::folder(db.begin(IsolationLevel::Snapshot).unwrap());
+        let projections = std::sync::RwLock::new(ProjectionCache::empty());
+
+        let other_zone = inline_schema_ipc(&zoned("America/New_York"));
+        let writes = stage_inline_writes(&tx, &projections, &[schema(other_zone)])
+            .await
+            .unwrap();
+        assert_eq!(writes, vec![inline_schema_undrop_write(7, 1)]);
+
+        let other_type = inline_schema_ipc(&Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("occurred", DataType::Utf8, true),
+            zoned("UTC").field(2).clone(),
+        ]));
+        let conflicting = stage_inline_writes(&tx, &projections, &[schema(other_type)]).await;
         assert!(matches!(conflicting, Err(Error::Constraint(_))));
 
         tx.rollback();
