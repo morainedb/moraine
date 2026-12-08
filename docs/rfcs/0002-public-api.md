@@ -153,7 +153,8 @@ with the replayed change set fails the request with `CommitConflict` before
 anything is
 staged; benign races replay it. The `CommitReceipt` reports the minted
 snapshot, `None` for an options-only or maintenance request, the id every
-placeholder resolved to, the deferred-maintenance indexes the commit left for
+placeholder resolved to, the data files the request registered with their
+tables, the deferred-maintenance indexes the commit left for
 `repair_deferred_indexes`, and the name mappings a maintenance request
 reclaimed with their dead tables. Writes derive index entries from rows; callers
 supply no entries or removals.

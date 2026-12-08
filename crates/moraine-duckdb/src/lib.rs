@@ -14,8 +14,9 @@
 //! **Primary path:** `ATTACH 'ducklake:moraine:<store>' AS lake (DATA_PATH
 //! '<data-path>')` — DuckLake drives moraine as its own metadata catalog.
 //! `CREATE`/`INSERT`/`UPDATE`/`DELETE`/`DROP`/rename against `lake.*`
-//! translate to staged row mutations (the [`staged`] module) committed as
-//! one atomic batch; reads (`SELECT`, time travel, `ducklake_snapshots()`)
+//! translate to one typed commit request (the [`commit_request`] module)
+//! committed as one atomic batch; reads (`SELECT`, time travel,
+//! `ducklake_snapshots()`)
 //! go through DuckLake's own reader over the `ducklake_*` rows this crate
 //! projects (the [`dumps`] module). See `README.md`'s "Serving as
 //! DuckLake's metadata catalog" section.
@@ -208,6 +209,5 @@ pub mod logging;
 mod memory;
 pub mod metadata_cursor;
 pub mod runtime;
-pub mod staged;
 #[cfg(test)]
 mod test_support;

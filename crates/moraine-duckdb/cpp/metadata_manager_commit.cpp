@@ -176,6 +176,8 @@ constexpr int32_t kRegisterDeleteFileDated = 41;
 constexpr int32_t kFlushInlineFileDeletes = 42;
 constexpr int32_t kSetViewColumnTag = 43;
 constexpr int32_t kRemoveViewColumnTag = 44;
+constexpr int32_t kExpireSnapshots = 45;
+constexpr int32_t kRemoveScheduledFiles = 46;
 constexpr int32_t kSetOption = 27;
 constexpr int32_t kUnsetOption = 28;
 constexpr int32_t kPartitionColumnDetail = 1;
@@ -193,6 +195,20 @@ constexpr int32_t kMergeDataFiles = 33;
 constexpr int32_t kMergedSourceDetail = 9;
 constexpr int32_t kRewriteDataFiles = 34;
 constexpr int32_t kRewrittenFileDetail = 10;
+
+// Adds a maintenance operation, one u64 cell per id, to the transaction's
+// pending request.
+void AddMaintenanceOperation(MoraineTransaction &moraine_transaction, int32_t kind, const std::vector<uint64_t> &ids) {
+	CellRecord record;
+	for (auto id : ids) {
+		record.U64(id);
+	}
+	MoraineError error {};
+	if (moraine_commit_request_add(moraine_transaction.MaintenanceRequest(), kind, record.Data(), record.Size(),
+	                               &error) != MORAINE_OK) {
+		ThrowMoraineError(error);
+	}
+}
 
 void OptValue(CellRecord &record, const duckdb::Value &value) {
 	record.OptStr(!value.IsNull(), value.IsNull() ? std::string() : value.ToString());
@@ -715,6 +731,38 @@ std::optional<uint64_t> RegisteredInlineVersion(const duckdb::DuckLakeTableEntry
 }
 
 } // namespace
+
+void MoraineMetadataManager::DeleteSnapshots(const duckdb::vector<duckdb::DuckLakeSnapshotInfo> &snapshots) {
+	auto &context = *transaction.GetConnection().context;
+	auto &catalog = ResolveMoraineCatalog(context, transaction.GetCatalog().MetadataDatabaseName());
+	auto &moraine_transaction = catalog.GetCatalogTransaction(context).transaction->Cast<MoraineTransaction>();
+	std::vector<uint64_t> ids;
+	duckdb::unordered_set<duckdb::idx_t> expired_next_file_ids;
+	for (auto &snapshot : snapshots) {
+		ids.push_back(snapshot.id);
+		expired_next_file_ids.insert(snapshot.next_file_id);
+	}
+	AddMaintenanceOperation(moraine_transaction, kExpireSnapshots, ids);
+	// The reclaimed mappings are known once the commit has planned the
+	// cascade; DuckLake flushes the deferred invalidations after it.
+	moraine_transaction.OnReclaimedMapping([&lake_transaction = transaction](uint64_t mapping) {
+		lake_transaction.DeferNameMapCacheInvalidation(duckdb::MappingIndex(mapping));
+	});
+	transaction.GetCatalog().InvalidateTableStatsCaches(expired_next_file_ids);
+	ClearCache();
+}
+
+void MoraineMetadataManager::RemoveFilesScheduledForCleanup(
+    const duckdb::vector<duckdb::DuckLakeFileForCleanup> &files) {
+	auto &context = *transaction.GetConnection().context;
+	auto &catalog = ResolveMoraineCatalog(context, transaction.GetCatalog().MetadataDatabaseName());
+	auto &moraine_transaction = catalog.GetCatalogTransaction(context).transaction->Cast<MoraineTransaction>();
+	std::vector<uint64_t> ids;
+	for (auto &file : files) {
+		ids.push_back(file.id.index);
+	}
+	AddMaintenanceOperation(moraine_transaction, kRemoveScheduledFiles, ids);
+}
 
 void MoraineMetadataManager::RecordDataPath(const duckdb::string &stored_path) {
 	auto &context = *transaction.GetConnection().context;

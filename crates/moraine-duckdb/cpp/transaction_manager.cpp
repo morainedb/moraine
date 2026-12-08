@@ -40,46 +40,33 @@ MoraineTransaction::~MoraineTransaction() {
 		moraine_snapshot_free(snapshot_);
 		snapshot_ = nullptr;
 	}
-	if (staged_tx_ != nullptr) {
-		moraine_tx_rollback(staged_tx_);
-		staged_tx_ = nullptr;
+	if (maintenance_.request != nullptr) {
+		moraine_commit_request_free(maintenance_.request);
+		maintenance_.request = nullptr;
 	}
 }
 
-MoraineTxHandle *MoraineTransaction::OpenStagedTx() {
-	if (staged_tx_ == nullptr) {
-		MoraineTxHandle *tx = nullptr;
+MoraineCommitRequestHandle *MoraineTransaction::MaintenanceRequest() {
+	std::lock_guard<std::mutex> guard(maintenance_lock_);
+	if (maintenance_.request == nullptr) {
 		MoraineError err {};
-		// Cancellation requires a live client context.
-		auto client = context.lock();
-		auto code = moraine_tx_begin(catalog_handle_, snapshot_, &tx, client ? moraine_shim_is_interrupted : nullptr,
-		                             client.get(), &err);
-		if (code != MORAINE_OK) {
+		if (moraine_commit_request_new(&maintenance_.request, &err) != MORAINE_OK) {
 			ThrowMoraineError(err);
 		}
-		staged_tx_ = tx;
 	}
-	return staged_tx_;
+	return maintenance_.request;
 }
 
-MoraineTxHandle *MoraineTransaction::StagedTx() {
-	std::lock_guard<std::mutex> guard(staged_state_lock_);
-	return OpenStagedTx();
+void MoraineTransaction::OnReclaimedMapping(std::function<void(uint64_t)> receiver) {
+	std::lock_guard<std::mutex> guard(maintenance_lock_);
+	maintenance_.on_reclaimed_mapping = std::move(receiver);
 }
 
-MoraineTxHandle *MoraineTransaction::StagedTxIfOpen() const {
-	std::lock_guard<std::mutex> guard(staged_state_lock_);
-	return staged_tx_;
-}
-
-MoraineTxHandle *MoraineTransaction::TakeStagedTx() {
-	MoraineTxHandle *result = nullptr;
-	{
-		std::lock_guard<std::mutex> guard(staged_state_lock_);
-		result = staged_tx_;
-		staged_tx_ = nullptr;
-	}
-	return result;
+MoraineTransaction::PendingMaintenance MoraineTransaction::TakeMaintenance() {
+	std::lock_guard<std::mutex> guard(maintenance_lock_);
+	PendingMaintenance taken = std::move(maintenance_);
+	maintenance_ = PendingMaintenance();
+	return taken;
 }
 
 duckdb::optional_ptr<duckdb::SchemaCatalogEntry> MoraineTransaction::GetCachedSchema(uint64_t schema_id) const {
@@ -141,24 +128,29 @@ duckdb::ErrorData MoraineTransactionManager::CommitTransaction(duckdb::ClientCon
 		DrainMoraineLogs(context);
 	};
 	// Release the catalog lock before blocking on commit I/O.
-	MoraineTxHandle *staged = nullptr;
+	MoraineTransaction::PendingMaintenance maintenance;
+	uint64_t baseline = 0;
 	{
 		std::lock_guard<std::mutex> guard(lock_);
 		for (auto it = active_transactions_.begin(); it != active_transactions_.end(); ++it) {
 			if (it->get() == &transaction) {
 				auto &moraine_tx = it->get()->Cast<MoraineTransaction>();
-				staged = moraine_tx.TakeStagedTx();
+				maintenance = moraine_tx.TakeMaintenance();
+				uint64_t batch_seq = 0;
+				moraine_tx.SnapshotStamp(baseline, batch_seq);
 				moraine_tx.ReleaseSnapshot();
 				active_transactions_.erase(it);
 				break;
 			}
 		}
 	}
-	if (staged == nullptr) {
+	if (maintenance.request == nullptr) {
 		drain();
 		return duckdb::ErrorData();
 	}
-	uint64_t new_snapshot_id = 0;
+	std::unique_ptr<MoraineCommitRequestHandle, decltype(&moraine_commit_request_free)> owned_request(
+	    maintenance.request, moraine_commit_request_free);
+	MoraineCommitReceipt receipt {};
 	MoraineError err {};
 	// The commit runs on the metadata connection DuckLake holds; a fault the
 	// driving session armed is read from that session.
@@ -173,10 +165,16 @@ duckdb::ErrorData MoraineTransactionManager::CommitTransaction(duckdb::ClientCon
 	}
 	// Cancellation before polling submits nothing. Once the call starts,
 	// cancellation reports COMMIT_OUTCOME_UNKNOWN and the write may still land.
-	auto code = moraine_tx_commit(staged, &new_snapshot_id, moraine_shim_is_interrupted, &context, &err);
-	if (code == MORAINE_OK) {
-		catalog_.RecordCommittedSnapshot(new_snapshot_id);
+	// A maintenance request plans against the head it commits at, so the
+	// pinned snapshot serves as its baseline.
+	auto code = moraine_commit_request_submit(catalog_.Handle(), maintenance.request, baseline, &receipt,
+	                                          moraine_shim_is_interrupted, &context, &err);
+	if (code == MORAINE_OK && maintenance.on_reclaimed_mapping) {
+		for (size_t index = 0; index < receipt.reclaimed_mappings_len; index++) {
+			maintenance.on_reclaimed_mapping(receipt.reclaimed_mappings[index]);
+		}
 	}
+	moraine_commit_receipt_free(&receipt);
 	MoraineMemoryTally memory {};
 	auto measured = code == MORAINE_OK && moraine_catalog_memory_tally(catalog_.Handle(), &memory) == MORAINE_OK;
 	constexpr uint64_t ALLOCATOR_FLUSH_INDEX_ENTRIES = 100'000;
@@ -197,22 +195,21 @@ duckdb::ErrorData MoraineTransactionManager::CommitTransaction(duckdb::ClientCon
 }
 
 void MoraineTransactionManager::RollbackTransaction(duckdb::Transaction &transaction) {
-	MoraineTxHandle *staged = nullptr;
+	MoraineTransaction::PendingMaintenance maintenance;
 	{
 		std::lock_guard<std::mutex> guard(lock_);
 		for (auto it = active_transactions_.begin(); it != active_transactions_.end(); ++it) {
 			if (it->get() == &transaction) {
 				auto &moraine_tx = it->get()->Cast<MoraineTransaction>();
-				staged = moraine_tx.TakeStagedTx();
+				maintenance = moraine_tx.TakeMaintenance();
 				moraine_tx.ReleaseSnapshot();
 				active_transactions_.erase(it);
 				break;
 			}
 		}
 	}
-	if (staged != nullptr) {
-		moraine_tx_rollback(staged);
-		duckdb::Allocator::FlushAll();
+	if (maintenance.request != nullptr) {
+		moraine_commit_request_free(maintenance.request);
 	}
 }
 

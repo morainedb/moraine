@@ -104,14 +104,6 @@ typedef struct MoraineRowScan MoraineRowScan;
 // released via [`moraine_snapshot_free`](crate::abi::moraine_snapshot_free).
 typedef struct MoraineSnapshotHandle MoraineSnapshotHandle;
 
-// A staged-row transaction, opaque to C. Owns one [`StagedTransaction`]
-// plus a borrowed pointer to the catalog handle it was opened on.
-//
-// The transaction sits behind a mutex: DuckDB drives concurrent pipelines
-// through one handle — a Sink staging while another scan's init dumps —
-// and `stage` mutates the overlay the dumps read.
-typedef struct MoraineTxHandle MoraineTxHandle;
-
 // Receives credentials; expiry is Unix epoch milliseconds, or zero if unknown.
 // Strings are null or NUL-terminated UTF-8, valid until this call returns.
 typedef void (*MoraineS3CredentialReceiver)(void *output,
@@ -733,6 +725,11 @@ typedef struct MoraineCommitReceipt {
   struct MoraineCreatedId *created;
   // `created`'s length.
   size_t created_len;
+  // Name-mapping ids an expiry request pruned with their last table; the
+  // client drops its cached copies.
+  uint64_t *reclaimed_mappings;
+  // `reclaimed_mappings`' length.
+  size_t reclaimed_mappings_len;
 } MoraineCommitReceipt;
 
 // One `ducklake_schema` row, as the metadata cursors page it.
@@ -3871,135 +3868,6 @@ void moraine_file_changes_free(struct MoraineFileChangeRow *items, size_t len);
 // # Safety
 // The pointer must be an unreleased result from `moraine_file_changes_open`.
 void moraine_file_changes_close(struct MoraineFileChangeCursor *cursor);
-
-// Freezes the transaction's authored rows for a paged metadata scan. For the
-// snapshot kinds `live_bound` is the first snapshot id read.
-//
-// # Safety
-// The transaction must be live; outputs and error must be writable. The probe
-// and context must be callable from any thread for this call.
-int32_t moraine_tx_metadata_cursor_open(struct MoraineTxHandle *tx,
-                                        int32_t table_kind,
-                                        uint64_t table_id,
-                                        uint64_t live_bound,
-                                        struct MoraineMetadataCursor **out,
-                                        MoraineInterruptProbe probe,
-                                        void *probe_ctx,
-                                        struct MoraineError *err);
-
-// Opens a staged-row transaction at the current head and writes the
-// resulting handle to `*out`.
-//
-// Refuses a caller that has already cancelled with
-// [`codes::INTERRUPTED`], leaving `*out` unwritten and nothing staged.
-// A lazy read scope's compatibility view is resolved with cancellation.
-//
-// # Safety
-//
-// `handle` must be a pointer previously returned by
-// [`moraine_attach_with_wal_store`](crate::abi::moraine_attach_with_wal_store)
-// and not yet detached, and must outlive every operation on the returned
-// transaction handle (through [`moraine_tx_commit`] or
-// [`moraine_tx_rollback`]). `out` must be a valid, writable `*mut *mut
-// MoraineTxHandle`. `probe`, if non-null, must be safe to call with
-// `probe_ctx` from any thread. `err`, if non-null, must be a valid, writable
-// [`MoraineError`]. All for the duration of this call.
-int32_t moraine_tx_begin(struct MoraineCatalogHandle *handle,
-                         const struct MoraineSnapshotHandle *snapshot,
-                         struct MoraineTxHandle **out,
-                         MoraineInterruptProbe probe,
-                         void *probe_ctx,
-                         struct MoraineError *err);
-
-// Stages the expiry of `snapshots` onto `tx`: their records and every
-// version, file, and inlined row no surviving snapshot sees go, the files
-// scheduled for removal. Writes the reclaimed name-mapping ids to
-// `*out_mappings` (`*out_mappings_len` of them), which
-// [`moraine_u64_list_free`] releases.
-//
-// # Safety
-//
-// `tx` must be a pointer previously returned by [`moraine_tx_begin`] and
-// not yet committed or rolled back; `snapshots` must point to
-// `snapshots_len` readable `u64`s; `out_mappings` and `out_mappings_len`
-// must be writable; `probe`, if non-null, must be safe to call with
-// `probe_ctx` from any thread; `err`, if non-null, must be a valid,
-// writable [`MoraineError`]. All for the duration of this call.
-int32_t moraine_tx_expire_snapshots(struct MoraineTxHandle *tx,
-                                    const uint64_t *snapshots,
-                                    size_t snapshots_len,
-                                    uint64_t **out_mappings,
-                                    size_t *out_mappings_len,
-                                    MoraineInterruptProbe probe,
-                                    void *probe_ctx,
-                                    struct MoraineError *err);
-
-// Stages the removal of `file_ids` (`file_ids_len` of them) from the
-// deletion schedule onto `tx`.
-//
-// # Safety
-//
-// `tx` must be a pointer previously returned by [`moraine_tx_begin`] and
-// not yet committed or rolled back; `file_ids` must point to
-// `file_ids_len` readable `u64`s; `err`, if non-null, must be a valid,
-// writable [`MoraineError`]. All for the duration of this call.
-int32_t moraine_tx_remove_scheduled_files(struct MoraineTxHandle *tx,
-                                          const uint64_t *file_ids,
-                                          size_t file_ids_len,
-                                          struct MoraineError *err);
-
-// Frees a list [`moraine_tx_expire_snapshots`] returned.
-//
-// # Safety
-//
-// `list` and `len` must be exactly what one call returned, freed once.
-void moraine_u64_list_free(uint64_t *list, size_t len);
-
-// Translates every staged row and lands them in one atomic batch,
-// consuming `tx`. On success, writes the new snapshot id to
-// `*out_snapshot_id`.
-//
-// A lost race against a concurrent commit is never retried internally: it
-// returns [`codes::COMMIT_CONFLICT`] with the literal substring `conflict`
-// in the message, and the loser leaves the store unchanged. `tx` is freed
-// either way; it must not be passed to [`moraine_tx_rollback`]
-// afterward.
-//
-// Cancellable: races the commit against `probe` (polled immediately, then
-// ~100 ms; a null `probe` disables polling). Where the cancellation lands
-// decides what it means:
-//
-// - Before the core future is polled: [`codes::INTERRUPTED`], catalog
-//   unchanged.
-// - After polling starts: cancellation returns
-//   [`codes::COMMIT_OUTCOME_UNKNOWN`]. A submitted write keeps running; retain
-//   its files and reconcile catalog state before resubmitting. Cancellation
-//   during preparation is conservatively reported the same way.
-// - A completed write reports its snapshot id normally.
-//
-// # Safety
-//
-// `tx` must be a pointer previously returned by [`moraine_tx_begin`]
-// and not yet committed or rolled back. `out_snapshot_id` must be a
-// valid, writable `*mut u64`. `probe`, if non-null, must be safe to call
-// with `probe_ctx` from any thread. `err`, if non-null, must be a valid,
-// writable [`MoraineError`]. All for the duration of this call. The
-// catalog handle `tx` was opened on ([`moraine_tx_begin`]'s contract)
-// must still be attached.
-int32_t moraine_tx_commit(struct MoraineTxHandle *tx,
-                          uint64_t *out_snapshot_id,
-                          MoraineInterruptProbe probe,
-                          void *probe_ctx,
-                          struct MoraineError *err);
-
-// Discards every staged row without writing anything, consuming `tx`.
-// Best-effort: has no error channel. A null `tx` is a no-op.
-//
-// # Safety
-//
-// `tx`, if non-null, must be a pointer previously returned by
-// [`moraine_tx_begin`] and not yet committed or rolled back.
-void moraine_tx_rollback(struct MoraineTxHandle *tx);
 
 #ifdef __cplusplus
 }  // extern "C"

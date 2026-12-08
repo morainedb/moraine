@@ -2280,6 +2280,9 @@ impl Catalog {
         &self,
         request: &crate::transaction::CommitRequest,
     ) -> Result<crate::transaction::CommitReceipt> {
+        if request.is_maintenance()? {
+            return self.commit_maintenance_request(request, None).await;
+        }
         let member = crate::transaction::request::RequestMember::new(
             request,
             self.cache_counters(),
@@ -2302,6 +2305,11 @@ impl Catalog {
         data_store: crate::data_file::DataStore,
         data_prefix: &str,
     ) -> Result<crate::transaction::CommitReceipt> {
+        if request.is_maintenance()? {
+            return self
+                .commit_maintenance_request(request, Some((data_store, data_prefix)))
+                .await;
+        }
         let member = crate::transaction::request::RequestMember::new(
             request,
             self.cache_counters(),
@@ -2310,5 +2318,68 @@ impl Catalog {
         .with_data_store(data_store, data_prefix);
         commit::commit_cycle(&self.store, &member, &self.commits).await?;
         member.into_receipt()
+    }
+
+    /// Lands a maintenance-only request: the cascade is planned against the
+    /// head it lands on, mints no snapshot, and re-drives a lost head race.
+    async fn commit_maintenance_request(
+        &self,
+        request: &crate::transaction::CommitRequest,
+        data_store: Option<(crate::data_file::DataStore, &str)>,
+    ) -> Result<crate::transaction::CommitReceipt> {
+        use crate::transaction::{RequestOperation, staged::StagedTransaction};
+
+        let (store, prefix) = match data_store {
+            Some((store, prefix)) => (Some(store), prefix.to_owned()),
+            None => (None, String::new()),
+        };
+        let mut tx = StagedTransaction::begin(
+            self.begin_commit_session().await?,
+            Arc::clone(self.projections()),
+            Some(self.store()),
+            store,
+            prefix,
+            self.data_reads(),
+            self.cache_counters(),
+            Some(Arc::clone(self.commits())),
+            None,
+        );
+
+        let mut reclaimed_mappings = Vec::new();
+        for operation in &request.operations {
+            let planned = match operation {
+                RequestOperation::ExpireSnapshots { snapshots } => {
+                    let ids: Vec<u64> = snapshots.iter().map(|id| id.get()).collect();
+                    tx.expire_snapshots(&ids).await.map(|report| {
+                        reclaimed_mappings.extend(
+                            report
+                                .removed_mappings
+                                .into_iter()
+                                .map(crate::catalog::MappingId::new),
+                        );
+                    })
+                }
+                RequestOperation::RemoveScheduledFiles { files } => {
+                    let ids: Vec<u64> = files.iter().map(|id| id.get()).collect();
+                    tx.remove_scheduled_files(&ids)
+                }
+                _ => Err(Error::Constraint(
+                    "a maintenance request carries only maintenance operations".into(),
+                )),
+            };
+            if let Err(error) = planned {
+                tx.rollback();
+                return Err(error);
+            }
+        }
+
+        let report = Box::pin(tx.commit_reporting()).await?;
+        Ok(crate::transaction::CommitReceipt {
+            snapshot: None,
+            created: Vec::new(),
+            deferred_indexes: report.deferred_indexes,
+            registered_files: Vec::new(),
+            reclaimed_mappings,
+        })
     }
 }

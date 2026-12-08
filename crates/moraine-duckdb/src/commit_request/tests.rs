@@ -10,7 +10,10 @@ use super::*;
 use crate::{
     abi::moraine_detach,
     error::codes,
-    test_support::{StrArena, TempDir, attach_ok, attached, bool_cell, null_cell, u64_cell},
+    test_support::{
+        StrArena, TempDir, attach_ok, attach_with_data_path, attached, bool_cell, null_cell,
+        u64_cell,
+    },
 };
 
 /// The error's message, or an empty string when the call wrote none.
@@ -756,6 +759,338 @@ fn view_identity_and_column_tags_cross_the_boundary() {
     // SAFETY: freed exactly once; request freed exactly once; detached once.
     unsafe {
         moraine_commit_receipt_free(&raw mut receipt);
+        moraine_commit_request_free(request);
+        moraine_detach(handle);
+    }
+}
+
+/// Registers `path` against `table` through a request; the minted snapshot
+/// and the file's id. A `mapping` placeholder, when given, is created in
+/// the same request and the file is read through it.
+fn register_file(
+    handle: *mut MoraineCatalogHandle,
+    arena: &mut StrArena,
+    table: u64,
+    path: &str,
+    mapping: Option<u64>,
+) -> (u64, MoraineCommitReceipt) {
+    let request = new_request();
+    if let Some(placeholder) = mapping {
+        let mut cells = vec![u64_cell(placeholder)];
+        cells.extend(existing(table));
+        assert_eq!(add(request, 40, &cells), codes::OK);
+        // One entry: the file's `alpha` column maps onto column 1.
+        let entry = [
+            u64_cell(1),
+            arena.cell("alpha"),
+            u64_cell(0),
+            u64_cell(1),
+            u64_cell(0),
+            null_cell(),
+            bool_cell(false),
+        ];
+        assert_eq!(add_detail(request, 12, &entry), codes::OK);
+    }
+    let mut cells = vec![u64_cell(9)];
+    cells.extend(existing(table));
+    cells.extend([
+        arena.cell(path),
+        bool_cell(true),
+        arena.cell("parquet"),
+        u64_cell(10),
+        u64_cell(1_000),
+        u64_cell(100),
+        null_cell(),
+    ]);
+    if let Some(placeholder) = mapping {
+        cells.extend(created(placeholder));
+    }
+    assert_eq!(add(request, 19, &cells), codes::OK);
+    let (code, receipt, err) = submit(handle, request, head(handle));
+    assert_eq!(code, codes::OK, "{}", message(&err));
+    assert!(receipt.has_snapshot);
+    // SAFETY: freed exactly once.
+    unsafe { moraine_commit_request_free(request) };
+    (receipt.snapshot_id, receipt)
+}
+
+/// The id the receipt assigned to `placeholder`.
+fn created_id(receipt: &MoraineCommitReceipt, placeholder: u64) -> u64 {
+    // SAFETY: the receipt's arrays were written by a successful submit.
+    unsafe { std::slice::from_raw_parts(receipt.created, receipt.created_len) }
+        .iter()
+        .find(|entry| entry.placeholder == placeholder)
+        .map(|entry| entry.id)
+        .expect("placeholder resolved")
+}
+
+/// Every committed `ducklake_snapshot` id, through a fresh cursor.
+fn snapshot_ids(handle: *mut MoraineCatalogHandle) -> Vec<u64> {
+    use crate::metadata_cursor::{
+        MoraineMetadataCursor, moraine_metadata_cursor_free, moraine_metadata_cursor_open,
+        moraine_metadata_cursor_snapshots,
+    };
+    let mut cursor: *mut MoraineMetadataCursor = ptr::null_mut();
+    let mut err = MoraineError::default();
+    // SAFETY: `handle` is attached; outputs are valid local slots.
+    let code = unsafe {
+        moraine_metadata_cursor_open(
+            handle,
+            0,
+            u64::MAX,
+            u64::MAX,
+            &raw mut cursor,
+            None,
+            ptr::null_mut(),
+            &raw mut err,
+        )
+    };
+    assert_eq!(code, codes::OK);
+    let mut ids = Vec::new();
+    loop {
+        let mut rows: *mut crate::dumps::MoraineSnapshotRow = ptr::null_mut();
+        let mut len: usize = 0;
+        // SAFETY: `cursor` is open; outputs are valid local slots.
+        let code = unsafe {
+            moraine_metadata_cursor_snapshots(
+                cursor,
+                &raw mut rows,
+                &raw mut len,
+                None,
+                ptr::null_mut(),
+                &raw mut err,
+            )
+        };
+        assert_eq!(code, codes::OK);
+        if len == 0 {
+            break;
+        }
+        // SAFETY: `rows` holds `len` rows the call just wrote.
+        ids.extend(
+            unsafe { std::slice::from_raw_parts(rows, len) }
+                .iter()
+                .map(|row| row.snapshot_id),
+        );
+        // SAFETY: freed exactly once.
+        unsafe { crate::dumps::moraine_dump_snapshots_free(rows, len) };
+    }
+    // SAFETY: the cursor is freed exactly once.
+    unsafe { moraine_metadata_cursor_free(cursor) };
+    ids
+}
+
+/// An expiry request prunes the named snapshots without minting one, and
+/// its receipt names the mappings that died with their table.
+#[test]
+fn an_expiry_request_crosses_the_boundary_and_reports_reclaimed_mappings() {
+    let lake = TempDir::new("commit-request-expire");
+    let handle = attach_ok(lake.path());
+    let mut arena = StrArena::new();
+    let table = seed_table(handle, &mut arena);
+    let (mapped, mut registered) = register_file(handle, &mut arena, table, "m.parquet", Some(1));
+    let mapping = created_id(&registered, 1);
+    let drop = new_request();
+    assert_eq!(add(drop, 5, &[u64_cell(table)]), codes::OK);
+    let (code, mut dropped, err) = submit(handle, drop, head(handle));
+    assert_eq!(code, codes::OK, "{}", message(&err));
+    let kept = dropped.snapshot_id;
+    let dead: Vec<u64> = snapshot_ids(handle)
+        .into_iter()
+        .filter(|id| *id < kept)
+        .collect();
+    assert!(dead.contains(&mapped));
+
+    let expire = new_request();
+    let cells: Vec<MoraineCell> = dead.iter().copied().map(u64_cell).collect();
+    assert_eq!(add(expire, 45, &cells), codes::OK);
+    let (code, mut receipt, err) = submit(handle, expire, kept);
+    assert_eq!(code, codes::OK, "{}", message(&err));
+
+    assert!(!receipt.has_snapshot, "expiry mints no snapshot");
+    // SAFETY: written by the submit above.
+    let reclaimed = unsafe {
+        std::slice::from_raw_parts(receipt.reclaimed_mappings, receipt.reclaimed_mappings_len)
+    };
+    assert_eq!(reclaimed, [mapping]);
+    assert_eq!(snapshot_ids(handle), vec![kept]);
+
+    // SAFETY: each receipt and request freed exactly once; detached once.
+    unsafe {
+        moraine_commit_receipt_free(&raw mut registered);
+        moraine_commit_receipt_free(&raw mut dropped);
+        moraine_commit_receipt_free(&raw mut receipt);
+        assert!(receipt.reclaimed_mappings.is_null());
+        moraine_commit_request_free(drop);
+        moraine_commit_request_free(expire);
+        moraine_detach(handle);
+    }
+}
+
+/// Scheduled deletions this handle's catalog holds, as file ids.
+fn scheduled_files(handle: *mut MoraineCatalogHandle) -> Vec<u64> {
+    let handle_ref = attached(handle);
+    handle_ref
+        .block_on(async {
+            Ok::<_, moraine::Error>(
+                handle_ref
+                    .catalog
+                    .reads()
+                    .read_scope()
+                    .await?
+                    .scheduled_deletions()
+                    .await?
+                    .iter()
+                    .map(|scheduled| scheduled.data_file_id)
+                    .collect(),
+            )
+        })
+        .unwrap()
+}
+
+/// A remove-scheduled-files request takes the named schedule rows and
+/// keeps the head.
+#[test]
+fn a_remove_scheduled_files_request_crosses_the_boundary() {
+    let lake = TempDir::new("commit-request-cleanup");
+    let handle = attach_ok(lake.path());
+    let mut arena = StrArena::new();
+    let table = seed_table(handle, &mut arena);
+    let (_, mut registered) = register_file(handle, &mut arena, table, "f.parquet", None);
+    let file = created_id(&registered, 9);
+    let drop = new_request();
+    assert_eq!(add(drop, 20, &[u64_cell(table), u64_cell(file)]), codes::OK);
+    let (code, mut dropped, err) = submit(handle, drop, head(handle));
+    assert_eq!(code, codes::OK, "{}", message(&err));
+    let kept = dropped.snapshot_id;
+    // Expiring the snapshots that saw the file schedules it for removal.
+    let expire = new_request();
+    let dead: Vec<MoraineCell> = snapshot_ids(handle)
+        .into_iter()
+        .filter(|id| *id < kept)
+        .map(u64_cell)
+        .collect();
+    assert_eq!(add(expire, 45, &dead), codes::OK);
+    let (code, mut expired, err) = submit(handle, expire, kept);
+    assert_eq!(code, codes::OK, "{}", message(&err));
+    assert_eq!(scheduled_files(handle), vec![file]);
+
+    let remove = new_request();
+    assert_eq!(add(remove, 46, &[u64_cell(file)]), codes::OK);
+    let (code, mut receipt, err) = submit(handle, remove, kept);
+    assert_eq!(code, codes::OK, "{}", message(&err));
+    assert!(!receipt.has_snapshot);
+    assert!(scheduled_files(handle).is_empty());
+    assert_eq!(snapshot_ids(handle), vec![kept]);
+
+    // SAFETY: each receipt and request freed exactly once; detached once.
+    unsafe {
+        moraine_commit_receipt_free(&raw mut registered);
+        moraine_commit_receipt_free(&raw mut dropped);
+        moraine_commit_receipt_free(&raw mut expired);
+        moraine_commit_receipt_free(&raw mut receipt);
+        moraine_commit_request_free(drop);
+        moraine_commit_request_free(expire);
+        moraine_commit_request_free(remove);
+        moraine_detach(handle);
+    }
+}
+
+/// Maintenance shares a request with nothing else.
+#[test]
+fn a_request_mixing_maintenance_with_other_operations_is_refused() {
+    let lake = TempDir::new("commit-request-mixed");
+    let handle = attach_ok(lake.path());
+    let mut arena = StrArena::new();
+    let request = new_request();
+    assert_eq!(
+        add(request, 0, &[u64_cell(1), arena.cell("sales")]),
+        codes::OK
+    );
+    assert_eq!(add(request, 45, &[u64_cell(1)]), codes::OK);
+
+    let (code, _, err) = submit(handle, request, head(handle));
+    assert_eq!(code, codes::CONSTRAINT, "{}", message(&err));
+
+    // SAFETY: freed exactly once each.
+    unsafe {
+        crate::abi::moraine_error_free(err.message);
+        moraine_commit_request_free(request);
+        moraine_detach(handle);
+    }
+}
+
+/// A commit that registers data files warms the tables it touched.
+#[test]
+fn a_commit_registering_data_files_warms_those_tables() {
+    let lake = TempDir::new("commit-request-warm");
+    let data = TempDir::new("commit-request-warm-data");
+    let handle = attach_with_data_path(lake.path(), data.path());
+    let mut arena = StrArena::new();
+    let table = seed_table(handle, &mut arena);
+    // Drained first, so what remains at the end is the commit's own.
+    attached(handle).finish_warming();
+
+    let (_, mut registered) = register_file(handle, &mut arena, table, "w.parquet", None);
+
+    assert_eq!(
+        attached(handle).finish_warming(),
+        1,
+        "the commit spawned no warming pass"
+    );
+    // SAFETY: freed exactly once; detached once.
+    unsafe {
+        moraine_commit_receipt_free(&raw mut registered);
+        moraine_detach(handle);
+    }
+}
+
+/// A commit that registers no data files spawns no warming.
+#[test]
+fn a_commit_registering_no_data_files_warms_nothing() {
+    let lake = TempDir::new("commit-request-warm-none");
+    let data = TempDir::new("commit-request-warm-none-data");
+    let handle = attach_with_data_path(lake.path(), data.path());
+    attached(handle).finish_warming();
+
+    let mut arena = StrArena::new();
+    seed_table(handle, &mut arena);
+
+    assert_eq!(attached(handle).finish_warming(), 0);
+    // SAFETY: detached once.
+    unsafe { moraine_detach(handle) };
+}
+
+/// An armed acknowledgement drop lands the commit and reports its outcome
+/// as unknown, as a commit whose acknowledgement was lost does.
+#[test]
+fn a_dropped_acknowledgement_lands_the_commit_and_reports_it_unknown() {
+    let lake = TempDir::new("commit-request-dropped-ack");
+    let handle = attach_ok(lake.path());
+    let mut arena = StrArena::new();
+    let before = head(handle);
+    let request = new_request();
+    assert_eq!(
+        add(request, 0, &[u64_cell(1), arena.cell("sales")]),
+        codes::OK
+    );
+    crate::abi::moraine_fault_drop_next_commit_ack();
+
+    let (code, _, err) = submit(handle, request, before);
+    assert_eq!(code, codes::COMMIT_OUTCOME_UNKNOWN);
+    assert!(
+        message(&err).contains("commit outcome unknown"),
+        "the fixed unknown-outcome message must be reported: {}",
+        message(&err)
+    );
+    assert_eq!(
+        head(handle),
+        before + 1,
+        "the commit landed although it was reported unknown"
+    );
+
+    // SAFETY: freed exactly once each.
+    unsafe {
+        crate::abi::moraine_error_free(err.message);
         moraine_commit_request_free(request);
         moraine_detach(handle);
     }

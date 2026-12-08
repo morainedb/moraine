@@ -66,15 +66,11 @@ void MoraineMetadataManager::VisitFileChanges(duckdb::DuckLakeTableEntry &table,
 	auto &catalog = ResolveMoraineCatalog(context, transaction.GetCatalog().MetadataDatabaseName());
 	auto &metadata_transaction = catalog.GetCatalogTransaction(context).transaction->Cast<MoraineTransaction>();
 	const auto &spec = MetadataSpec("ducklake_data_file");
-	auto *staged = metadata_transaction.StagedTxIfOpen();
 	auto table_id = table.GetTableId();
 	MoraineMetadataCursor *input = nullptr;
 	MoraineError error {};
-	auto code =
-	    staged ? moraine_tx_metadata_cursor_open(staged, spec.table_kind, table_id.index, kEveryVersion, &input,
-	                                             moraine_shim_is_interrupted, &context, &error)
-	           : moraine_metadata_cursor_open(metadata_transaction.ReadHandle(), spec.table_kind, table_id.index,
-	                                          kEveryVersion, &input, moraine_shim_is_interrupted, &context, &error);
+	auto code = moraine_metadata_cursor_open(metadata_transaction.ReadHandle(), spec.table_kind, table_id.index,
+	                                         kEveryVersion, &input, moraine_shim_is_interrupted, &context, &error);
 	if (code != MORAINE_OK) {
 		ThrowMoraineError(error);
 	}

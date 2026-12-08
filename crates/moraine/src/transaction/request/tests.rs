@@ -1,3 +1,4 @@
+mod expiry;
 mod maintenance;
 
 use std::sync::Arc;
