@@ -332,3 +332,96 @@ async fn a_grouped_commit_cannot_hide_intervening_maintenance() {
     );
     catalog.close().await.unwrap();
 }
+
+/// Snapshot expiry keeps its plan while a writer deletes from one file and
+/// rewrites another, and reclaims exactly what it would have reclaimed alone.
+#[tokio::test]
+async fn an_expiry_keeps_its_plan_while_a_writer_deletes() {
+    let events = captured_commit_events();
+    let catalog = open().await;
+    let seed = seed_expired_file(&catalog).await;
+    let table = seed.table;
+    let target = register_file(&catalog, table, "target.parquet").await;
+    let rewritten = register_file(&catalog, table, "rewritten.parquet").await;
+    let mut planner = crate::transaction::expiry::Planner::new(vec![seed.created.get()], vec![]);
+    let plans = AtomicUsize::new(0);
+    let transaction_id = Mutex::new(None);
+
+    commit_head_preserving(
+        &catalog.store(),
+        catalog.projections(),
+        &catalog.cache_counters(),
+        async |attempt| {
+            *transaction_id.lock().unwrap() = Some(attempt.transaction_id);
+            let (writes, _) = planner.plan(attempt, catalog.projections()).await?;
+            // A writer deletes and rewrites while the first attempt plans.
+            if plans.fetch_add(1, Ordering::SeqCst) == 0 {
+                catalog
+                    .commit(async |tx| {
+                        tx.register_delete_file(
+                            table,
+                            parquet_delete_file(
+                                "delete.parquet",
+                                target,
+                                1,
+                                ParquetSize::recorded(256, 32),
+                            ),
+                        )
+                        .await
+                        .map(|_| ())
+                    })
+                    .await
+                    .unwrap();
+                catalog
+                    .commit(async |tx| {
+                        tx.drop_data_file(table, rewritten).await?;
+                        tx.register_data_file(
+                            table,
+                            parquet_file("rewrite.parquet", 10, ParquetSize::recorded(1024, 64)),
+                        )
+                        .await
+                        .map(|_| ())
+                    })
+                    .await
+                    .unwrap();
+            }
+            Ok(writes)
+        },
+    )
+    .await
+    .unwrap();
+
+    let transaction_id = transaction_id.into_inner().unwrap().unwrap().to_string();
+    assert_eq!(
+        events
+            .matching("scanned committed snapshots for expiry", &transaction_id)
+            .len(),
+        1,
+        "the catalog is scanned once"
+    );
+    let head = catalog.materialized().await.unwrap();
+    assert!(
+        head.scheduled_deletions()
+            .iter()
+            .any(|row| row.data_file_id == seed.file.get()),
+        "the expired file is scheduled for removal"
+    );
+    let files = &head.data_files[&table.get()];
+    assert!(files.contains_key(&target.get()));
+    assert!(!files.contains_key(&rewritten.get()));
+    assert!(
+        head.delete_files[&table.get()]
+            .values()
+            .any(|delete| delete.data_file_id == target.get()),
+        "the concurrent delete survives"
+    );
+    assert!(
+        crate::ffi_support::dump_snapshots(&catalog)
+            .await
+            .unwrap()
+            .iter()
+            .all(|snapshot| snapshot.snapshot_id != seed.created.get()),
+        "the expired snapshot is gone"
+    );
+    catalog.close().await.unwrap();
+}
