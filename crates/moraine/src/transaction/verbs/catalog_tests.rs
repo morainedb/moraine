@@ -6,8 +6,8 @@ use std::sync::Mutex;
 use crate::{
     Error,
     catalog::{
-        ColumnDef, ColumnId, FileColumnStats, FileVariantStats, FlushedDataFile,
-        MacroImplementationDef, MergedSource, PartitionColumnDef, RewrittenFile, SchemaId,
+        Catalog, ColumnDef, ColumnId, FileColumnStats, FileVariantStats, FlushedDataFile,
+        MacroImplementationDef, MergedSource, PartitionColumnDef, RewrittenFile, SchemaId, TableId,
     },
     transaction::fixtures::*,
 };
@@ -238,11 +238,39 @@ async fn a_name_mapping_lands_and_serves_time_travel() {
     catalog.close().await.unwrap();
 }
 
-/// A `VARIANT` column's file statistics land with their shredded-field
-/// entries in registration order.
+/// A plain registration keeps the shredded-field statistics its column
+/// statistics carry, as a rewrite does.
 #[tokio::test]
-async fn a_variant_column_lands_with_its_field_statistics() {
+async fn a_registered_file_keeps_its_variant_statistics() {
     let catalog = open().await;
+    let table = variant_table(&catalog).await;
+
+    let mut file = parquet_file("data.parquet", 10, recorded_size());
+    file.column_stats = vec![variant_column_stats(&["$.b", "$.a"])];
+    let registered = Mutex::new(None);
+    catalog
+        .commit(async |tx| {
+            let id = tx.register_data_file(table, file.clone()).await?;
+            *registered.lock().unwrap() = Some(id);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let registered = registered.into_inner().unwrap().unwrap();
+
+    let rows = crate::ffi_support::dump_file_variant_stats_rows(&catalog)
+        .await
+        .unwrap();
+    let paths: Vec<&str> = rows.iter().map(|row| row.variant_path.as_str()).collect();
+    assert_eq!(paths, ["$.b", "$.a"]);
+    assert!(rows.iter().all(|row| row.data_file_id == registered.get()
+        && row.table_id == table.get()
+        && row.column_id == 1));
+    catalog.close().await.unwrap();
+}
+
+/// A table `t` with one `VARIANT` column `v`.
+async fn variant_table(catalog: &Catalog) -> TableId {
     let created = Mutex::new(None);
     catalog
         .commit(async |tx| {
@@ -263,13 +291,12 @@ async fn a_variant_column_lands_with_its_field_statistics() {
         })
         .await
         .unwrap();
-    let table = created.into_inner().unwrap().unwrap();
-    let source = register_file(&catalog, table, "data.parquet").await;
+    created.into_inner().unwrap().unwrap()
+}
 
-    // Registered through a rewrite: the typed verb that carries a file's
-    // variant statistics.
-    let mut file = parquet_file("rewritten.parquet", 10, recorded_size());
-    file.column_stats = vec![FileColumnStats {
+/// Column 1's statistics with one shredded `BIGINT` field per path.
+fn variant_column_stats(paths: &[&str]) -> FileColumnStats {
+    FileColumnStats {
         column_id: ColumnId::new(1),
         column_size_bytes: 64,
         value_count: Some(2),
@@ -278,9 +305,10 @@ async fn a_variant_column_lands_with_its_field_statistics() {
         max_value: None,
         contains_nan: None,
         extra_stats: None,
-        variant_stats: ["$.b", "$.a"]
+        variant_stats: paths
+            .iter()
             .map(|path| FileVariantStats {
-                variant_path: path.to_string(),
+                variant_path: (*path).to_string(),
                 shredded_type: "BIGINT".to_string(),
                 column_size_bytes: 16,
                 value_count: Some(2),
@@ -290,8 +318,20 @@ async fn a_variant_column_lands_with_its_field_statistics() {
                 contains_nan: Some(false),
                 extra_stats: None,
             })
-            .to_vec(),
-    }];
+            .collect(),
+    }
+}
+
+/// A `VARIANT` column's file statistics land with their shredded-field
+/// entries in registration order.
+#[tokio::test]
+async fn a_variant_column_lands_with_its_field_statistics() {
+    let catalog = open().await;
+    let table = variant_table(&catalog).await;
+    let source = register_file(&catalog, table, "data.parquet").await;
+
+    let mut file = parquet_file("rewritten.parquet", 10, recorded_size());
+    file.column_stats = vec![variant_column_stats(&["$.b", "$.a"])];
     let rewritten = Mutex::new(None);
     catalog
         .commit(async |tx| {

@@ -1471,23 +1471,7 @@ impl Transaction {
             partition_values: file_partition_values(&file.partition_values),
             row_group_count: None,
         });
-        for entry in file.column_stats {
-            self.state.put_file_column_stats(FileColumnStatsValue {
-                data_file_id,
-                table_id: table.get(),
-                column_id: entry.column_id.get(),
-                column_size_bytes: entry.column_size_bytes,
-                value_count: entry.value_count,
-                null_count: entry.null_count,
-                min_value: entry.min_value,
-                max_value: entry.max_value,
-                contains_nan: entry.contains_nan,
-                extra_stats: entry.extra_stats,
-                variant_stats: vec![],
-                min_is_exact: None,
-                max_is_exact: None,
-            });
-        }
+        self.put_file_column_stats_of(table, data_file_id, &file.column_stats);
         self.ops.push(Operation::RegisterDataFile {
             table_id: table.get(),
         });
