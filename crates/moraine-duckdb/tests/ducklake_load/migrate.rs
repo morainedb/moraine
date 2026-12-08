@@ -36,8 +36,8 @@ fn migrate_reaches_a_store_without_attaching_it() {
     assert_eq!(
         rows,
         vec![vec![
-            "13".to_string(),
-            "13".to_string(),
+            "14".to_string(),
+            "14".to_string(),
             "false".to_string(),
             String::new(),
         ]],
