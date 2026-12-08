@@ -432,10 +432,6 @@ message FormatValue {
   // carries the head stamp at counter origin + k - 1, so a committer races
   // the slot the counter it prepared against implies. Set on format 10.
   optional uint64 commit_log_batch_origin = 3;
-  // Every snapshot's schema change has its own `schema_version` key, so
-  // readers need not derive rows from the snapshot records. Set at bootstrap
-  // and carried by every rewrite of this record.
-  bool schema_versions_complete = 4;
 }
 
 // sys/head: latest committed snapshot id, and the count of batches that

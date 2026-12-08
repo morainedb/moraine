@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+mod schema_version_backfill;
 mod tombstone_rewrite;
 
 use object_store::memory::InMemory;
@@ -47,7 +48,6 @@ async fn seeded_store() -> Arc<InMemory> {
             format_version: FORMAT_VERSION,
             writer_version: "synthetic-source".to_owned(),
             commit_log_batch_origin: None,
-            schema_versions_complete: false,
         }),
     )
     .unwrap();
@@ -574,7 +574,6 @@ async fn name_directory_migration_backfills_multiple_batches() {
             format_version: 9,
             writer_version: "old".into(),
             commit_log_batch_origin: None,
-            schema_versions_complete: false,
         }),
     )
     .unwrap();

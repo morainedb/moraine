@@ -62,18 +62,21 @@ pub(crate) const FORMAT_WITH_INLINE_TOMBSTONE_HISTORY: u64 = 9;
 /// the store is their fold. Opening one needs the commit-log library's plugs;
 /// a binary without them must refuse rather than commit past the log.
 pub(crate) const FORMAT_WITH_COMMIT_LOG: u64 = 10;
-/// The highest format this binary understands. It opens any store in
-/// `MIN_FORMAT_VERSION..=MAX_FORMAT_VERSION` and refuses a newer one.
-pub(crate) const MAX_FORMAT_VERSION: u64 = FORMAT_WITH_ORPHAN_DELETION;
-/// File publication honors durable orphan-deletion reservations.
-pub(crate) const FORMAT_WITH_ORPHAN_DELETION: u64 = 13;
 /// Current schemas and tables have an atomic exact-name directory.
 pub(crate) const FORMAT_WITH_NAMES: u64 = 11;
 /// Current delete files have an atomic target-data-file directory.
 pub(crate) const FORMAT_WITH_DELETE_TARGETS: u64 = 12;
+/// File publication honors durable orphan-deletion reservations.
+pub(crate) const FORMAT_WITH_ORPHAN_DELETION: u64 = 13;
+/// Every snapshot schema change has a dedicated schema-version record.
+pub(crate) const FORMAT_WITH_COMPLETE_SCHEMA_VERSIONS: u64 = 14;
+
 /// The lowest format this binary reads directly; a store below it must be
 /// migrated up first. Rises only when a format rewrites the keyspace.
 pub(crate) const MIN_FORMAT_VERSION: u64 = FORMAT_WITH_INLINE_TOMBSTONE_HISTORY;
+/// The highest format this binary understands.
+pub(crate) const MAX_FORMAT_VERSION: u64 = FORMAT_WITH_COMPLETE_SCHEMA_VERSIONS;
+
 /// Bounded internal retries before a benign race is reported as a
 /// conflict.
 pub(crate) const MAX_COMMIT_ATTEMPTS: usize = 10;
@@ -388,7 +391,6 @@ fn stage_bootstrap(
             format_version: MAX_FORMAT_VERSION,
             writer_version: env!("CARGO_PKG_VERSION").to_string(),
             commit_log_batch_origin: None,
-            schema_versions_complete: true,
         }),
     );
     // Bootstrap's snapshot records minting `main`.
@@ -629,11 +631,13 @@ pub(crate) async fn drain_own_log(store: StoreBuilder<'_>) -> Result<()> {
 /// `store`, which applies whichever stamp holds it. Returns the format the
 /// store is at after.
 pub(crate) async fn adopt_commit_log(store: &dyn CommitStore, db: &Db, format: u64) -> Result<u64> {
-    let existing = read::read_format(ReadHandle::Writer(db)).await?;
-    if existing.as_ref().is_some_and(uses_commit_log) {
+    if read::read_format(ReadHandle::Writer(db))
+        .await?
+        .as_ref()
+        .is_some_and(uses_commit_log)
+    {
         return Ok(format);
     }
-    let schema_versions_complete = existing.is_some_and(|stamp| stamp.schema_versions_complete);
     let adopted_format = format.max(FORMAT_WITH_COMMIT_LOG);
 
     // The plug acknowledges the store's own rows, the bootstrap included,
@@ -648,7 +652,6 @@ pub(crate) async fn adopt_commit_log(store: &dyn CommitStore, db: &Db, format: u
             format_version: adopted_format,
             writer_version: env!("CARGO_PKG_VERSION").to_string(),
             commit_log_batch_origin: Some(head.batch_seq),
-            schema_versions_complete,
         })),
     };
     match store

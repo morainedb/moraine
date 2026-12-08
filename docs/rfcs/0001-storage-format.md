@@ -124,7 +124,7 @@ It has no lifecycle and no `history` mirror.
 
 | Key | Components | Contents |
 |---|---|---|
-| `sys/format` | none | `format_version`, the writer's moraine version, `schema_versions_complete`<!-- site:omit -->, and the commit-log batch origin when the store is a commit-log catalog<!-- /site:omit --> |
+| `sys/format` | none | `format_version`, the writer's moraine version<!-- site:omit -->, and the commit-log batch origin when the store is a commit-log catalog<!-- /site:omit --> |
 | `sys/head` | none | Latest committed `snapshot_id` and `batch_seq`, the count of batches landed. Every batch rewrites it, so it is the write-write conflict anchor and the stamp a reader validates a cut against |
 | `sys/migration` | none | `{from_format, to_format, cursor}`, present only mid-migration |
 | `sys/maintenance_status` | none | The last 16 completed maintenance passes |
@@ -137,13 +137,22 @@ It has no lifecycle and no `history` mirror.
 | `delete_target` | `table_id, data_file_id, delete_file_id` | Empty value. A `(table_id, data_file_id)` prefix lists the current delete files targeting one data file |
 | `orphan_deletion` | `path` | Empty value. Reserves an object identity permanently; the empty path marks that reservations exist |
 
-`schema_versions_complete` says every snapshot's schema change has its own
-`schema_version` key. A bootstrap sets it, and every rewrite of `sys/format`
-carries it. A store without it may hold snapshots whose schema-version rows
-exist only in the snapshot record's `schema_changed_table_ids`, so readers
-derive rows from a walk of the snapshots; a store with it is read from the
-`schema_version` keys alone. A rewrite by a binary that drops the field costs
-that walk again and loses nothing.
+From format 14, every schema change in a surviving snapshot has a dedicated
+`schema_version` key. Schema-version reads use those keys and file-floor rows
+without reconstructing changes from snapshots. Older formats also walk
+snapshots to supply missing rows. A file floor for a table without any schema
+row still uses the latest snapshot's schema version.
+
+The `13 → 14` migration backfills missing keys from each snapshot's
+`schema_changed_table_ids`, preserving existing values and keys whose source
+snapshot has expired. It processes snapshots in key order, at most 256 per
+step, stopping after a snapshot when staged writes reach 1 MiB. Each step
+commits its keys and last snapshot key together. The format advances only
+after the whole scan finishes, so an interrupted migration resumes safely.
+New catalogs bootstrap at format 14. Existing catalogs use
+`Catalog::migrate` or `moraine_migrate('<path>')` explicitly; ordinary opens,
+including read-only opens, retain the legacy path until then. Older binaries
+whose maximum format is 13 refuse migrated catalogs.
 
 The `name` and `delete_target` subspaces are directories over `current`. The
 commit that changes a current schema, table, or delete file deletes the old
@@ -222,7 +231,8 @@ in `crates/moraine/src/transaction/commit.rs`. A fresh store is stamped at
 | <!-- site:omit -->10 | Commit-log catalogs, whose commits are slot objects in a bucket-resident log  <!-- /site:omit -->|
 | 11 | The `name` directory |
 | 12 | The `delete_target` directory |
-| 13 | Durable orphan-deletion reservations. The newest |
+| 13 | Durable orphan-deletion reservations |
+| 14 | Complete schema-version records, backfilled from snapshots. The newest |
 
 Formats 1 through 8 are below the floor.<!-- site:omit --> Format 10 marks a
 commit-log catalog. From 11, a nonempty `commit_log_batch_origin` in

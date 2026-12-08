@@ -105,7 +105,6 @@ async fn unknown_format_is_refused() {
             format_version: MAX_FORMAT_VERSION + 1,
             writer_version: "future".into(),
             commit_log_batch_origin: None,
-            schema_versions_complete: false,
         }),
     )
     .await
@@ -182,7 +181,6 @@ async fn older_format_refuses_toward_migrate() {
             format_version: 0,
             writer_version: "t".into(),
             commit_log_batch_origin: None,
-            schema_versions_complete: false,
         }),
     )
     .await

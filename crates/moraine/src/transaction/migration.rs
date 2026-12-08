@@ -18,6 +18,7 @@ mod delete_targets;
 mod inline_tombstones;
 mod names;
 mod orphan_deletion;
+mod schema_versions;
 
 use crate::{
     error::{Error, Result},
@@ -69,6 +70,7 @@ pub(crate) const MIGRATIONS: &[MigrationUnit] = &[
     names::COMMIT_LOG,
     delete_targets::MIGRATION,
     orphan_deletion::MIGRATION,
+    schema_versions::MIGRATION,
 ];
 
 /// What one raise call did.
@@ -127,16 +129,14 @@ pub(crate) async fn raise_format(
     let tx = db.begin(IsolationLevel::Snapshot).map_err(Error::from)?;
 
     let read = async {
-        let stamp = read::read_format(ReadHandle::Tx(&tx)).await?;
-        let complete = stamp
-            .as_ref()
-            .is_some_and(|stamp| stamp.schema_versions_complete);
-        let format = stamp.map_or(commit::FORMAT_VERSION, |stamp| stamp.format_version);
+        let format = read::read_format(ReadHandle::Tx(&tx))
+            .await?
+            .map_or(commit::FORMAT_VERSION, |stamp| stamp.format_version);
         let marker = read::read_migration(ReadHandle::Tx(&tx)).await?;
-        Ok::<_, Error>((format, complete, marker))
+        Ok::<_, Error>((format, marker))
     }
     .await;
-    let (from_format, schema_versions_complete, marker) = match read {
+    let (from_format, marker) = match read {
         Ok(read) => read,
         Err(error) => {
             tx.rollback();
@@ -173,7 +173,6 @@ pub(crate) async fn raise_format(
         format_version: to_format,
         writer_version: env!("CARGO_PKG_VERSION").to_string(),
         commit_log_batch_origin: None,
-        schema_versions_complete,
     });
     let mut staged = StagedBytes::default();
     staged.add(key.len(), value.len());
@@ -382,7 +381,6 @@ async fn finish(
         format_version: unit.to_format,
         writer_version: env!("CARGO_PKG_VERSION").to_string(),
         commit_log_batch_origin: old.commit_log_batch_origin,
-        schema_versions_complete: old.schema_versions_complete,
     });
     let marker = Key::Sys(SysKey::Migration).encode();
     let mut staged = StagedBytes::default();

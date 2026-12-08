@@ -17,7 +17,6 @@ async fn old_store(format: u64, rows: u64) -> Arc<InMemory> {
             format_version: format,
             writer_version: "old-writer".to_owned(),
             commit_log_batch_origin: None,
-            schema_versions_complete: false,
         }),
     )
     .unwrap();
@@ -123,7 +122,8 @@ async fn old_formats_migrate_to_versioned_inline_tombstones() {
                 "version-inline-tombstones",
                 "index-current-names",
                 "index-delete-file-targets",
-                "enable-orphan-deletion-reservations"
+                "enable-orphan-deletion-reservations",
+                "backfill-schema-versions"
             ]
         );
         assert_rewritten(&store, 3).await;

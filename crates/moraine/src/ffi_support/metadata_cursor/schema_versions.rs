@@ -10,6 +10,7 @@ use crate::{
             schema_versions::{self, SchemaVersionCursor},
         },
     },
+    transaction::commit::FORMAT_WITH_COMPLETE_SCHEMA_VERSIONS,
 };
 
 enum Phase {
@@ -36,10 +37,7 @@ pub(super) struct Cursor {
     phase: Phase,
     missing_legacy: bool,
     current_version: u64,
-    /// The store records every schema change under its own key, so the
-    /// legacy snapshot walk can yield nothing and is skipped.
     complete: bool,
-    /// `current_version` holds the newest visible snapshot's version.
     current_version_read: bool,
 }
 
@@ -51,7 +49,7 @@ impl Cursor {
         };
         let complete = crate::store::read::read_format(handle.borrow())
             .await?
-            .is_some_and(|format| format.schema_versions_complete);
+            .is_some_and(|format| format.format_version >= FORMAT_WITH_COMPLETE_SCHEMA_VERSIONS);
         Ok(Self {
             handle,
             table,
@@ -188,8 +186,7 @@ impl Cursor {
             return Ok(None);
         }
         if first.is_none() && self.complete && !self.current_version_read {
-            // The skipped walk is what set the current version; a table
-            // with files but no stored row is rare enough to pay it here.
+            // A file without any surviving schema row needs the current version.
             let mut snapshots = OwnedSnapshotCursor::open(self.handle.clone(), None).await?;
             while let Some((snapshot, _memory)) = snapshots.next().await? {
                 self.current_version = snapshot.schema_version;
@@ -281,12 +278,12 @@ mod tests {
             read::read_format,
             value::encode_value,
         },
-        transaction::commit::MAX_FORMAT_VERSION,
+        transaction::commit::{FORMAT_WITH_COMPLETE_SCHEMA_VERSIONS, MAX_FORMAT_VERSION},
     };
 
     /// Writes 70 snapshots, two of which name tables in
     /// `schema_changed_table_ids`, stored rows at snapshot 5, and data files
-    /// whose floors predate them; `complete` is the store's format flag.
+    /// whose floors predate them; `complete` selects the format-14 read path.
     async fn seed(complete: bool) -> Catalog {
         let catalog = Catalog::open(
             Arc::new(object_store::memory::InMemory::new()),
@@ -299,10 +296,13 @@ mod tests {
             .put(
                 Key::Sys(SysKey::Format).encode(),
                 encode_value(&FormatValue {
-                    format_version: MAX_FORMAT_VERSION,
+                    format_version: if complete {
+                        FORMAT_WITH_COMPLETE_SCHEMA_VERSIONS
+                    } else {
+                        13
+                    },
                     writer_version: String::new(),
                     commit_log_batch_origin: None,
-                    schema_versions_complete: complete,
                 }),
             )
             .unwrap();
@@ -498,7 +498,21 @@ mod tests {
             .unwrap()
             .unwrap();
         read.rollback();
-        assert!(format.schema_versions_complete);
+        assert_eq!(format.format_version, MAX_FORMAT_VERSION);
+        assert!(format.format_version >= FORMAT_WITH_COMPLETE_SCHEMA_VERSIONS);
+        catalog.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn complete_schema_versions_do_not_read_snapshot_values() {
+        let catalog = seed(true).await;
+        let write = catalog.begin_write_tx().unwrap();
+        write
+            .put(Key::Snapshot { snapshot_id: 1 }.encode(), [0xff])
+            .unwrap();
+        catalog.commit_write_tx(write).await.unwrap();
+        assert_eq!(scoped_rows(&catalog, 1).await, [(0, 99), (5, 99)]);
+        assert_eq!(scoped_rows(&catalog, 100).await, [(5, 99)]);
         catalog.close().await.unwrap();
     }
 

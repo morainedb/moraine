@@ -85,7 +85,6 @@ async fn legacy_targets_scan_and_migration_resumes_between_batches() {
                 format_version: 11,
                 writer_version: "legacy".into(),
                 commit_log_batch_origin: None,
-                schema_versions_complete: false,
             }),
         )
         .unwrap();
