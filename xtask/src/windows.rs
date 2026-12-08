@@ -80,7 +80,7 @@ fn round_trip(cli: &Path, extension: &Path) -> anyhow::Result<()> {
     );
     let files = query(
         cli,
-        &format!("{attach} SELECT count(*) FROM ducklake_list_files('lake');"),
+        &format!("{attach} SELECT count(*) FROM ducklake_list_files('lake', 't');"),
     )?;
     ensure!(
         files.trim() == "1",
