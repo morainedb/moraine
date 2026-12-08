@@ -111,6 +111,12 @@ pub(crate) enum Operation {
         /// The table whose statistics changed.
         table_id: u64,
     },
+    /// A name mapping was created for a table. Mints a snapshot; the
+    /// mapping record is unversioned and feeds no change-set entry.
+    CreateNameMapping {
+        /// The table the mapping reads into.
+        table_id: u64,
+    },
     /// A view was created.
     CreateView {
         /// The schema the view was created in.
@@ -199,6 +205,7 @@ impl Operation {
             | Operation::DropDataFile { .. }
             | Operation::ExpireDeleteFile { .. }
             | Operation::UpdateStats { .. }
+            | Operation::CreateNameMapping { .. }
             | Operation::InlineInsert { .. }
             | Operation::InlineDelete { .. }
             | Operation::DeleteAttempt { .. }
@@ -232,6 +239,7 @@ impl Operation {
             | Operation::DropDataFile { .. }
             | Operation::ExpireDeleteFile { .. }
             | Operation::UpdateStats { .. }
+            | Operation::CreateNameMapping { .. }
             | Operation::InlineInsert { .. }
             | Operation::InlineDelete { .. }
             | Operation::FlushInlinedData { .. }
@@ -427,6 +435,7 @@ impl ChangeSet {
                 // None has a change-set kind; each exists so its commit
                 // mints a snapshot, or advances the schema version.
                 Operation::UpdateStats { .. }
+                | Operation::CreateNameMapping { .. }
                 | Operation::AlterSchema { .. }
                 | Operation::RegisterInlineTable { .. } => {}
                 Operation::CreateView {
