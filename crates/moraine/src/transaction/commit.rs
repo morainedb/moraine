@@ -266,7 +266,7 @@ pub(crate) async fn validate_and_prime(
     tx: ReadHandle<'_>,
     wal_path: Option<&str>,
     log_resident: bool,
-    manifest: &slatedb::manifest::VersionedManifest,
+    manifest: &slatedb::VersionedManifest,
 ) -> Result<Option<proto::FormatValue>> {
     let segments = crate::store::census::manifest_bytes(manifest).segments;
     let (format, recorded, (), ()) = futures::try_join!(
@@ -323,6 +323,39 @@ pub(crate) async fn flush_memtable(db: &Db) -> Result<()> {
     })
     .await
     .map_err(Error::from)
+}
+
+/// Writes out, in the background, the memtable an open filled by replaying
+/// the log. Until a memtable reaches its size threshold nothing moves the
+/// replay point, so a writer that stops without closing leaves every log
+/// file since the last sorted-string table to the next open, which reads
+/// each one again; under repeated failovers the replay, and the open, grow
+/// with everything written since. Writing the replayed memtable out bounds
+/// the next open's replay to what this writer writes itself. An open that
+/// replayed nothing has an empty memtable, which the flush leaves alone.
+/// Best-effort: a flush that fails leaves the replay as it was.
+fn flush_replayed_log(db: &Db) {
+    let db = db.clone();
+    tokio::spawn(async move {
+        let started = Instant::now();
+        let before = db.status().current_manifest.replay_after_wal_id();
+        match flush_memtable(&db).await {
+            Ok(()) => {
+                let after = db.status().current_manifest.replay_after_wal_id();
+                if after != before {
+                    info!(
+                        replay_after_before = before,
+                        replay_after = after,
+                        flush_ms = crate::telemetry::milliseconds(started.elapsed()),
+                        "wrote out the memtable the open replayed from the log"
+                    );
+                }
+            }
+            Err(error) => {
+                debug!(%error, "could not write out the replayed memtable");
+            }
+        }
+    });
 }
 
 /// [`validate_wal_store`] against an already-open `db`, for the verbs that
@@ -548,6 +581,11 @@ async fn open_attempt(
     match validate_and_prime(ReadHandle::Tx(&tx), wal_path, log_resident, &manifest).await {
         Ok(Some(format)) => {
             tx.rollback();
+            // A commit log folds its own tail on its own schedule; only a
+            // store's own log is left to the open's replay.
+            if !log_resident {
+                flush_replayed_log(&db);
+            }
             return Ok((db, counters, format.format_version, pacer));
         }
         Ok(None) => {}

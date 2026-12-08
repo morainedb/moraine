@@ -5442,3 +5442,64 @@ async fn an_open_leaves_every_written_segment_resident() {
     );
     reader.close().await.unwrap();
 }
+
+/// Opens the store at `object_store` as a writer, as an attach does.
+async fn reopen(object_store: &Arc<InMemory>) -> Db {
+    open_initialized(
+        StoreBuilder::new("", object_store.clone()),
+        false,
+        None,
+        None,
+        std::time::Duration::ZERO,
+        false,
+    )
+    .await
+    .unwrap()
+    .0
+}
+
+/// A writer that stops without closing leaves its memtable to the log, and
+/// a memtable short of its size threshold never moves the replay point. The
+/// next open replays it and writes it out, so the replay point moves past
+/// it and the open after that does not read it again: without the write-out
+/// every open would replay the whole log since the store last reached a
+/// sorted-string table, which under repeated failovers grows with
+/// everything written.
+#[tokio::test]
+async fn an_open_writes_out_what_it_replayed_so_the_next_open_does_not_replay_it_again() {
+    let object_store: Arc<InMemory> = Arc::new(InMemory::new());
+    let first = reopen(&object_store).await;
+    let replay_point = first.status().current_manifest.replay_after_wal_id();
+    for round in 0..20_u32 {
+        first
+            .put(b"replay-test", round.to_be_bytes())
+            .await
+            .unwrap();
+    }
+    // Durable in the log, and nowhere else.
+    first
+        .flush_with_options(FlushOptions {
+            flush_type: FlushType::Wal,
+        })
+        .await
+        .unwrap();
+    drop(first);
+
+    let second = reopen(&object_store).await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while second.status().current_manifest.replay_after_wal_id() <= replay_point {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the replayed memtable was never written out"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    drop(second);
+
+    let third = reopen(&object_store).await;
+    assert_eq!(
+        third.get(&b"replay-test").await.unwrap().unwrap().as_ref(),
+        19_u32.to_be_bytes()
+    );
+    third.close().await.unwrap();
+}
