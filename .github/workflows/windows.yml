@@ -1,0 +1,53 @@
+name: Windows MSVC
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-msvc-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  extension:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    env:
+      CMAKE_BUILD_PARALLEL_LEVEL: '2'
+      VCPKG_TARGET_TRIPLET: x64-windows-static
+      RUSTFLAGS: ''
+      CARGO_ENCODED_RUSTFLAGS: ''
+      EXT_RELEASE_FLAGS: ''
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
+        with:
+          arch: x64
+      - run: choco install make ninja --yes --no-progress
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cmake -P test/cmake/msvc-runtime.cmake
+      - run: cargo test -p xtask windows --locked
+      - run: cargo test -p moraine-duckdb --lib data_path --locked
+      - name: Build without CRT overrides
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo xtask build-extension 2>&1 | tee windows-build.log
+          if grep -E 'LNK4098|LNK2038' windows-build.log; then
+            echo 'MSVC reported incompatible runtime libraries' >&2
+            exit 1
+          fi
+      - name: Inspect CRT imports and read local data in fresh processes
+        run: cargo xtask check-windows-extension
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: windows-msvc-build-log
+          path: windows-build.log
