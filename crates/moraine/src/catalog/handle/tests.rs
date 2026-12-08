@@ -1,14 +1,13 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use object_store::memory::InMemory;
 
 use crate::{
-    catalog::{Catalog, CatalogOptions, TableId, projection},
+    catalog::{Catalog, CatalogOptions, ColumnDef, InlineChunk, TableId, projection},
     store::{
         key::{InlineKey, InlineOperation, Key},
         proto, value,
     },
-    transaction::staged::{Cell, RowOperation, StagedTransaction, TableKind},
 };
 
 async fn open() -> Catalog {
@@ -67,42 +66,43 @@ async fn catalog_version_updates_do_not_read_unrelated_entities() {
     catalog.close().await.unwrap();
 }
 
-fn snapshot_row(id: u64) -> Vec<Cell> {
-    vec![
-        Cell::U64(id),
-        Cell::I64(1),
-        Cell::U64(0),
-        Cell::U64(1),
-        Cell::U64(0),
-    ]
-}
-
-fn snapshot_changes_row(id: u64, changes_made: &str) -> Vec<Cell> {
-    vec![
-        Cell::U64(id),
-        Cell::Str(changes_made.to_string()),
-        Cell::Null,
-        Cell::Null,
-        Cell::Null,
-    ]
-}
-
-/// Commits one staged batch minting `snapshot`, carrying `ops`.
-async fn commit_staged(catalog: &Catalog, snapshot: u64, changes: &str, ops: Vec<RowOperation>) {
-    let db_tx = catalog.begin_write_tx().unwrap();
-    let mut tx = StagedTransaction::begin_detached_on(catalog, db_tx);
-    for op in ops {
-        tx.stage(op);
+fn column(name: &str) -> ColumnDef {
+    ColumnDef {
+        name: name.to_string(),
+        column_type: "BIGINT".to_string(),
+        nulls_allowed: true,
+        ..Default::default()
     }
-    tx.stage(RowOperation::Insert {
-        table: TableKind::Snapshot,
-        cells: snapshot_row(snapshot),
-    });
-    tx.stage(RowOperation::Insert {
-        table: TableKind::SnapshotChanges,
-        cells: snapshot_changes_row(snapshot, changes),
-    });
-    tx.commit().await.unwrap();
+}
+
+/// A table under `main`.
+async fn seed_table(catalog: &Catalog) -> TableId {
+    let created = Mutex::new(None);
+    catalog
+        .commit(async |tx| {
+            let schema = match tx.schema_by_name("main").await? {
+                Some(schema) => schema.id,
+                None => tx.create_schema("main").await?,
+            };
+            let table = tx
+                .create_table(schema, "orders", &[column("a"), column("b")])
+                .await?;
+            *created.lock().unwrap() = Some(table);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    created.into_inner().unwrap().unwrap()
+}
+
+/// A version-0 chunk of `row_count` rows carrying `body`.
+fn chunk(body: &[u8], row_count: u64) -> InlineChunk {
+    InlineChunk {
+        schema_version: 0,
+        arrow_schema: b"schema".to_vec(),
+        arrow_body: body.to_vec(),
+        row_count,
+    }
 }
 
 /// The first `recent_rows` walk verifies the chunk directory and remembers
@@ -112,33 +112,20 @@ async fn commit_staged(catalog: &Catalog, snapshot: u64, changes: &str, ops: Vec
 #[tokio::test]
 async fn recent_rows_serves_from_a_directory_verified_complete() {
     let catalog = open().await;
+    let table = seed_table(&catalog).await;
+    let inserted = catalog
+        .commit(async |tx| {
+            tx.register_inline_table(table, 0, b"schema").await?;
+            tx.inline_insert_at(table, &chunk(b"chunk", 2), 0).await?;
+            Ok(())
+        })
+        .await
+        .unwrap();
 
-    commit_staged(
-        &catalog,
-        1,
-        "inlined_insert:1",
-        vec![
-            RowOperation::InlineSchema {
-                table_id: 1,
-                schema_version: 0,
-                arrow_schema: b"schema".to_vec(),
-            },
-            RowOperation::InlineInsert {
-                table_id: 1,
-                schema_version: 0,
-                begin_snapshot: 1,
-                row_id_start: 0,
-                row_count: 2,
-                arrow_body: b"chunk".to_vec().into(),
-            },
-        ],
-    )
-    .await;
-
-    let rows = catalog.recent_rows(TableId::new(1)).await.unwrap();
+    let rows = catalog.recent_rows(table).await.unwrap();
     assert_eq!(rows.len(), 2);
     assert!(
-        projection::inline_directory_complete(catalog.projections(), 1),
+        projection::inline_directory_complete(catalog.projections(), table.get()),
         "the first walk must verify and remember a complete directory"
     );
 
@@ -146,9 +133,9 @@ async fn recent_rows_serves_from_a_directory_verified_complete() {
     let tx = catalog.begin_write_tx().unwrap();
     tx.put(
         Key::Inline(InlineKey::Live(InlineOperation::Insert {
-            table_id: 1,
+            table_id: table.get(),
             schema_version: 0,
-            begin_snapshot: 1,
+            begin_snapshot: inserted.get(),
             chunk_seq: 5,
         }))
         .encode(),
@@ -162,7 +149,7 @@ async fn recent_rows_serves_from_a_directory_verified_complete() {
     .unwrap();
     tx.commit().await.unwrap();
 
-    let rows = catalog.recent_rows(TableId::new(1)).await.unwrap();
+    let rows = catalog.recent_rows(table).await.unwrap();
     let row_ids: Vec<u64> = rows.iter().map(|row| row.row_id).collect();
     assert_eq!(
         row_ids,
@@ -184,56 +171,36 @@ async fn recent_rows_serves_from_a_directory_verified_complete() {
 #[tokio::test]
 async fn two_chunks_ending_at_one_row_id_keep_both_locators() {
     let catalog = open().await;
-
-    commit_staged(
-        &catalog,
-        1,
-        "inlined_insert:1",
-        vec![
-            RowOperation::InlineSchema {
-                table_id: 1,
-                schema_version: 0,
-                arrow_schema: b"schema".to_vec(),
-            },
-            RowOperation::InlineInsert {
-                table_id: 1,
-                schema_version: 0,
-                begin_snapshot: 1,
-                row_id_start: 5,
-                row_count: 3,
-                arrow_body: b"chunk-a".to_vec().into(),
-            },
-        ],
-    )
-    .await;
+    let table = seed_table(&catalog).await;
+    catalog
+        .commit(async |tx| {
+            tx.register_inline_table(table, 0, b"schema").await?;
+            tx.inline_insert_at(table, &chunk(b"chunk-a", 3), 5).await?;
+            Ok(())
+        })
+        .await
+        .unwrap();
 
     // The re-inlined row 7: its own chunk, ending where chunk A ends.
-    commit_staged(
-        &catalog,
-        2,
-        "inlined_insert:1",
-        vec![RowOperation::InlineInsert {
-            table_id: 1,
-            schema_version: 0,
-            begin_snapshot: 2,
-            row_id_start: 7,
-            row_count: 1,
-            arrow_body: b"chunk-b".to_vec().into(),
-        }],
-    )
-    .await;
+    catalog
+        .commit(async |tx| {
+            tx.inline_insert_at(table, &chunk(b"chunk-b", 1), 7).await?;
+            Ok(())
+        })
+        .await
+        .unwrap();
 
     // The first walk verifies the directory and remembers it; the next
     // serves from it, so the two must agree.
     let walked: Vec<u64> = catalog
-        .recent_rows(TableId::new(1))
+        .recent_rows(table)
         .await
         .unwrap()
         .iter()
         .map(|row| row.row_id)
         .collect();
     let served: Vec<u64> = catalog
-        .recent_rows(TableId::new(1))
+        .recent_rows(table)
         .await
         .unwrap()
         .iter()
@@ -252,7 +219,7 @@ async fn two_chunks_ending_at_one_row_id_keep_both_locators() {
     // named, so the directory is complete rather than merely declining to
     // claim completeness.
     assert!(
-        projection::inline_directory_complete(catalog.projections(), 1),
+        projection::inline_directory_complete(catalog.projections(), table.get()),
         "both chunks must keep their own locator"
     );
 
@@ -266,65 +233,35 @@ async fn two_chunks_ending_at_one_row_id_keep_both_locators() {
 #[tokio::test]
 async fn recent_rows_reads_only_the_chunks_live_rows_reference() {
     let catalog = open().await;
+    let table = seed_table(&catalog).await;
+    let first = catalog
+        .commit(async |tx| {
+            tx.register_inline_table(table, 0, b"schema").await?;
+            tx.inline_insert_at(table, &chunk(b"chunk-a", 2), 0).await?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    catalog
+        .commit(async |tx| {
+            tx.inline_insert_at(table, &chunk(b"chunk-b", 2), 2).await?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    catalog
+        .commit(async |tx| {
+            tx.inline_delete(table, 0).await?;
+            tx.inline_delete(table, 1).await?;
+            Ok(())
+        })
+        .await
+        .unwrap();
 
-    commit_staged(
-        &catalog,
-        1,
-        "inlined_insert:1",
-        vec![
-            RowOperation::InlineSchema {
-                table_id: 1,
-                schema_version: 0,
-                arrow_schema: b"schema".to_vec(),
-            },
-            RowOperation::InlineInsert {
-                table_id: 1,
-                schema_version: 0,
-                begin_snapshot: 1,
-                row_id_start: 0,
-                row_count: 2,
-                arrow_body: b"chunk-a".to_vec().into(),
-            },
-        ],
-    )
-    .await;
-    commit_staged(
-        &catalog,
-        2,
-        "inlined_insert:1",
-        vec![RowOperation::InlineInsert {
-            table_id: 1,
-            schema_version: 0,
-            begin_snapshot: 2,
-            row_id_start: 2,
-            row_count: 2,
-            arrow_body: b"chunk-b".to_vec().into(),
-        }],
-    )
-    .await;
-    commit_staged(
-        &catalog,
-        3,
-        "inlined_delete:1",
-        vec![
-            RowOperation::InlineInlineDelete {
-                table_id: 1,
-                row_id: 0,
-                end_snapshot: 3,
-            },
-            RowOperation::InlineInlineDelete {
-                table_id: 1,
-                row_id: 1,
-                end_snapshot: 3,
-            },
-        ],
-    )
-    .await;
-
-    let rows = catalog.recent_rows(TableId::new(1)).await.unwrap();
+    let rows = catalog.recent_rows(table).await.unwrap();
     assert_eq!(rows.len(), 2, "chunk-a's rows are tombstoned");
     assert!(
-        projection::inline_directory_complete(catalog.projections(), 1),
+        projection::inline_directory_complete(catalog.projections(), table.get()),
         "the first walk must verify and remember a complete directory"
     );
 
@@ -333,9 +270,9 @@ async fn recent_rows_reads_only_the_chunks_live_rows_reference() {
     let tx = catalog.begin_write_tx().unwrap();
     tx.delete(
         Key::Inline(InlineKey::Live(InlineOperation::Insert {
-            table_id: 1,
+            table_id: table.get(),
             schema_version: 0,
-            begin_snapshot: 1,
+            begin_snapshot: first.get(),
             chunk_seq: 0,
         }))
         .encode(),
@@ -343,7 +280,7 @@ async fn recent_rows_reads_only_the_chunks_live_rows_reference() {
     .unwrap();
     tx.commit().await.unwrap();
 
-    let rows = catalog.recent_rows(TableId::new(1)).await.unwrap();
+    let rows = catalog.recent_rows(table).await.unwrap();
     let row_ids: Vec<u64> = rows.iter().map(|row| row.row_id).collect();
     assert_eq!(row_ids, [2, 3]);
     assert_eq!(rows[0].chunk_body.as_slice(), b"chunk-b");
@@ -470,38 +407,21 @@ async fn a_late_read_view_cannot_replace_a_committed_view() {
 #[tokio::test]
 async fn recent_row_does_not_fetch_unrequested_live_chunks() {
     let catalog = open().await;
-    commit_staged(
-        &catalog,
-        1,
-        "inlined_insert:1",
-        vec![
-            RowOperation::InlineSchema {
-                table_id: 1,
-                schema_version: 0,
-                arrow_schema: b"schema".to_vec(),
-            },
-            RowOperation::InlineInsert {
-                table_id: 1,
-                schema_version: 0,
-                begin_snapshot: 1,
-                row_id_start: 0,
-                row_count: 128,
-                arrow_body: b"wanted".to_vec().into(),
-            },
-            RowOperation::InlineInsert {
-                table_id: 1,
-                schema_version: 0,
-                begin_snapshot: 1,
-                row_id_start: 128,
-                row_count: 128,
-                arrow_body: b"unrelated".to_vec().into(),
-            },
-        ],
-    )
-    .await;
+    let table = seed_table(&catalog).await;
+    let inserted = catalog
+        .commit(async |tx| {
+            tx.register_inline_table(table, 0, b"schema").await?;
+            tx.inline_insert_at(table, &chunk(b"wanted", 128), 0)
+                .await?;
+            tx.inline_insert_at(table, &chunk(b"unrelated", 128), 128)
+                .await?;
+            Ok(())
+        })
+        .await
+        .unwrap();
     assert_eq!(
         catalog
-            .recent_row(TableId::new(1), 1)
+            .recent_row(table, 1)
             .await
             .unwrap()
             .unwrap()
@@ -511,59 +431,36 @@ async fn recent_row_does_not_fetch_unrequested_live_chunks() {
     let tx = catalog.begin_write_tx().unwrap();
     tx.delete(
         Key::Inline(InlineKey::Live(InlineOperation::Insert {
-            table_id: 1,
+            table_id: table.get(),
             schema_version: 0,
-            begin_snapshot: 1,
+            begin_snapshot: inserted.get(),
             chunk_seq: 1,
         }))
         .encode(),
     )
     .unwrap();
     tx.commit().await.unwrap();
-    let row = catalog
-        .recent_row(TableId::new(1), 1)
-        .await
-        .unwrap()
-        .unwrap();
+    let row = catalog.recent_row(table, 1).await.unwrap().unwrap();
     assert_eq!(row.chunk_body.as_slice(), b"wanted");
-    assert!(
-        catalog
-            .recent_row(TableId::new(1), 999)
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert!(catalog.recent_row(table, 999).await.unwrap().is_none());
     catalog.close().await.unwrap();
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
 async fn requested_inline_rows_follow_updates_and_wider_chunks() {
     let catalog = open().await;
-    commit_staged(
-        &catalog,
-        1,
-        "inlined_insert:1",
-        vec![
-            RowOperation::InlineSchema {
-                table_id: 1,
-                schema_version: 0,
-                arrow_schema: b"schema".to_vec(),
-            },
-            RowOperation::InlineInsert {
-                table_id: 1,
-                schema_version: 0,
-                begin_snapshot: 1,
-                row_id_start: 10,
-                row_count: 2,
-                arrow_body: b"old".to_vec().into(),
-            },
-        ],
-    )
-    .await;
+    let table = seed_table(&catalog).await;
+    let first = catalog
+        .commit(async |tx| {
+            tx.register_inline_table(table, 0, b"schema").await?;
+            tx.inline_insert_at(table, &chunk(b"old", 2), 10).await?;
+            Ok(())
+        })
+        .await
+        .unwrap();
     assert_eq!(
         catalog
-            .recent_row(TableId::new(1), 10)
+            .recent_row(table, 10)
             .await
             .unwrap()
             .unwrap()
@@ -571,77 +468,37 @@ async fn requested_inline_rows_follow_updates_and_wider_chunks() {
             .as_slice(),
         b"old"
     );
-    commit_staged(
-        &catalog,
-        2,
-        "inlined_insert:1,inlined_delete:1",
-        vec![
-            RowOperation::InlineInlineDelete {
-                table_id: 1,
-                row_id: 10,
-                end_snapshot: 2,
-            },
-            RowOperation::InlineInlineDelete {
-                table_id: 1,
-                row_id: 11,
-                end_snapshot: 2,
-            },
-            RowOperation::InlineInsert {
-                table_id: 1,
-                schema_version: 0,
-                begin_snapshot: 2,
-                row_id_start: 0,
-                row_count: 1024,
-                arrow_body: b"replacement".to_vec().into(),
-            },
-        ],
-    )
-    .await;
+    let replaced = catalog
+        .commit(async |tx| {
+            tx.inline_delete(table, 10).await?;
+            tx.inline_delete(table, 11).await?;
+            tx.inline_insert_at(table, &chunk(b"replacement", 1024), 0)
+                .await?;
+            Ok(())
+        })
+        .await
+        .unwrap();
     let requested = catalog
-        .requested_inline_row_ids(TableId::new(1), &[10, 1000, 10, u64::MAX], None)
+        .requested_inline_row_ids(table, &[10, 1000, 10, u64::MAX], None)
         .await
         .unwrap();
     assert_eq!(requested, [10, 1000].into_iter().collect());
-    let row = catalog
-        .recent_row(TableId::new(1), 10)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(row.begin_snapshot.get(), 2);
+    let row = catalog.recent_row(table, 10).await.unwrap().unwrap();
+    assert_eq!(row.begin_snapshot, replaced);
     assert_eq!(row.chunk_body.as_slice(), b"replacement");
-    commit_staged(
-        &catalog,
-        3,
-        "inlined_delete:1",
-        vec![RowOperation::InlineInlineDelete {
-            table_id: 1,
-            row_id: 10,
-            end_snapshot: 3,
-        }],
-    )
-    .await;
-    assert!(
-        catalog
-            .recent_row(TableId::new(1), 10)
-            .await
-            .unwrap()
-            .is_none()
-    );
+    catalog
+        .commit(async |tx| tx.inline_delete(table, 10).await)
+        .await
+        .unwrap();
+    assert!(catalog.recent_row(table, 10).await.unwrap().is_none());
     assert!(
         !catalog
-            .requested_inline_row_ids(TableId::new(1), &[10], None)
+            .requested_inline_row_ids(table, &[10], None)
             .await
             .unwrap()
             .contains(&10)
     );
-    assert_eq!(
-        catalog
-            .recent_rows_at(TableId::new(1), crate::SnapshotId::new(1))
-            .await
-            .unwrap()
-            .len(),
-        2
-    );
+    assert_eq!(catalog.recent_rows_at(table, first).await.unwrap().len(), 2);
     catalog.close().await.unwrap();
 }
 

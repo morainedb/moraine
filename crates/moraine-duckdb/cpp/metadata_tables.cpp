@@ -60,13 +60,11 @@ struct MetadataScanGlobalState : public duckdb::GlobalTableFunctionState {
 using OwnedMetadataCursor = std::unique_ptr<MoraineMetadataCursor, decltype(&moraine_metadata_cursor_free)>;
 
 OwnedMetadataCursor OpenMetadataCursor(MoraineCatalogHandle *handle, const MetadataTableSpec &spec, uint64_t scope,
-                                       uint64_t live_bound, duckdb::ClientContext &context, MoraineTxHandle *staged) {
+                                       uint64_t live_bound, duckdb::ClientContext &context) {
 	MoraineMetadataCursor *cursor = nullptr;
 	MoraineError err {};
-	auto code = staged == nullptr ? moraine_metadata_cursor_open(handle, spec.table_kind, scope, live_bound, &cursor,
-	                                                             moraine_shim_is_interrupted, &context, &err)
-	                              : moraine_tx_metadata_cursor_open(staged, spec.table_kind, scope, live_bound, &cursor,
-	                                                                moraine_shim_is_interrupted, &context, &err);
+	auto code = moraine_metadata_cursor_open(handle, spec.table_kind, scope, live_bound, &cursor,
+	                                         moraine_shim_is_interrupted, &context, &err);
 	if (code != MORAINE_OK) {
 		ThrowMoraineError(err);
 	}
@@ -85,7 +83,6 @@ duckdb::unique_ptr<duckdb::GlobalTableFunctionState> MetadataScanInitGlobal(duck
 	auto &catalog = LiveBoundCatalog(context, bind_data);
 	auto catalog_transaction = catalog.GetCatalogTransaction(context);
 	auto &transaction = catalog_transaction.transaction->Cast<MoraineTransaction>();
-	auto *staged = transaction.StagedTxIfOpen();
 	if (bind_data.spec->page_provider != nullptr) {
 		auto *handle = moraine_snapshot_read_handle(transaction.Snapshot());
 		if (handle == nullptr) {
@@ -98,7 +95,7 @@ duckdb::unique_ptr<duckdb::GlobalTableFunctionState> MetadataScanInitGlobal(duck
 		             : bind_data.live_bound.IsValid()   ? bind_data.live_bound
 		                                                : duckdb::optional_idx();
 		state->cursor = OpenMetadataCursor(handle, *bind_data.spec, scope,
-		                                   bound.IsValid() ? bound.GetIndex() : UINT64_MAX, context, staged);
+		                                   bound.IsValid() ? bound.GetIndex() : UINT64_MAX, context);
 		if (bind_data.spec->fixed_page_provider != nullptr) {
 			state->page = bind_data.spec->fixed_page_provider(handle, moraine_shim_is_interrupted, &context);
 		}
@@ -517,7 +514,7 @@ std::shared_ptr<const MetadataRows> MetadataRowsFor(duckdb::ClientContext &conte
 	if (spec.page_provider == nullptr) {
 		return std::make_shared<const MetadataRows>(spec.provider(handle, moraine_shim_is_interrupted, &context));
 	}
-	auto cursor = OpenMetadataCursor(handle, spec, UINT64_MAX, UINT64_MAX, context, transaction.StagedTxIfOpen());
+	auto cursor = OpenMetadataCursor(handle, spec, UINT64_MAX, UINT64_MAX, context);
 	auto rows = std::make_shared<MetadataRows>();
 	if (spec.fixed_page_provider != nullptr) {
 		*rows = spec.fixed_page_provider(handle, moraine_shim_is_interrupted, &context);

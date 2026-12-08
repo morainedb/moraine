@@ -2,28 +2,44 @@
 //! time and submits it against a client baseline, receiving the minted
 //! snapshot and every placeholder's final id. Records reuse
 //! [`MoraineCell`]; the per-operation layouts are documented in the
-//! `decode` module. Same conventions as [`crate::staged`]: `catch_unwind`/null
-//! discipline via [`guard`](crate::abi), one `_free` per allocation.
+//! `decode` module. Conventions: `catch_unwind`/null discipline via
+//! [`guard`](crate::abi), one `_free` per allocation.
 
 use std::{
-    ffi::c_void,
+    ffi::{c_char, c_void},
     panic::{AssertUnwindSafe, catch_unwind},
     sync::Mutex,
 };
 
 use moraine::{
     CommitRequest, CreatedId, ObjectRef, Placeholder, RequestOperation, SnapshotId, TableId,
-    ffi_support::staged::Cell,
+    ffi_support::Cell,
 };
 
 use crate::{
     abi::{borrow, borrow_str, free_array, guard, reserve_array, write_reserved_array},
     error::{AbiError, MoraineError, codes},
     runtime::{MoraineCatalogHandle, MoraineInterruptProbe},
-    staged::MoraineCell,
 };
 
 mod decode;
+
+/// One value in a request row, as a tagged struct across the C boundary;
+/// `str_value` is borrowed, valid only for the duration of the call that
+/// reads it.
+#[repr(C)]
+pub struct MoraineCell {
+    /// `0` = NULL, `1` = u64, `2` = i64, `3` = bool, `4` = string.
+    pub kind: i32,
+    /// Valid iff `kind == 1`.
+    pub u64_value: u64,
+    /// Valid iff `kind == 2`.
+    pub i64_value: i64,
+    /// Valid iff `kind == 3`.
+    pub bool_value: bool,
+    /// Valid iff `kind == 4`: a borrowed, NUL-terminated UTF-8 string.
+    pub str_value: *const c_char,
+}
 
 /// A request under construction; opaque to C.
 pub struct MoraineCommitRequestHandle {
@@ -70,6 +86,11 @@ pub struct MoraineCommitReceipt {
     pub created: *mut MoraineCreatedId,
     /// `created`'s length.
     pub created_len: usize,
+    /// Name-mapping ids an expiry request pruned with their last table; the
+    /// client drops its cached copies.
+    pub reclaimed_mappings: *mut u64,
+    /// `reclaimed_mappings`' length.
+    pub reclaimed_mappings_len: usize,
 }
 
 impl Default for MoraineCommitReceipt {
@@ -79,6 +100,8 @@ impl Default for MoraineCommitReceipt {
             snapshot_id: 0,
             created: std::ptr::null_mut(),
             created_len: 0,
+            reclaimed_mappings: std::ptr::null_mut(),
+            reclaimed_mappings_len: 0,
         }
     }
 }
@@ -434,6 +457,9 @@ pub unsafe extern "C" fn moraine_commit_request_submit(
                 "fault-injection: the acknowledgement of a landed commit was dropped".to_owned(),
             )));
         }
+        if let Some(snapshot) = receipt.snapshot {
+            handle_ref.spawn_commit_passes(receipt.registered_files.clone(), snapshot);
+        }
         export_receipt(receipt)
     };
     // SAFETY: `err` validity is this function's own safety contract.
@@ -489,6 +515,12 @@ fn export_receipt(receipt: moraine::CommitReceipt) -> Result<MoraineCommitReceip
         })
         .collect();
     let memory = reserve_array::<MoraineCreatedId>(created.len(), payload)?;
+    let reclaimed: Vec<u64> = receipt
+        .reclaimed_mappings
+        .iter()
+        .map(|mapping| mapping.get())
+        .collect();
+    let reclaimed_memory = reserve_array::<u64>(reclaimed.len(), 0)?;
     let mut exported = MoraineCommitReceipt {
         has_snapshot: receipt.snapshot.is_some(),
         snapshot_id: receipt.snapshot.map_or(0, SnapshotId::get),
@@ -501,6 +533,12 @@ fn export_receipt(receipt: moraine::CommitReceipt) -> Result<MoraineCommitReceip
             memory,
             &raw mut exported.created,
             &raw mut exported.created_len,
+        );
+        write_reserved_array(
+            reclaimed,
+            reclaimed_memory,
+            &raw mut exported.reclaimed_mappings,
+            &raw mut exported.reclaimed_mappings_len,
         );
     }
     Ok(exported)
@@ -535,6 +573,16 @@ pub unsafe extern "C" fn moraine_commit_receipt_free(receipt: *mut MoraineCommit
         }
         receipt.created = std::ptr::null_mut();
         receipt.created_len = 0;
+        // SAFETY: written by `export_receipt`, freed exactly once.
+        unsafe {
+            free_array(
+                receipt.reclaimed_mappings,
+                receipt.reclaimed_mappings_len,
+                |_| {},
+            );
+        }
+        receipt.reclaimed_mappings = std::ptr::null_mut();
+        receipt.reclaimed_mappings_len = 0;
     };
     let _ = catch_unwind(AssertUnwindSafe(attempt));
 }

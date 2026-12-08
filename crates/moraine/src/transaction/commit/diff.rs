@@ -2,9 +2,9 @@
 //! transition one to the other: versioned kinds mint history mirrors,
 //! unversioned kinds are overwritten in place.
 //!
-//! The diff walks a [`Scope`] of entity ids rather than the catalog: a
-//! staged caller supplies touched ids; a verb caller discovers changes by
-//! skipping shared tree nodes. Both use the same versioning and write staging.
+//! The diff walks a [`Scope`] of entity ids rather than the catalog,
+//! discovering changes by skipping shared tree nodes; the whole-catalog
+//! walk is the debug oracle it is checked against.
 
 use std::{collections::BTreeSet, sync::Arc};
 
@@ -19,140 +19,22 @@ use crate::{
     },
 };
 
-/// The entities a translation mutated, per kind.
-///
-/// Over-recording is free — an id whose two sides match stages no write —
-/// but under-recording drops that entity's write entirely, so every
-/// mutation site records the id it touches.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub(crate) struct Touched {
-    schemas: BTreeSet<u64>,
-    tables: BTreeSet<u64>,
-    views: BTreeSet<u64>,
-    macros: BTreeSet<u64>,
-    columns: BTreeSet<(u64, u64)>,
-    data_files: BTreeSet<(u64, u64)>,
-    delete_files: BTreeSet<(u64, u64)>,
-    partitions: BTreeSet<(u64, u64)>,
-    sorts: BTreeSet<(u64, u64)>,
-    indexes: BTreeSet<(u64, u64)>,
-    mappings: BTreeSet<(u64, u64)>,
-    table_stats: BTreeSet<u64>,
-    table_column_stats: BTreeSet<(u64, u64)>,
-    file_column_stats: BTreeSet<(u64, (u64, u64))>,
-    options: BTreeSet<(u64, u64)>,
-    tags: BTreeSet<u64>,
-    gc_files: BTreeSet<u64>,
-}
-
-impl Touched {
-    /// Records the entity `key` names.
-    pub(crate) fn touch(&mut self, key: EntityKey) {
-        match key {
-            EntityKey::Schema { schema_id } => {
-                self.schemas.insert(schema_id);
-            }
-            EntityKey::Table { table_id } => {
-                self.tables.insert(table_id);
-            }
-            EntityKey::View { view_id } => {
-                self.views.insert(view_id);
-            }
-            EntityKey::Macro { macro_id } => {
-                self.macros.insert(macro_id);
-            }
-            EntityKey::Column {
-                table_id,
-                column_id,
-            } => {
-                self.columns.insert((table_id, column_id));
-            }
-            EntityKey::File {
-                table_id,
-                data_file_id,
-            } => {
-                self.data_files.insert((table_id, data_file_id));
-            }
-            EntityKey::DeleteFile {
-                table_id,
-                delete_file_id,
-            } => {
-                self.delete_files.insert((table_id, delete_file_id));
-            }
-            EntityKey::Partition {
-                table_id,
-                partition_id,
-            } => {
-                self.partitions.insert((table_id, partition_id));
-            }
-            EntityKey::Sort { table_id, sort_id } => {
-                self.sorts.insert((table_id, sort_id));
-            }
-            EntityKey::Index { table_id, index_id } => {
-                self.indexes.insert((table_id, index_id));
-            }
-            EntityKey::Mapping {
-                table_id,
-                mapping_id,
-            } => {
-                self.mappings.insert((table_id, mapping_id));
-            }
-            EntityKey::TableStats { table_id } => {
-                self.table_stats.insert(table_id);
-            }
-            EntityKey::TableColumnStats {
-                table_id,
-                column_id,
-            } => {
-                self.table_column_stats.insert((table_id, column_id));
-            }
-            EntityKey::FileColumnStats {
-                table_id,
-                data_file_id,
-                column_id,
-            } => {
-                self.file_column_stats
-                    .insert((table_id, (data_file_id, column_id)));
-            }
-            EntityKey::Option {
-                scope_kind,
-                scope_id,
-            } => {
-                self.options.insert((scope_kind, scope_id));
-            }
-            EntityKey::Tag { object_id } => {
-                self.tags.insert(object_id);
-            }
-        }
-    }
-
-    /// Records a deletion-schedule row, which is keyed beside the entities
-    /// rather than as one.
-    pub(crate) fn touch_gc_file(&mut self, data_file_id: u64) {
-        self.gc_files.insert(data_file_id);
-    }
-}
-
 /// Which entity ids a diff visits.
 #[derive(Clone, Copy)]
-pub(crate) enum Scope<'a> {
+pub(crate) enum Scope {
     /// Only branches changed since the base snapshot, skipping shared nodes.
     Changed,
     /// Every id either side holds, for the debug and test oracle.
     All,
-    /// Only what a translation recorded touching.
-    Touched(&'a Touched),
 }
 
 /// The ids to visit in one flat map pair.
 fn flat_ids<K: Copy + Ord, M: PartialEq>(
-    scope: Scope<'_>,
+    scope: Scope,
     base: &OrdMap<K, M>,
     state: &OrdMap<K, M>,
-    select: impl Fn(&Touched) -> &BTreeSet<K>,
 ) -> Vec<K> {
     match scope {
-        Scope::Touched(touched) => select(touched).iter().copied().collect(),
         Scope::Changed => changed_ids(base, state),
         Scope::All => base
             .keys()
@@ -167,13 +49,11 @@ fn flat_ids<K: Copy + Ord, M: PartialEq>(
 /// The `(table_id, id)` pairs to visit in one nested map pair. Table-major
 /// then id, the order a whole-catalog walk visits them in.
 fn nested_ids<K: Copy + Ord, M: PartialEq>(
-    scope: Scope<'_>,
+    scope: Scope,
     base: &OrdMap<u64, OrdMap<K, M>>,
     state: &OrdMap<u64, OrdMap<K, M>>,
-    select: impl Fn(&Touched) -> &BTreeSet<(u64, K)>,
 ) -> Vec<(u64, K)> {
     match scope {
-        Scope::Touched(touched) => select(touched).iter().copied().collect(),
         Scope::Changed => changed_ids(base, state)
             .into_iter()
             .flat_map(|table_id| {
@@ -336,14 +216,14 @@ fn diff_overwrite_map<K: Copy + Ord, M: prost::Message + PartialEq>(
 
 fn diff_schemas(
     writes: &mut Vec<StagedWrite>,
-    scope: Scope<'_>,
+    scope: Scope,
     base: &CatalogSnapshot,
     state: &CatalogSnapshot,
     new_snapshot: u64,
 ) {
     diff_versioned_map(
         writes,
-        flat_ids(scope, &base.schemas, &state.schemas, |t| &t.schemas),
+        flat_ids(scope, &base.schemas, &state.schemas),
         &base.schemas,
         &state.schemas,
         |schema_id| EntityKey::Schema { schema_id },
@@ -383,7 +263,7 @@ fn stage_transition_with_internal<M: prost::Message + Clone + PartialEq>(
 
 fn diff_tables(
     writes: &mut Vec<StagedWrite>,
-    scope: Scope<'_>,
+    scope: Scope,
     base: &CatalogSnapshot,
     state: &CatalogSnapshot,
     new_snapshot: u64,
@@ -396,7 +276,7 @@ fn diff_tables(
         }
     }
 
-    for table_id in flat_ids(scope, &base.tables, &state.tables, |t| &t.tables) {
+    for table_id in flat_ids(scope, &base.tables, &state.tables) {
         stage_transition_with_internal(
             writes,
             EntityKey::Table { table_id },
@@ -414,12 +294,12 @@ fn diff_tables(
 
 fn diff_views(
     writes: &mut Vec<StagedWrite>,
-    scope: Scope<'_>,
+    scope: Scope,
     base: &CatalogSnapshot,
     state: &CatalogSnapshot,
     new_snapshot: u64,
 ) {
-    for view_id in flat_ids(scope, &base.views, &state.views, |t| &t.views) {
+    for view_id in flat_ids(scope, &base.views, &state.views) {
         // A dropped view takes its open column tags with it.
         let dropped = !state.views.contains_key(&view_id);
         stage_transition_with_internal(
@@ -448,13 +328,13 @@ fn diff_views(
 
 pub(super) fn diff_options(
     writes: &mut Vec<StagedWrite>,
-    scope: Scope<'_>,
+    scope: Scope,
     base: &CatalogSnapshot,
     state: &CatalogSnapshot,
 ) {
     diff_overwrite_map(
         writes,
-        flat_ids(scope, &base.options, &state.options, |t| &t.options),
+        flat_ids(scope, &base.options, &state.options),
         &base.options,
         &state.options,
         |(scope_kind, scope_id)| EntityKey::Option {
@@ -466,13 +346,13 @@ pub(super) fn diff_options(
 
 fn diff_tags(
     writes: &mut Vec<StagedWrite>,
-    scope: Scope<'_>,
+    scope: Scope,
     base: &CatalogSnapshot,
     state: &CatalogSnapshot,
 ) {
     diff_overwrite_map(
         writes,
-        flat_ids(scope, &base.tags, &state.tags, |t| &t.tags),
+        flat_ids(scope, &base.tags, &state.tags),
         &base.tags,
         &state.tags,
         |object_id| EntityKey::Tag { object_id },
@@ -483,11 +363,11 @@ fn diff_tags(
 /// in place.
 fn diff_gc_files(
     writes: &mut Vec<StagedWrite>,
-    scope: Scope<'_>,
+    scope: Scope,
     base: &CatalogSnapshot,
     state: &CatalogSnapshot,
 ) {
-    for data_file_id in flat_ids(scope, &base.gc_files, &state.gc_files, |t| &t.gc_files) {
+    for data_file_id in flat_ids(scope, &base.gc_files, &state.gc_files) {
         let key = Key::Current(CurrentKey::GcFile { data_file_id });
         match (
             base.gc_files.get(&data_file_id).map(Arc::as_ref),
@@ -504,14 +384,14 @@ fn diff_gc_files(
 
 fn diff_macros(
     writes: &mut Vec<StagedWrite>,
-    scope: Scope<'_>,
+    scope: Scope,
     base: &CatalogSnapshot,
     state: &CatalogSnapshot,
     new_snapshot: u64,
 ) {
     diff_versioned_map(
         writes,
-        flat_ids(scope, &base.macros, &state.macros, |t| &t.macros),
+        flat_ids(scope, &base.macros, &state.macros),
         &base.macros,
         &state.macros,
         |macro_id| EntityKey::Macro { macro_id },
@@ -527,13 +407,12 @@ fn diff_macros(
 /// working state, so `state` alone is iterated.
 fn diff_mappings(
     writes: &mut Vec<StagedWrite>,
-    scope: Scope<'_>,
+    scope: Scope,
     base: &CatalogSnapshot,
     state: &CatalogSnapshot,
 ) {
     let ids = match scope {
-        Scope::Touched(touched) => touched.mappings.iter().copied().collect(),
-        Scope::Changed => nested_ids(scope, &base.mappings, &state.mappings, |t| &t.mappings),
+        Scope::Changed => nested_ids(scope, &base.mappings, &state.mappings),
         Scope::All => {
             let mut ids = Vec::new();
             for (&table_id, per_table) in &state.mappings {
@@ -543,8 +422,6 @@ fn diff_mappings(
         }
     };
     for (table_id, mapping_id) in ids {
-        // A mapping is never removed from the working state, so a touched
-        // id absent from it was recorded by a delete staged directly.
         let Some(value) = state
             .mappings
             .get(&table_id)
@@ -569,7 +446,7 @@ fn diff_mappings(
 
 fn diff_columns(
     writes: &mut Vec<StagedWrite>,
-    scope: Scope<'_>,
+    scope: Scope,
     base: &CatalogSnapshot,
     state: &CatalogSnapshot,
     new_snapshot: u64,
@@ -583,7 +460,7 @@ fn diff_columns(
         }
     }
 
-    for (table_id, column_id) in nested_ids(scope, &base.columns, &state.columns, |t| &t.columns) {
+    for (table_id, column_id) in nested_ids(scope, &base.columns, &state.columns) {
         stage_transition_with_internal(
             writes,
             EntityKey::Column {
@@ -611,16 +488,14 @@ fn diff_columns(
 
 fn diff_data_files(
     writes: &mut Vec<StagedWrite>,
-    scope: Scope<'_>,
+    scope: Scope,
     base: &CatalogSnapshot,
     state: &CatalogSnapshot,
     new_snapshot: u64,
 ) {
     diff_nested_versioned(
         writes,
-        nested_ids(scope, &base.data_files, &state.data_files, |t| {
-            &t.data_files
-        }),
+        nested_ids(scope, &base.data_files, &state.data_files),
         &base.data_files,
         &state.data_files,
         |table_id, data_file_id| EntityKey::File {
@@ -637,16 +512,14 @@ fn diff_data_files(
 
 fn diff_delete_files(
     writes: &mut Vec<StagedWrite>,
-    scope: Scope<'_>,
+    scope: Scope,
     base: &CatalogSnapshot,
     state: &CatalogSnapshot,
     new_snapshot: u64,
 ) {
     diff_nested_versioned(
         writes,
-        nested_ids(scope, &base.delete_files, &state.delete_files, |t| {
-            &t.delete_files
-        }),
+        nested_ids(scope, &base.delete_files, &state.delete_files),
         &base.delete_files,
         &state.delete_files,
         |table_id, delete_file_id| EntityKey::DeleteFile {
@@ -663,16 +536,14 @@ fn diff_delete_files(
 
 fn diff_partitions(
     writes: &mut Vec<StagedWrite>,
-    scope: Scope<'_>,
+    scope: Scope,
     base: &CatalogSnapshot,
     state: &CatalogSnapshot,
     new_snapshot: u64,
 ) {
     diff_nested_versioned(
         writes,
-        nested_ids(scope, &base.partitions, &state.partitions, |t| {
-            &t.partitions
-        }),
+        nested_ids(scope, &base.partitions, &state.partitions),
         &base.partitions,
         &state.partitions,
         |table_id, partition_id| EntityKey::Partition {
@@ -689,14 +560,14 @@ fn diff_partitions(
 
 fn diff_sorts(
     writes: &mut Vec<StagedWrite>,
-    scope: Scope<'_>,
+    scope: Scope,
     base: &CatalogSnapshot,
     state: &CatalogSnapshot,
     new_snapshot: u64,
 ) {
     diff_nested_versioned(
         writes,
-        nested_ids(scope, &base.sorts, &state.sorts, |t| &t.sorts),
+        nested_ids(scope, &base.sorts, &state.sorts),
         &base.sorts,
         &state.sorts,
         |table_id, sort_id| EntityKey::Sort { table_id, sort_id },
@@ -710,14 +581,14 @@ fn diff_sorts(
 
 fn diff_indexes(
     writes: &mut Vec<StagedWrite>,
-    scope: Scope<'_>,
+    scope: Scope,
     base: &CatalogSnapshot,
     state: &CatalogSnapshot,
     new_snapshot: u64,
 ) {
     diff_nested_versioned(
         writes,
-        nested_ids(scope, &base.indexes, &state.indexes, |t| &t.indexes),
+        nested_ids(scope, &base.indexes, &state.indexes),
         &base.indexes,
         &state.indexes,
         |table_id, index_id| EntityKey::Index { table_id, index_id },
@@ -731,15 +602,13 @@ fn diff_indexes(
 
 fn diff_table_stats(
     writes: &mut Vec<StagedWrite>,
-    scope: Scope<'_>,
+    scope: Scope,
     base: &CatalogSnapshot,
     state: &CatalogSnapshot,
 ) {
     diff_overwrite_map(
         writes,
-        flat_ids(scope, &base.table_stats, &state.table_stats, |t| {
-            &t.table_stats
-        }),
+        flat_ids(scope, &base.table_stats, &state.table_stats),
         &base.table_stats,
         &state.table_stats,
         |table_id| EntityKey::TableStats { table_id },
@@ -748,16 +617,13 @@ fn diff_table_stats(
 
 fn diff_table_column_stats(
     writes: &mut Vec<StagedWrite>,
-    scope: Scope<'_>,
+    scope: Scope,
     base: &CatalogSnapshot,
     state: &CatalogSnapshot,
 ) {
-    for (table_id, column_id) in nested_ids(
-        scope,
-        &base.table_column_stats,
-        &state.table_column_stats,
-        |t| &t.table_column_stats,
-    ) {
+    for (table_id, column_id) in
+        nested_ids(scope, &base.table_column_stats, &state.table_column_stats)
+    {
         stage_overwrite(
             writes,
             EntityKey::TableColumnStats {
@@ -779,16 +645,13 @@ fn diff_table_column_stats(
 
 fn diff_file_column_stats(
     writes: &mut Vec<StagedWrite>,
-    scope: Scope<'_>,
+    scope: Scope,
     base: &CatalogSnapshot,
     state: &CatalogSnapshot,
 ) {
-    for (table_id, (data_file_id, column_id)) in nested_ids(
-        scope,
-        &base.file_column_stats,
-        &state.file_column_stats,
-        |t| &t.file_column_stats,
-    ) {
+    for (table_id, (data_file_id, column_id)) in
+        nested_ids(scope, &base.file_column_stats, &state.file_column_stats)
+    {
         {
             let base_stats = base
                 .file_column_stats
@@ -846,26 +709,6 @@ pub(crate) fn diff_writes(
     writes
 }
 
-/// As [`diff_writes`], over only what a translation recorded touching.
-///
-/// Identical output to a whole-catalog diff whenever `touched` covers
-/// every entity the translation mutated, which is the contract every
-/// mutation site upholds; debug builds assert the two agree.
-pub(crate) fn diff_touched(
-    base: &CatalogSnapshot,
-    state: &CatalogSnapshot,
-    new_snapshot: u64,
-    touched: &Touched,
-) -> Vec<StagedWrite> {
-    let writes = diff_scoped(base, state, new_snapshot, Scope::Touched(touched));
-    debug_assert_eq!(
-        writes,
-        diff_scoped(base, state, new_snapshot, Scope::All),
-        "a translation mutated an entity it did not record touching"
-    );
-    writes
-}
-
 /// The write set for one [`Scope`] of entity ids. Kind order is the store
 /// key order a whole-catalog walk produces, so the two scopes are
 /// comparable write for write.
@@ -873,7 +716,7 @@ fn diff_scoped(
     base: &CatalogSnapshot,
     state: &CatalogSnapshot,
     new_snapshot: u64,
-    scope: Scope<'_>,
+    scope: Scope,
 ) -> Vec<StagedWrite> {
     let mut writes = Vec::new();
     diff_schemas(&mut writes, scope, base, state, new_snapshot);
@@ -968,51 +811,5 @@ mod tests {
             path: path.to_string(),
             ..proto::DataFileValue::default()
         }
-    }
-
-    /// Two files change; only the recorded one is walked, so only its
-    /// write is staged. The whole-catalog scope stages both — the
-    /// difference is the narrowing itself, not the staging.
-    #[test]
-    fn a_touched_scope_walks_only_what_it_records() {
-        let mut base = CatalogSnapshot::default();
-        base.put_data_file(file(7, 1, "one.parquet"));
-        base.put_data_file(file(7, 2, "two.parquet"));
-
-        let mut state = base.clone();
-        for (id, path) in [
-            (1u64, "one-rewritten.parquet"),
-            (2, "two-rewritten.parquet"),
-        ] {
-            if let Some(value) = state.data_files.get_mut(&7).and_then(|f| f.get_mut(&id)) {
-                Arc::make_mut(value).path = path.to_string();
-            }
-        }
-
-        let mut touched = Touched::default();
-        touched.touch(EntityKey::File {
-            table_id: 7,
-            data_file_id: 1,
-        });
-
-        let narrowed = diff_scoped(&base, &state, 9, Scope::Touched(&touched));
-        let whole = diff_scoped(&base, &state, 9, Scope::All);
-
-        // One history mint and one current put per changed file.
-        assert_eq!(narrowed.len(), 2);
-        assert_eq!(whole.len(), 4);
-        let only_file_one = diff_scoped(
-            &base,
-            &{
-                let mut one = base.clone();
-                if let Some(value) = one.data_files.get_mut(&7).and_then(|f| f.get_mut(&1)) {
-                    Arc::make_mut(value).path = "one-rewritten.parquet".to_string();
-                }
-                one
-            },
-            9,
-            Scope::All,
-        );
-        assert_eq!(narrowed, only_file_one);
     }
 }

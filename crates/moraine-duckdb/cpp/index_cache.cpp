@@ -291,7 +291,7 @@ MoraineCatalogHandle *BindIndexReadFor(duckdb::ClientContext &context, const std
 			    duckdb::Catalog::GetCatalog(context, duckdb::Identifier(lake_name)), context);
 		}
 	}
-	return clean ? transaction.IndexReadHandle() : catalog.Handle();
+	return clean ? transaction.ReadHandle() : catalog.Handle();
 }
 
 } // namespace moraine_duckdb

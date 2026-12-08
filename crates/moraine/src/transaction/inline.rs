@@ -2,10 +2,14 @@
 //! the `inline` subspace, and its translation into store writes. Inline
 //! records live outside the entity model and are never diffed.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt, stream};
+use writes::{
+    inline_chunk_range_write, inline_inline_delete_write, inline_insert_write,
+    inline_schema_undrop_write, inline_schema_write, translate_inline_flush_delete,
+};
 
 use crate::{
     catalog::projection::ProjectionCache,
@@ -14,15 +18,10 @@ use crate::{
         inline as store_inline,
         key::{InlineKey, InlineOperation, Key},
     },
-    transaction::{
-        commit::StagedWrite,
-        session::CommitSession,
-        staged::inline::{
-            inline_chunk_range_write, inline_inline_delete_write, inline_insert_write,
-            inline_schema_write, translate_inline_flush_delete,
-        },
-    },
+    transaction::{commit::StagedWrite, session::CommitSession},
 };
+
+pub(crate) mod writes;
 
 /// One inline-subspace mutation staged by a commit closure.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +35,9 @@ pub(crate) enum InlineStage {
     /// Removes the inline file deletions dated at or below `flush_snapshot`,
     /// which a delete file written by the flush now carries.
     FileDeleteFlush { table_id: u64, flush_snapshot: u64 },
+    /// Removes the inline file deletions against one data file this commit
+    /// removes outright.
+    FileDeleteRemoval { table_id: u64, data_file_id: u64 },
     /// One chunk of inlined rows.
     Insert {
         table_id: u64,
@@ -200,13 +202,7 @@ async fn deregister_emptied_version(
     if remaining {
         return Ok(());
     }
-    crate::transaction::staged::inline::translate_inline_schema_drop(
-        db_tx,
-        table_id,
-        schema_version,
-        writes,
-    )
-    .await
+    writes::translate_inline_schema_drop(db_tx, table_id, schema_version, writes).await
 }
 
 /// Stages an inserted chunk's body and its row-id range.
@@ -321,10 +317,7 @@ async fn drop_empty_superseded_versions(
             && !with_rows.contains(&version)
             && !registering.contains(&(table_id, version))
         {
-            crate::transaction::staged::inline::translate_inline_schema_drop(
-                db_tx, table_id, version, writes,
-            )
-            .await?;
+            writes::translate_inline_schema_drop(db_tx, table_id, version, writes).await?;
         }
     }
     Ok(())
@@ -369,11 +362,23 @@ pub(crate) async fn stage_inline_writes(
             _ => None,
         })
         .collect();
-    let (recorded, flushes, file_delete_flushes) = futures::try_join!(
+    let removed_files: BTreeSet<(u64, u64)> = ops
+        .iter()
+        .filter_map(|op| match op {
+            InlineStage::FileDeleteRemoval {
+                table_id,
+                data_file_id,
+            } => Some((*table_id, *data_file_id)),
+            _ => None,
+        })
+        .collect();
+    let (recorded, flushes, file_delete_flushes, file_delete_removals) = futures::try_join!(
         recorded_schemas(db_tx, ops),
         translated_flushes(db_tx, projections, ops),
         translated_file_delete_flushes(db_tx, ops),
+        writes::translate_pruned_file_delete_cascade(db_tx, &removed_files),
     )?;
+    writes.extend(file_delete_removals);
     let mut flushes = flushes.into_iter();
     let mut file_delete_flushes = file_delete_flushes.into_iter();
     // Versions whose schema record this batch has already settled.
@@ -403,6 +408,9 @@ pub(crate) async fn stage_inline_writes(
                         .await?;
                     }
                     writes.extend(write);
+                    // A registration clears the version's drop marker, so a
+                    // deregistered version registers again in the same batch.
+                    writes.push(inline_schema_undrop_write(*table_id, *schema_version));
                 }
             }
             InlineStage::Insert { .. } => insert_writes(op, &mut writes)?,
@@ -431,6 +439,8 @@ pub(crate) async fn stage_inline_writes(
                     ))
                 })?);
             }
+            // Translated together above, one scan per table.
+            InlineStage::FileDeleteRemoval { .. } => {}
         }
     }
 
@@ -452,8 +462,8 @@ mod tests {
     };
 
     /// Schema records settle in op order: a version already recorded with
-    /// the same bytes writes nothing, a new one writes once, and a repeat of
-    /// a version inside the batch adds no second write.
+    /// the same bytes only clears its drop marker, a new one writes once,
+    /// and a repeat of a version inside the batch adds no second write.
     #[tokio::test]
     async fn schema_writes_keep_op_order_and_dedup_versions() {
         let (db, _) = StoreBuilder::new("t", Arc::new(InMemory::new()))
@@ -494,7 +504,10 @@ mod tests {
             writes,
             vec![
                 inline_schema_write(7, 3, b"v3"),
+                inline_schema_undrop_write(7, 3),
+                inline_schema_undrop_write(7, 1),
                 inline_schema_write(7, 2, b"v2"),
+                inline_schema_undrop_write(7, 2),
             ]
         );
 

@@ -31,7 +31,7 @@ use crate::{
         },
     },
     transaction::{
-        index_maintenance::StagedIndexEntry, inline::InlineStage, operations::Operation, staged,
+        index_maintenance::StagedIndexEntry, inline, inline::InlineStage, operations::Operation,
     },
 };
 
@@ -1471,23 +1471,7 @@ impl Transaction {
             partition_values: file_partition_values(&file.partition_values),
             row_group_count: None,
         });
-        for entry in file.column_stats {
-            self.state.put_file_column_stats(FileColumnStatsValue {
-                data_file_id,
-                table_id: table.get(),
-                column_id: entry.column_id.get(),
-                column_size_bytes: entry.column_size_bytes,
-                value_count: entry.value_count,
-                null_count: entry.null_count,
-                min_value: entry.min_value,
-                max_value: entry.max_value,
-                contains_nan: entry.contains_nan,
-                extra_stats: entry.extra_stats,
-                variant_stats: vec![],
-                min_is_exact: None,
-                max_is_exact: None,
-            });
-        }
+        self.put_file_column_stats_of(table, data_file_id, &file.column_stats);
         self.ops.push(Operation::RegisterDataFile {
             table_id: table.get(),
         });
@@ -1564,6 +1548,9 @@ impl Transaction {
                     is_partition: entry.is_partition,
                 })
                 .collect(),
+        });
+        self.ops.push(Operation::CreateNameMapping {
+            table_id: table.get(),
         });
         Ok(MappingId::new(mapping_id))
     }
@@ -2007,6 +1994,7 @@ impl Transaction {
         });
         self.ops.push(Operation::FlushInlinedData {
             table_id: table.get(),
+            data_file_ids: Vec::new(),
         });
         Ok(())
     }
@@ -2660,11 +2648,11 @@ impl Transaction {
         }
         if self.file_delete_tables.insert(table.get()) {
             self.raw_writes
-                .push(staged::inline::inline_file_delete_table_write(table.get()));
+                .push(inline::writes::inline_file_delete_table_write(table.get()));
         }
         for row_id in row_ids {
             self.raw_writes
-                .push(staged::inline::inline_file_delete_write(
+                .push(inline::writes::inline_file_delete_write(
                     table.get(),
                     data_file.get(),
                     *row_id,
@@ -2682,11 +2670,12 @@ impl Transaction {
     }
 
     /// Merges live data files into files the caller already wrote. Each
-    /// source's records go outright, with its statistics and delete files,
-    /// and its file is scheduled for removal; the outputs are registered
-    /// backdated as flushed files are, keeping the sources' row ids and
-    /// snapshots so time travel reads them in place of the sources. Row
-    /// counts are unchanged; the table's bytes move from sources to outputs.
+    /// source's records go outright, with its statistics, delete files, and
+    /// inlined deletions, and its file is scheduled for removal; the outputs
+    /// are registered backdated as flushed files are, keeping the sources'
+    /// row ids and snapshots so time travel reads them in place of the
+    /// sources. Row counts are unchanged; the table's bytes move from
+    /// sources to outputs.
     ///
     /// # Errors
     ///
@@ -2893,9 +2882,13 @@ impl Transaction {
         Ok(DataFileId::new(data_file_id))
     }
 
-    /// Removes a data file's record, statistics, and delete files without
-    /// history mirrors.
+    /// Removes a data file's record, statistics, delete files, and inlined
+    /// deletions without history mirrors.
     fn remove_data_file_outright(&mut self, table: TableId, file: DataFileId) {
+        self.inline_ops.push(InlineStage::FileDeleteRemoval {
+            table_id: table.get(),
+            data_file_id: file.get(),
+        });
         let cascaded: Vec<u64> = self
             .state
             .delete_files_targeting(table.get(), file.get())
@@ -3000,6 +2993,7 @@ impl Transaction {
         });
         self.ops.push(Operation::FlushInlinedData {
             table_id: table.get(),
+            data_file_ids: ids.iter().map(|id| id.get()).collect(),
         });
 
         Ok(ids)
@@ -4142,7 +4136,7 @@ mod tests {
     /// The bootstrap `main` schema (id 0) is the catalog's default —
     /// DuckDB resolves unqualified names against it — and must survive
     /// every commit. Only the verb path could drop it; DuckDB refuses the
-    /// SQL-level drop before it ever reaches the staged path.
+    /// SQL-level drop before it ever reaches the core.
     #[test]
     fn bootstrap_main_schema_cannot_be_dropped() {
         let snapshot = SnapshotValue {
@@ -4296,5 +4290,7 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod catalog_tests;
 #[cfg(test)]
 mod fixtures;

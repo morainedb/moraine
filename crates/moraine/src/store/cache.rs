@@ -329,9 +329,9 @@ pub struct MemoryTally {
     pub cache_block_bytes: u64,
     /// Process-wide parsed Parquet metadata occupancy.
     pub auxiliary_metadata_bytes: u64,
-    /// Equality-index entries derived by the last staged-row commit.
+    /// Equality-index entries derived by the last commit.
     pub last_commit_index_entries: u64,
-    /// Encoded key and value bytes in the last staged-row commit batch.
+    /// Encoded key and value bytes in the last commit's batch.
     pub last_commit_staged_bytes: u64,
 }
 
@@ -1903,7 +1903,7 @@ mod tests {
         assert_eq!(counters.slatedb_unflushed_bytes(), 42_000);
     }
 
-    /// The last landed staged-row commit replaces both memory dimensions
+    /// The last landed commit replaces both memory dimensions
     /// together; failed attempts never call this recorder.
     #[test]
     fn the_last_commit_memory_is_a_single_snapshot() {

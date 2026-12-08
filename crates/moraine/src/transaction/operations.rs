@@ -111,6 +111,12 @@ pub(crate) enum Operation {
         /// The table whose statistics changed.
         table_id: u64,
     },
+    /// A name mapping was created for a table. Mints a snapshot; the
+    /// mapping record is unversioned and feeds no change-set entry.
+    CreateNameMapping {
+        /// The table the mapping reads into.
+        table_id: u64,
+    },
     /// A view was created.
     CreateView {
         /// The schema the view was created in.
@@ -162,10 +168,14 @@ pub(crate) enum Operation {
         /// The table rows were tombstoned in.
         table_id: u64,
     },
-    /// Inlined rows were drained to a data file. Classifies as compaction.
+    /// Inlined rows or deletes were drained to files. Classifies as
+    /// compaction.
     FlushInlinedData {
         /// The table whose inlined rows were drained.
         table_id: u64,
+        /// The data files the drained rows were written to; a delete file
+        /// against one of them in the same commit is the flush's own.
+        data_file_ids: Vec<u64>,
     },
 }
 
@@ -195,6 +205,7 @@ impl Operation {
             | Operation::DropDataFile { .. }
             | Operation::ExpireDeleteFile { .. }
             | Operation::UpdateStats { .. }
+            | Operation::CreateNameMapping { .. }
             | Operation::InlineInsert { .. }
             | Operation::InlineDelete { .. }
             | Operation::DeleteAttempt { .. }
@@ -228,6 +239,7 @@ impl Operation {
             | Operation::DropDataFile { .. }
             | Operation::ExpireDeleteFile { .. }
             | Operation::UpdateStats { .. }
+            | Operation::CreateNameMapping { .. }
             | Operation::InlineInsert { .. }
             | Operation::InlineDelete { .. }
             | Operation::FlushInlinedData { .. }
@@ -371,8 +383,11 @@ pub(crate) struct ChangeSet {
     pub(crate) rewrite_delete_tables: BTreeSet<u64>,
     /// Parse-only legacy `compacted_table` kind; classifies as compaction.
     pub(crate) compacted_tables: BTreeSet<u64>,
-    /// Parse-only DuckLake inline-flush kind.
+    /// Tables whose inlined rows or deletes were flushed to files, named
+    /// `flushed_inlined`.
     pub(crate) inline_flush_tables: BTreeSet<u64>,
+    /// The data files inline flushes wrote; not carried by the grammar.
+    pub(crate) flushed_data_file_ids: BTreeSet<u64>,
     /// Set when parsing met a kind or payload this binary does not model;
     /// classifies as conflicting.
     pub(crate) has_unknown: bool,
@@ -420,6 +435,7 @@ impl ChangeSet {
                 // None has a change-set kind; each exists so its commit
                 // mints a snapshot, or advances the schema version.
                 Operation::UpdateStats { .. }
+                | Operation::CreateNameMapping { .. }
                 | Operation::AlterSchema { .. }
                 | Operation::RegisterInlineTable { .. } => {}
                 Operation::CreateView {
@@ -522,6 +538,7 @@ impl ChangeSet {
         ids(&mut entries, "altered_view", &self.altered_views);
         ids(&mut entries, "merge_adjacent", &self.merge_adjacent_tables);
         ids(&mut entries, "rewrite_delete", &self.rewrite_delete_tables);
+        ids(&mut entries, "flushed_inlined", &self.inline_flush_tables);
         entries.join(",")
     }
 
@@ -561,8 +578,15 @@ impl ChangeSet {
                 self.deleted_from_tables.insert(*table_id);
                 self.deletes_untargeted_files = true;
             }
-            Operation::ExpireDataFile { table_id } | Operation::FlushInlinedData { table_id } => {
+            Operation::ExpireDataFile { table_id } => {
                 self.merge_adjacent_tables.insert(*table_id);
+            }
+            Operation::FlushInlinedData {
+                table_id,
+                data_file_ids,
+            } => {
+                self.inline_flush_tables.insert(*table_id);
+                self.flushed_data_file_ids.extend(data_file_ids);
             }
             Operation::ExpireDeleteFile { table_id } => {
                 self.rewrite_delete_tables.insert(*table_id);
@@ -634,30 +658,6 @@ impl ChangeSet {
         set
     }
 
-    /// True when the set records no changes at all.
-    /// Whether this commit only moved data: no schema, table, view or
-    /// macro created, altered or dropped, no maintenance that replaces
-    /// files, and nothing it could not name. The shape a batch can rebase.
-    pub(crate) fn is_data_only(&self) -> bool {
-        !self.has_unknown
-            && self.created_schemas.is_empty()
-            && self.dropped_schemas.is_empty()
-            && self.created_tables.is_empty()
-            && self.altered_tables.is_empty()
-            && self.dropped_tables.is_empty()
-            && self.created_views.is_empty()
-            && self.altered_views.is_empty()
-            && self.dropped_views.is_empty()
-            && self.created_scalar_macros.is_empty()
-            && self.created_table_macros.is_empty()
-            && self.dropped_scalar_macros.is_empty()
-            && self.dropped_table_macros.is_empty()
-            && self.merge_adjacent_tables.is_empty()
-            && self.rewrite_delete_tables.is_empty()
-            && self.compacted_tables.is_empty()
-            && self.inline_flush_tables.is_empty()
-    }
-
     pub(crate) fn is_empty(&self) -> bool {
         *self == Self::default()
     }
@@ -674,18 +674,23 @@ impl ChangeSet {
             .chain(std::mem::take(&mut rest.compacted_tables))
             .collect();
 
+        // A flush's delete file names only the files the flush wrote (or,
+        // from the grammar, no file at all): the deletes are mechanical.
         let inline_flushed = std::mem::take(&mut rest.inline_flush_tables);
+        let flushed_files = std::mem::take(&mut rest.flushed_data_file_ids);
         let flush_deletes_are_mechanical = !inline_flushed.is_empty()
             && rest.deleted_from_tables.is_subset(&inline_flushed)
-            && rest.deleted_data_file_ids.is_empty();
+            && rest.deleted_data_file_ids.is_subset(&flushed_files);
         let compacted = if flush_deletes_are_mechanical {
             rest.deleted_from_tables.clear();
             rest.file_delete_tables.clear();
             rest.inlined_delete_tables.clear();
+            rest.deleted_data_file_ids.clear();
             rest.deletes_untargeted_files = false;
             compacted.into_iter().chain(inline_flushed).collect()
         } else {
             rest.inline_flush_tables = inline_flushed;
+            rest.flushed_data_file_ids = flushed_files;
             compacted
         };
 
@@ -863,7 +868,6 @@ mod tests {
     fn inlined_dml_tokens_classify_as_data_changes() {
         let set = ChangeSet::parse("inlined_insert:7,inlined_delete:8");
         assert!(!set.has_unknown);
-        assert!(set.is_data_only());
         assert!(set.inserted_tables.contains(&7));
         assert!(set.deleted_from_tables.contains(&8));
         assert!(set.deletes_untargeted_files);
@@ -893,6 +897,37 @@ mod tests {
             set.compaction_only_tables(),
             BTreeSet::from([19, 41, 43, 55])
         );
+    }
+
+    /// A typed flush names the files it wrote: a delete file against one of
+    /// them is the flush's own, one against any other file is a delete.
+    #[test]
+    fn a_flush_with_its_own_delete_file_is_compaction_only() {
+        let flush = Operation::FlushInlinedData {
+            table_id: 9,
+            data_file_ids: vec![12],
+        };
+        let own = ChangeSet::from_operations(&[
+            flush.clone(),
+            Operation::RegisterDeleteFile {
+                table_id: 9,
+                data_file_id: 12,
+            },
+        ]);
+        assert_eq!(own.compaction_only_tables(), BTreeSet::from([9]));
+        assert_eq!(
+            own.to_changes_made(),
+            "deleted_from_table:9,flushed_inlined:9"
+        );
+
+        let other = ChangeSet::from_operations(&[
+            flush,
+            Operation::RegisterDeleteFile {
+                table_id: 9,
+                data_file_id: 4,
+            },
+        ]);
+        assert!(other.compaction_only_tables().is_empty());
     }
 
     /// DuckLake never mixes the two, so a set that does is drift — and

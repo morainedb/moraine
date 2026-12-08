@@ -160,7 +160,7 @@ moraine intercepts at DuckDB's catalog, table-scan, and DML layer. It never
 parses SQL. The catalog exposes every `ducklake_*` table DuckLake queries as an
 entry with DuckLake's own column list, transcribed in
 `cpp/metadata_table_specs.cpp`, and pages each through a metadata cursor at
-the transaction's read point, its staged rows overlaid. Tables with no modeled
+the transaction's read point. Tables with no modeled
 records are registered and empty, because DuckLake's commit batches join them
 unconditionally. `ducklake_metadata` is
 synthesized from store facts, so a fresh moraine store is a valid DuckLake
@@ -175,17 +175,17 @@ DuckLake's lowercase vocabulary.
 The metadata catalog is read-only. `INSERT`, `UPDATE`, `DELETE`, `CREATE
 TABLE`, and `DROP` against any of its tables, the inline tables included, are
 refused at plan time with `moraine: the metadata catalog is read-only`. Every
-write reaches the core as a typed request or through the maintenance verbs
-`moraine_tx_expire_snapshots` and `moraine_tx_remove_scheduled_files`; the
-metadata transaction (`moraine_tx_begin`, `moraine_tx_commit`,
-`moraine_tx_rollback`) pins its reads and carries that staging. Tests that need
-a state no statement produces seed it through the `moraine` crate.
+write reaches the core as a typed request, snapshot expiry and scheduled-file
+removal included. The metadata catalog's transaction pins its reads through
+`moraine_snapshot_scoped` and holds no write state beyond the request those
+two maintenance verbs build. Tests that need a state no statement produces
+seed it through the `moraine` crate.
 
 With inlining on, DuckLake creates and drives per-table physical tables named
 `ducklake_inlined_data_<table_id>_<schema_version>` and
 `ducklake_inlined_delete_<table_id>`. The shim recognizes both families by
-pattern in `cpp/inline_tables.cpp` and routes them through the same staged path
-into the `inline/*` keyspace, as specified in
+pattern in `cpp/inline_tables.cpp` and routes them through the same commit
+request into the `inline/*` keyspace, as specified in
 [data inlining](0004-data-inlining.md).
 
 ## Commit routing
@@ -259,12 +259,19 @@ table created in the same transaction is a placeholder its files and rows
 reference, and the receipt points DuckLake's local entries at the allocated
 ids. The request is submitted
 with the lake's data store, so a write to an indexed table has its index
-entries derived from the files and rows it publishes, as the staged route's
-maintenance derives them. Snapshot expiry and file cleanup, which DuckLake
-runs as direct metadata statements rather than through this hook, stage their
-rows through `moraine_tx_expire_snapshots` and
-`moraine_tx_remove_scheduled_files`, with the cascade planned as
-[maintenance](0010-maintenance.md) describes. A delete
+entries derived from the files and rows it publishes. Snapshot expiry and
+file cleanup, which DuckLake
+runs as direct metadata statements rather than through this hook, are the
+request operations `ExpireSnapshots` and `RemoveScheduledFiles`. The shim
+collects them on the metadata catalog's transaction and submits them as one
+request when that transaction commits, which DuckLake's commit reaches before
+it flushes its caches. Such a request carries nothing else, mints no snapshot,
+is planned by the core against the head it lands on with the cascade
+[maintenance](0010-maintenance.md) describes, and re-drives a lost head race
+itself rather than reporting a conflict. Its receipt names the name mappings
+the cascade reclaimed, which the shim hands to DuckLake's deferred cache
+invalidation. Reads in the same transaction see the catalog as it was before
+the expiry until the commit lands. A delete
 file written against a file the same transaction registers or flushes targets
 it by placeholder; flushed files carry one for that. A table defined with
 partitioning, sorting, or options carries them on its placeholder, as a name
@@ -364,10 +371,12 @@ files or repeat the commit.
 
 ### Compatibility boundary
 
-The staged metadata-table route above remains the compatibility implementation
-for the pinned DuckLake until its typed replacements pass the same behavioral
-tests. A commit uses one complete route; it cannot publish some changes through
-typed calls and the remainder through an independent SQL transaction.
+The typed route is the only route: every write the pinned DuckLake makes,
+maintenance included, is one `CommitRequest`, and no client stages rows. Row
+operations survive inside the core as the form the expiry planner emits and
+translates onto keys; they are not an entry path. A commit uses one complete
+route; it cannot publish some changes through typed calls and the remainder
+through an independent SQL transaction.
 Metadata inspection, maintenance, snapshot operations, and the standalone
 metadata attach retain their behavior while their implementations move.
 Unsupported REST-client operations do not narrow Moraine's supported surface.
@@ -394,6 +403,8 @@ a candidate inventory alone never authorizes deleting a file.
 - A local failure after acknowledged publication cannot undo the commit.
 - Inline flushes, rewrites, and located mutations preserve indexes and row ids.
 - Maintenance and metadata inspection retain their existing results.
+- Snapshot expiry and scheduled-file removal commit as request operations,
+  mint no snapshot, and land after a lost head race.
 - Core and external commit-log providers satisfy the same adapter contract.
 
 ## Table functions

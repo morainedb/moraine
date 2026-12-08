@@ -8,7 +8,7 @@ use std::{
 use super::{MetadataCursor, MetadataPage, PAGE_BYTES, PAGE_RECORDS};
 use crate::{
     Error, MemoryReservation, ReadOnlyCatalog, Result,
-    ffi_support::{DataFileRecord, DeleteFileRecord, staged::TableKind},
+    ffi_support::{DataFileRecord, DeleteFileRecord, TableKind},
     store::read::EntityRecord,
     transaction::operations::ChangeSet,
 };
@@ -359,11 +359,7 @@ async fn related(
     table: Option<u64>,
     bound: Option<u64>,
 ) -> Result<MetadataCursor> {
-    let mut cursor = MetadataCursor::open(&files.scope, kind, table, bound).await?;
-    if let Some(overlay) = &files.overlay {
-        cursor = cursor.with_overlay(overlay.clone());
-    }
-    Ok(cursor)
+    MetadataCursor::open(&files.scope, kind, table, bound).await
 }
 
 async fn read_deletes(files: &MetadataCursor, table: u64, end: u64) -> Result<DeleteRecords> {

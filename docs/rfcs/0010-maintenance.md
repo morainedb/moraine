@@ -4,14 +4,15 @@
 
 DuckLake drives reclamation. `ducklake_expire_snapshots` computes the dead
 set and issues a row cascade, `ducklake_cleanup_old_files` deletes bytes,
-and the compaction functions rewrite Parquet. moraine translates the row
-shapes those functions issue, mints no snapshot for a maintenance-only
-commit, and removes orphaned index ranges, file statistics, inlined rows of
-dropped tables, and row-summary sidecars.
+and the compaction functions rewrite Parquet. moraine plans the expiry
+cascade from the snapshots DuckLake selected, lands it and the schedule
+deletes as request operations that mint no snapshot, and removes orphaned
+index ranges, file statistics, inlined rows of dropped tables, and
+row-summary sidecars.
 Set `META_MAINTENANCE_INTERVAL` at attach to schedule maintenance.
 The scheduler runs the enabled steps in a fixed order.
 
-## Expiry and cleanup translation
+## Expiry and cleanup planning
 
 `ducklake_expire_snapshots` selects the expirable snapshots and, in one metadata
 transaction, deletes their records and every entity version no surviving
@@ -25,56 +26,48 @@ for unreferenced paths, then deletes the approved files. The cascade is
 specified by
 [DuckLake's metadata manager](https://github.com/duckdb/ducklake/blob/main/src/metadata_manager/ducklake_metadata_manager.cpp).
 
-DuckLake selects the snapshots and validates the retention parameters. With
-typed commits on, moraine plans the cascade itself: `StagedTransaction::
-expire_snapshots` reads the catalog as the metadata transaction sees it,
-applies the dead-row rule, and stages the same row deletes and schedule
-inserts DuckLake's SQL would have issued, in the same order, so the two routes
-land the same rows. The dead-table cascade covers the table's versions,
-statistics, partitioning, columns, sorting, schema-version records, column
-mappings, options, and inline tables; files and delete files go with their
-dead versions, dead tables, or removed data files; schema, view, macro, tag,
-and view-column-tag versions go when dead; the options of a schema with no
-version left go; and a tombstoned inlined row goes when no surviving snapshot
-precedes its tombstone. Embedded rows ride their parents and stage nothing.
-The cleanup's schedule-row deletes are staged directly. With typed commits
-off, moraine receives DuckLake's cascade through the staged-row path of
-[the extension surface](0006-extension-surface.md). Either way the rows
-translate into one atomic batch by these rules.
+DuckLake selects the snapshots and validates the retention parameters, and
+the shim carries the selection into the request operation `ExpireSnapshots`
+of [the extension surface](0006-extension-surface.md). The cleanup's
+schedule-row deletes are the operation `RemoveScheduledFiles`. A request
+carrying either carries nothing else and lands head-preserving. moraine plans
+the cascade itself at commit, against the head the request lands on: it
+applies the dead-row rule and emits the store writes that remove what
+DuckLake's SQL would have deleted, so both catalogs hold the same rows
+afterwards. The dead-table cascade covers the table's versions, statistics,
+partitioning, columns, sorting, schema-version records, column mappings,
+options, and inline tables; files and delete files go with their dead
+versions, dead tables, or removed data files; schema, view, macro, tag, and
+view-column-tag versions go when dead; the options of a schema with no
+version left go; and a tombstoned inlined row goes when no surviving
+snapshot precedes its tombstone. The plan is one atomic batch of these
+writes.
 
-| Staged row | Translation |
+| Dead record | Write |
 |---|---|
-| `ducklake_files_scheduled_for_deletion` insert | Put `current/gcfile` keyed by the row's `data_file_id`. A delete by `data_file_id` removes the key. No moraine-allocated id exists. |
-| `ducklake_snapshot` delete | Delete the `snapshot` key. Deleting the head snapshot is refused with `Error::Constraint`. The paired `ducklake_snapshot_changes` delete is a validated no-op, since the two tables are one record. |
-| Versioned-entity delete | Names one version by entity id and `end_snapshot`. `NULL` deletes the `current` key, a value deletes that `history` key. This is a hard prune and nothing moves to history. |
-| Inlined-version delete (`RowOperation::InlineRowsDelete`) | Groups the `(row_id, begin_snapshot)` selections per table, removes wholly selected chunks, and rewrites partially selected chunks as contiguous surviving row-id runs in the existing chunk encodings. A missing requested version fails the transaction. Prefix drains staged in the same transaction combine with the selections first. |
-| Embedded-row delete (`ducklake_column_tag`, `ducklake_partition_column`, `ducklake_sort_expression`, `ducklake_file_partition_value`, `ducklake_name_mapping`) | Validated no-op. The row rides its parent record and leaves with it in the same batch. A delete whose parent is still live and not dying in the batch is refused. |
-| `ducklake_column_mapping` delete | Hard delete keyed `(mapping_id, table_id)`, the one unversioned kind on this path. |
-| `ducklake_schema_versions` delete | Deletes the `schema_version` key for `(table_id, begin_snapshot)`. DuckLake issues it only in dead-table cleanup, so schema-version rows outlive the snapshots that wrote them. |
-| A cascade with no `ducklake_snapshot` insert | Lands head-preserving: one batch, no new snapshot record, and `sys/head` keeps its snapshot id while its batch count advances. |
+| A file to schedule | Put `current/gcfile` keyed by the file's id, data file or delete file alike; `RemoveScheduledFiles` deletes the key. No moraine-allocated id exists. |
+| An expired snapshot | Delete the `snapshot` key. Expiring the head snapshot is refused with `Error::Constraint`. `ducklake_snapshot_changes` is the same record and needs no write of its own. |
+| A dead entity version | Named by entity id and `end_snapshot`: the `history` key for that end. A hard prune; nothing moves to history. |
+| A dead inlined version | The `(schema_version, row_id, begin_snapshot)` selections of one table remove wholly selected chunks and rewrite partially selected chunks as contiguous surviving row-id runs in the existing chunk encodings. A selection naming no stored version fails the commit. |
+| A dead embedded entry (`ducklake_tag`, `ducklake_view_column_tag`) | The container or view record is rewritten without the entry; a tag container left empty is deleted. Spec columns, partition values, and name mappings ride their parent record and leave with it. |
+| A dead table's `ducklake_column_mapping` row | Delete the mapping's `current` key, the one unversioned kind on this path; the receipt reports the mapping id. |
+| A dead table's `ducklake_schema_versions` row | Delete the `schema_version` key for `(table_id, begin_snapshot)`. Only dead-table cleanup issues it, so schema-version rows outlive the snapshots that wrote them. |
+| A dead table's inline registrations | Mark each inline schema version dropped and remove the `inlined_delete` table's records and marker. |
+| The batch | Lands head-preserving: no new snapshot record, and `sys/head` keeps its snapshot id while its batch count advances. A lost head race re-plans against the new head. |
 
-A commit that inserts or updates entities without a `ducklake_snapshot`
-insert is refused with `Error::Constraint`. DuckLake mints a snapshot for
-every real catalog change, so the only snapshot-free commits are
-maintenance.
+A request that mixes `ExpireSnapshots` or `RemoveScheduledFiles` with any
+other operation is refused with `Error::Constraint`.
 
-### Read-your-writes
+### Visibility
 
-The cascade's `NOT EXISTS` subqueries run after the same transaction staged its
-snapshot deletes, and its orphan-cascade deletes read parents deleted moments
-earlier. Projections served through an open staged transaction therefore overlay
-its staged rows on the committed records in stage order
-(`crates/moraine/src/transaction/staged/overlay.rs`). An insert appends, a hard
-delete drops the version it names, `UPDATE ... SET end_snapshot` ends the live
-version, `UPDATE ... SET begin_snapshot` rebases it, and an unversioned kind
-overwrites or removes by key. Validation runs at commit; the overlay includes
-staged rows even if commit-time translation will reject them.
-
-Every kind is overlaid. One materialization per DuckDB transaction serves
-both the metadata scan and the staged-write sink, so a rowid the scan emits
-resolves against the list the sink reads. Once a staged transaction is
-open, every read of a writable kind goes to the overlaid dump and nothing
-caches over it.
+A maintenance request lands when the metadata catalog's transaction commits,
+so a metadata read in the same DuckDB transaction, after
+`ducklake_expire_snapshots` returned and before `COMMIT`, still serves the
+expired snapshots and their rows. DuckLake's own expiry reads nothing after
+its selection, and the next transaction's pinned read scope sees the cascade.
+A lost head race re-translates the same cascade against the head it finds, up
+to the attempts [the commit protocol](0003-commit-protocol.md) allows, and
+never surfaces as a conflict.
 
 ### Reader safety
 
@@ -125,21 +118,15 @@ commit conflict, including when DuckLake opens its metadata transaction after
 the replacement committed. The client must retry against the new file layout;
 a successful commit must never leave a deletion pointing only at retired input.
 
-### Row-id validation
+### Row ids across a compaction
 
-Before a compaction lands, the commit reads the row ids of the files it
-registers and of the files it hard-deletes or ends, and compares them
-(`crates/moraine/src/transaction/staged/row_id_invariants.rs`). A file
-registered below the minted snapshot or rebased onto it is an output. A
-merge's outputs must carry the same multiset of row ids as its sources. A
-rewrite's outputs may carry fewer, and none the sources lacked. A
-difference is refused with `Error::Corruption` and the sources stay live.
-A commit with no data store to read from skips the check.
-
-The bundled DuckLake carries
-`patches/ducklake/0007-fix-keep-the-row-ids-a-merged-file-carries.patch`, under
-which a merge always writes the row-id column. The commit also validates row ids
-before accepting the replacement files.
+A merge's outputs carry the same multiset of row ids as its sources, and a
+rewrite's outputs carry a subset of theirs: the bundled DuckLake carries
+`patches/ducklake/0007-fix-keep-the-row-ids-a-merged-file-carries.patch`,
+under which a merge always writes the row-id column. The catalog takes the
+registered files as the compaction describes them and does not read their
+rows back; on an indexed table it reads each output's footer for the row-id
+bounds it records, and nothing else.
 
 ### Conflict grain
 
@@ -256,7 +243,7 @@ checked against the core's vocabulary through `moraine_subspace_is_known`.
 - **Expiry in batches.** The step first calls `ducklake_expire_snapshots`
   with `dry_run => true` to fix the eligible ids, then expires at most 64
   per call, oldest first. A commit refused for exceeding
-  `MAX_STAGED_COST_PER_COMMIT` halves the batch and retries. A single
+  `MAX_WRITES_PER_MAINTENANCE_COMMIT` halves the batch and retries. A single
   snapshot above the cap fails the step and leaves `work_pending`.
 - **Table-scoped deferral.** Flush always runs one call per table, and
   merge and rewrite do when `MAINTENANCE_TABLE_BATCHES` is set or an earlier
@@ -450,11 +437,12 @@ checked again when a root DuckLake recorded is adopted after attach.
 
 ## Tests
 
-- A staged expiry cascade removes the named snapshot and dead history keys,
-  puts the scheduled files in `current/gcfile`, mints no snapshot, and
+- An `ExpireSnapshots` request removes the named snapshot and dead history
+  keys, puts the scheduled files in `current/gcfile`, mints no snapshot, and
   leaves `sys/head`'s snapshot id unchanged with its batch count advanced.
-- A dump through a staged transaction that deleted a snapshot omits it,
-  while a dump outside the transaction still serves it.
+- A request mixing `ExpireSnapshots` with any other operation is refused with
+  `Error::Constraint`, and a `RemoveScheduledFiles` request removes exactly
+  the named schedule rows.
 - A merge whose output renumbers a sparse source is refused with
   `Error::Corruption` and keeps its sources. One carrying its sources' ids
   lands with `next_row_id` unchanged.

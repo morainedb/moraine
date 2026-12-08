@@ -17,10 +17,7 @@
 //! every function here can return [`crate::Error::Migration`] however it would
 //! otherwise have succeeded.
 //!
-//! All of them report **committed** state. A caller inside an open staged
-//! transaction that must see its own uncommitted rows asks that transaction
-//! instead — [`staged::StagedTransaction`]'s `visible_*` family, which
-//! overlays the staged rows onto the same records these functions scan.
+//! All of them report **committed** state.
 
 use std::collections::BTreeMap;
 
@@ -67,8 +64,39 @@ pub mod index;
 pub mod inline;
 #[doc(hidden)]
 pub mod metadata_cursor;
+
+mod cells;
 #[doc(hidden)]
-pub mod staged;
+pub use cells::{Cell, TableKind};
+
+/// Removes the registration of one inlined table version, leaving any rows
+/// under it in place, as an interrupted flush cleanup once did. A test seam.
+///
+/// # Errors
+///
+/// Returns an error if the commit fails.
+#[doc(hidden)]
+pub async fn deregister_inline_table_version(
+    catalog: &crate::Catalog,
+    table_id: u64,
+    schema_version: u64,
+) -> Result<()> {
+    use crate::transaction::{commit, inline::writes::translate_inline_schema_drop};
+
+    commit::commit_head_preserving(
+        &catalog.store(),
+        catalog.projections(),
+        &catalog.cache_counters(),
+        async |attempt| {
+            let mut writes = Vec::new();
+            translate_inline_schema_drop(attempt.session, table_id, schema_version, &mut writes)
+                .await?;
+            Ok(writes)
+        },
+    )
+    .await
+    .map(|_| ())
+}
 
 // Re-exported so the ABI crate can name the record types its dumps convert
 // from.
@@ -1703,37 +1731,56 @@ mod tests {
         );
     }
 
-    /// Expires every snapshot below the head and, when `records`, the
-    /// schema-version records too, staged the way DuckLake stages them.
+    /// Expires every snapshot below the head and, when `records`, deletes
+    /// the schema-version records too, as a store written before they
+    /// existed lost them.
     async fn expire_snapshots_below_head(catalog: &Catalog, records: bool) {
-        use crate::transaction::staged::{Cell, RowOperation, TableKind};
+        use crate::{
+            SnapshotId,
+            store::key::Key,
+            transaction::{CommitRequest, RequestOperation, commit},
+        };
 
         let head = catalog.materialized().await.unwrap().current_snapshot().id;
-        let mut tx = staged::staged_begin(catalog, None, String::new(), None)
+        let snapshots = dump_snapshots(catalog)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|snapshot| SnapshotId::new(snapshot.snapshot_id))
+            .filter(|snapshot| *snapshot != head)
+            .collect();
+        catalog
+            .commit_request(&CommitRequest {
+                baseline: head,
+                operations: vec![RequestOperation::ExpireSnapshots { snapshots }],
+            })
             .await
             .unwrap();
-        for snapshot in dump_snapshots(catalog).await.unwrap() {
-            if snapshot.snapshot_id == head.get() {
-                continue;
-            }
-            tx.stage(RowOperation::Delete {
-                table: TableKind::Snapshot,
-                cells: vec![Cell::U64(snapshot.snapshot_id)],
-            });
-        }
         if records {
-            for row in dump_schema_versions(catalog).await.unwrap() {
-                tx.stage(RowOperation::Delete {
-                    table: TableKind::SchemaVersions,
-                    cells: vec![
-                        Cell::U64(row.begin_snapshot),
-                        Cell::U64(row.schema_version),
-                        Cell::U64(row.table_id),
-                    ],
-                });
-            }
+            let rows = dump_schema_versions(catalog).await.unwrap();
+            commit::commit_head_preserving(
+                &catalog.store(),
+                catalog.projections(),
+                &catalog.cache_counters(),
+                async |_| {
+                    Ok(rows
+                        .iter()
+                        .map(|row| {
+                            (
+                                Key::SchemaVersion {
+                                    table_id: row.table_id,
+                                    begin_snapshot: row.begin_snapshot,
+                                }
+                                .encode(),
+                                None,
+                            )
+                        })
+                        .collect())
+                },
+            )
+            .await
+            .unwrap();
         }
-        tx.commit().await.unwrap();
     }
 
     /// Schema-version rows outlive the snapshots that wrote them: expiry
@@ -1839,61 +1886,77 @@ mod tests {
         assert!(views[0].end_snapshot.is_none());
     }
 
-    /// A mapping staged through the DuckLake row path dumps back
-    /// row-faithfully, embedded rows in `column_id` order.
+    /// A name mapping dumps back row-faithfully, embedded rows in
+    /// `column_id` order.
     #[tokio::test]
     async fn dump_mappings_serves_embedded_rows() {
-        use crate::transaction::staged::{Cell, RowOperation, StagedTransaction, TableKind};
+        use crate::catalog::NameMappingDef;
 
         let catalog = Catalog::open(Arc::new(InMemory::new()), CatalogOptions::default())
             .await
             .unwrap();
-        let db_tx = catalog.begin_write_tx().unwrap();
-        let mut tx = StagedTransaction::begin_detached(&catalog, db_tx);
-        tx.stage(RowOperation::Insert {
-            table: TableKind::ColumnMapping,
-            cells: vec![Cell::U64(21), Cell::U64(1), Cell::Str("map_by_name".into())],
-        });
-        tx.stage(RowOperation::Insert {
-            table: TableKind::NameMapping,
-            cells: vec![
-                Cell::U64(21),
-                Cell::U64(0),
-                Cell::Str("id".into()),
-                Cell::U64(1),
-                Cell::Null,
-                Cell::Bool(false),
-            ],
-        });
-        tx.stage(RowOperation::Insert {
-            table: TableKind::Snapshot,
-            cells: vec![
-                Cell::U64(1),
-                Cell::I64(1),
-                Cell::U64(1),
-                Cell::U64(11),
-                Cell::U64(22),
-            ],
-        });
-        tx.stage(RowOperation::Insert {
-            table: TableKind::SnapshotChanges,
-            cells: vec![
-                Cell::U64(1),
-                Cell::Str("inserted_into_table:1".into()),
-                Cell::Null,
-                Cell::Null,
-                Cell::Null,
-            ],
-        });
-        tx.commit().await.unwrap();
+        catalog
+            .commit_materialized(|tx| {
+                let schema = tx.create_schema("sales")?;
+                let table = tx.create_table(
+                    schema,
+                    "orders",
+                    &[
+                        ColumnDef {
+                            name: "id".into(),
+                            column_type: "BIGINT".into(),
+                            ..Default::default()
+                        },
+                        ColumnDef {
+                            name: "amount".into(),
+                            column_type: "BIGINT".into(),
+                            ..Default::default()
+                        },
+                    ],
+                )?;
+                let field = |name: &str| {
+                    tx.state
+                        .columns_of(table)
+                        .into_iter()
+                        .find(|column| column.name == name)
+                        .map(|column| column.id.get())
+                        .ok_or_else(|| Error::NotFound(format!("column {name}")))
+                };
+                let entries = [
+                    NameMappingDef {
+                        column_id: 0,
+                        source_name: "amount".into(),
+                        target_field_id: field("amount")?,
+                        parent_column: None,
+                        is_partition: false,
+                    },
+                    NameMappingDef {
+                        column_id: 1,
+                        source_name: "id".into(),
+                        target_field_id: field("id")?,
+                        parent_column: None,
+                        is_partition: false,
+                    },
+                ];
+                tx.create_name_mapping(table, &entries)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
 
         let mappings = dump_mappings(&catalog).await.unwrap();
         assert_eq!(mappings.len(), 1);
-        assert_eq!(mappings[0].mapping_id, 21);
-        assert_eq!(mappings[0].table_id, 1);
         assert_eq!(mappings[0].map_type, "map_by_name");
-        assert_eq!(mappings[0].name_mappings.len(), 1);
-        assert_eq!(mappings[0].name_mappings[0].source_name, "id");
+        let head = catalog.materialized().await.unwrap();
+        let schema = head.schema_by_name("sales").unwrap();
+        let table = head.table_by_name(schema.id, "orders").unwrap();
+        assert_eq!(mappings[0].table_id, table.id.get());
+        let names: Vec<&str> = mappings[0]
+            .name_mappings
+            .iter()
+            .map(|row| row.source_name.as_str())
+            .collect();
+        assert_eq!(names, ["amount", "id"]);
     }
 
     /// An ended macro keeps serving its implementation and parameter

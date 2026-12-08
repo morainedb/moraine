@@ -853,6 +853,20 @@ pub(crate) async fn read_head_id(tx: ReadHandle<'_>) -> Result<u64> {
     Ok(read_head_value(tx).await?.snapshot_id)
 }
 
+/// The head's snapshot record and batch count, with no entity decoded.
+pub(crate) async fn header(handle: ReadHandle<'_>) -> Result<CatalogSnapshot> {
+    refuse_mid_migration(handle).await?;
+    let head = read_head_value(handle).await?;
+    let snapshot = read::read_snapshot(handle, head.snapshot_id)
+        .await?
+        .ok_or_else(|| Error::Corruption("catalog head has no snapshot".into()))?;
+    Ok(CatalogSnapshot {
+        snapshot,
+        batch_seq: head.batch_seq,
+        ..CatalogSnapshot::default()
+    })
+}
+
 /// The head write every batch carries: the snapshot id it leaves at head
 /// (unchanged for a maintenance batch) and a batch count one above the one
 /// standing. `sys/head` is the single conflict anchor.
@@ -1139,12 +1153,14 @@ pub(crate) type StagedWrite = (Vec<u8>, Option<Vec<u8>>);
 mod diff;
 mod fold;
 mod group;
+pub(crate) mod head_preserving;
 use diff::diff_options;
-pub(crate) use diff::{Touched, diff_touched, diff_writes};
+pub(crate) use diff::diff_writes;
 use group::Outcome;
 pub(crate) use group::{
     Batch, Coalescer, DemandGroup, DemandMember, ScopedMember, StageOnto, Staging,
 };
+pub(crate) use head_preserving::{HeadPreservingAttempt, commit_head_preserving};
 
 /// What a batch's durable write did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1335,6 +1351,13 @@ pub(crate) struct DeriveContext {
     pub(crate) deferred: std::sync::Mutex<Vec<u64>>,
 }
 
+/// Joins one staged commit's diagnostic events; unrelated to the commit
+/// log's slot transaction ids.
+pub(crate) fn next_transaction_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Derives the index entries a transaction's writes to indexed tables
 /// left to the commit.
 fn derive_index_entries<'a>(
@@ -1343,8 +1366,9 @@ fn derive_index_entries<'a>(
     parts: &'a TransactionParts,
     base: &'a CatalogSnapshot,
     derive: &'a DeriveContext,
+    transaction_id: u64,
 ) -> futures::future::BoxFuture<'a, Result<Option<index_maintenance::StagedEntries>>> {
-    use crate::transaction::staged::index_upkeep;
+    use crate::transaction::index_upkeep;
 
     Box::pin(async move {
         let inputs = index_upkeep::MaintenanceInputs::from_transaction(parts, base);
@@ -1361,6 +1385,7 @@ fn derive_index_entries<'a>(
         let metrics = Arc::new(crate::data_file::ScopedReadMetrics::reporting_to(
             Arc::clone(&derive.reads),
         ));
+        let started = Instant::now();
         let entries = index_upkeep::stage_index_maintenance(
             db_tx,
             base,
@@ -1371,6 +1396,9 @@ fn derive_index_entries<'a>(
             projections,
         )
         .await?;
+        entries
+            .metrics
+            .report_derived(started.elapsed(), transaction_id);
         derive
             .deferred
             .lock()
@@ -1487,8 +1515,11 @@ async fn finish_and_stage(
 ) -> Result<Prepared> {
     let head = base.snapshot.snapshot_id;
     let new_id = head + 1;
+    let transaction_id = next_transaction_id();
     let derived = match derive {
-        Some(derive) => derive_index_entries(db_tx, projections, &parts, base, derive).await?,
+        Some(derive) => {
+            derive_index_entries(db_tx, projections, &parts, base, derive, transaction_id).await?
+        }
         _ => None,
     };
     let TransactionParts {
@@ -1555,6 +1586,7 @@ async fn finish_and_stage(
             .record_commit(index_entry_count as u64, staged_bytes.0);
     }
     tracing::debug!(
+        transaction_id,
         snapshot = new_id,
         index_entries = index_entry_count,
         inline_ops = inline_ops.len(),
@@ -2129,43 +2161,6 @@ fn intervening_change_stream(
         }),
     )
     .buffered(INTERVENING_READ_CONCURRENCY)
-}
-
-/// What a staged commit lost its race to: which intervening snapshot
-/// conflicts with `ours`, every snapshot that landed above `head_before`,
-/// and whether those account for the whole gap.
-///
-/// A head-preserving batch mints no snapshot id and states no changes, so
-/// walking the ids never visits it. Every landed batch moves the batch
-/// count by one, so a gap wider than the walk saw means something landed
-/// that this cannot describe — and a race is only benign when nothing is
-/// unaccounted for.
-///
-/// Exposed for the staged path, which cannot re-run its caller and so
-/// reports the conflict rather than retrying past it.
-pub(crate) async fn conflicting_intervening_change(
-    db: &Store,
-    head_before: &proto::HeadValue,
-    ours: &ChangeSet,
-) -> Result<(Option<u64>, Vec<u64>, bool)> {
-    let classified =
-        classify_intervening_changes(db, head_before.snapshot_id, std::slice::from_ref(ours))
-            .await?;
-    let batches = u64::try_from(classified.snapshot_ids.len()).unwrap_or(u64::MAX);
-    let accounted = read_head_stamp(db)
-        .await?
-        .is_some_and(|head| head.batch_seq.saturating_sub(head_before.batch_seq) == batches);
-
-    Ok((classified.conflict, classified.snapshot_ids, accounted))
-}
-
-/// The whole head stamp, or `None` when the store carries no head yet.
-async fn read_head_stamp(db: &Store) -> Result<Option<proto::HeadValue>> {
-    db.read_handle()
-        .get(Key::Sys(SysKey::Head).encode())
-        .await?
-        .map(|bytes| value::decode_value(&bytes))
-        .transpose()
 }
 
 async fn classify_intervening_changes(

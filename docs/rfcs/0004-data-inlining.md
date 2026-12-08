@@ -94,8 +94,8 @@ the table's `file_delete_table` marker. The marker is written idempotently
 by every path that stages a deletion into the table or removes one from
 it, so a store written before the marker heals on its first flush.
 
-Expiry prunes exact `(schema_version, row_id, begin_snapshot)` identities
-through `RowOperation::InlineRowsDelete`, rewriting a partial chunk into
+Expiry prunes exact `(schema_version, row_id, begin_snapshot)` identities,
+rewriting a partial chunk into
 surviving dense runs without changing their versions. No flush is required.
 A pruned data file takes the `file_delete` records targeting it with it.
 
@@ -172,9 +172,9 @@ versions sharing a logical row id stay distinct.
 With `data_inlining_row_limit` nonzero, DuckLake creates and drives
 per-table physical tables in the metadata catalog. The shim
 (`crates/moraine-duckdb/cpp/inline_tables.cpp`) recognizes two name
-families and routes every operation into the `inline` keyspace over the
-same staged-row commit path as the fixed `ducklake_*` tables, described in
-[the commit protocol](0003-commit-protocol.md).
+families and routes every write into the `inline` keyspace through the
+typed request of [the extension surface](0006-extension-surface.md), as the
+fixed `ducklake_*` tables are.
 
 - **`ducklake_inlined_data_<table_id>_<schema_version>`**: columns
   `row_id`, `begin_snapshot`, `end_snapshot`, then the table's user columns

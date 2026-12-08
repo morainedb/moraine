@@ -24,6 +24,7 @@ use crate::{
 };
 
 mod file_inputs;
+mod stats_merge;
 
 /// A caller-chosen id for an object the request creates, so later
 /// operations can reference it before the commit allocates its real id.
@@ -377,6 +378,31 @@ pub enum RequestOperation {
         sources: Vec<DataFileId>,
         outputs: Vec<RewrittenFile>,
     },
+    /// Expires `snapshots`: their records and every version, file, and
+    /// inlined row no surviving snapshot sees go, with the files scheduled
+    /// for removal. Maintenance: a request carrying it carries only
+    /// maintenance operations, mints no snapshot, and is planned against the
+    /// head it lands on.
+    ExpireSnapshots {
+        snapshots: Vec<SnapshotId>,
+    },
+    /// Removes `files` from the deletion schedule once their bytes are gone.
+    /// Maintenance, as [`RequestOperation::ExpireSnapshots`].
+    RemoveScheduledFiles {
+        files: Vec<DataFileId>,
+    },
+}
+
+impl RequestOperation {
+    /// Whether this operation lands head-preserving, outside the replayed
+    /// verb path.
+    #[must_use]
+    pub fn is_maintenance(&self) -> bool {
+        matches!(
+            self,
+            Self::ExpireSnapshots { .. } | Self::RemoveScheduledFiles { .. }
+        )
+    }
 }
 
 /// A table's row and byte counts as a statistics row carries them.
@@ -397,6 +423,34 @@ pub struct CommitRequest {
     pub baseline: SnapshotId,
     /// The operations, in the order the client performed them.
     pub operations: Vec<RequestOperation>,
+}
+
+impl CommitRequest {
+    /// Whether every operation is maintenance, which commits head-preserving
+    /// outside the replayed verb path.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Constraint`] when maintenance operations share the request
+    /// with any other operation.
+    pub fn is_maintenance(&self) -> Result<bool> {
+        let maintenance = self
+            .operations
+            .iter()
+            .filter(|operation| operation.is_maintenance())
+            .count();
+        if maintenance == 0 {
+            Ok(false)
+        } else if maintenance == self.operations.len() {
+            Ok(true)
+        } else {
+            Err(Error::Constraint(
+                "commit request mixes snapshot expiry or scheduled-file removal with other \
+                 operations; maintenance commits in a request of its own"
+                    .into(),
+            ))
+        }
+    }
 }
 
 /// The id a placeholder resolved to.
@@ -436,6 +490,11 @@ pub struct CommitReceipt {
     /// [`Catalog::repair_deferred_indexes`](crate::Catalog::repair_deferred_indexes)
     /// catches up.
     pub deferred_indexes: Vec<IndexId>,
+    /// Data files the request registered, flushed, or compacted into, with
+    /// their tables, for the publication a host runs after a commit.
+    pub registered_files: Vec<(TableId, DataFileId)>,
+    /// Name mappings a maintenance request reclaimed with their dead tables.
+    pub reclaimed_mappings: Vec<MappingId>,
 }
 
 /// Placeholder resolutions accumulated while replaying one attempt.
@@ -443,6 +502,7 @@ pub struct CommitReceipt {
 struct Resolved {
     created: Vec<(Placeholder, CreatedId)>,
     by_placeholder: HashMap<Placeholder, usize>,
+    registered_files: Vec<(TableId, DataFileId)>,
 }
 
 impl Resolved {
@@ -844,6 +904,7 @@ async fn replay_inline(
                 .await?;
             for (placeholder, id) in placeholders.iter().zip(ids) {
                 resolved.record(*placeholder, CreatedId::DataFile(id))?;
+                resolved.registered_files.push((*table, id));
             }
         }
         Op::MergeDataFiles {
@@ -851,14 +912,18 @@ async fn replay_inline(
             sources,
             outputs,
         } => {
-            tx.merge_data_files(*table, sources, outputs).await?;
+            for id in tx.merge_data_files(*table, sources, outputs).await? {
+                resolved.registered_files.push((*table, id));
+            }
         }
         Op::RewriteDataFiles {
             table,
             sources,
             outputs,
         } => {
-            tx.rewrite_data_files(*table, sources, outputs).await?;
+            for id in tx.rewrite_data_files(*table, sources, outputs).await? {
+                resolved.registered_files.push((*table, id));
+            }
         }
         Op::RegisterInlineTable {
             table,
@@ -899,10 +964,10 @@ async fn replay_data(
                 Some(mapping) => Some(resolved.mapping(*mapping)?),
                 None => None,
             };
-            let id = tx
-                .register_data_file_mapped(resolved.table(*table)?, file, mapping)
-                .await?;
+            let table = resolved.table(*table)?;
+            let id = tx.register_data_file_mapped(table, file, mapping).await?;
             resolved.record(*placeholder, CreatedId::DataFile(id))?;
+            resolved.registered_files.push((table, id));
         }
         Op::DropDataFile { table, file } => tx.drop_data_file(*table, *file).await?,
         Op::RegisterDeleteFile {
@@ -1128,7 +1193,7 @@ async fn rebased_counts(
 
 /// The client's column statistics carried onto the premise: verbatim when
 /// the premise still shows the baseline row, else widened over the premise's
-/// by the column's type, as a staged rebase widens them.
+/// by the column's type.
 async fn rebased_column_stats(
     tx: &mut Transaction,
     table: TableId,
@@ -1136,7 +1201,7 @@ async fn rebased_column_stats(
     stats: &ColumnStats,
     baseline: Option<&ColumnStats>,
 ) -> Result<ColumnStats> {
-    use crate::transaction::staged::rebase::{Bound, merge_bound, merge_exact, merge_flag};
+    use stats_merge::{Bound, merge_bound, merge_exact, merge_flag};
     // Loads the row into the base view, which is the premise before this
     // request's own operations.
     tx.column_stats(table, column).await?;
@@ -1293,6 +1358,8 @@ impl StageOnto for RequestMember<'_> {
                 snapshot,
                 created: resolved.created,
                 deferred_indexes,
+                registered_files: resolved.registered_files,
+                reclaimed_mappings: Vec::new(),
             };
             *self
                 .receipt

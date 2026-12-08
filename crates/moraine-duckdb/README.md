@@ -13,8 +13,8 @@ The extension registers a `duckdb::StorageExtension` under attach type
   '<data-path>')`.** DuckLake nests `ATTACH 'moraine:<store>'` as its
   metadata connection (see "The `moraine:` prefix" below); every
   `ducklake_*` table the store models is synthesized in the catalog's
-  `main` schema, and the writable ones accept DuckLake's own
-  `INSERT`/`UPDATE`/`DELETE` as staged row mutations committed atomically.
+  `main` schema, and DuckLake's own writes reach the store as one typed
+  commit request committed atomically.
   User-table data is read through **DuckLake's own reader**, not this
   crate's scan.
 - **Secondary path — `ATTACH '<path>' AS m (TYPE moraine)`, or the bare
@@ -306,7 +306,7 @@ human-readable mirror of it.
 | `ducklake_table_stats` | `moraine_dump_table_stats` | unversioned |
 | `ducklake_table_column_stats` | `moraine_dump_table_column_stats` | unversioned |
 | `ducklake_file_column_stats` | `moraine_dump_file_column_stats` | unversioned |
-| `ducklake_metadata` | store facts plus `moraine_dump_options` | staged reads overlay option changes |
+| `ducklake_metadata` | store facts plus `moraine_dump_options` | |
 | `ducklake_schema_versions` | `moraine_dump_schema_versions` | one row per `(table_id, schema_version)` transition |
 | `ducklake_inlined_data_tables` | `moraine_inline_registered_tables` (`ProvideInlinedDataTables`) | every `(table_id, schema_version)` with a recorded `inline/schema`; see "Data inlining" below — writable only as a no-op (`kVoidInsertable`), since `CreateInlineDataTable` already stages the registration this table's own `INSERT` would double-register |
 | `ducklake_partition_info` | `moraine_dump_partition_info` | current + history rows; partition columns embed in the spec's record |
@@ -394,9 +394,9 @@ inserts; `cpp/inline_tables.cpp` recognizes two dynamic name families —
 `begin_snapshot`, `end_snapshot`, the table's user columns) and
 `ducklake_inlined_delete_<table_id>` (columns `file_id`, `row_id`,
 `begin_snapshot`) — and routes `CREATE`/`INSERT`/`UPDATE`/`DELETE`/
-`SELECT` against them into the `inline/*` keyspace over the same
-staged-row commit path the fixed tables ride, instead of materializing
-real tables.
+`SELECT` against them into the `inline/*` keyspace over the same typed
+commit request the fixed tables ride, instead of materializing real
+tables.
 
 A `SELECT` against the data family is served in windows rather than
 materialized. Binding reads nothing; the scan opens a core cursor when the

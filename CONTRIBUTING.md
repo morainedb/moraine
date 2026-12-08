@@ -58,6 +58,24 @@ collects it when the disk runs short. When the disk runs out, run `mbx gc`:
 it collects managed targets and incremental state first, then evicts store g
 objects to budget, and a build rebuilds whatever it evicted.
 
+## Windows MSVC extension builds
+
+Use an x64 MSVC developer terminal with Rust, CMake, Ninja, GNU Make,
+Git's shell tools, and Python on `PATH`. Set `VCPKG_TARGET_TRIPLET` to
+`x64-windows-static`, then run `cargo xtask build-extension`.
+The release build selects Rust's static CRT for the extension and its
+dependencies to match DuckDB's `/MT`; no `RUSTFLAGS` or `/NODEFAULTLIB`
+override is needed. CMake preserves caller Rust flags and applies its CRT
+selection last, including to Corrosion's native-library probe.
+
+Run `cargo xtask check-windows-extension` in the same terminal. It uses
+`dumpbin` to reject dynamic CRT imports, then loads the extension with
+both the built CLI and the official CLI for the pinned DuckDB version.
+Each writes a local Parquet file and verifies it from a fresh process.
+The `Windows MSVC` workflow also fails on CRT linker conflicts. Windows
+release artifacts remain excluded from publication until this validation
+has passed. Debug CRT builds are not covered by this release-build check.
+
 ## The local gate
 
 Everything CI enforces, runnable locally:

@@ -49,9 +49,6 @@ duckdb::optional_idx MoraineCatalog::GetCatalogVersion(duckdb::ClientContext &co
 		return {};
 	}
 	auto &transaction = catalog_transaction.transaction->Cast<MoraineTransaction>();
-	if (transaction.StagedTxIfOpen()) {
-		return {};
-	}
 	uint64_t revision = 0;
 	if (!moraine_snapshot_read_revision(transaction.Snapshot(), &revision)) {
 		return {};

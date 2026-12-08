@@ -8,10 +8,7 @@ use std::sync::{
 };
 
 use futures::FutureExt;
-use tokio::{
-    sync::{Mutex, MutexGuard, watch},
-    time::Instant,
-};
+use tokio::sync::{Mutex, MutexGuard, watch};
 
 use super::{
     CommitDurability, HeadTransition, Landed, Prepared, StagedWrite, Submission, await_submitted,
@@ -116,7 +113,7 @@ pub(crate) enum Staging {
 }
 
 /// Something that can stage itself onto a forming batch: a slice of verb
-/// closures, or a staged-row member.
+/// closures, or a request member.
 pub(crate) trait StageOnto {
     async fn stage_onto(
         &self,
@@ -341,7 +338,7 @@ impl Batch {
 
     async fn open(db: &Store, _projections: &std::sync::RwLock<ProjectionCache>) -> Result<Self> {
         let db_tx = db.begin_commit_session().await?;
-        let base = match crate::transaction::staged::dependencies::header(db_tx.handle()).await {
+        let base = match super::header(db_tx.handle()).await {
             Ok(base) => Arc::new(base),
             Err(err) => {
                 db_tx.rollback();
@@ -395,11 +392,6 @@ impl Batch {
         fold::fold_batch(view, &self.writes)?;
         view.batch_seq = self.sequence_before;
         Ok(())
-    }
-
-    /// What every member so far changed, in staging order.
-    pub(crate) fn change_sets(&self) -> &[ChangeSet] {
-        &self.change_sets
     }
 
     /// Records one more member's staged writes on the batch.
@@ -492,18 +484,9 @@ pub(crate) struct Coalescer {
     projections: Arc<std::sync::RwLock<ProjectionCache>>,
     /// How a sealed batch reaches object storage.
     durability: CommitDurability,
-    /// Until when arrivals hold before staging, so a commit that lost the
-    /// head race on its own and is being re-driven from outside finds the
-    /// head where it left it. A session committing without pause would
-    /// otherwise beat every retry.
-    yielding_until: std::sync::Mutex<Option<Instant>>,
     /// The commit log a sealed batch is offered to, when commits are slots.
     commit_log: Option<LogCommitter>,
 }
-
-/// How long the batch yields to a commit re-driven from outside: past
-/// DuckLake's first retry backoff and the re-read behind it.
-const RETRY_YIELD: std::time::Duration = std::time::Duration::from_millis(250);
 
 impl Coalescer {
     pub(crate) fn new(
@@ -519,33 +502,6 @@ impl Coalescer {
             projections,
             durability,
             commit_log,
-            yielding_until: std::sync::Mutex::new(None),
-        }
-    }
-
-    /// A commit that cannot join the batch lost the head race and is
-    /// being re-driven from outside: the batch yields to it.
-    pub(crate) fn yield_to_retry(&self) {
-        let until = Instant::now() + RETRY_YIELD;
-        let mut yielding = self
-            .yielding_until
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if yielding.is_none_or(|current| current < until) {
-            *yielding = Some(until);
-        }
-    }
-
-    /// Waits out a yield in progress.
-    async fn hold_for_yield(&self) {
-        let until = *self
-            .yielding_until
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(until) = until
-            && until > Instant::now()
-        {
-            tokio::time::sleep_until(until).await;
         }
     }
 
@@ -589,7 +545,6 @@ impl Coalescer {
         M: StageOnto + ?Sized,
     {
         let arrival = self.arrive();
-        reporting_phase("yield", self.hold_for_yield()).await;
         let arrived = std::time::Instant::now();
         // Each await below is named, because none of them can be read from
         // a thread dump once the commit parks on it.

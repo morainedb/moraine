@@ -13,7 +13,7 @@ use moraine::{
     MacroImplementationDef, MacroParameterDef, MappingId, MergedSource, NameMappingDef, ObjectRef,
     OptionRef, OptionScope, PathIdentity, Placeholder, ReplacedDeleteFile, RequestOperation as Op,
     RewrittenFile, SchemaId, SnapshotId, SortKeyDef, TableCounts, TableId, TagRef, TagTarget,
-    ViewId, ffi_support::staged::Cell,
+    ViewId, ffi_support::Cell,
 };
 
 use crate::error::AbiError;
@@ -76,6 +76,15 @@ impl<'a> Cursor<'a> {
             }
             _ => self.u64().map(Some),
         }
+    }
+
+    /// Every remaining cell as a u64.
+    pub(super) fn u64_list(&mut self) -> Result<Vec<u64>, AbiError> {
+        let mut values = Vec::with_capacity(self.remaining_len());
+        while self.remaining() {
+            values.push(self.u64()?);
+        }
+        Ok(values)
     }
 
     pub(super) fn bool(&mut self) -> Result<bool, AbiError> {
@@ -578,8 +587,8 @@ fn inline_operation(kind: i32, cursor: &mut Cursor<'_>) -> Result<Op, AbiError> 
     })
 }
 
-/// Kinds 41 through 44: dated delete files, file-delete flushes, and view
-/// column tags.
+/// Kinds 41 through 46: dated delete files, file-delete flushes, view
+/// column tags, and the two maintenance operations, each a list of ids.
 fn late_operation(kind: i32, cursor: &mut Cursor<'_>) -> Result<Op, AbiError> {
     Ok(match kind {
         41 => {
@@ -627,12 +636,26 @@ fn late_operation(kind: i32, cursor: &mut Cursor<'_>) -> Result<Op, AbiError> {
             column_name: cursor.str()?,
             key: cursor.str()?,
         },
+        45 => Op::ExpireSnapshots {
+            snapshots: cursor
+                .u64_list()?
+                .into_iter()
+                .map(SnapshotId::new)
+                .collect(),
+        },
+        46 => Op::RemoveScheduledFiles {
+            files: cursor
+                .u64_list()?
+                .into_iter()
+                .map(DataFileId::new)
+                .collect(),
+        },
         _ => return Err(AbiError::invalid_argument("unreachable operation kind")),
     })
 }
 
 fn operation_name(kind: i32) -> Result<&'static str, AbiError> {
-    const NAMES: [&str; 45] = [
+    const NAMES: [&str; 47] = [
         "create_schema",
         "drop_schema",
         "create_table",
@@ -678,6 +701,8 @@ fn operation_name(kind: i32) -> Result<&'static str, AbiError> {
         "flush_inline_file_deletes",
         "set_view_column_tag",
         "remove_view_column_tag",
+        "expire_snapshots",
+        "remove_scheduled_files",
     ];
     usize::try_from(kind)
         .ok()

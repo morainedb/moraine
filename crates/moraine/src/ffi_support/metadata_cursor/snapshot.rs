@@ -80,7 +80,7 @@ mod tests {
     use super::*;
     use crate::{
         Catalog, CatalogOptions,
-        ffi_support::staged::TableKind,
+        ffi_support::TableKind,
         store::{key::Key, value::encode_value},
     };
 

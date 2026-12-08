@@ -1,4 +1,5 @@
-// One pinned Moraine read scope and staged write set per DuckDB transaction.
+// One pinned Moraine read scope, and the maintenance request it collects, per
+// DuckDB transaction.
 #pragma once
 
 #include "duckdb.hpp"
@@ -9,6 +10,7 @@
 #include "metadata_tables.hpp"
 #include "moraine_abi.h"
 
+#include <functional>
 #include <mutex>
 #include <map>
 #include <optional>
@@ -33,12 +35,6 @@ public:
 
 	MoraineCatalogHandle *ReadHandle() const {
 		auto scoped = moraine_snapshot_read_handle(snapshot_);
-		return scoped && !StagedTxIfOpen() ? scoped : catalog_handle_;
-	}
-
-	// Index entries have no staged overlay; probes always use the original read point.
-	MoraineCatalogHandle *IndexReadHandle() const {
-		auto scoped = moraine_snapshot_read_handle(snapshot_);
 		return scoped ? scoped : catalog_handle_;
 	}
 
@@ -58,14 +54,21 @@ public:
 	// Resolves the pinned store stamp once; false if absent or released.
 	bool SnapshotStamp(uint64_t &snapshot_id, uint64_t &batch_seq);
 
-	// Lazily opens the shared staged transaction for all writes.
-	MoraineTxHandle *StagedTx();
+	// The request the transaction's snapshot expiry and file cleanup collect
+	// into, opened on first use and submitted when the transaction commits.
+	MoraineCommitRequestHandle *MaintenanceRequest();
 
-	// Observes staged writes without opening a write transaction.
-	MoraineTxHandle *StagedTxIfOpen() const;
+	// Receives each name-mapping id the maintenance commit reclaims; the
+	// receiver must outlive the commit.
+	void OnReclaimedMapping(std::function<void(uint64_t)> receiver);
 
-	// Transfers ownership to the caller; null if no write transaction was opened.
-	MoraineTxHandle *TakeStagedTx();
+	// The collected request and its receiver, ownership transferred to the
+	// caller; the request is null when none was opened.
+	struct PendingMaintenance {
+		MoraineCommitRequestHandle *request = nullptr;
+		std::function<void(uint64_t)> on_reclaimed_mapping;
+	};
+	PendingMaintenance TakeMaintenance();
 
 private:
 	MoraineSnapshotHandle *snapshot_;
@@ -76,13 +79,9 @@ private:
 	uint64_t stamp_snapshot_id_ = 0;
 	uint64_t stamp_batch_seq_ = 0;
 	std::unordered_map<uint64_t, duckdb::unique_ptr<duckdb::SchemaCatalogEntry>> schema_cache_;
-	MoraineTxHandle *staged_tx_ = nullptr;
-	// Serializes opening and taking the staged transaction.
-	mutable std::mutex staged_state_lock_;
-	// Ascending runs; executor scans and write sinks may access these concurrently.
-
-	// Caller holds staged_state_lock_.
-	MoraineTxHandle *OpenStagedTx();
+	PendingMaintenance maintenance_;
+	// Serializes opening and taking the maintenance request.
+	std::mutex maintenance_lock_;
 };
 
 class MoraineTransactionManager : public duckdb::TransactionManager {

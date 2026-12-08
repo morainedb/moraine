@@ -250,10 +250,10 @@ public:
 	duckdb::vector<duckdb::DuckLakeFileForCleanup>
 	PrepareOrphanDeletion(const duckdb::vector<duckdb::DuckLakeFileForCleanup> &files) override;
 
-	//! Plans the expiry cascade from the snapshots DuckLake selected and
-	//! stages its rows on the metadata transaction.
+	//! Adds the expiry of the snapshots DuckLake selected to the metadata
+	//! transaction's maintenance request; the core plans the cascade at commit.
 	void DeleteSnapshots(const duckdb::vector<duckdb::DuckLakeSnapshotInfo> &snapshots) override;
-	//! The schedule rows go as staged deletes.
+	//! Adds the removal of the named schedule rows to the maintenance request.
 	void RemoveFilesScheduledForCleanup(const duckdb::vector<duckdb::DuckLakeFileForCleanup> &files) override;
 
 	duckdb::string DataFilePath(const duckdb::DuckLakeTableEntry &table, const duckdb::DuckLakePath &path);

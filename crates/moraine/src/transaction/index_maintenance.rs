@@ -18,7 +18,7 @@ use futures::{
     Stream, StreamExt, TryStreamExt,
     stream::{self, FuturesUnordered},
 };
-use tracing::warn;
+use tracing::{debug, warn};
 
 use crate::{
     data_file::ScopedReadTally,
@@ -33,6 +33,7 @@ use crate::{
             index_multi_value_prefix, index_value_above, index_value_body, index_value_suffix,
         },
     },
+    telemetry::milliseconds,
     transaction::session::CommitSession,
 };
 
@@ -161,6 +162,52 @@ pub(crate) struct IndexMaintenanceMetrics {
     pub(crate) probe_store_misses: u64,
     pub(crate) probe_metadata_disk_hits: u64,
     pub(crate) probe_block_disk_hits: u64,
+}
+
+impl IndexMaintenanceMetrics {
+    /// Logs one commit's index upkeep under the commit's `transaction_id`,
+    /// reported only when that commit touched an index: twenty-odd fields
+    /// of zeroes on every other commit would bury the commit's own summary.
+    pub(crate) fn report_derived(&self, elapsed: Duration, transaction_id: u64) {
+        let touched_an_index = self.additions > 0
+            || self.deletions > 0
+            || self.guard_reads > 0
+            || self.unique_probes > 0;
+        if !touched_an_index {
+            return;
+        }
+        debug!(
+            transaction_id,
+            index_maintenance_ms = milliseconds(elapsed),
+            index_delete_derivation_ms = milliseconds(self.deletion_derivation),
+            index_add_derivation_ms = milliseconds(self.addition_derivation),
+            index_probe_window_ms = milliseconds(self.probe_window),
+            index_probe_service_ms = milliseconds(self.probe_service),
+            index_stage_ms = milliseconds(self.staging),
+            index_encode_ms = milliseconds(self.scoped_read.encode_duration),
+            index_parquet_read_ms = milliseconds(self.scoped_read.range_duration),
+            index_additions = self.additions,
+            index_deletions = self.deletions,
+            index_guard_reads = self.guard_reads,
+            index_unique_probes = self.unique_probes,
+            index_probe_hits = self.probe_hits,
+            index_probe_misses = self.probe_misses,
+            index_probe_peak_in_flight = self.probe_peak_in_flight,
+            index_probe_store_misses = self.probe_store_misses,
+            index_probe_metadata_disk_hits = self.probe_metadata_disk_hits,
+            index_probe_block_disk_hits = self.probe_block_disk_hits,
+            index_probes_completed_during_deletions = self.probes_completed_during_deletions,
+            index_metadata_hits = self.scoped_read.metadata_hits,
+            index_metadata_misses = self.scoped_read.metadata_misses,
+            index_range_fetches = self.scoped_read.range_fetches,
+            index_ranges = self.scoped_read.ranges,
+            index_range_bytes = self.scoped_read.range_bytes,
+            index_files = self.scoped_read.parquet_files,
+            index_inline_chunks = self.scoped_read.inline_chunks,
+            index_arrow_batches = self.scoped_read.arrow_batches,
+            "index upkeep derived"
+        );
+    }
 }
 
 /// One unique put awaiting its committed-state probe.

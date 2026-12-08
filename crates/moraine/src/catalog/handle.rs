@@ -2107,8 +2107,6 @@ impl Catalog {
             .collect())
     }
 
-    /// Opens a read-write transaction for the staged-row commit path. Fails
-    /// with [`Error::Constraint`] on a read-only catalog.
     /// The open store, shared so a spent transaction can still read.
     pub(crate) fn store(&self) -> Arc<Store> {
         Arc::clone(&self.store)
@@ -2118,16 +2116,6 @@ impl Catalog {
         self.writer()?
             .begin(IsolationLevel::Snapshot)
             .map_err(Error::from)
-    }
-
-    /// Opens the session one staged commit stages against and commits
-    /// through.
-    ///
-    /// # Errors
-    ///
-    /// As [`Store::begin_commit_session`].
-    pub(crate) async fn begin_commit_session(&self) -> Result<CommitSession> {
-        self.store.begin_commit_session().await
     }
 
     /// Writes the memtable out as a sorted-string table, so a test can put
@@ -2280,6 +2268,11 @@ impl Catalog {
         &self,
         request: &crate::transaction::CommitRequest,
     ) -> Result<crate::transaction::CommitReceipt> {
+        if request.is_maintenance()? {
+            // Boxed so the planner's state does not widen every request
+            // future: the host polls them on its own statement stack.
+            return Box::pin(self.commit_maintenance_request(request)).await;
+        }
         let member = crate::transaction::request::RequestMember::new(
             request,
             self.cache_counters(),
@@ -2302,6 +2295,11 @@ impl Catalog {
         data_store: crate::data_file::DataStore,
         data_prefix: &str,
     ) -> Result<crate::transaction::CommitReceipt> {
+        if request.is_maintenance()? {
+            // Boxed so the planner's state does not widen every request
+            // future: the host polls them on its own statement stack.
+            return Box::pin(self.commit_maintenance_request(request)).await;
+        }
         let member = crate::transaction::request::RequestMember::new(
             request,
             self.cache_counters(),
@@ -2310,5 +2308,69 @@ impl Catalog {
         .with_data_store(data_store, data_prefix);
         commit::commit_cycle(&self.store, &member, &self.commits).await?;
         member.into_receipt()
+    }
+
+    /// Lands a maintenance-only request: the cascade is planned against the
+    /// head it lands on, mints no snapshot, and re-drives a lost head race.
+    async fn commit_maintenance_request(
+        &self,
+        request: &crate::transaction::CommitRequest,
+    ) -> Result<crate::transaction::CommitReceipt> {
+        use crate::transaction::{RequestOperation, expiry};
+
+        let mut snapshots = Vec::new();
+        let mut files = Vec::new();
+        for operation in &request.operations {
+            match operation {
+                RequestOperation::ExpireSnapshots { snapshots: expired } => {
+                    snapshots.extend(expired.iter().map(|snapshot| snapshot.get()));
+                }
+                RequestOperation::RemoveScheduledFiles { files: removed } => {
+                    files.extend(removed.iter().map(|file| file.get()));
+                }
+                _ => {
+                    return Err(Error::Constraint(
+                        "a maintenance request carries only maintenance operations".into(),
+                    ));
+                }
+            }
+        }
+
+        let reclaimed_mappings = std::sync::Mutex::new(Vec::new());
+        commit::commit_head_preserving(
+            &self.store,
+            self.projections(),
+            &self.cache_counters(),
+            async |attempt| {
+                let mut writes = Vec::new();
+                if !snapshots.is_empty() {
+                    let (planned, report) =
+                        expiry::plan_expiry(attempt, self.projections(), &snapshots).await?;
+                    writes = planned;
+                    // The last attempt's plan is the one that landed.
+                    *reclaimed_mappings
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        report.removed_mappings;
+                }
+                writes.extend(expiry::schedule_removal(&files));
+                expiry::admit_plan(&writes)?;
+                Ok(writes)
+            },
+        )
+        .await?;
+
+        Ok(crate::transaction::CommitReceipt {
+            snapshot: None,
+            created: Vec::new(),
+            deferred_indexes: Vec::new(),
+            registered_files: Vec::new(),
+            reclaimed_mappings: reclaimed_mappings
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .into_iter()
+                .map(crate::catalog::MappingId::new)
+                .collect(),
+        })
     }
 }

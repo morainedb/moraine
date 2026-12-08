@@ -22,10 +22,9 @@ Reuse of fetched bytes is the block cache's job, described below.
 
 **Writer scopes.** A read-write handle reads through a SlateDB `DbSnapshot`
 taken at scope open. The snapshot pins the writer's view without loading any
-catalog entity. A staged transaction overlays its pending rows on that fixed
-view, and coalesced commits fold earlier members' pending writes into each
-member's premises. Nothing a committer reads is cached past the operation that
-read it.
+catalog entity. Coalesced commits fold earlier members' pending writes
+into each member's premises. Nothing a committer reads is cached past the
+operation that read it.
 
 **Single-writer reader scopes.** An independent reader cannot take a
 `DbSnapshot`, so it reads through a `DbReader` of its own.
@@ -159,7 +158,7 @@ agree even when another connection commits between them.
 
 A cursor over the two snapshot tables opens at a floor, the first snapshot id
 it reads, which the shim pushes from a `snapshot_id` comparison against a
-constant, inside a staged transaction as well. DuckLake's commit-time conflict
+constant. DuckLake's commit-time conflict
 check bounds both of its arms by the transaction's start snapshot, and the
 shim answers DuckLake's head lookup from the stamp the metadata transaction
 pinned, so neither reads every retained snapshot.
@@ -218,7 +217,7 @@ snapshot id, and the core compares it against the head inside the same
 consistent read that serves the scan. The shim recognizes the filter shape and
 consumes nothing: DuckLake keeps applying its filter, so an over-generous
 recognition costs a wider read and never a wrong row. The narrowing applies
-only inside a staged transaction, whose read point is pinned. A plain reader
+only inside a metadata transaction, whose read point is pinned. A plain reader
 resolves its head per scan and does not narrow.
 
 ## Block cache
@@ -298,7 +297,14 @@ belongs to. Equal identities assert that equal object paths name the same
 immutable contents. `CacheIdentity::new(namespace)` derives a stable identity
 from a string that must include the backend, endpoint, bucket or filesystem
 root, and any wrapper prefix. `CacheIdentity::local(store)` names a local
-store by its resolved root. `Default` yields a random identity, which is what
+store by its resolved root. `CacheIdentity::unrooted_local()` names the
+unprefixed `LocalFileSystem::new()` store, whose absolute object paths can
+reach files outside `DATA_PATH`. Use it for that store on every platform:
+Windows has no single filesystem root against which `local(store)` can
+resolve its identity marker. It preserves exactly the identity returned by
+`local(&LocalFileSystem::new())` on Unix, so existing persistent caches keep
+their namespace. Prefixed local stores continue to use `local(store)`.
+`Default` yields a random identity, which is what
 in-memory attachments and opens without an identity receive. Credentials are
 excluded so rotation preserves reuse. Display strings never determine
 equivalence.
@@ -558,7 +564,7 @@ wins, and a budget already read keeps the value it was read with.
 | Budget | Variable | Default | Scope |
 |---|---|---|---|
 | `working` | `MORAINE_WORKING_MEMORY_BYTES` | 1 GiB | live allocations, process-wide |
-| `staging` | `MORAINE_STAGING_MEMORY_BYTES` | 256 MiB | per staged transaction: operation vectors, cells, strings, schemas, Arrow bodies |
+| `staging` | `MORAINE_STAGING_MEMORY_BYTES` | 256 MiB | per maintenance commit: operation vectors, cells, strings, schemas, Arrow bodies |
 | `commit` | `MORAINE_COMMIT_MEMORY_BYTES` | 256 MiB | per commit session: translation scratch and the write ledger, admitted before each store write |
 | `store` | `MORAINE_STORE_MEMORY_BYTES` | 1 GiB | SlateDB's unflushed-bytes threshold per writer. A transaction starting at a full threshold is refused |
 | `summary` | `MORAINE_SUMMARY_MEMORY_BYTES` | 256 MiB, at least 64 | per summary build, admitting `bytes / 64` physical rows |

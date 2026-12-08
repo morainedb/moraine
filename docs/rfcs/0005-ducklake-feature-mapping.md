@@ -11,8 +11,8 @@ and reconstructs the change data feed from those records.
 
 1. A child row with no lifecycle of its own is embedded in its parent's value.
    Partition columns, sort expressions, per-file partition values, macro
-   implementations and parameters, and name-mapping rows are all embedded. A
-   child row staged without its parent in the same commit is refused.
+   implementations and parameters, and name-mapping rows are all embedded,
+   and arrive as details of the operation that writes their parent.
 2. Rows are stored and served verbatim. Types, transforms, sort expressions,
    macro bodies, encryption keys, and mapping types are strings moraine copies
    and returns. The write path checks structure, never meaning.
@@ -26,9 +26,7 @@ and reconstructs the change data feed from those records.
    storage format](0001-storage-format.md).
 
 Which commits advance `schema_version` is decided by the typed operation log,
-as described in [the commit protocol](0003-commit-protocol.md). The staged
-path stores the `schema_version` DuckLake authored and performs no
-classification of its own.
+as described in [the commit protocol](0003-commit-protocol.md).
 
 ## Schema evolution
 
@@ -68,8 +66,6 @@ writes a new table version carrying the advanced counter, so the add is also a
 table version transition. The counter is persisted so allocation never scans
 `history`, and so snapshot expiry cannot regress the high-water mark. A table
 version whose counter is absent or stale allocates past the highest live id.
-On the staged path a new table version inherits the counter from the prior
-version and advances it past any column id the commit assigned.
 
 ### Nested fields
 
@@ -161,19 +157,15 @@ committing a new sort version with the new text, and the old text stays in
 before it reaches the catalog. moraine does not check whether a dropped column
 is referenced by a live spec.
 
-`RESET PARTITIONED BY` arrives on the staged path as an end of the old spec
-plus an insert of a spec with zero columns, and moraine stores that shape.
-`RESET SORTED BY` ends the old spec and inserts nothing. The verb-path
-`clear_partitioning` and `clear_sorting` both end the live spec and insert
-nothing.
+`RESET PARTITIONED BY` and `RESET SORTED BY` arrive as `clear_partitioning`
+and `clear_sorting`, which end the live spec and insert nothing.
 
 ### Spec validation
 
 `set_partitioning` refuses an empty column list, a column that is not live,
 and a column named twice. `set_sorting` refuses an empty key list.
 `clear_partitioning` and `clear_sorting` return `Error::NotFound` when no live
-spec exists. The staged fold refuses a `partition_column` or `sort_expression`
-row whose parent insert is absent from the commit.
+spec exists.
 
 moraine never prunes files by partition value and never sorts rows. Correct
 pruning would need DuckLake's transform semantics and typed comparison, and a
@@ -189,11 +181,11 @@ lexicographic compare over stored strings would drop rows.
 | Bumps `schema_version` | No. A mapping rides the data-file commit that carries it |
 | Verbs | None |
 
-`mapping_id` is allocated by DuckLake from the file-id counter, the same
-counter as `data_file_id`. The only writer is `ducklake_add_data_files`, so
-mappings reach the store through the staged path alone. `register_data_file`
-on the verb path writes `mapping_id = None`. Mappings are read through
-`mappings_of`, which returns `MappingInfo` records.
+`mapping_id` is allocated from the file-id counter, the same counter as
+`data_file_id`, when a request's `CreateNameMapping` lands; the only writer is
+`ducklake_add_data_files`. A file registered without a mapping carries
+`mapping_id = None`. Mappings are read through `mappings_of`, which returns
+`MappingInfo` records.
 
 Because the kind is unversioned, every snapshot materialization includes all
 mappings regardless of the time-travel target. A historical file read finds
@@ -201,22 +193,11 @@ its mapping in `current`.
 
 ### Mapping validation
 
-The staged fold groups `ducklake_name_mapping` inserts by `mapping_id` and
-each `ducklake_column_mapping` insert consumes its group. Five rules apply:
-
-1. A `column_mapping` insert with no `name_mapping` rows is refused.
-2. `name_mapping` rows left unconsumed after the commit are refused.
-3. `column_id` must be unique within a mapping.
-4. `parent_column` must reference a smaller `column_id`, which is what makes
-   DuckLake's one-pass tree rebuild sound.
-5. A `(table_id, mapping_id)` already present in the base snapshot is refused.
-
-`column_id` contiguity and the `map_type` literal are not checked. The table
-specs carry no end-snapshot column, so an UPDATE against either table has no
-target and is refused. A `ducklake_column_mapping` DELETE is a direct removal
-of the `current` key, the one unversioned kind on the hard-delete path. A
-`ducklake_name_mapping` DELETE is accepted and does nothing, because the rows
-left with their parent.
+A `CreateNameMapping` carries its `name_mapping` entries and is refused with
+`Error::Constraint` when it names no columns. `column_id` contiguity and the
+`map_type` literal are not checked. A mapping is removed only by snapshot
+expiry, with its dead table, as a direct removal of the `current` key; its
+entries leave with it.
 
 ## Macros
 
@@ -253,11 +234,7 @@ live version. Neither contributes a `ducklake_schema_versions` row.
 ### Macro validation
 
 The verb refuses zero implementations and a mixed `macro_type` with
-`Error::Constraint`, and a taken name with `Error::AlreadyExists`. The staged
-fold refuses a macro insert with zero `macro_impl` rows, implementation or
-parameter rows left unconsumed, `impl_id` or `column_id` values that are not
-contiguous from zero, and a mixed `macro_type` across one macro's
-implementations.
+`Error::Constraint`, and a taken name with `Error::AlreadyExists`.
 
 ## Encryption
 
@@ -299,8 +276,7 @@ against a stock DuckLake catalog in
   version this build cannot serve is refused.
 - Partition and sort specs, per-file partition values, mappings, and macros
   round-trip through their codecs byte for byte.
-- Each staged fold rule for mappings and macros refuses the malformed batch it
-  names.
+- Each mapping and macro rule refuses the malformed request it names.
 - Setting, changing, and clearing partitioning and sorting time-travels, and
   every file reports the spec it was written under.
 

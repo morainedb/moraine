@@ -115,7 +115,7 @@ for every added row and remove entries for every deleted row:
 |---|---|---|
 | `inline_insert` | Moraine derives entries from the rows and stages them in the same batch. | Same, from the Arrow body DuckLake stages. |
 | Inline flush | Nothing. Entries name row ids, which flush preserves. | Same. |
-| `register_data_file` | Writer-supplied `(ordinal, values)` pairs, mapped to `row_id_start + ordinal` at commit. | Moraine reads the registered file's indexed columns and derives entries, on the staged route and through `commit_request_deriving` alike. |
+| `register_data_file` | Writer-supplied `(ordinal, values)` pairs, mapped to `row_id_start + ordinal` at commit. | Moraine reads the registered file's indexed columns and derives entries, through `commit_request`. |
 | `inline_delete` of a store-resident row | Moraine recomputes the values from the chunk and stages the removal. | Same. |
 | `register_delete_file`, or `inline_delete` against flushed rows | Writer-supplied `FileIndexRemoval` values `(row_id, values)` per killed row. | Moraine reads the killed positions from the target file. |
 
@@ -325,10 +325,11 @@ Moraine records each data file's row-id bounds itself, as a
 `ducklake_file_column_stats` row under `ROW_ID_FIELD_ID`: at commit for an
 indexed table's new files, dense ones from `row_id_start` and the record count
 and per-row-id ones from the embedded column's footer statistics; for every
-flushed or compacted file, whose row ids the commit reads anyway; and for every
-file an index build reads. The file directory reads them to defer files whose
-range cannot hold a requested id, and a delete file's registration is checked
-against them. A file without them is always summarized.
+flushed or compacted file on an indexed table, from its footer alone, since
+its entries are already stored; and for every file an index build reads. The
+file directory reads them to defer files whose range cannot hold a requested
+id, and a delete file's registration is checked against them. A file without
+them is always summarized.
 
 Deleted positions are passed to the target's scoped read, and an entry is
 removed when its ordinal is named by a delete file or an inline file-delete.

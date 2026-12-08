@@ -119,9 +119,8 @@ and each receives its own `SnapshotId`. A race runs the whole group again. Any
 member's error aborts the group.
 
 Retry bounds, conflict rules, and group commit are defined by [the commit
-protocol](0003-commit-protocol.md). The DuckDB extension commits
-DuckLake-authored rows through that protocol's staged path and does not call
-these closures.
+protocol](0003-commit-protocol.md). The DuckDB extension commits through
+`commit_request` below and does not call these closures.
 
 ## Typed extension boundary
 
@@ -133,8 +132,7 @@ logic or a second store implementation.
 
 An adapter transaction owns replayable input and keeps its original read
 snapshot as the conflict baseline. Calling the ordinary head-based `commit`
-closure alone does not establish that baseline. The adapter must preserve the
-staged path's conflict validation when replacing it. Successful publication
+closure alone does not establish that baseline. Successful publication
 returns that transaction's snapshot and final created-object identities;
 a concurrently advanced catalog head is not a substitute for its result.
 
@@ -146,14 +144,19 @@ point. A `CommitRequest` carries the client's `baseline` snapshot and its
 `ColumnRef::Defined`, `TagRef`, and `OptionRef` for a tag or option on a
 created entry). A flush names its output files by placeholder so a delete file
 in the same request can target one, and a name mapping names its target
-columns through `ColumnRef`s. The request is replayed onto each attempt's
+columns through `ColumnRef`s. `ExpireSnapshots` and `RemoveScheduledFiles`
+are the maintenance operations: a request carrying either carries nothing
+else, mints no snapshot, is planned against the head it lands on, and
+re-drives a lost head race itself. The request is replayed onto each attempt's
 premise, and a commit between the baseline and that premise that conflicts
 with the replayed change set fails the request with `CommitConflict` before
 anything is
 staged; benign races replay it. The `CommitReceipt` reports the minted
-snapshot, `None` for an options-only request, the id every placeholder
-resolved to, and the deferred-maintenance indexes the commit left for
-`repair_deferred_indexes`. Writes derive index entries from rows; callers
+snapshot, `None` for an options-only or maintenance request, the id every
+placeholder resolved to, the data files the request registered with their
+tables, the deferred-maintenance indexes the commit left for
+`repair_deferred_indexes`, and the name mappings a maintenance request
+reclaimed with their dead tables. Writes derive index entries from rows; callers
 supply no entries or removals.
 `Transaction::set_data_store` provides Parquet access. Inline-only writes need
 no data store. `commit_request_with_data_store` provides the same access for
@@ -201,7 +204,7 @@ Mutation methods on `Transaction` are async.
 | Partitioning | `set_partitioning` (an empty spec is a live record of an unpartitioned table, as DuckLake writes a reset), `clear_partitioning` |
 | Sorting | `set_sorting`, `clear_sorting`. A sort change does not advance the schema version. |
 | Indexes | `create_index`, `create_index_ordered`, `create_index_staged`, `drop_index` |
-| Data files | `register_data_file`, carrying column statistics and partition values. `expire_data_file`. `merge_data_files`, which removes the merged sources outright, schedules their files, and registers the outputs backdated under the sources' row ids and snapshots. `rewrite_data_files`, which ends the sources and their delete files with history, registers the outputs at the commit under preserved row ids, moves the bytes, and keeps the gross row count so bounds stay inexact. `expire_data_file` drops the table's column bounds with the file for the same reason. `drop_data_file` ends a file a delete emptied the same way, recording a delete of that file rather than a compaction, so a concurrent insert conflicts as DuckLake's would. `register_data_file_mapped` reads the file's columns through a name mapping; `create_name_mapping` records one, with its id from the data-file counter as DuckLake allocates it. `note_delete_attempt` records a delete that matched no rows, which conflicts with a concurrent insert and stores nothing. |
+| Data files | `register_data_file`, carrying column statistics and partition values. `expire_data_file`. `merge_data_files`, which removes the merged sources outright with the inlined deletions against them, schedules their files, and registers the outputs backdated under the sources' row ids and snapshots. `rewrite_data_files`, which ends the sources and their delete files with history, registers the outputs at the commit under preserved row ids, moves the bytes, and keeps the gross row count so bounds stay inexact. `expire_data_file` drops the table's column bounds with the file for the same reason. `drop_data_file` ends a file a delete emptied the same way, recording a delete of that file rather than a compaction, so a concurrent insert conflicts as DuckLake's would. `register_data_file_mapped` reads the file's columns through a name mapping; `create_name_mapping` records one, with its id from the data-file counter as DuckLake allocates it; alone in a commit it still mints a snapshot, with no change-set entry. `note_delete_attempt` records a delete that matched no rows, which conflicts with a concurrent insert and stores nothing. |
 | Delete files | `register_delete_file`; `register_delete_file_replacing`, which removes the data file's superseded delete file outright, schedules its removal, and records the new file from the earliest deletion it carries forward with its own deletions dated to the commit; `register_delete_file_dated`, which records a file of earlier deletions, as a flush of inline file deletions writes them, from the given snapshot and partial up to a given one, replacing the superseded file the same way when asked. `expire_delete_file` |
 | Statistics | `update_table_stats`, `update_column_stats` |
 | Tags | `set_tag`, `remove_tag` on a schema, table, or view; `set_column_tag`, `remove_column_tag` on a column, whose tags travel on its record; `set_view_column_tag`, `remove_view_column_tag` on a view's column, named rather than numbered, whose tags travel on the view's record without versioning it. A request names a created target through a `TagRef` placeholder. |
