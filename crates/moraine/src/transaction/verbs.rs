@@ -1565,6 +1565,9 @@ impl Transaction {
                 })
                 .collect(),
         });
+        self.ops.push(Operation::CreateNameMapping {
+            table_id: table.get(),
+        });
         Ok(MappingId::new(mapping_id))
     }
 

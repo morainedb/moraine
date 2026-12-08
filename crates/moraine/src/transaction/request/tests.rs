@@ -1525,6 +1525,55 @@ async fn a_delete_that_matched_nothing_conflicts_with_a_later_insert() {
     );
 }
 
+/// A request carrying only a name mapping mints a snapshot and reports the
+/// mapping it landed.
+#[tokio::test]
+async fn a_mapping_only_request_mints_a_snapshot() {
+    let catalog = open().await;
+    let (table, baseline) = seed_table(&catalog, "orders").await;
+    let a = catalog
+        .materialized()
+        .await
+        .unwrap()
+        .columns_of(table)
+        .into_iter()
+        .find(|column| column.name == "a")
+        .expect("a")
+        .id;
+
+    let receipt = catalog
+        .commit_request(&CommitRequest {
+            baseline,
+            operations: vec![RequestOperation::CreateNameMapping {
+                placeholder: Placeholder::new(1),
+                table: ObjectRef::Existing(table),
+                entries: vec![crate::catalog::NameMappingDef {
+                    column_id: 1,
+                    source_name: "alpha".into(),
+                    target_field_id: 0,
+                    parent_column: None,
+                    is_partition: false,
+                }],
+                targets: vec![ColumnRef::Existing(a)],
+            }],
+        })
+        .await
+        .unwrap();
+
+    let snapshot = receipt
+        .snapshot
+        .expect("a mapping-only request mints a snapshot");
+    assert!(snapshot > baseline, "{snapshot} after {baseline}");
+    let CreatedId::Mapping(mapping) = receipt.created[0].1 else {
+        panic!("mapping placeholder resolved to {:?}", receipt.created[0].1);
+    };
+    let head = catalog.materialized().await.unwrap();
+    assert_eq!(
+        head.mappings[&table.get()][&mapping.get()].name_mappings[0].source_name,
+        "alpha"
+    );
+}
+
 /// A name mapping lands with the file that reads through it, and a comment
 /// tags a table the same request creates.
 #[tokio::test]

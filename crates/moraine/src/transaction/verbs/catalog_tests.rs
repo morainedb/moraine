@@ -149,6 +149,42 @@ async fn mixed_macro_implementation_types_are_rejected() {
     catalog.close().await.unwrap();
 }
 
+/// A commit whose only change is a name mapping mints a snapshot and lands
+/// the mapping.
+#[tokio::test]
+async fn a_name_mapping_alone_mints_a_snapshot() {
+    let catalog = open().await;
+    let (table, column) = seed_table(&catalog).await;
+    let seeded = catalog.materialized().await.unwrap().current_snapshot().id;
+
+    let created = Mutex::new(None);
+    let mapped_at = catalog
+        .commit(async |tx| {
+            let mapping = tx
+                .create_name_mapping(
+                    table,
+                    &[crate::catalog::NameMappingDef {
+                        column_id: 0,
+                        source_name: "alpha".into(),
+                        target_field_id: column.get(),
+                        parent_column: None,
+                        is_partition: false,
+                    }],
+                )
+                .await?;
+            *created.lock().unwrap() = Some(mapping);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let mapping = created.into_inner().unwrap().unwrap();
+
+    assert!(mapped_at > seeded, "{mapped_at} after {seeded}");
+    let head = catalog.materialized().await.unwrap();
+    let stored = &head.mappings[&table.get()][&mapping.get()];
+    assert_eq!(stored.name_mappings[0].source_name, "alpha");
+}
+
 /// A name mapping lands with its entries in order, a file registered
 /// through it carries its `mapping_id`, and the record is served at a
 /// time-travel target that predates it.
