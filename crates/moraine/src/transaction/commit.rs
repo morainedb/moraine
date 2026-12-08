@@ -408,6 +408,7 @@ fn stage_bootstrap(
             schema_changed_table_ids: Vec::new(),
             deleted_data_file_ids: Vec::new(),
             deletes_untargeted_files: false,
+            commit_batch_seq: None,
         }),
     );
     stage(
@@ -1160,9 +1161,7 @@ use group::Outcome;
 pub(crate) use group::{
     Batch, Coalescer, DemandGroup, DemandMember, ScopedMember, StageOnto, Staging,
 };
-pub(crate) use head_preserving::{
-    HeadPreservingAttempt, commit_head_preserving, commit_head_preserving_rebasing,
-};
+pub(crate) use head_preserving::{HeadPreservingAttempt, commit_head_preserving};
 
 /// What a batch's durable write did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1310,6 +1309,7 @@ fn snapshot_record(
         schema_changed_table_ids,
         deleted_data_file_ids: ours.deleted_data_file_ids.iter().copied().collect(),
         deletes_untargeted_files: ours.deletes_untargeted_files,
+        commit_batch_seq: None,
     }
 }
 
@@ -1487,7 +1487,7 @@ fn seal_snapshot(
     let ours = ChangeSet::from_operations(operations);
     let changelog = changelog_writes(new_id, writes);
 
-    let snapshot = snapshot_record(
+    let mut snapshot = snapshot_record(
         new_id,
         schema_version,
         counters,
@@ -1495,6 +1495,7 @@ fn seal_snapshot(
         &ours,
         commit_info,
     );
+    snapshot.commit_batch_seq = Some(base.batch_seq.saturating_add(1));
     writes.extend(changelog);
     writes.push((
         Key::Snapshot {
@@ -2050,7 +2051,7 @@ where
         if attempt > 0 {
             tokio::time::sleep(retry_backoff(attempt)).await;
         }
-        match attempt_group(db, members, coalescer).await? {
+        match Box::pin(attempt_group(db, members, coalescer)).await? {
             CommitOutcome::Abandoned => {
                 tracing::debug!(attempt, "commit's batch wrote nothing; retrying");
             }

@@ -233,7 +233,33 @@ A maintenance commit is head-preserving: it mints no snapshot, and `sys/head`
 keeps its snapshot id while its batch count advances. Expiring the head
 itself is refused with `Error::Constraint`. Losing the head race is moraine's
 to re-drive, up to `MAX_HEAD_PRESERVING_ATTEMPTS` of 10 with the commit
-backoff, the cascade re-planned against the head it finds.
+backoff. The retry driver always invokes the planner against the new fixed
+read view; it does not cache or rebase writes itself.
+
+The expiry planner may retain one request-local plan under an 8 MiB working
+memory reservation. Oversized plans and plans touching inline keys are not
+cached. Reuse requires at most 64 intervening snapshots, unchanged schema
+version, append-only change sets, and unchanged values for every written key.
+Validation compares values one at a time rather than retaining a second set.
+Inline pruning always re-plans because its chunk and tombstone dependencies
+extend beyond its writes. Other mutations, missing history, unknown metadata,
+or insufficient cache memory fall back to planning normally.
+
+Every newly minted snapshot records its durable `commit_batch_seq`. Members
+of a group share the same sequence. The planner requires the intervening
+snapshots to cover every batch sequence from the original head through the
+new head, in order. A skipped sequence or a trailing batch without a snapshot
+means a head-preserving write intervened, so the plan is discarded. Comparing
+snapshot and batch counts is insufficient: a group can mint two snapshots in
+one batch and conceal a maintenance batch in equal aggregate counts. Older
+snapshots without the optional sequence never authorize reuse.
+
+For the reusable subset, ended versions cannot become visible to later
+appends. Schema-version changes and non-append changes force re-planning,
+protecting the table/schema paths used for deletion scheduling. Existing keys
+rewritten by the cascade are checked explicitly; new append keys cannot revive
+expired versions. This permission is specific to expiry and schedule removal,
+not a general write-set validation contract.
 
 A member whose own race is lost while staging declines: a `CommitConflict`
 raised during staging leaves the forming batch as it found it, and only that

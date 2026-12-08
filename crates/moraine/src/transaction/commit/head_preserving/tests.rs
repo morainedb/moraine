@@ -217,139 +217,6 @@ async fn a_planners_scan_events_and_its_landed_commit_share_one_transaction_id()
     catalog.close().await.unwrap();
 }
 
-/// The keys the commit that minted `snapshot_id` recorded in its changelog.
-async fn changelog_keys(catalog: &crate::Catalog, snapshot_id: u64) -> Vec<Vec<u8>> {
-    let session = catalog.store().begin_commit_session().await.unwrap();
-    crate::store::read::read_changelog(session.handle(), snapshot_id)
-        .await
-        .unwrap()
-        .expect("a minting commit records its changelog")
-        .keys
-}
-
-/// A rebasing plan that loses its race to an unrelated minting commit lands
-/// on the winner's head without being planned again.
-#[tokio::test]
-async fn a_rebasing_commit_keeps_its_plan_across_an_unrelated_minting_commit() {
-    let catalog = open().await;
-    let table = seed_bigint_table(&catalog).await;
-    let plans = AtomicUsize::new(0);
-    let winner = Mutex::new(None);
-
-    let landed = commit_head_preserving_rebasing(
-        &catalog.store(),
-        catalog.projections(),
-        &catalog.cache_counters(),
-        async |_| {
-            if plans.fetch_add(1, Ordering::SeqCst) == 0 {
-                let file = register_file(&catalog, table, "data.parquet").await;
-                let head = catalog.materialized().await.unwrap().current_snapshot().id;
-                *winner.lock().unwrap() = Some((file, head));
-            }
-            Ok(vec![scheduled(77)])
-        },
-    )
-    .await
-    .unwrap();
-
-    let (file, winner) = winner.into_inner().unwrap().unwrap();
-    assert_eq!(
-        plans.load(Ordering::SeqCst),
-        1,
-        "the plan is not made again"
-    );
-    assert_eq!(landed.snapshot_id, winner, "it lands on the winner's head");
-    let head = catalog.materialized().await.unwrap();
-    assert_eq!(head.current_snapshot().id, winner);
-    let schedule = head.scheduled_deletions();
-    assert_eq!(schedule.len(), 1);
-    assert_eq!(schedule[0].data_file_id, 77);
-    assert!(head.data_files[&table.get()].contains_key(&file.get()));
-    catalog.close().await.unwrap();
-}
-
-/// A minting commit that wrote a key the plan writes sends the plan back to
-/// be made again: landing it unchanged would overwrite that write.
-#[tokio::test]
-async fn a_rebasing_commit_plans_again_when_the_winner_wrote_one_of_its_keys() {
-    let catalog = open().await;
-    let table = seed_bigint_table(&catalog).await;
-    let stats = Key::current(crate::store::key::EntityKey::TableStats {
-        table_id: table.get(),
-    })
-    .encode();
-    let plans = AtomicUsize::new(0);
-    let winner = Mutex::new(None);
-
-    commit_head_preserving_rebasing(
-        &catalog.store(),
-        catalog.projections(),
-        &catalog.cache_counters(),
-        async |_| {
-            if plans.fetch_add(1, Ordering::SeqCst) == 0 {
-                register_file(&catalog, table, "data.parquet").await;
-                let head = catalog.materialized().await.unwrap().current_snapshot().id;
-                *winner.lock().unwrap() = Some(head);
-            }
-            Ok(vec![scheduled(77), (stats.clone(), None)])
-        },
-    )
-    .await
-    .unwrap();
-
-    let winner = winner.into_inner().unwrap().unwrap();
-    assert!(
-        changelog_keys(&catalog, winner.get())
-            .await
-            .contains(&stats),
-        "the winner wrote the table's statistics"
-    );
-    assert_eq!(plans.load(Ordering::SeqCst), 2, "the plan is made again");
-    catalog.close().await.unwrap();
-}
-
-/// Another head-preserving commit in the gap sends the plan back to be made
-/// again, whatever keys it wrote: it may be maintenance the plan overlaps.
-#[tokio::test]
-async fn a_rebasing_commit_plans_again_after_another_head_preserving_commit() {
-    let catalog = open().await;
-    seed_bigint_table(&catalog).await;
-    let plans = AtomicUsize::new(0);
-
-    commit_head_preserving_rebasing(
-        &catalog.store(),
-        catalog.projections(),
-        &catalog.cache_counters(),
-        async |_| {
-            if plans.fetch_add(1, Ordering::SeqCst) == 0 {
-                commit_head_preserving(
-                    &catalog.store(),
-                    catalog.projections(),
-                    &catalog.cache_counters(),
-                    async |_| Ok(vec![scheduled(88)]),
-                )
-                .await
-                .unwrap();
-            }
-            Ok(vec![scheduled(77)])
-        },
-    )
-    .await
-    .unwrap();
-
-    assert_eq!(plans.load(Ordering::SeqCst), 2, "the plan is made again");
-    let ids: Vec<u64> = catalog
-        .materialized()
-        .await
-        .unwrap()
-        .scheduled_deletions()
-        .iter()
-        .map(|row| row.data_file_id)
-        .collect();
-    assert_eq!(ids, vec![77, 88]);
-    catalog.close().await.unwrap();
-}
-
 /// Snapshot expiry, as maintenance requests it, keeps its plan while a writer
 /// keeps committing, and reclaims exactly what it would have reclaimed alone.
 #[tokio::test]
@@ -358,18 +225,18 @@ async fn an_expiry_keeps_its_plan_while_a_writer_keeps_committing() {
     let catalog = open().await;
     let seed = seed_expired_file(&catalog).await;
     let table = seed.table;
+    let mut planner = crate::transaction::expiry::Planner::new(vec![seed.created.get()], vec![]);
     let plans = AtomicUsize::new(0);
     let transaction_id = Mutex::new(None);
     let files = Mutex::new(Vec::new());
 
-    commit_head_preserving_rebasing(
+    commit_head_preserving(
         &catalog.store(),
         catalog.projections(),
         &catalog.cache_counters(),
         async |attempt| {
             *transaction_id.lock().unwrap() = Some(attempt.transaction_id);
-            let (writes, _) =
-                plan_expiry(attempt, catalog.projections(), &[seed.created.get()]).await?;
+            let (writes, _) = planner.plan(attempt, catalog.projections()).await?;
             // A writer lands three commits while the first attempt plans.
             if plans.fetch_add(1, Ordering::SeqCst) == 0 {
                 for path in ["a.parquet", "b.parquet", "c.parquet"] {
@@ -383,7 +250,6 @@ async fn an_expiry_keeps_its_plan_while_a_writer_keeps_committing() {
     .await
     .unwrap();
 
-    assert_eq!(plans.load(Ordering::SeqCst), 1, "expiry is planned once");
     let transaction_id = transaction_id.into_inner().unwrap().unwrap().to_string();
     assert_eq!(
         events
@@ -409,6 +275,60 @@ async fn an_expiry_keeps_its_plan_while_a_writer_keeps_committing() {
             .iter()
             .all(|snapshot| snapshot.snapshot_id != seed.created.get()),
         "the expired snapshot is gone"
+    );
+    catalog.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_grouped_commit_cannot_hide_intervening_maintenance() {
+    let catalog = open().await;
+    let events = captured_commit_events();
+    let seed = seed_expired_file(&catalog).await;
+    let table = seed.table;
+    let mut planner = crate::transaction::expiry::Planner::new(vec![seed.created.get()], vec![]);
+    let transaction_id = Mutex::new(None);
+    let plans = AtomicUsize::new(0);
+    Box::pin(commit_head_preserving(
+        &catalog.store(),
+        catalog.projections(),
+        &catalog.cache_counters(),
+        async |attempt| {
+            *transaction_id.lock().unwrap() = Some(attempt.transaction_id);
+            let (writes, _) = planner.plan(attempt, catalog.projections()).await?;
+            if plans.fetch_add(1, Ordering::SeqCst) == 0 {
+                let append: crate::CommitMember<'_> = &|tx: &mut crate::Transaction| {
+                    Box::pin(async move {
+                        tx.register_data_file(
+                            table,
+                            parquet_file("group.parquet", 10, ParquetSize::recorded(1024, 64)),
+                        )
+                        .await?;
+                        Ok(())
+                    })
+                };
+                catalog.commit_group(&[append, append]).await.unwrap();
+                commit_head_preserving(
+                    &catalog.store(),
+                    catalog.projections(),
+                    &catalog.cache_counters(),
+                    async |_| Ok(vec![scheduled(88)]),
+                )
+                .await
+                .unwrap();
+            }
+            Ok(writes)
+        },
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        events
+            .matching(
+                "scanned committed snapshots for expiry",
+                &transaction_id.into_inner().unwrap().unwrap().to_string()
+            )
+            .len(),
+        2
     );
     catalog.close().await.unwrap();
 }

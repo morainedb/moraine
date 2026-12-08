@@ -396,6 +396,8 @@ message SnapshotValue {
   // delete), which puts it at table grain despite the file list. Read only
   // when deleted_data_file_ids is non-empty.
   bool deletes_untargeted_files = 13;
+  // Durable batch containing this snapshot; grouped snapshots share a sequence.
+  optional uint64 commit_batch_seq = 14;
 }
 
 // changelog/<snapshot_id>: the `current` keys one commit's batch wrote,

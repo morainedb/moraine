@@ -2366,29 +2366,16 @@ impl Catalog {
         }
 
         let reclaimed_mappings = std::sync::Mutex::new(Vec::new());
-        // Expiry judges only versions that ended at or before the head it
-        // plans against, and a schedule removal only rows it names, so a
-        // lost race to snapshot-minting commits that touched none of its
-        // keys keeps the plan: it would otherwise be planned again, from a
-        // scan of the whole catalog, as long as commits keep arriving.
-        commit::commit_head_preserving_rebasing(
+        let mut planner = expiry::Planner::new(snapshots, files);
+        commit::commit_head_preserving(
             &self.store,
             self.projections(),
             &self.cache_counters(),
             async |attempt| {
-                let mut writes = Vec::new();
-                if !snapshots.is_empty() {
-                    let (planned, report) =
-                        expiry::plan_expiry(attempt, self.projections(), &snapshots).await?;
-                    writes = planned;
-                    // The last attempt's plan is the one that landed.
-                    *reclaimed_mappings
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                        report.removed_mappings;
-                }
-                writes.extend(expiry::schedule_removal(&files));
-                expiry::admit_plan(&writes)?;
+                let (writes, report) = planner.plan(attempt, self.projections()).await?;
+                *reclaimed_mappings
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = report.removed_mappings;
                 Ok(writes)
             },
         )

@@ -144,6 +144,15 @@ has no entry. A lookup resolves the entry, then point-reads and validates the
 current record. An exact-name lookup chooses the greatest matching
 `entity_id`.
 
+### Snapshot batch provenance
+
+Snapshots minted by current writers include optional `commit_batch_seq`, the
+sequence of the durable batch containing them. Grouped snapshots share one
+sequence. The field is additive: old readers ignore it and old snapshots
+without it remain readable. Absence disables expiry-plan reuse across that
+snapshot; it never implies that no maintenance intervened. No format bump or
+backfill is required.
+
 ## Value codec
 
 Values are protobuf messages, one message type per kind, compiled at build

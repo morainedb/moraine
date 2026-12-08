@@ -6,6 +6,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map::Entry};
 
 use tracing::debug;
 
+mod planner;
+pub(crate) use planner::Planner;
+
 use crate::{
     MemoryReservation,
     catalog::projection::ProjectionCache,
