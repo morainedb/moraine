@@ -104,7 +104,8 @@ impl Cached {
             if total > CACHE_BYTES || memory.resize(total).is_err() {
                 return Ok(None);
             }
-            prior.push(value);
+            // Own the charged bytes rather than retaining an entire store block.
+            prior.push(value.map(|value| Bytes::copy_from_slice(&value)));
         }
         Ok(Some(Self {
             snapshot_id: attempt.head.snapshot.snapshot_id,

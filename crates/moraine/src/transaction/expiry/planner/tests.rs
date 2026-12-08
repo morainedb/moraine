@@ -72,6 +72,7 @@ async fn changed_values_and_non_append_changes_refuse_reuse() {
         None,
     )];
     let cached = capture(&catalog, &writes).await.unwrap();
+    assert!(cached.prior.iter().flatten().all(Bytes::is_unique));
     register_file(&catalog, table, "new.parquet").await;
     assert!(!valid(&catalog, &cached).await);
     let cached = capture(&catalog, &schedule_removal(&[999])).await.unwrap();
