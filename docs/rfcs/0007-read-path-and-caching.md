@@ -298,7 +298,14 @@ belongs to. Equal identities assert that equal object paths name the same
 immutable contents. `CacheIdentity::new(namespace)` derives a stable identity
 from a string that must include the backend, endpoint, bucket or filesystem
 root, and any wrapper prefix. `CacheIdentity::local(store)` names a local
-store by its resolved root. `Default` yields a random identity, which is what
+store by its resolved root. `CacheIdentity::unrooted_local()` names the
+unprefixed `LocalFileSystem::new()` store, whose absolute object paths can
+reach files outside `DATA_PATH`. Use it for that store on every platform:
+Windows has no single filesystem root against which `local(store)` can
+resolve its identity marker. It preserves exactly the identity returned by
+`local(&LocalFileSystem::new())` on Unix, so existing persistent caches keep
+their namespace. Prefixed local stores continue to use `local(store)`.
+`Default` yields a random identity, which is what
 in-memory attachments and opens without an identity receive. Credentials are
 excluded so rotation preserves reuse. Display strings never determine
 equivalence.
