@@ -1,10 +1,10 @@
-//! Request-local expiry plans reused only across verified append batches
-//! (every intervening snapshot carries the next batch sequence or its
-//! group's, keeps the schema version, and has a change set of only
-//! `inserted_into_table` and `inlined_insert` entries: data-file
-//! registration, inlined inserts, and index-build steps, while stats and
-//! name-mapping writes leave no entry; every planned key must also still
-//! hold the value the plan read).
+//! Request-local expiry plans, reused across a lost head race only when
+//! every batch between the two heads was an append: each minted a snapshot
+//! carrying its batch sequence (grouped members share one), kept the schema
+//! version, and changed nothing beyond `inserted_into_table` and
+//! `inlined_insert` tables. A maintenance batch mints no snapshot, so it
+//! breaks the sequence chain and forces a re-plan. Every planned key must
+//! also still hold the value the plan read.
 
 use bytes::Bytes;
 
