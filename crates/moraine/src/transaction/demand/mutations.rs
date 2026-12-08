@@ -596,8 +596,6 @@ impl Transaction {
     /// # Errors
     ///
     /// Returns [`crate::Error::NotFound`] if the table does not exist.
-    /// Returns [`crate::Error::Corruption`] if the table has no statistics
-    /// record.
     pub async fn update_table_stats(
         &mut self,
         table: TableId,

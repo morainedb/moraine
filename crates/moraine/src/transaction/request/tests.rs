@@ -2182,3 +2182,64 @@ async fn dropping_a_table_ends_its_tags() {
         .collect();
     assert_eq!(ends, vec![dropped.snapshot.map(SnapshotId::get)]);
 }
+
+/// A table an earlier release created and never wrote has no statistics
+/// record; its first rows commit as if the record read zero.
+#[tokio::test]
+async fn a_table_without_a_statistics_record_takes_its_first_rows() {
+    use crate::store::{
+        key::{EntityKey, Key},
+        open::StoreBuilder,
+    };
+
+    let object_store = Arc::new(InMemory::new());
+    let catalog = Catalog::open(object_store.clone(), CatalogOptions::default())
+        .await
+        .unwrap();
+    let (table, baseline) = seed_table(&catalog, "empty_t").await;
+    catalog.close().await.unwrap();
+
+    // Earlier releases wrote the record with the table's first data.
+    let (db, _) = StoreBuilder::new("", object_store.clone())
+        .open_writer()
+        .await
+        .unwrap();
+    db.delete(
+        Key::current(EntityKey::TableStats {
+            table_id: table.get(),
+        })
+        .encode(),
+    )
+    .await
+    .unwrap();
+    db.close().await.unwrap();
+
+    let catalog = Catalog::open(object_store, CatalogOptions::default())
+        .await
+        .unwrap();
+    let file = Placeholder::new(1);
+    let receipt = catalog
+        .commit_request(&CommitRequest {
+            baseline,
+            operations: vec![RequestOperation::RegisterDataFile {
+                placeholder: file,
+                table: ObjectRef::Existing(table),
+                file: parquet("empty_t-1.parquet"),
+                mapping: None,
+                column_refs: Vec::new(),
+            }],
+        })
+        .await
+        .unwrap();
+    assert!(receipt.snapshot.is_some());
+
+    catalog
+        .commit(async |tx| {
+            let stats = tx.table_stats(table).await?.expect("stats recorded");
+            assert_eq!(stats.record_count, 10);
+            assert_eq!(stats.next_row_id, 10);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}

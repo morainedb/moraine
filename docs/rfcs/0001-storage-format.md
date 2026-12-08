@@ -98,7 +98,7 @@ appended. Unversioned kinds are overwritten in place and never enter
 | `Index` | `table_id, index_id` | none, a moraine index definition | yes | |
 | `Mapping` | `table_id, mapping_id` | `ducklake_column_mapping` | no, written once and never overwritten | `ducklake_name_mapping` |
 | `FileColumnStats` | `table_id, data_file_id, column_id` | `ducklake_file_column_stats` | no | variant stats |
-| `TableStats` | `table_id` | `ducklake_table_stats` | no | |
+| `TableStats` | `table_id` | `ducklake_table_stats` | no | absent for a table a release before the typed route created and never wrote; a commit reads the absence as zero |
 | `TableColumnStats` | `table_id, column_id` | `ducklake_table_column_stats` | no | |
 | `Tag` | `object_id` | `ducklake_tag`, one container per tagged object | no, each entry carries its own begin and end | all of the object's tag rows |
 | `Option` | `scope_kind, scope_id` | `ducklake_metadata` and `set_option` scopes | no | the scope's options as a map |
