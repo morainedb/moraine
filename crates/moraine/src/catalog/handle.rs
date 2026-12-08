@@ -390,6 +390,22 @@ fn writer_store_builder<'a>(
         .external_compaction(external_compaction(options))
 }
 
+fn opening_stores(
+    object_store: Arc<dyn ObjectStore>,
+    mut options: CatalogOptions,
+) -> (
+    Arc<crate::store::retry::opening::Opening>,
+    Arc<dyn ObjectStore>,
+    CatalogOptions,
+) {
+    let opening = Arc::new(crate::store::retry::opening::Opening::default());
+    options.wal_store = options
+        .wal_store
+        .map(|wal| crate::WalStore::new(wal.name(), opening.wrap(wal.object_store().clone())));
+    let object_store = opening.wrap(object_store);
+    (opening, object_store, options)
+}
+
 /// Opens the writer's store. A store stamped for a commit log is refused
 /// here: with a provider present the open is a committer's, which never
 /// reaches this.
@@ -1422,6 +1438,16 @@ impl Catalog {
     /// # Ok::<(), moraine::Error>(()) }).unwrap();
     /// ```
     pub async fn open(object_store: Arc<dyn ObjectStore>, options: CatalogOptions) -> Result<Self> {
+        let (opening, object_store, options) = opening_stores(object_store, options);
+        let catalog = Self::open_inner(object_store, options).await?;
+        opening.mark_opened();
+        Ok(catalog)
+    }
+
+    async fn open_inner(
+        object_store: Arc<dyn ObjectStore>,
+        options: CatalogOptions,
+    ) -> Result<Self> {
         if options.checkpoint.is_some() {
             return Err(Error::Configuration(
                 "a checkpoint pins a read-only catalog to a fixed cut; a writer commits new \
@@ -1775,7 +1801,10 @@ impl Catalog {
         object_store: Arc<dyn ObjectStore>,
         options: CatalogOptions,
     ) -> Result<ReadOnlyCatalog> {
-        Self::open_reader_catalog(object_store, options, false, None).await
+        let (opening, object_store, options) = opening_stores(object_store, options);
+        let catalog = Self::open_reader_catalog(object_store, options, false, None).await?;
+        opening.mark_opened();
+        Ok(catalog)
     }
 
     /// Opens the base reader and transaction-scope factory. Native readers

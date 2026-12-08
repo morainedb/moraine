@@ -14,6 +14,8 @@ use object_store::{
 };
 use tracing::warn;
 
+pub(crate) mod opening;
+
 /// Attempts one read is given before its error surfaces; the first is not
 /// a retry.
 const MAX_READ_ATTEMPTS: u32 = 6;
@@ -71,6 +73,9 @@ fn read_backoff(spent: u32) -> Duration {
 /// terminal answers a store gives about the object itself, the operation,
 /// or the credentials.
 fn transient(error: &object_store::Error) -> bool {
+    if slatedb_common::retry::NonRetryable::find(error).is_some() {
+        return false;
+    }
     !matches!(
         error,
         object_store::Error::NotFound { .. }
