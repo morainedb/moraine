@@ -5,7 +5,7 @@ use std::{any::Any, sync::Arc};
 use super::{
     ColumnRecord, DataFileRecord, DeleteFileRecord, FileColumnStatsRecord, GcFileRecord,
     MacroRecord, MappingRecord, PartitionRecord, SchemaRecord, SortRecord, TableColumnStatsRecord,
-    TableRecord, TableStatsRecord, ViewRecord, staged::TableKind,
+    TableKind, TableRecord, TableStatsRecord, ViewRecord,
 };
 use crate::{
     Error, MemoryReservation, ReadOnlyCatalog, Result,
@@ -45,8 +45,6 @@ pub struct MetadataCursor {
     table_id: Option<u64>,
     live_bound: Option<u64>,
     selected_snapshot: Option<u64>,
-    overlay: Option<Arc<crate::transaction::staged::paging::Overlay>>,
-    inserted: usize,
     base_finished: bool,
     source: MetadataSource,
     pending: Option<Box<dyn Any + Send>>,
@@ -173,42 +171,25 @@ impl MetadataCursor {
             table_id,
             live_bound,
             selected_snapshot: None,
-            overlay: None,
-            inserted: 0,
             base_finished: false,
             source,
             pending: None,
         })
     }
 
-    pub(crate) fn with_overlay(
-        mut self,
-        overlay: Arc<crate::transaction::staged::paging::Overlay>,
-    ) -> Self {
-        if let MetadataSource::SchemaVersions(cursor) = &mut self.source {
-            cursor.overlay = Some(overlay.clone());
-        }
-        self.overlay = Some(overlay);
-        self
-    }
-
-    /// Restarts this scan at its original read point and authored overlay.
+    /// Restarts this scan at its original read point.
     ///
     /// # Errors
     /// Returns an error if the retained read point can no longer be read.
     pub async fn fork(&self) -> Result<Self> {
         let mut cursor =
             Self::open(&self.scope, self.table, self.table_id, self.live_bound).await?;
-        if let Some(overlay) = &self.overlay {
-            cursor = cursor.with_overlay(overlay.clone());
-        }
         cursor.selected_snapshot = self.selected_snapshot;
         Ok(cursor)
     }
 
     /// Restarts an entity cursor with only records visible at a retained
-    /// snapshot. The pinned store revision and staged overlay remain
-    /// unchanged.
+    /// snapshot. The pinned store revision remains unchanged.
     ///
     /// # Errors
     /// Returns an error for an expired/future snapshot or a non-entity cursor.
@@ -267,7 +248,6 @@ impl MetadataCursor {
             ));
         }
         let mut cursor = Self::open(&self.scope, self.table, self.table_id, Some(snapshot)).await?;
-        cursor.overlay = self.overlay;
         cursor.selected_snapshot = Some(snapshot);
         Ok(cursor)
     }
@@ -294,31 +274,17 @@ impl MetadataCursor {
                 "entity page requested from a different cursor".into(),
             ));
         };
-        while !self.base_finished {
-            let Some((record, memory)) = cursor
-                .next()
-                .await?
-                .map(crate::memory::Reserved::into_parts)
-            else {
-                self.base_finished = true;
-                break;
-            };
-            let record = match &self.overlay {
-                Some(overlay) => overlay.apply(record)?,
-                None => Some(record),
-            };
-            if let Some(record) = record {
-                return Ok(Some((record, memory)));
-            }
-        }
-        let Some(overlay) = &self.overlay else {
+        if self.base_finished {
             return Ok(None);
-        };
-        let row = overlay
-            .next_inserted(self.inserted, self.scope.owned_read_handle())
-            .await?;
-        self.inserted += usize::from(row.is_some());
-        Ok(row)
+        }
+        let next = cursor
+            .next()
+            .await?
+            .map(crate::memory::Reserved::into_parts);
+        if next.is_none() {
+            self.base_finished = true;
+        }
+        Ok(next)
     }
 
     /// Reads a bounded page for snapshot headers or their change descriptions.
@@ -339,13 +305,6 @@ impl MetadataCursor {
             let Some((record, allowance)) = cursor.next().await? else {
                 break;
             };
-            if self
-                .overlay
-                .as_ref()
-                .is_some_and(|overlay| !overlay.includes_snapshot(record.snapshot_id))
-            {
-                continue;
-            }
             records.push(record);
             bytes = bytes.saturating_add(allowance.bytes());
             memory.push(Arc::new(allowance));
@@ -1224,35 +1183,6 @@ mod tests {
             .await
             .unwrap();
         assert!(cursor.snapshots().await.unwrap().records.is_empty());
-        catalog.close().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn a_staged_snapshot_cursor_pages_from_the_bound_without_staged_deletes() {
-        use crate::transaction::staged::{Cell, RowOperation, StagedTransaction};
-
-        let catalog = catalog_with_snapshots(200).await;
-        let scope = catalog.index_read_scope().await.unwrap();
-        let mut tx = StagedTransaction::begin_detached(&catalog, catalog.begin_write_tx().unwrap())
-            .with_read_scope(scope.reads().clone());
-        tx.stage(RowOperation::Delete {
-            table: TableKind::Snapshot,
-            cells: vec![Cell::U64(160)],
-        });
-        for kind in [TableKind::Snapshot, TableKind::SnapshotChanges] {
-            let mut cursor = tx.metadata_cursor(kind, None, Some(150)).await.unwrap();
-            let page = cursor.snapshots().await.unwrap();
-            assert_eq!(
-                page.records
-                    .iter()
-                    .map(|record| record.snapshot_id)
-                    .collect::<Vec<_>>(),
-                (150..=200).filter(|id| *id != 160).collect::<Vec<_>>()
-            );
-            assert!(cursor.snapshots().await.unwrap().records.is_empty());
-        }
-        tx.rollback();
-        drop(scope);
         catalog.close().await.unwrap();
     }
 

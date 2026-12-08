@@ -19,7 +19,7 @@ use crate::{
         session::CommitSession,
         staged::inline::{
             inline_chunk_range_write, inline_inline_delete_write, inline_insert_write,
-            inline_schema_write, translate_inline_flush_delete,
+            inline_schema_undrop_write, inline_schema_write, translate_inline_flush_delete,
         },
     },
 };
@@ -403,6 +403,9 @@ pub(crate) async fn stage_inline_writes(
                         .await?;
                     }
                     writes.extend(write);
+                    // A registration clears the version's drop marker, so a
+                    // deregistered version registers again in the same batch.
+                    writes.push(inline_schema_undrop_write(*table_id, *schema_version));
                 }
             }
             InlineStage::Insert { .. } => insert_writes(op, &mut writes)?,
@@ -452,8 +455,8 @@ mod tests {
     };
 
     /// Schema records settle in op order: a version already recorded with
-    /// the same bytes writes nothing, a new one writes once, and a repeat of
-    /// a version inside the batch adds no second write.
+    /// the same bytes only clears its drop marker, a new one writes once,
+    /// and a repeat of a version inside the batch adds no second write.
     #[tokio::test]
     async fn schema_writes_keep_op_order_and_dedup_versions() {
         let (db, _) = StoreBuilder::new("t", Arc::new(InMemory::new()))
@@ -494,7 +497,10 @@ mod tests {
             writes,
             vec![
                 inline_schema_write(7, 3, b"v3"),
+                inline_schema_undrop_write(7, 3),
+                inline_schema_undrop_write(7, 1),
                 inline_schema_write(7, 2, b"v2"),
+                inline_schema_undrop_write(7, 2),
             ]
         );
 

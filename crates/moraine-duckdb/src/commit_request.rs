@@ -13,7 +13,7 @@ use std::{
 
 use moraine::{
     CommitRequest, CreatedId, ObjectRef, Placeholder, RequestOperation, SnapshotId, TableId,
-    ffi_support::staged::Cell,
+    ffi_support::Cell,
 };
 
 use crate::{

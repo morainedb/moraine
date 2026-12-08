@@ -1,7 +1,5 @@
 //! Bounded schema-version projection, including legacy rows and file floors.
 
-use std::{ops::Bound, sync::Arc};
-
 use crate::{
     Error, MemoryReservation, Result,
     ffi_support::SchemaVersionRow,
@@ -16,7 +14,6 @@ use crate::{
 
 enum Phase {
     Stored,
-    Authored,
     Legacy,
     Floors,
     Done,
@@ -30,8 +27,6 @@ struct LegacyRows {
 }
 
 pub(super) struct Cursor {
-    pub(super) overlay: Option<Arc<crate::transaction::staged::paging::Overlay>>,
-    authored_after: Option<(u64, u64)>,
     handle: OwnedReadHandle,
     table: Option<u64>,
     stored: SchemaVersionCursor,
@@ -50,8 +45,6 @@ impl Cursor {
             None => SchemaVersionCursor::open(handle.clone()).await?,
         };
         Ok(Self {
-            overlay: None,
-            authored_after: None,
             handle,
             table,
             stored,
@@ -71,16 +64,6 @@ impl Cursor {
                     if let Some((table_id, begin_snapshot, schema_version, memory)) =
                         self.stored.next().await?
                     {
-                        if self
-                            .overlay
-                            .as_ref()
-                            .and_then(|overlay| overlay.schema_changes())
-                            .is_some_and(|changes| {
-                                changes.records.contains_key(&(table_id, begin_snapshot))
-                            })
-                        {
-                            continue;
-                        }
                         return Ok(Some((
                             SchemaVersionRow {
                                 begin_snapshot,
@@ -89,33 +72,6 @@ impl Cursor {
                             },
                             memory,
                         )));
-                    }
-                    self.phase = Phase::Authored;
-                }
-                Phase::Authored => {
-                    if let Some(changes) = self
-                        .overlay
-                        .as_ref()
-                        .and_then(|overlay| overlay.schema_changes())
-                    {
-                        let lower = self
-                            .authored_after
-                            .map_or(Bound::Unbounded, Bound::Excluded);
-                        for (&(table_id, begin_snapshot), &version) in
-                            changes.records.range((lower, Bound::Unbounded))
-                        {
-                            self.authored_after = Some((table_id, begin_snapshot));
-                            if self.table.is_some_and(|table| table != table_id) {
-                                continue;
-                            }
-                            if let Some(schema_version) = version {
-                                return Self::admit(SchemaVersionRow {
-                                    begin_snapshot,
-                                    schema_version,
-                                    table_id,
-                                });
-                            }
-                        }
                     }
                     self.snapshots =
                         Some(OwnedSnapshotCursor::open(self.handle.clone(), None).await?);
@@ -126,10 +82,7 @@ impl Cursor {
                         return Self::admit(row);
                     }
                     self.snapshots = None;
-                    self.files = Some(
-                        FileFloors::open(self.handle.clone(), self.overlay.clone(), self.table)
-                            .await?,
-                    );
+                    self.files = Some(FileFloors::open(self.handle.clone(), self.table).await?);
                     self.phase = Phase::Floors;
                 }
                 Phase::Floors => {
@@ -164,19 +117,9 @@ impl Cursor {
                     if self.table.is_some_and(|table| table != table_id) {
                         continue;
                     }
-                    let authored = self
-                        .overlay
-                        .as_ref()
-                        .and_then(|overlay| overlay.schema_changes())
-                        .and_then(|changes| changes.records.get(&(table_id, legacy.snapshot)));
-                    let exists = match authored {
-                        Some(value) => value.is_some(),
-                        None => {
-                            schema_versions::exists(self.handle.borrow(), table_id, legacy.snapshot)
-                                .await?
-                        }
-                    };
-                    if !exists {
+                    if !schema_versions::exists(self.handle.borrow(), table_id, legacy.snapshot)
+                        .await?
+                    {
                         self.missing_legacy = true;
                         return Ok(Some(SchemaVersionRow {
                             table_id,
@@ -193,13 +136,6 @@ impl Cursor {
             let Some((mut snapshot, memory)) = snapshots.next().await? else {
                 return Ok(None);
             };
-            if self
-                .overlay
-                .as_ref()
-                .is_some_and(|overlay| !overlay.includes_snapshot(snapshot.snapshot_id))
-            {
-                continue;
-            }
             self.current_version = snapshot.schema_version;
             snapshot.schema_changed_table_ids.sort_unstable();
             snapshot.schema_changed_table_ids.dedup();
@@ -212,32 +148,8 @@ impl Cursor {
         }
     }
 
-    async fn first_stored(&self, table_id: u64) -> Result<Option<(u64, u64)>> {
-        let Some(changes) = self
-            .overlay
-            .as_ref()
-            .and_then(|overlay| overlay.schema_changes())
-        else {
-            return schema_versions::first(self.handle.borrow(), table_id).await;
-        };
-        let mut first = changes
-            .records
-            .range((table_id, 0)..=(table_id, u64::MAX))
-            .find_map(|(&(_, begin), &version)| version.map(|version| (begin, version)));
-        let mut cursor = SchemaVersionCursor::open_table(self.handle.clone(), table_id).await?;
-        while let Some((table, begin, version, _memory)) = cursor.next().await? {
-            if !changes.records.contains_key(&(table, begin)) {
-                if first.is_none_or(|(authored, _)| begin < authored) {
-                    first = Some((begin, version));
-                }
-                break;
-            }
-        }
-        Ok(first)
-    }
-
     async fn floor(&self, table_id: u64, begin_snapshot: u64) -> Result<Option<SchemaVersionRow>> {
-        let mut first = self.first_stored(table_id).await?;
+        let mut first = schema_versions::first(self.handle.borrow(), table_id).await?;
         if first.is_some_and(|(begin, _)| begin <= begin_snapshot) {
             return Ok(None);
         }
@@ -245,13 +157,6 @@ impl Cursor {
         if self.missing_legacy {
             let mut snapshots = OwnedSnapshotCursor::open(self.handle.clone(), None).await?;
             while let Some((snapshot, _memory)) = snapshots.next().await? {
-                if self
-                    .overlay
-                    .as_ref()
-                    .is_some_and(|overlay| !overlay.includes_snapshot(snapshot.snapshot_id))
-                {
-                    continue;
-                }
                 if snapshot.schema_changed_table_ids.contains(&table_id) {
                     if first.is_none_or(|(begin, _)| snapshot.snapshot_id < begin) {
                         first = Some((snapshot.snapshot_id, snapshot.schema_version));
@@ -272,29 +177,14 @@ impl Cursor {
 }
 
 struct FileFloors {
-    overlay: Option<Arc<crate::transaction::staged::paging::Overlay>>,
-    authored: std::iter::Peekable<std::collections::btree_map::IntoIter<u64, u64>>,
     cursors: [OwnedEntityCursor; 2],
     pending: [Option<(u64, u64)>; 2],
     ended: [bool; 2],
 }
 
 impl FileFloors {
-    async fn open(
-        handle: OwnedReadHandle,
-        overlay: Option<Arc<crate::transaction::staged::paging::Overlay>>,
-        table: Option<u64>,
-    ) -> Result<Self> {
-        let authored = overlay
-            .as_ref()
-            .and_then(|overlay| overlay.schema_changes())
-            .map(|changes| changes.file_floors(table))
-            .unwrap_or_default()
-            .into_iter()
-            .peekable();
+    async fn open(handle: OwnedReadHandle, table: Option<u64>) -> Result<Self> {
         Ok(Self {
-            overlay,
-            authored,
             cursors: [
                 OwnedEntityCursor::open(
                     handle.clone(),
@@ -315,49 +205,27 @@ impl FileFloors {
         if self.pending[index].is_some() || self.ended[index] {
             return Ok(());
         }
-        while let Some(record_owner) = self.cursors[index].next().await? {
-            let record = record_owner.value().clone();
-            let record = match &self.overlay {
-                Some(overlay) => overlay.apply(record)?,
-                None => Some(record),
-            };
-            let Some(record) = record else {
-                continue;
-            };
-            let EntityRecord::File(file) = record else {
-                return Err(Error::Corruption(
-                    "file floor cursor returned a different entity".into(),
-                ));
-            };
-            self.pending[index] = Some((file.table_id, file.begin_snapshot));
-            return Ok(());
+        match self.cursors[index].next().await? {
+            Some(record_owner) => {
+                let EntityRecord::File(file) = record_owner.value().clone() else {
+                    return Err(Error::Corruption(
+                        "file floor cursor returned a different entity".into(),
+                    ));
+                };
+                self.pending[index] = Some((file.table_id, file.begin_snapshot));
+            }
+            None => self.ended[index] = true,
         }
-        self.ended[index] = true;
         Ok(())
     }
 
     async fn next(&mut self) -> Result<Option<(u64, u64)>> {
         self.fill(0).await?;
         self.fill(1).await?;
-        let Some(table_id) = self
-            .pending
-            .iter()
-            .flatten()
-            .map(|(table, _)| *table)
-            .chain(self.authored.peek().map(|(table, _)| *table))
-            .min()
-        else {
+        let Some(table_id) = self.pending.iter().flatten().map(|(table, _)| *table).min() else {
             return Ok(None);
         };
         let mut oldest = u64::MAX;
-        if self
-            .authored
-            .peek()
-            .is_some_and(|(table, _)| *table == table_id)
-            && let Some((_, begin)) = self.authored.next()
-        {
-            oldest = begin;
-        }
         for index in 0..2 {
             while let Some((table, begin)) = self.pending[index] {
                 if table != table_id {
@@ -378,7 +246,7 @@ mod tests {
 
     use crate::{
         Catalog, CatalogOptions,
-        ffi_support::{self, metadata_cursor::MetadataCursor, staged::TableKind},
+        ffi_support::{self, TableKind, metadata_cursor::MetadataCursor},
         store::{
             key::{EntityKey, Key},
             proto::{DataFileValue, SchemaVersionValue, SnapshotValue},

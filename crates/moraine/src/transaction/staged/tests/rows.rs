@@ -65,6 +65,22 @@ pub(super) fn snapshot_row(id: u64, schema_version: u64, next_catalog_id: u64) -
     ]
 }
 
+/// A snapshot row carrying a real file-id counter, which allocation and the
+/// rebase move.
+pub(super) fn snapshot_row_allocating(
+    id: u64,
+    next_catalog_id: u64,
+    next_file_id: u64,
+) -> Vec<Cell> {
+    vec![
+        Cell::U64(id),
+        Cell::I64(1),
+        Cell::U64(1),
+        Cell::U64(next_catalog_id),
+        Cell::U64(next_file_id),
+    ]
+}
+
 pub(super) fn snapshot_changes_row(id: u64, changes_made: &str) -> Vec<Cell> {
     vec![
         Cell::U64(id),
@@ -181,16 +197,6 @@ pub(super) fn sort_expression_row(
     ]
 }
 
-pub(super) fn tag_row(object_id: u64, begin: u64, key: &str, value: &str) -> Vec<Cell> {
-    vec![
-        Cell::U64(object_id),
-        Cell::U64(begin),
-        Cell::Null,
-        Cell::Str(key.to_string()),
-        Cell::Str(value.to_string()),
-    ]
-}
-
 pub(super) fn column_tag_row(
     table_id: u64,
     column_id: u64,
@@ -297,5 +303,33 @@ pub(super) fn delete_file_row(
         Cell::U64(32),                       // footer_size
         Cell::Null,                          // encryption_key
         Cell::Null,                          // partial_max
+    ]
+}
+
+pub(super) fn table_stats_row(
+    table_id: u64,
+    record_count: u64,
+    next_row_id: u64,
+    file_size_bytes: u64,
+) -> Vec<Cell> {
+    vec![
+        Cell::U64(table_id),
+        Cell::U64(record_count),
+        Cell::U64(next_row_id),
+        Cell::U64(file_size_bytes),
+    ]
+}
+
+pub(super) fn table_column_stats_row(table_id: u64, column_id: u64, min_value: &str) -> Vec<Cell> {
+    vec![
+        Cell::U64(table_id),
+        Cell::U64(column_id),
+        Cell::Bool(false),
+        Cell::Bool(false),
+        Cell::Str(min_value.to_string()),
+        Cell::Str(min_value.to_string()),
+        Cell::Null,
+        Cell::Null,
+        Cell::Null,
     ]
 }

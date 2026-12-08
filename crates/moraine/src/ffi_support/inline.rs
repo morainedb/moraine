@@ -348,104 +348,108 @@ pub async fn inline_file_deletes_in_range(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use object_store::memory::InMemory;
 
     use super::*;
-    use crate::{
-        catalog::CatalogOptions,
-        transaction::staged::{Cell, RowOperation, StagedTransaction, TableKind},
+    use crate::catalog::{
+        Catalog, CatalogOptions, ColumnDef, DataFile, DataFileId, InlineChunk, TableId,
     };
 
-    fn snapshot_row(id: u64) -> Vec<Cell> {
-        vec![
-            Cell::U64(id),
-            Cell::I64(1),
-            Cell::U64(0),
-            Cell::U64(1),
-            Cell::U64(0),
-        ]
-    }
-
-    fn snapshot_changes_row(id: u64) -> Vec<Cell> {
-        vec![
-            Cell::U64(id),
-            Cell::Str("inlined_insert:1".to_string()),
-            Cell::Null,
-            Cell::Null,
-            Cell::Null,
-        ]
-    }
-
-    async fn open() -> crate::catalog::Catalog {
-        crate::catalog::Catalog::open(Arc::new(InMemory::new()), CatalogOptions::default())
+    async fn open() -> Catalog {
+        Catalog::open(Arc::new(InMemory::new()), CatalogOptions::default())
             .await
             .unwrap()
     }
 
-    /// Two chunks (rows 0-1, row 2) staged in one commit, one tombstone
-    /// on row 1: `scan_inline` with `Table` at the tombstone's snapshot
+    fn column(name: &str) -> ColumnDef {
+        ColumnDef {
+            name: name.to_string(),
+            column_type: "BIGINT".to_string(),
+            nulls_allowed: true,
+            ..Default::default()
+        }
+    }
+
+    /// A table under `main`.
+    async fn seed_table(catalog: &Catalog, name: &str) -> TableId {
+        let created = Mutex::new(None);
+        catalog
+            .commit(async |tx| {
+                let schema = match tx.schema_by_name("main").await? {
+                    Some(schema) => schema.id,
+                    None => tx.create_schema("main").await?,
+                };
+                let table = tx
+                    .create_table(schema, name, &[column("a"), column("b")])
+                    .await?;
+                *created.lock().unwrap() = Some(table);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        created.into_inner().unwrap().unwrap()
+    }
+
+    fn chunk(schema_version: u64, arrow_schema: &[u8], body: &[u8], row_count: u64) -> InlineChunk {
+        InlineChunk {
+            schema_version,
+            arrow_schema: arrow_schema.to_vec(),
+            arrow_body: body.to_vec(),
+            row_count,
+        }
+    }
+
+    fn parquet(path: &str) -> DataFile {
+        DataFile {
+            path: path.to_string(),
+            path_is_relative: true,
+            file_format: "parquet".to_string(),
+            record_count: 10,
+            file_size_bytes: 1_000,
+            footer_size: 100,
+            encryption_key: None,
+            partition_values: Vec::new(),
+            column_stats: Vec::new(),
+        }
+    }
+
+    /// Two chunks (rows 0-1, row 2) committed together, one tombstone on
+    /// row 1: `scan_inline` with `Table` at the tombstone's snapshot
     /// returns rows 0 and 2 with their chunk bodies attached, and
     /// `inline_schemas`/`inline_registered_tables` see the recorded
     /// schema.
     #[tokio::test]
     async fn scan_inline_materializes_rows_with_chunk_bodies() {
         let catalog = open().await;
-        let db_tx = catalog.begin_write_tx().unwrap();
-        let mut tx = StagedTransaction::begin_detached(&catalog, db_tx);
-
-        tx.stage(RowOperation::InlineSchema {
-            table_id: 1,
-            schema_version: 0,
-            arrow_schema: b"schema".to_vec(),
-        });
-        tx.stage(RowOperation::InlineInsert {
-            table_id: 1,
-            schema_version: 0,
-            begin_snapshot: 1,
-            row_id_start: 0,
-            row_count: 2,
-            arrow_body: b"chunk-a".to_vec().into(),
-        });
-        tx.stage(RowOperation::InlineInsert {
-            table_id: 1,
-            schema_version: 0,
-            begin_snapshot: 1,
-            row_id_start: 2,
-            row_count: 1,
-            arrow_body: b"chunk-b".to_vec().into(),
-        });
-        tx.stage(RowOperation::Insert {
-            table: TableKind::Snapshot,
-            cells: snapshot_row(1),
-        });
-        tx.stage(RowOperation::Insert {
-            table: TableKind::SnapshotChanges,
-            cells: snapshot_changes_row(1),
-        });
-        tx.commit().await.unwrap();
-
-        let db_tx2 = catalog.begin_write_tx().unwrap();
-        let mut inline_delete = StagedTransaction::begin_detached(&catalog, db_tx2);
-        inline_delete.stage(RowOperation::InlineInlineDelete {
-            table_id: 1,
-            row_id: 1,
-            end_snapshot: 2,
-        });
-        inline_delete.stage(RowOperation::Insert {
-            table: TableKind::Snapshot,
-            cells: snapshot_row(2),
-        });
-        inline_delete.stage(RowOperation::Insert {
-            table: TableKind::SnapshotChanges,
-            cells: snapshot_changes_row(2),
-        });
-        inline_delete.commit().await.unwrap();
-
-        let record = scan_inline(&catalog, 1, InlineScanKind::Table, 2, 0, None)
+        let table = seed_table(&catalog, "orders").await;
+        catalog
+            .commit(async |tx| {
+                tx.register_inline_table(table, 0, b"schema").await?;
+                tx.inline_insert_at(table, &chunk(0, b"schema", b"chunk-a", 2), 0)
+                    .await?;
+                tx.inline_insert_at(table, &chunk(0, b"schema", b"chunk-b", 1), 2)
+                    .await?;
+                Ok(())
+            })
             .await
             .unwrap();
+        let deleted = catalog
+            .commit(async |tx| tx.inline_delete(table, 1).await)
+            .await
+            .unwrap();
+
+        let record = scan_inline(
+            &catalog,
+            table.get(),
+            InlineScanKind::Table,
+            deleted.get(),
+            0,
+            None,
+        )
+        .await
+        .unwrap();
         let mut by_id: Vec<(u64, Bytes, u64)> = record
             .rows
             .iter()
@@ -468,11 +472,11 @@ mod tests {
         // Each referenced chunk's body crosses once.
         assert_eq!(record.chunk_bodies.len(), 2);
 
-        let schemas = inline_schemas(&catalog, 1).await.unwrap();
+        let schemas = inline_schemas(&catalog, table.get()).await.unwrap();
         assert_eq!(schemas, vec![(0, Bytes::from_static(b"schema"))]);
 
         let registered = inline_registered_tables(&catalog).await.unwrap();
-        assert_eq!(registered, vec![(1, 0)]);
+        assert_eq!(registered, vec![(table.get(), 0)]);
     }
 
     /// Three chunks of two rows each, committed together, then read a
@@ -481,44 +485,37 @@ mod tests {
     #[tokio::test]
     async fn inline_scan_windows_carry_only_the_bodies_their_rows_reference() {
         let catalog = open().await;
-        let db_tx = catalog.begin_write_tx().unwrap();
-        let mut tx = StagedTransaction::begin_detached(&catalog, db_tx);
-
-        tx.stage(RowOperation::InlineSchema {
-            table_id: 1,
-            schema_version: 0,
-            arrow_schema: b"schema".to_vec(),
-        });
-        for chunk in 0..3u64 {
-            tx.stage(RowOperation::InlineInsert {
-                table_id: 1,
-                schema_version: 0,
-                begin_snapshot: 1,
-                row_id_start: chunk * 2,
-                row_count: 2,
-                arrow_body: format!("chunk-{chunk}").into_bytes().into(),
-            });
-        }
-        tx.stage(RowOperation::Insert {
-            table: TableKind::Snapshot,
-            cells: snapshot_row(1),
-        });
-        tx.stage(RowOperation::Insert {
-            table: TableKind::SnapshotChanges,
-            cells: snapshot_changes_row(1),
-        });
-        tx.commit().await.unwrap();
-
-        let whole = scan_inline(&catalog, 1, InlineScanKind::ForFlush, 1, 0, Some(0))
+        let table = seed_table(&catalog, "orders").await;
+        let inserted = catalog
+            .commit(async |tx| {
+                tx.register_inline_table(table, 0, b"schema").await?;
+                for index in 0..3u64 {
+                    let body = format!("chunk-{index}");
+                    tx.inline_insert_at(table, &chunk(0, b"schema", body.as_bytes(), 2), index * 2)
+                        .await?;
+                }
+                Ok(())
+            })
             .await
             .unwrap();
+
+        let whole = scan_inline(
+            &catalog,
+            table.get(),
+            InlineScanKind::ForFlush,
+            inserted.get(),
+            0,
+            Some(0),
+        )
+        .await
+        .unwrap();
         assert_eq!(whole.rows.len(), 6);
 
         let mut cursor = InlineScanCursor::open(
             &catalog,
-            1,
+            table.get(),
             InlineScanKind::ForFlush,
-            1,
+            inserted.get(),
             0,
             Some(0),
             InlineBodies::Fetch,
@@ -568,37 +565,22 @@ mod tests {
     #[tokio::test]
     async fn a_body_free_inline_scan_names_its_chunks_without_reading_them() {
         let catalog = open().await;
-        let db_tx = catalog.begin_write_tx().unwrap();
-        let mut tx = StagedTransaction::begin_detached(&catalog, db_tx);
-
-        tx.stage(RowOperation::InlineSchema {
-            table_id: 1,
-            schema_version: 0,
-            arrow_schema: b"schema".to_vec(),
-        });
-        tx.stage(RowOperation::InlineInsert {
-            table_id: 1,
-            schema_version: 0,
-            begin_snapshot: 1,
-            row_id_start: 0,
-            row_count: 2,
-            arrow_body: b"chunk".to_vec().into(),
-        });
-        tx.stage(RowOperation::Insert {
-            table: TableKind::Snapshot,
-            cells: snapshot_row(1),
-        });
-        tx.stage(RowOperation::Insert {
-            table: TableKind::SnapshotChanges,
-            cells: snapshot_changes_row(1),
-        });
-        tx.commit().await.unwrap();
+        let table = seed_table(&catalog, "orders").await;
+        let inserted = catalog
+            .commit(async |tx| {
+                tx.register_inline_table(table, 0, b"schema").await?;
+                tx.inline_insert_at(table, &chunk(0, b"schema", b"chunk", 2), 0)
+                    .await?;
+                Ok(())
+            })
+            .await
+            .unwrap();
 
         let mut cursor = InlineScanCursor::open(
             &catalog,
-            1,
+            table.get(),
             InlineScanKind::ForFlush,
-            1,
+            inserted.get(),
             0,
             Some(0),
             InlineBodies::Skip,
@@ -618,76 +600,47 @@ mod tests {
         catalog.close().await.unwrap();
     }
 
-    /// A dropped schema version leaves `ducklake_inlined_data_tables`
+    /// A schema version a flush empties leaves `ducklake_inlined_data_tables`
     /// but stays resolvable by name. A reader that cached the registry
-    /// before the drop still binds `ducklake_inlined_data_<t>_<v>` and
+    /// before the flush still binds `ducklake_inlined_data_<t>_<v>` and
     /// scans it empty, where a deregistration that also took the columns
     /// would fail its bind; a reader that loads the registry after the
-    /// drop never learns the version at all.
+    /// flush never learns the version at all.
     #[tokio::test]
     async fn a_dropped_schema_version_deregisters_but_stays_resolvable() {
         let catalog = open().await;
-        let db_tx = catalog.begin_write_tx().unwrap();
-        let mut tx = StagedTransaction::begin_detached(&catalog, db_tx);
-
-        for (schema_version, schema) in [(0u64, b"schema-v0"), (1, b"schema-v1")] {
-            tx.stage(RowOperation::InlineSchema {
-                table_id: 1,
-                schema_version,
-                arrow_schema: schema.to_vec(),
-            });
-        }
-        tx.stage(RowOperation::InlineInsert {
-            table_id: 1,
-            schema_version: 0,
-            begin_snapshot: 1,
-            row_id_start: 0,
-            row_count: 1,
-            arrow_body: b"chunk".to_vec().into(),
-        });
-        tx.stage(RowOperation::Insert {
-            table: TableKind::Snapshot,
-            cells: snapshot_row(1),
-        });
-        tx.stage(RowOperation::Insert {
-            table: TableKind::SnapshotChanges,
-            cells: snapshot_changes_row(1),
-        });
-        tx.commit().await.unwrap();
+        let table = seed_table(&catalog, "orders").await;
+        let inserted = catalog
+            .commit(async |tx| {
+                tx.register_inline_table(table, 0, b"schema-v0").await?;
+                tx.register_inline_table(table, 1, b"schema-v1").await?;
+                tx.inline_insert_at(table, &chunk(0, b"schema-v0", b"chunk", 1), 0)
+                    .await?;
+                Ok(())
+            })
+            .await
+            .unwrap();
 
         assert_eq!(
             inline_registered_tables(&catalog).await.unwrap(),
-            vec![(1, 0), (1, 1)]
+            vec![(table.get(), 0), (table.get(), 1)]
         );
 
-        let db_tx2 = catalog.begin_write_tx().unwrap();
-        let mut flush = StagedTransaction::begin_detached(&catalog, db_tx2);
-        flush.stage(RowOperation::InlineFlushDelete {
-            table_id: 1,
-            schema_version: 0,
-            flush_snapshot: 2,
-        });
-        flush.stage(RowOperation::InlineSchemaDrop {
-            table_id: 1,
-            schema_version: 0,
-        });
-        flush.stage(RowOperation::Insert {
-            table: TableKind::Snapshot,
-            cells: snapshot_row(2),
-        });
-        flush.stage(RowOperation::Insert {
-            table: TableKind::SnapshotChanges,
-            cells: snapshot_changes_row(2),
-        });
-        flush.commit().await.unwrap();
+        let flushed = catalog
+            .commit(async |tx| {
+                tx.flush_inlined_data_at(table, 0, inserted, &[]).await?;
+                Ok(())
+            })
+            .await
+            .unwrap();
 
         assert_eq!(
             inline_registered_tables(&catalog).await.unwrap(),
-            vec![(1, 1)],
+            vec![(table.get(), 1)],
             "the flushed version leaves the registry"
         );
         assert_eq!(
-            inline_schemas(&catalog, 1).await.unwrap(),
+            inline_schemas(&catalog, table.get()).await.unwrap(),
             vec![
                 (0, Bytes::from_static(b"schema-v0")),
                 (1, Bytes::from_static(b"schema-v1"))
@@ -695,9 +648,16 @@ mod tests {
             "the flushed version still resolves its columns"
         );
 
-        let record = scan_inline(&catalog, 1, InlineScanKind::Table, 2, 0, Some(0))
-            .await
-            .unwrap();
+        let record = scan_inline(
+            &catalog,
+            table.get(),
+            InlineScanKind::Table,
+            flushed.get(),
+            0,
+            Some(0),
+        )
+        .await
+        .unwrap();
         assert!(
             record.rows.is_empty(),
             "the retained version scans empty; its rows are in the flushed file"
@@ -705,76 +665,55 @@ mod tests {
     }
 
     /// A deregistered schema version registers again when its schema is
-    /// staged anew, and the retained record alone never counts as
+    /// registered anew, and the retained record alone never counts as
     /// registration.
     #[tokio::test]
     async fn restaging_a_dropped_schema_version_registers_it_again() {
         let catalog = open().await;
+        let table = seed_table(&catalog, "orders").await;
 
-        let db_tx = catalog.begin_write_tx().unwrap();
-        let mut tx = StagedTransaction::begin_detached(&catalog, db_tx);
-        tx.stage(RowOperation::InlineSchema {
-            table_id: 1,
-            schema_version: 0,
-            arrow_schema: b"schema-v0".to_vec(),
-        });
-        tx.stage(RowOperation::Insert {
-            table: TableKind::Snapshot,
-            cells: snapshot_row(1),
-        });
-        tx.stage(RowOperation::Insert {
-            table: TableKind::SnapshotChanges,
-            cells: snapshot_changes_row(1),
-        });
-        tx.commit().await.unwrap();
-        assert!(inline_table_registered(&catalog, 1, 0).await.unwrap());
-
-        let db_tx2 = catalog.begin_write_tx().unwrap();
-        let mut drop_tx = StagedTransaction::begin_detached(&catalog, db_tx2);
-        drop_tx.stage(RowOperation::InlineSchemaDrop {
-            table_id: 1,
-            schema_version: 0,
-        });
-        drop_tx.stage(RowOperation::Insert {
-            table: TableKind::Snapshot,
-            cells: snapshot_row(2),
-        });
-        drop_tx.stage(RowOperation::Insert {
-            table: TableKind::SnapshotChanges,
-            cells: snapshot_changes_row(2),
-        });
-        drop_tx.commit().await.unwrap();
+        catalog
+            .commit(async |tx| tx.register_inline_table(table, 0, b"schema-v0").await)
+            .await
+            .unwrap();
         assert!(
-            !inline_table_registered(&catalog, 1, 0).await.unwrap(),
+            inline_table_registered(&catalog, table.get(), 0)
+                .await
+                .unwrap()
+        );
+
+        crate::ffi_support::deregister_inline_table_version(&catalog, table.get(), 0)
+            .await
+            .unwrap();
+        assert!(
+            !inline_table_registered(&catalog, table.get(), 0)
+                .await
+                .unwrap(),
             "the retained schema record does not keep the version registered"
         );
 
-        let db_tx3 = catalog.begin_write_tx().unwrap();
-        let mut recreate = StagedTransaction::begin_detached(&catalog, db_tx3);
-        recreate.stage(RowOperation::InlineSchema {
-            table_id: 1,
-            schema_version: 0,
-            arrow_schema: b"schema-v0".to_vec(),
-        });
-        recreate.stage(RowOperation::Insert {
-            table: TableKind::Snapshot,
-            cells: snapshot_row(3),
-        });
-        recreate.stage(RowOperation::Insert {
-            table: TableKind::SnapshotChanges,
-            cells: snapshot_changes_row(3),
-        });
-        recreate.commit().await.unwrap();
+        catalog
+            .commit(async |tx| tx.register_inline_table(table, 0, b"schema-v0").await)
+            .await
+            .unwrap();
 
-        assert!(inline_table_registered(&catalog, 1, 0).await.unwrap());
+        assert!(
+            inline_table_registered(&catalog, table.get(), 0)
+                .await
+                .unwrap()
+        );
         assert_eq!(
             inline_registered_tables(&catalog).await.unwrap(),
-            vec![(1, 0)]
+            vec![(table.get(), 0)]
         );
 
         // A version no table ever recorded is registered nowhere.
-        assert!(!inline_table_registered(&catalog, 1, 7).await.unwrap());
-        assert!(!inline_table_registered(&catalog, 9, 0).await.unwrap());
+        assert!(
+            !inline_table_registered(&catalog, table.get(), 7)
+                .await
+                .unwrap()
+        );
+        assert!(!inline_table_registered(&catalog, 999, 0).await.unwrap());
     }
 
     /// The first `scan_inline` walk verifies the chunk directory and
@@ -789,32 +728,32 @@ mod tests {
         };
 
         let catalog = open().await;
-        let db_tx = catalog.begin_write_tx().unwrap();
-        let mut tx = StagedTransaction::begin_detached_on(&catalog, db_tx);
-        tx.stage(RowOperation::InlineInsert {
-            table_id: 1,
-            schema_version: 0,
-            begin_snapshot: 1,
-            row_id_start: 0,
-            row_count: 2,
-            arrow_body: b"chunk-a".to_vec().into(),
-        });
-        tx.stage(RowOperation::Insert {
-            table: TableKind::Snapshot,
-            cells: snapshot_row(1),
-        });
-        tx.stage(RowOperation::Insert {
-            table: TableKind::SnapshotChanges,
-            cells: snapshot_changes_row(1),
-        });
-        tx.commit().await.unwrap();
-
-        let record = scan_inline(&catalog, 1, InlineScanKind::Table, 1, 0, None)
+        let table = seed_table(&catalog, "orders").await;
+        let inserted = catalog
+            .commit(async |tx| {
+                tx.inline_insert_at(table, &chunk(0, b"schema", b"chunk-a", 2), 0)
+                    .await?;
+                Ok(())
+            })
             .await
             .unwrap();
+
+        let record = scan_inline(
+            &catalog,
+            table.get(),
+            InlineScanKind::Table,
+            inserted.get(),
+            0,
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(record.rows.len(), 2);
         assert!(
-            crate::catalog::projection::inline_directory_complete(catalog.projections(), 1),
+            crate::catalog::projection::inline_directory_complete(
+                catalog.projections(),
+                table.get()
+            ),
             "the first walk must verify and remember a complete directory"
         );
 
@@ -822,9 +761,9 @@ mod tests {
         let tx = catalog.begin_write_tx().unwrap();
         tx.put(
             Key::Inline(InlineKey::Live(InlineOperation::Insert {
-                table_id: 1,
+                table_id: table.get(),
                 schema_version: 0,
-                begin_snapshot: 1,
+                begin_snapshot: inserted.get(),
                 chunk_seq: 5,
             }))
             .encode(),
@@ -838,9 +777,16 @@ mod tests {
         .unwrap();
         tx.commit().await.unwrap();
 
-        let record = scan_inline(&catalog, 1, InlineScanKind::Table, 1, 0, None)
-            .await
-            .unwrap();
+        let record = scan_inline(
+            &catalog,
+            table.get(),
+            InlineScanKind::Table,
+            inserted.get(),
+            0,
+            None,
+        )
+        .await
+        .unwrap();
         let row_ids: Vec<u64> = record.rows.iter().map(|row| row.row_id).collect();
         assert_eq!(
             row_ids,
@@ -857,41 +803,31 @@ mod tests {
     #[tokio::test]
     async fn scan_inline_filtered_to_a_version_hauls_only_its_bodies() {
         let catalog = open().await;
-        let db_tx = catalog.begin_write_tx().unwrap();
-        let mut tx = StagedTransaction::begin_detached(&catalog, db_tx);
-
-        tx.stage(RowOperation::InlineInsert {
-            table_id: 1,
-            schema_version: 0,
-            begin_snapshot: 1,
-            row_id_start: 0,
-            row_count: 2,
-            arrow_body: b"chunk-v0".to_vec().into(),
-        });
-        tx.stage(RowOperation::InlineInsert {
-            table_id: 1,
-            schema_version: 1,
-            begin_snapshot: 1,
-            row_id_start: 2,
-            row_count: 1,
-            arrow_body: b"chunk-v1".to_vec().into(),
-        });
-        tx.stage(RowOperation::Insert {
-            table: TableKind::Snapshot,
-            cells: snapshot_row(1),
-        });
-        tx.stage(RowOperation::Insert {
-            table: TableKind::SnapshotChanges,
-            cells: snapshot_changes_row(1),
-        });
-        tx.commit().await.unwrap();
+        let table = seed_table(&catalog, "orders").await;
+        let inserted = catalog
+            .commit(async |tx| {
+                tx.inline_insert_at(table, &chunk(0, b"schema-v0", b"chunk-v0", 2), 0)
+                    .await?;
+                tx.inline_insert_at(table, &chunk(1, b"schema-v1", b"chunk-v1", 1), 2)
+                    .await?;
+                Ok(())
+            })
+            .await
+            .unwrap();
 
         // Once eagerly (verifying the directory), once served from it: the
         // filter must narrow both paths the same way.
         for pass in ["chunk scan", "directory"] {
-            let record = scan_inline(&catalog, 1, InlineScanKind::Table, 1, 0, Some(1))
-                .await
-                .unwrap();
+            let record = scan_inline(
+                &catalog,
+                table.get(),
+                InlineScanKind::Table,
+                inserted.get(),
+                0,
+                Some(1),
+            )
+            .await
+            .unwrap();
             let rows: Vec<(u64, u64, u64)> = record
                 .rows
                 .iter()
@@ -906,85 +842,68 @@ mod tests {
         }
     }
 
-    /// Staged `inline/file_delete` rows read back as
-    /// `(data_file_id, row_id, begin_snapshot)` in key order — the rows
-    /// behind the `ducklake_inlined_delete_<t>` projection.
+    /// Inline file deletes read back as `(data_file_id, row_id,
+    /// begin_snapshot)` in key order — the rows behind the
+    /// `ducklake_inlined_delete_<t>` projection.
     #[tokio::test]
     async fn inline_file_deletes_read_back_in_key_order() {
         let catalog = open().await;
-        let db_tx = catalog.begin_write_tx().unwrap();
-        let mut tx = StagedTransaction::begin_detached(&catalog, db_tx);
-        tx.stage(RowOperation::Insert {
-            table: TableKind::DataFile,
-            cells: vec![
-                Cell::U64(7),
-                Cell::U64(1),
-                Cell::U64(6),
-                Cell::Null,
-                Cell::Null,
-                Cell::Str("data.parquet".into()),
-                Cell::Bool(true),
-                Cell::Str("parquet".into()),
-                Cell::U64(3),
-                Cell::U64(128),
-                Cell::U64(32),
-                Cell::U64(0),
-                Cell::Null,
-                Cell::Null,
-                Cell::Null,
-                Cell::Null,
-            ],
-        });
+        let table = seed_table(&catalog, "orders").await;
+        let registered: Mutex<Option<DataFileId>> = Mutex::new(None);
+        catalog
+            .commit(async |tx| {
+                let file = tx
+                    .register_data_file(table, parquet("data.parquet"))
+                    .await?;
+                *registered.lock().unwrap() = Some(file);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let file = registered.into_inner().unwrap().unwrap();
 
-        tx.stage(RowOperation::InlineFileDelete {
-            table_id: 1,
-            data_file_id: 7,
-            row_id: 2,
-            begin_snapshot: 6,
-        });
-        tx.stage(RowOperation::InlineFileDelete {
-            table_id: 1,
-            data_file_id: 7,
-            row_id: 0,
-            begin_snapshot: 6,
-        });
-        tx.stage(RowOperation::Insert {
-            table: TableKind::Snapshot,
-            cells: snapshot_row(6),
-        });
-        tx.stage(RowOperation::Insert {
-            table: TableKind::SnapshotChanges,
-            cells: snapshot_changes_row(6),
-        });
-        tx.commit().await.unwrap();
+        let deleted = catalog
+            .commit(async |tx| tx.inline_file_delete(table, file, &[2, 0]).await)
+            .await
+            .unwrap();
 
-        let rows = inline_file_deletes(&catalog, 1).await.unwrap();
-        assert_eq!(rows, vec![(7, 0, 6), (7, 2, 6)]);
+        let rows = inline_file_deletes(&catalog, table.get()).await.unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (file.get(), 0, deleted.get()),
+                (file.get(), 2, deleted.get())
+            ]
+        );
         assert!(
-            inline_file_deletes_in_range(&catalog, 1, 0, 0)
+            inline_file_deletes_in_range(&catalog, table.get(), 0, 0)
                 .await
                 .unwrap()
                 .is_empty()
         );
         assert_eq!(
-            inline_file_deletes_in_range(&catalog, 1, 6, 6)
+            inline_file_deletes_in_range(&catalog, table.get(), deleted.get(), deleted.get())
                 .await
                 .unwrap(),
             rows
         );
         assert!(
-            inline_file_deletes_in_range(&catalog, 1, 7, 6)
+            inline_file_deletes_in_range(&catalog, table.get(), deleted.get() + 1, deleted.get())
                 .await
                 .unwrap()
                 .is_empty()
         );
         assert!(matches!(
-            inline_file_deletes_in_range(&catalog, 1, 0, 7).await,
+            inline_file_deletes_in_range(&catalog, table.get(), 0, deleted.get() + 1).await,
             Err(Error::NotFound(_))
         ));
 
-        assert!(inline_file_delete_table_exists(&catalog, 1).await.unwrap());
-        assert_eq!(inline_file_deletes(&catalog, 9).await.unwrap(), vec![]);
+        assert!(
+            inline_file_delete_table_exists(&catalog, table.get())
+                .await
+                .unwrap()
+        );
+        assert_eq!(inline_file_deletes(&catalog, 999).await.unwrap(), vec![]);
     }
 
     /// A version left deregistered with rows still under it is re-listed,
@@ -992,80 +911,64 @@ mod tests {
     #[tokio::test]
     async fn reregistering_relists_only_deregistered_versions_that_still_hold_rows() {
         let catalog = open().await;
+        let first = seed_table(&catalog, "orders").await;
+        let second = seed_table(&catalog, "events").await;
 
-        // Table 1 carries two versions, both holding rows; table 2 carries
-        // one, which its flush will empty.
-        let db_tx = catalog.begin_write_tx().unwrap();
-        let mut tx = StagedTransaction::begin_detached(&catalog, db_tx);
-        for (table_id, schema_version) in [(1u64, 0u64), (1, 1), (2, 0)] {
-            tx.stage(RowOperation::InlineSchema {
-                table_id,
-                schema_version,
-                arrow_schema: format!("schema-{table_id}-{schema_version}").into_bytes(),
-            });
-            tx.stage(RowOperation::InlineInsert {
-                table_id,
-                schema_version,
-                begin_snapshot: 1,
-                row_id_start: schema_version * 10,
-                row_count: 2,
-                arrow_body: b"chunk".to_vec().into(),
-            });
-        }
-        tx.stage(RowOperation::Insert {
-            table: TableKind::Snapshot,
-            cells: snapshot_row(1),
-        });
-        tx.stage(RowOperation::Insert {
-            table: TableKind::SnapshotChanges,
-            cells: snapshot_changes_row(1),
-        });
-        tx.commit().await.unwrap();
+        // The first table carries two versions, both holding rows; the
+        // second carries one, which its flush will empty.
+        let inserted = catalog
+            .commit(async |tx| {
+                for (table, schema_version) in [(first, 0u64), (first, 1), (second, 0)] {
+                    let schema = format!("schema-{table}-{schema_version}");
+                    tx.register_inline_table(table, schema_version, schema.as_bytes())
+                        .await?;
+                    tx.inline_insert_at(
+                        table,
+                        &chunk(schema_version, schema.as_bytes(), b"chunk", 2),
+                        schema_version * 10,
+                    )
+                    .await?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
 
-        // Table 2's version is flushed and then deregistered, which is the
-        // ordinary path. Table 1 version 0 is deregistered with its rows
-        // still live, which is the stranding.
-        let db_tx2 = catalog.begin_write_tx().unwrap();
-        let mut flush = StagedTransaction::begin_detached(&catalog, db_tx2);
-        flush.stage(RowOperation::InlineFlushDelete {
-            table_id: 2,
-            schema_version: 0,
-            flush_snapshot: 2,
-        });
-        flush.stage(RowOperation::InlineSchemaDrop {
-            table_id: 2,
-            schema_version: 0,
-        });
-        flush.stage(RowOperation::InlineSchemaDrop {
-            table_id: 1,
-            schema_version: 0,
-        });
-        flush.stage(RowOperation::Insert {
-            table: TableKind::Snapshot,
-            cells: snapshot_row(2),
-        });
-        flush.stage(RowOperation::Insert {
-            table: TableKind::SnapshotChanges,
-            cells: snapshot_changes_row(2),
-        });
-        flush.commit().await.unwrap();
+        // The second table's version is flushed and then deregistered,
+        // which is the ordinary path. The first table's version 0 is
+        // deregistered with its rows still live, which is the stranding.
+        catalog
+            .commit(async |tx| {
+                tx.flush_inlined_data_at(second, 0, inserted, &[]).await?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        crate::ffi_support::deregister_inline_table_version(&catalog, second.get(), 0)
+            .await
+            .unwrap();
+        crate::ffi_support::deregister_inline_table_version(&catalog, first.get(), 0)
+            .await
+            .unwrap();
         assert_eq!(
             inline_registered_tables(&catalog).await.unwrap(),
-            vec![(1, 1)],
+            vec![(first.get(), 1)],
             "both versions leave the registry, only one of them emptied"
         );
 
         assert_eq!(
             catalog.reregister_stranded_inline_schemas().await.unwrap(),
-            vec![(1, 0)]
+            vec![(first.get(), 0)]
         );
         assert_eq!(
             inline_registered_tables(&catalog).await.unwrap(),
-            vec![(1, 0), (1, 1)],
+            vec![(first.get(), 0), (first.get(), 1)],
             "the stranded version is listed again; the emptied one stays out"
         );
         assert!(
-            inline_table_registered(&catalog, 1, 0).await.unwrap(),
+            inline_table_registered(&catalog, first.get(), 0)
+                .await
+                .unwrap(),
             "and its rows are enumerable again by the next flush"
         );
 
@@ -1083,62 +986,54 @@ mod tests {
     #[tokio::test]
     async fn net_row_count_counts_one_versions_live_rows() {
         let catalog = open().await;
-        let db_tx = catalog.begin_write_tx().unwrap();
-        let mut tx = StagedTransaction::begin_detached(&catalog, db_tx);
-        for schema_version in [0, 1] {
-            tx.stage(RowOperation::InlineSchema {
-                table_id: 1,
-                schema_version,
-                arrow_schema: b"schema".to_vec(),
-            });
-        }
-        tx.stage(RowOperation::InlineInsert {
-            table_id: 1,
-            schema_version: 0,
-            begin_snapshot: 1,
-            row_id_start: 0,
-            row_count: 2,
-            arrow_body: b"chunk-a".to_vec().into(),
-        });
-        tx.stage(RowOperation::InlineInsert {
-            table_id: 1,
-            schema_version: 1,
-            begin_snapshot: 1,
-            row_id_start: 2,
-            row_count: 1,
-            arrow_body: b"chunk-b".to_vec().into(),
-        });
-        tx.stage(RowOperation::Insert {
-            table: TableKind::Snapshot,
-            cells: snapshot_row(1),
-        });
-        tx.stage(RowOperation::Insert {
-            table: TableKind::SnapshotChanges,
-            cells: snapshot_changes_row(1),
-        });
-        tx.commit().await.unwrap();
+        let table = seed_table(&catalog, "orders").await;
+        let inserted = catalog
+            .commit(async |tx| {
+                tx.register_inline_table(table, 0, b"schema").await?;
+                tx.register_inline_table(table, 1, b"schema").await?;
+                tx.inline_insert_at(table, &chunk(0, b"schema", b"chunk-a", 2), 0)
+                    .await?;
+                tx.inline_insert_at(table, &chunk(1, b"schema", b"chunk-b", 1), 2)
+                    .await?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let deleted = catalog
+            .commit(async |tx| tx.inline_delete(table, 1).await)
+            .await
+            .unwrap();
 
-        let db_tx2 = catalog.begin_write_tx().unwrap();
-        let mut inline_delete = StagedTransaction::begin_detached(&catalog, db_tx2);
-        inline_delete.stage(RowOperation::InlineInlineDelete {
-            table_id: 1,
-            row_id: 1,
-            end_snapshot: 2,
-        });
-        inline_delete.stage(RowOperation::Insert {
-            table: TableKind::Snapshot,
-            cells: snapshot_row(2),
-        });
-        inline_delete.stage(RowOperation::Insert {
-            table: TableKind::SnapshotChanges,
-            cells: snapshot_changes_row(2),
-        });
-        inline_delete.commit().await.unwrap();
-
-        assert_eq!(inline_net_row_count(&catalog, 1, 0, 1).await.unwrap(), 2);
-        assert_eq!(inline_net_row_count(&catalog, 1, 0, 2).await.unwrap(), 1);
-        assert_eq!(inline_net_row_count(&catalog, 1, 1, 2).await.unwrap(), 1);
-        assert_eq!(inline_net_row_count(&catalog, 1, 7, 2).await.unwrap(), 0);
-        assert_eq!(inline_net_row_count(&catalog, 9, 0, 2).await.unwrap(), 0);
+        let table_id = table.get();
+        assert_eq!(
+            inline_net_row_count(&catalog, table_id, 0, inserted.get())
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            inline_net_row_count(&catalog, table_id, 0, deleted.get())
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            inline_net_row_count(&catalog, table_id, 1, deleted.get())
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            inline_net_row_count(&catalog, table_id, 7, deleted.get())
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            inline_net_row_count(&catalog, 999, 0, deleted.get())
+                .await
+                .unwrap(),
+            0
+        );
     }
 }

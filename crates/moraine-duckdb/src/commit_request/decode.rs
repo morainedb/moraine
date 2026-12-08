@@ -13,7 +13,7 @@ use moraine::{
     MacroImplementationDef, MacroParameterDef, MappingId, MergedSource, NameMappingDef, ObjectRef,
     OptionRef, OptionScope, PathIdentity, Placeholder, ReplacedDeleteFile, RequestOperation as Op,
     RewrittenFile, SchemaId, SnapshotId, SortKeyDef, TableCounts, TableId, TagRef, TagTarget,
-    ViewId, ffi_support::staged::Cell,
+    ViewId, ffi_support::Cell,
 };
 
 use crate::error::AbiError;

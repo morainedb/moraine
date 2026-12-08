@@ -564,7 +564,7 @@ wins, and a budget already read keeps the value it was read with.
 | Budget | Variable | Default | Scope |
 |---|---|---|---|
 | `working` | `MORAINE_WORKING_MEMORY_BYTES` | 1 GiB | live allocations, process-wide |
-| `staging` | `MORAINE_STAGING_MEMORY_BYTES` | 256 MiB | per staged transaction: operation vectors, cells, strings, schemas, Arrow bodies |
+| `staging` | `MORAINE_STAGING_MEMORY_BYTES` | 256 MiB | per maintenance commit: operation vectors, cells, strings, schemas, Arrow bodies |
 | `commit` | `MORAINE_COMMIT_MEMORY_BYTES` | 256 MiB | per commit session: translation scratch and the write ledger, admitted before each store write |
 | `store` | `MORAINE_STORE_MEMORY_BYTES` | 1 GiB | SlateDB's unflushed-bytes threshold per writer. A transaction starting at a full threshold is refused |
 | `summary` | `MORAINE_SUMMARY_MEMORY_BYTES` | 256 MiB, at least 64 | per summary build, admitting `bytes / 64` physical rows |

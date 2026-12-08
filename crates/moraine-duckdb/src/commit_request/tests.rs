@@ -11,127 +11,11 @@ use crate::{
     abi::moraine_detach,
     error::codes,
     test_support::{
-        StrArena, TempDir, attach_ok, attach_with_data_path, attached, bool_cell, null_cell,
-        u64_cell,
+        StrArena, TempDir, add, add_bigint_column, add_detail, attach_ok, attach_with_data_path,
+        attached, bool_cell, created, existing, head, message, new_request, null_cell, seed_table,
+        submit, u64_cell,
     },
 };
-
-/// The error's message, or an empty string when the call wrote none.
-fn message(err: &MoraineError) -> String {
-    if err.message.is_null() {
-        return String::new();
-    }
-    // SAFETY: a failed call wrote a NUL-terminated message.
-    unsafe { std::ffi::CStr::from_ptr(err.message) }
-        .to_string_lossy()
-        .into_owned()
-}
-
-fn new_request() -> *mut MoraineCommitRequestHandle {
-    let mut request: *mut MoraineCommitRequestHandle = ptr::null_mut();
-    let mut err = MoraineError::default();
-    // SAFETY: valid local output slots.
-    let code = unsafe { moraine_commit_request_new(&raw mut request, &raw mut err) };
-    assert_eq!(code, codes::OK);
-    request
-}
-
-fn add(request: *mut MoraineCommitRequestHandle, kind: i32, cells: &[MoraineCell]) -> i32 {
-    let mut err = MoraineError::default();
-    // SAFETY: `request` is live; `cells` is a valid slice for the call.
-    unsafe { moraine_commit_request_add(request, kind, cells.as_ptr(), cells.len(), &raw mut err) }
-}
-
-fn add_detail(request: *mut MoraineCommitRequestHandle, kind: i32, cells: &[MoraineCell]) -> i32 {
-    let mut err = MoraineError::default();
-    // SAFETY: as `add`.
-    unsafe {
-        moraine_commit_request_add_detail(request, kind, cells.as_ptr(), cells.len(), &raw mut err)
-    }
-}
-
-fn submit(
-    handle: *mut MoraineCatalogHandle,
-    request: *mut MoraineCommitRequestHandle,
-    baseline: u64,
-) -> (i32, MoraineCommitReceipt, MoraineError) {
-    let mut receipt = MoraineCommitReceipt::default();
-    let mut err = MoraineError::default();
-    // SAFETY: both handles are live; outputs are valid local slots.
-    let code = unsafe {
-        moraine_commit_request_submit(
-            handle,
-            request,
-            baseline,
-            &raw mut receipt,
-            None,
-            ptr::null_mut(),
-            &raw mut err,
-        )
-    };
-    (code, receipt, err)
-}
-
-/// The head snapshot id, through a no-op verb commit.
-fn head(handle: *mut MoraineCatalogHandle) -> u64 {
-    let handle_ref = attached(handle);
-    handle_ref
-        .block_on(async { handle_ref.catalog.writer()?.commit(async |_| Ok(())).await })
-        .unwrap()
-        .get()
-}
-
-/// Commits `sales.orders(id BIGINT)` through a request; the table's id.
-fn seed_table(handle: *mut MoraineCatalogHandle, arena: &mut StrArena) -> u64 {
-    let seed = new_request();
-    assert_eq!(add(seed, 0, &[u64_cell(1), arena.cell("sales")]), codes::OK);
-    let mut cells = vec![u64_cell(2)];
-    cells.extend(created(1));
-    cells.push(arena.cell("orders"));
-    assert_eq!(add(seed, 2, &cells), codes::OK);
-    let column = [
-        arena.cell("id"),
-        arena.cell("BIGINT"),
-        bool_cell(true),
-        null_cell(),
-        u64_cell(0),
-    ];
-    assert_eq!(add_detail(seed, 0, &column), codes::OK);
-    let (code, mut receipt, err) = submit(handle, seed, head(handle));
-    assert_eq!(code, codes::OK, "{}", message(&err));
-    // SAFETY: written by the submit above.
-    let table_id = unsafe { std::slice::from_raw_parts(receipt.created, receipt.created_len) }
-        .iter()
-        .find(|entry| entry.kind == 1)
-        .map(|entry| entry.id)
-        .expect("table id");
-    // SAFETY: freed once each.
-    unsafe {
-        moraine_commit_receipt_free(&raw mut receipt);
-        moraine_commit_request_free(seed);
-    }
-    table_id
-}
-
-/// Adds one nullable BIGINT column detail to the operation added last.
-fn add_bigint_column(request: *mut MoraineCommitRequestHandle, arena: &mut StrArena, name: &str) {
-    let column = [
-        arena.cell(name),
-        arena.cell("BIGINT"),
-        bool_cell(true),
-        null_cell(),
-        u64_cell(0),
-    ];
-    assert_eq!(add_detail(request, 0, &column), codes::OK);
-}
-
-fn existing(id: u64) -> [MoraineCell; 2] {
-    [u64_cell(0), u64_cell(id)]
-}
-
-fn created(placeholder: u64) -> [MoraineCell; 2] {
-    [u64_cell(1), u64_cell(placeholder)]
-}
 
 /// Operations and details build one request whose receipt maps every
 /// placeholder, and the committed catalog holds the result.
@@ -696,7 +580,7 @@ fn identity_initial_default_and_column_refs_cross_the_boundary() {
             assert_eq!(info.name, "events");
             let mut stats = moraine::ffi_support::metadata_cursor::MetadataCursor::open(
                 handle_ref.catalog.reads(),
-                moraine::ffi_support::staged::TableKind::FileColumnStats,
+                moraine::ffi_support::TableKind::FileColumnStats,
                 Some(events.get()),
                 None,
             )

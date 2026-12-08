@@ -1,5 +1,5 @@
 //! Shared scaffolding for the crate's FFI unit tests: temp directories,
-//! attach drivers, row seeding, and request cell constructors.
+//! attach drivers, commit-request drivers, and cell constructors.
 
 use std::{
     ffi::{CStr, CString},
@@ -8,13 +8,13 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use moraine::ffi_support::staged::{
-    Cell, RowOperation, StagedTransaction, TableKind, staged_begin,
-};
-
 use crate::{
     abi::moraine_attach_with_wal_store,
-    commit_request::MoraineCell,
+    commit_request::{
+        MoraineCell, MoraineCommitReceipt, MoraineCommitRequestHandle, moraine_commit_receipt_free,
+        moraine_commit_request_add, moraine_commit_request_add_detail, moraine_commit_request_free,
+        moraine_commit_request_new, moraine_commit_request_submit,
+    },
     error::{MoraineError, codes},
     runtime::MoraineCatalogHandle,
 };
@@ -148,75 +148,133 @@ pub(crate) fn attached<'handle>(
     unsafe { &*handle }
 }
 
-/// Opens a row-staging transaction on the attached catalog's writer, for
-/// seeding rows the request route does not author.
-pub(crate) fn begin(handle: *mut MoraineCatalogHandle) -> StagedTransaction {
-    let handle_ref = attached(handle);
-    let files = handle_ref
-        .data_files()
-        .expect("test setup: resolve the data path");
-    let writer = handle_ref
-        .catalog
-        .writer()
-        .expect("test setup: a read-write attach");
-    handle_ref
-        .block_on(staged_begin(writer, files.store, files.prefix, None))
-        .expect("test setup: begin a staged transaction")
+/// The error's message, or an empty string when the call wrote none.
+pub(crate) fn message(err: &MoraineError) -> String {
+    if err.message.is_null() {
+        return String::new();
+    }
+    // SAFETY: a failed call wrote a NUL-terminated message.
+    unsafe { std::ffi::CStr::from_ptr(err.message) }
+        .to_string_lossy()
+        .into_owned()
 }
 
-/// Stages one row operation and asserts success.
-pub(crate) fn stage_operation(tx: &mut StagedTransaction, operation: RowOperation) {
-    tx.try_stage(operation).expect("test setup: stage a row");
+pub(crate) fn new_request() -> *mut MoraineCommitRequestHandle {
+    let mut request: *mut MoraineCommitRequestHandle = ptr::null_mut();
+    let mut err = MoraineError::default();
+    // SAFETY: valid local output slots.
+    let code = unsafe { moraine_commit_request_new(&raw mut request, &raw mut err) };
+    assert_eq!(code, codes::OK);
+    request
 }
 
-/// Stages one row of `table_kind` (`TableKind`'s discriminant order) as an
-/// insert (`0`), delete (`1`), end-snapshot update (`2`), or
-/// begin-snapshot update (`3`).
-pub(crate) fn stage(
-    tx: &mut StagedTransaction,
-    table_kind: i32,
-    operation_kind: i32,
+pub(crate) fn add(
+    request: *mut MoraineCommitRequestHandle,
+    kind: i32,
     cells: &[MoraineCell],
-) {
-    let table = TableKind::try_from(table_kind).expect("test setup: known table kind");
-    let cells: Vec<Cell> = cells
-        .iter()
-        .map(|cell| match cell.kind {
-            0 => Cell::Null,
-            1 => Cell::U64(cell.u64_value),
-            2 => Cell::I64(cell.i64_value),
-            3 => Cell::Bool(cell.bool_value),
-            4 => {
-                // SAFETY: test cells carry NUL-terminated strings from `StrArena`.
-                Cell::Str(
-                    unsafe { CStr::from_ptr(cell.str_value) }
-                        .to_str()
-                        .unwrap()
-                        .to_owned(),
-                )
-            }
-            other => panic!("test setup: unknown cell kind {other}"),
-        })
-        .collect();
-    let operation = match operation_kind {
-        0 => RowOperation::Insert { table, cells },
-        1 => RowOperation::Delete { table, cells },
-        2 => RowOperation::UpdateSetEnd { table, cells },
-        3 => RowOperation::UpdateSetBegin { table, cells },
-        other => panic!("test setup: unknown operation kind {other}"),
-    };
-    stage_operation(tx, operation);
+) -> i32 {
+    let mut err = MoraineError::default();
+    // SAFETY: `request` is live; `cells` is a valid slice for the call.
+    unsafe { moraine_commit_request_add(request, kind, cells.as_ptr(), cells.len(), &raw mut err) }
 }
 
-/// Commits seeded rows on the handle's runtime, asserting success and
-/// returning the minted snapshot id.
-pub(crate) fn commit(handle: *mut MoraineCatalogHandle, tx: StagedTransaction) -> u64 {
+pub(crate) fn add_detail(
+    request: *mut MoraineCommitRequestHandle,
+    kind: i32,
+    cells: &[MoraineCell],
+) -> i32 {
+    let mut err = MoraineError::default();
+    // SAFETY: as `add`.
+    unsafe {
+        moraine_commit_request_add_detail(request, kind, cells.as_ptr(), cells.len(), &raw mut err)
+    }
+}
+
+pub(crate) fn submit(
+    handle: *mut MoraineCatalogHandle,
+    request: *mut MoraineCommitRequestHandle,
+    baseline: u64,
+) -> (i32, MoraineCommitReceipt, MoraineError) {
+    let mut receipt = MoraineCommitReceipt::default();
+    let mut err = MoraineError::default();
+    // SAFETY: both handles are live; outputs are valid local slots.
+    let code = unsafe {
+        moraine_commit_request_submit(
+            handle,
+            request,
+            baseline,
+            &raw mut receipt,
+            None,
+            ptr::null_mut(),
+            &raw mut err,
+        )
+    };
+    (code, receipt, err)
+}
+
+/// The head snapshot id, through a no-op verb commit.
+pub(crate) fn head(handle: *mut MoraineCatalogHandle) -> u64 {
     let handle_ref = attached(handle);
     handle_ref
-        .block_on(tx.commit_reporting())
-        .expect("test setup: commit the seeded rows")
-        .snapshot_id
+        .block_on(async { handle_ref.catalog.writer()?.commit(async |_| Ok(())).await })
+        .unwrap()
         .get()
+}
+
+/// Commits `sales.orders(id BIGINT)` through a request; the table's id.
+pub(crate) fn seed_table(handle: *mut MoraineCatalogHandle, arena: &mut StrArena) -> u64 {
+    let seed = new_request();
+    assert_eq!(add(seed, 0, &[u64_cell(1), arena.cell("sales")]), codes::OK);
+    let mut cells = vec![u64_cell(2)];
+    cells.extend(created(1));
+    cells.push(arena.cell("orders"));
+    assert_eq!(add(seed, 2, &cells), codes::OK);
+    let column = [
+        arena.cell("id"),
+        arena.cell("BIGINT"),
+        bool_cell(true),
+        null_cell(),
+        u64_cell(0),
+    ];
+    assert_eq!(add_detail(seed, 0, &column), codes::OK);
+    let (code, mut receipt, err) = submit(handle, seed, head(handle));
+    assert_eq!(code, codes::OK, "{}", message(&err));
+    // SAFETY: written by the submit above.
+    let table_id = unsafe { std::slice::from_raw_parts(receipt.created, receipt.created_len) }
+        .iter()
+        .find(|entry| entry.kind == 1)
+        .map(|entry| entry.id)
+        .expect("table id");
+    // SAFETY: freed once each.
+    unsafe {
+        moraine_commit_receipt_free(&raw mut receipt);
+        moraine_commit_request_free(seed);
+    }
+    table_id
+}
+
+/// Adds one nullable BIGINT column detail to the operation added last.
+pub(crate) fn add_bigint_column(
+    request: *mut MoraineCommitRequestHandle,
+    arena: &mut StrArena,
+    name: &str,
+) {
+    let column = [
+        arena.cell(name),
+        arena.cell("BIGINT"),
+        bool_cell(true),
+        null_cell(),
+        u64_cell(0),
+    ];
+    assert_eq!(add_detail(request, 0, &column), codes::OK);
+}
+
+pub(crate) fn existing(id: u64) -> [MoraineCell; 2] {
+    [u64_cell(0), u64_cell(id)]
+}
+
+pub(crate) fn created(placeholder: u64) -> [MoraineCell; 2] {
+    [u64_cell(1), u64_cell(placeholder)]
 }
 
 pub(crate) fn u64_cell(v: u64) -> MoraineCell {
@@ -224,16 +282,6 @@ pub(crate) fn u64_cell(v: u64) -> MoraineCell {
         kind: 1,
         u64_value: v,
         i64_value: 0,
-        bool_value: false,
-        str_value: ptr::null(),
-    }
-}
-
-pub(crate) fn i64_cell(v: i64) -> MoraineCell {
-    MoraineCell {
-        kind: 2,
-        u64_value: 0,
-        i64_value: v,
         bool_value: false,
         str_value: ptr::null(),
     }

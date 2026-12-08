@@ -3,26 +3,6 @@
 
 use super::*;
 
-/// A snapshot row carrying a real file-id counter, which the rebase moves.
-fn snapshot_row_allocating(id: u64, next_catalog_id: u64, next_file_id: u64) -> Vec<Cell> {
-    vec![
-        Cell::U64(id),
-        Cell::I64(1),
-        Cell::U64(1),
-        Cell::U64(next_catalog_id),
-        Cell::U64(next_file_id),
-    ]
-}
-
-fn table_stats_row(table_id: u64, record_count: u64, next_row_id: u64, bytes: u64) -> Vec<Cell> {
-    vec![
-        Cell::U64(table_id),
-        Cell::U64(record_count),
-        Cell::U64(next_row_id),
-        Cell::U64(bytes),
-    ]
-}
-
 /// A catalog holding tables 1 and 2, empty, at snapshot 1 with file ids
 /// allocated from 1.
 async fn catalog_with_two_tables() -> Catalog {
@@ -32,7 +12,7 @@ async fn catalog_with_two_tables() -> Catalog {
 }
 
 async fn seed_two_tables(catalog: &Catalog) {
-    let mut tx = crate::ffi_support::staged::staged_begin(catalog, None, String::new(), None)
+    let mut tx = StagedTransaction::begin_at_head(catalog, None, String::new())
         .await
         .unwrap();
     for (table_id, name) in [(1, "t"), (2, "u")] {
@@ -259,178 +239,6 @@ async fn conflicting_members_decline_the_batch_rather_than_aborting_it() {
     );
 }
 
-/// Two more inlined rows for table 1, appended after the two `head`
-/// already holds: what DuckLake stamps for a second insert.
-fn stage_inline_insert(tx: &mut StagedTransaction, head: u64, values: &[i64]) {
-    let (_, batch) = bigint_batch(values);
-    tx.stage(RowOperation::InlineInsert {
-        table_id: 1,
-        schema_version: 0,
-        begin_snapshot: head + 1,
-        row_id_start: 2,
-        row_count: 2,
-        arrow_body: inline_body(&batch).into(),
-    });
-    tx.stage(RowOperation::Insert {
-        table: TableKind::TableStats,
-        cells: table_stats_row(1, 4, 4, 128),
-    });
-    tx.stage(RowOperation::Insert {
-        table: TableKind::Snapshot,
-        cells: snapshot_row(head + 1, 1, 2),
-    });
-    tx.stage(RowOperation::Insert {
-        table: TableKind::SnapshotChanges,
-        cells: snapshot_changes_row(head + 1, "inlined_insert:1"),
-    });
-}
-
-/// Index upkeep derives entries from the rows the rebase moved: two
-/// concurrent inline inserts into an indexed table land with disjoint,
-/// dense row ids, and every value is findable under the id it got.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn concurrent_inline_inserts_into_an_indexed_table_rebase_their_entries() {
-    use crate::{
-        catalog::{IndexId, TableId},
-        store::index_encoding::{IndexKeyValue, IntWidth},
-    };
-
-    let (catalog, index_id) = catalog_with_indexed_inline_table(false).await;
-    let head = catalog.materialized().await.unwrap().snapshot.snapshot_id;
-
-    // The first insert registers the inline table's schema and commits
-    // alone; the members below ride the batch.
-    seed_inline_rows(&catalog, head + 1).await;
-    let head = head + 1;
-
-    // Both transactions open before either commits, so both stamp their
-    // rows against `head` whichever order the commits run in: opened
-    // inside the join, the second reads the first's head and stamps a
-    // snapshot id at it, which is a lost race rather than a rebase.
-    let (mut a, mut b) = (begin(&catalog), begin(&catalog));
-    stage_inline_insert(&mut a, head, &[30, 40]);
-    stage_inline_insert(&mut b, head, &[50, 60]);
-
-    let (a, b) = tokio::join!(a.commit(), b.commit());
-    let mut ids = vec![a.unwrap().get(), b.unwrap().get()];
-    ids.sort_unstable();
-    assert_eq!(ids, [head + 1, head + 2]);
-
-    let lookup = |value: i128| {
-        let catalog = &catalog;
-        async move {
-            catalog
-                .index_lookup(
-                    TableId::new(1),
-                    IndexId::new(index_id),
-                    &[IndexKeyValue::Int {
-                        value,
-                        width: IntWidth::I64,
-                    }],
-                )
-                .await
-                .unwrap()
-        }
-    };
-    let mut rows: Vec<u64> = Vec::new();
-    for value in [30, 40, 50, 60] {
-        let found = lookup(value).await;
-        assert_eq!(
-            found.len(),
-            1,
-            "value {value} is indexed exactly once: {found:?}"
-        );
-        rows.push(found[0]);
-    }
-    rows.sort_unstable();
-    assert_eq!(
-        rows,
-        [2, 3, 4, 5],
-        "the loser's rows moved past the winner's"
-    );
-    assert_eq!(index_entry_count(&catalog, false, index_id).await, 6);
-    let stats = catalog.materialized().await.unwrap().table_stats[&1].clone();
-    assert_eq!((stats.record_count, stats.next_row_id), (6, 6));
-}
-
-/// The rebase moves index entries off a head that landed while the commit
-/// was open, not only off a member ahead of it on the same batch.
-#[tokio::test]
-async fn an_inline_insert_begun_before_a_landed_one_rebases_its_entries() {
-    use crate::{
-        catalog::{IndexId, TableId},
-        store::index_encoding::{IndexKeyValue, IntWidth},
-    };
-
-    let (catalog, index_id) = catalog_with_indexed_inline_table(false).await;
-    let head = catalog.materialized().await.unwrap().snapshot.snapshot_id;
-    seed_inline_rows(&catalog, head + 1).await;
-    let head = head + 1;
-
-    let (mut early, mut landed) = (begin(&catalog), begin(&catalog));
-    stage_inline_insert(&mut early, head, &[50, 60]);
-    stage_inline_insert(&mut landed, head, &[30, 40]);
-
-    assert_eq!(landed.commit().await.unwrap().get(), head + 1);
-    assert_eq!(early.commit().await.unwrap().get(), head + 2);
-
-    let lookup = |value: i128| {
-        let catalog = &catalog;
-        async move {
-            catalog
-                .index_lookup(
-                    TableId::new(1),
-                    IndexId::new(index_id),
-                    &[IndexKeyValue::Int {
-                        value,
-                        width: IntWidth::I64,
-                    }],
-                )
-                .await
-                .unwrap()
-        }
-    };
-    for (value, row_id) in [(30, 2), (40, 3), (50, 4), (60, 5)] {
-        assert_eq!(lookup(value).await, [row_id], "value {value}");
-    }
-    assert_eq!(index_entry_count(&catalog, false, index_id).await, 6);
-    let stats = catalog.materialized().await.unwrap().table_stats[&1].clone();
-    assert_eq!((stats.record_count, stats.next_row_id), (6, 6));
-}
-
-/// Two inlined rows into table 1 at `snapshot_id`, with the schema and
-/// the statistics row every DuckLake insert carries.
-async fn seed_inline_rows(catalog: &Catalog, snapshot_id: u64) {
-    let (schema, seed) = bigint_batch(&[10, 20]);
-    let mut tx = begin(catalog);
-    tx.stage(RowOperation::InlineSchema {
-        table_id: 1,
-        schema_version: 0,
-        arrow_schema: inline_schema_ipc(&schema),
-    });
-    tx.stage(RowOperation::InlineInsert {
-        table_id: 1,
-        schema_version: 0,
-        begin_snapshot: snapshot_id,
-        row_id_start: 0,
-        row_count: 2,
-        arrow_body: inline_body(&seed).into(),
-    });
-    tx.stage(RowOperation::Insert {
-        table: TableKind::TableStats,
-        cells: table_stats_row(1, 2, 2, 64),
-    });
-    tx.stage(RowOperation::Insert {
-        table: TableKind::Snapshot,
-        cells: snapshot_row(snapshot_id, 1, 2),
-    });
-    tx.stage(RowOperation::Insert {
-        table: TableKind::SnapshotChanges,
-        cells: snapshot_changes_row(snapshot_id, "inlined_insert:1"),
-    });
-    tx.commit().await.unwrap();
-}
-
 /// A burst wider than the sandbox has cores, every member a stats-bearing
 /// append to a table of its own, twice over: all land, none is abandoned.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -475,21 +283,22 @@ async fn a_burst_of_sixty_four_members_all_land() {
             members.push(tx.commit());
         }
         // A commit the batch refuses lands alone in the middle of the
-        // burst, as a writer's first insert does under DuckLake.
+        // burst, as a table create does.
         let lone = async {
+            let table_id = WRITERS + 1 + round;
+            let name = format!("lone{round}");
             let mut tx = begin(&catalog);
-            tx.stage(RowOperation::InlineSchema {
-                table_id: 1,
-                schema_version: 0,
-                arrow_schema: b"schema".to_vec(),
+            tx.stage(RowOperation::Insert {
+                table: TableKind::Table,
+                cells: table_row(table_id, 0, &name, head + 1, None),
             });
             tx.stage(RowOperation::Insert {
                 table: TableKind::Snapshot,
-                cells: snapshot_row_allocating(head + 1, WRITERS + 1, head + 1),
+                cells: snapshot_row_allocating(head + 1, table_id + 1, head + 1),
             });
             tx.stage(RowOperation::Insert {
                 table: TableKind::SnapshotChanges,
-                cells: snapshot_changes_row(head + 1, "inlined_insert:1"),
+                cells: snapshot_changes_row(head + 1, &format!(r#"created_table:"main"."{name}""#)),
             });
             tx.commit().await
         };
@@ -506,48 +315,6 @@ async fn a_burst_of_sixty_four_members_all_land() {
     }
     let head = catalog.materialized().await.unwrap();
     assert!(head.snapshot.snapshot_id > 3 * WRITERS);
-}
-
-/// DuckLake stamps its rows against the snapshot it read when its own
-/// transaction began, which may predate the catalog transaction the rows
-/// reach. The member rebases from the view it read; the transaction's own
-/// view would call the same rows a lost race.
-#[tokio::test]
-async fn a_member_rebases_from_the_view_it_read_not_the_one_its_transaction_opened_at() {
-    let catalog = catalog_with_two_tables().await;
-    let read = catalog.materialized().await.unwrap();
-    assert_eq!(read.snapshot.snapshot_id, 1);
-
-    let mut other = begin(&catalog);
-    stage_append(&mut other, 2, 1, 1, 0);
-    assert_eq!(other.commit().await.unwrap().get(), 2);
-
-    // Rows authored against head 1 on a transaction opened at head 2.
-    let mut tx =
-        crate::ffi_support::staged::staged_begin(&catalog, None, String::new(), Some(read))
-            .await
-            .unwrap();
-    stage_append(&mut tx, 1, 1, 1, 0);
-    assert_eq!(tx.commit().await.unwrap().get(), 3);
-    let head = catalog.materialized().await.unwrap();
-    assert_eq!(head.snapshot.next_file_id, 3);
-    assert!(
-        head.data_files[&1].contains_key(&2),
-        "the file id moved past the other's"
-    );
-
-    // Without the view it read, the same shape is a lost race for DuckLake
-    // to re-drive, and nothing else's batch pays for it.
-    let mut late = begin(&catalog);
-    stage_append(&mut late, 2, 2, 2, 10);
-    assert!(matches!(
-        late.commit().await.unwrap_err(),
-        Error::CommitConflict(_)
-    ));
-    assert_eq!(
-        catalog.materialized().await.unwrap().snapshot.snapshot_id,
-        3
-    );
 }
 
 /// A head-preserving commit derives nothing from the head, so a race it
@@ -681,23 +448,12 @@ async fn coalesced_log_appends_rebase_against_pending_members() {
     .await
     .unwrap();
     seed_two_tables(&catalog).await;
-    let scope = catalog.index_read_scope().await.unwrap();
-    let mut first = crate::ffi_support::staged::staged_begin_scoped(
-        &catalog,
-        None,
-        String::new(),
-        scope.reads().clone(),
-    )
-    .await
-    .unwrap();
-    let mut second = crate::ffi_support::staged::staged_begin_scoped(
-        &catalog,
-        None,
-        String::new(),
-        scope.reads().clone(),
-    )
-    .await
-    .unwrap();
+    let mut first = StagedTransaction::begin_at_head(&catalog, None, String::new())
+        .await
+        .unwrap();
+    let mut second = StagedTransaction::begin_at_head(&catalog, None, String::new())
+        .await
+        .unwrap();
     stage_append(&mut first, 1, 1, 1, 0);
     stage_append(&mut second, 1, 1, 1, 0);
     let (first, second) = tokio::join!(first.commit(), second.commit());

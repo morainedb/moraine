@@ -959,16 +959,80 @@ pub unsafe extern "C" fn moraine_inline_file_deletes_free(
 mod tests {
     use std::ptr;
 
-    use moraine::ffi_support::staged::{RowOperation, StagedTransaction};
-
     use super::*;
     use crate::{
         abi::moraine_detach,
+        commit_request::{
+            moraine_commit_request_free, moraine_commit_request_inline_insert,
+            moraine_commit_request_submit,
+        },
         test_support::{
-            StrArena, TempDir, attach_ok, begin, commit, i64_cell, null_cell, stage,
-            stage_operation, u64_cell,
+            StrArena, TempDir, add, attach_ok, existing, head, new_request, seed_table, u64_cell,
         },
     };
+
+    /// Lands one inline chunk of `row_count` rows numbered from
+    /// `row_id_start` on `table`; the minted snapshot.
+    fn insert_inline_rows(
+        handle: *mut MoraineCatalogHandle,
+        table: u64,
+        schema: &[u8],
+        body: &[u8],
+        row_count: u64,
+        row_id_start: u64,
+    ) -> u64 {
+        let request = new_request();
+        let mut err = MoraineError::default();
+        // SAFETY: the request is live; byte slices are valid for the call.
+        let code = unsafe {
+            moraine_commit_request_inline_insert(
+                request,
+                0,
+                table,
+                0,
+                schema.as_ptr(),
+                schema.len(),
+                body.as_ptr(),
+                body.len(),
+                row_count,
+                true,
+                row_id_start,
+                &raw mut err,
+            )
+        };
+        assert_eq!(code, codes::OK);
+        submit_minting(handle, request)
+    }
+
+    /// Submits `request` at the head, asserting success and a minted
+    /// snapshot, whose id it returns; the request is freed.
+    fn submit_minting(
+        handle: *mut MoraineCatalogHandle,
+        request: *mut crate::commit_request::MoraineCommitRequestHandle,
+    ) -> u64 {
+        let mut receipt = crate::commit_request::MoraineCommitReceipt::default();
+        let mut err = MoraineError::default();
+        // SAFETY: both handles are live; outputs are valid local slots.
+        let code = unsafe {
+            moraine_commit_request_submit(
+                handle,
+                request,
+                head(handle),
+                &raw mut receipt,
+                None,
+                ptr::null_mut(),
+                &raw mut err,
+            )
+        };
+        assert_eq!(code, codes::OK, "{}", crate::test_support::message(&err));
+        assert!(receipt.has_snapshot);
+        // SAFETY: freed exactly once each.
+        unsafe {
+            crate::commit_request::moraine_commit_receipt_free(&raw mut receipt);
+            moraine_commit_request_free(request);
+        }
+        receipt.snapshot_id
+    }
 
     /// One window of an open scan, as [`moraine_inline_scan_next`] serves
     /// it; the arrays stay owned by the caller.
@@ -1072,25 +1136,17 @@ mod tests {
         len
     }
 
-    /// `ducklake_inlined_data_tables` projects committed `inline/schema`
-    /// records: a staged registration is absent until its transaction lands.
+    /// `ducklake_inlined_data_tables` projects the `inline/schema` records
+    /// a landed inline insert wrote.
     #[test]
-    fn an_inline_schema_registers_its_table_only_once_committed() {
+    fn an_inline_insert_registers_its_table() {
         let dir = TempDir::new("registered");
         let handle = attach_ok(dir.path());
-
-        let mut tx = begin(handle);
-        stage_operation(
-            &mut tx,
-            RowOperation::InlineSchema {
-                table_id: 1,
-                schema_version: 0,
-                arrow_schema: b"schema".to_vec(),
-            },
-        );
+        let mut arena = StrArena::new();
+        let table = seed_table(handle, &mut arena);
         assert_eq!(registered_table_count(handle), 0);
 
-        commit(handle, tx);
+        insert_inline_rows(handle, table, b"schema", b"body", 1, 0);
         assert_eq!(registered_table_count(handle), 1);
 
         // SAFETY: `handle` came from `attach_ok` above and is detached
@@ -1110,35 +1166,6 @@ mod tests {
         let moved = unsafe { chunk.take_bytes() }.unwrap();
         assert_eq!(moved.as_ptr(), body_pointer);
         assert!(chunk.body.is_null());
-    }
-
-    /// Stages the `ducklake_snapshot` + `ducklake_snapshot_changes` pair
-    /// every commit needs, regardless of what else is staged alongside it.
-    fn stage_snapshot(tx: &mut StagedTransaction, arena: &mut StrArena, snapshot_id: u64) {
-        stage(
-            tx,
-            0,
-            0,
-            &[
-                u64_cell(snapshot_id),
-                i64_cell(1),
-                u64_cell(0),
-                u64_cell(1),
-                u64_cell(0),
-            ],
-        );
-        stage(
-            tx,
-            1,
-            0,
-            &[
-                u64_cell(snapshot_id),
-                arena.cell("inlined_insert:1"),
-                null_cell(),
-                null_cell(),
-                null_cell(),
-            ],
-        );
     }
 
     /// One representative inline read pins the pull channel for the
@@ -1208,36 +1235,17 @@ mod tests {
     fn an_inline_scan_cursor_serves_windows_over_the_abi() {
         let dir = TempDir::new("scan-windows");
         let handle = attach_ok(dir.path());
-
-        let mut tx = begin(handle);
         let mut arena = StrArena::new();
-        stage_operation(
-            &mut tx,
-            RowOperation::InlineSchema {
-                table_id: 1,
-                schema_version: 0,
-                arrow_schema: b"schema".to_vec(),
-            },
-        );
+        let table = seed_table(handle, &mut arena);
+        let mut snapshot = 0;
         for chunk in 0..2u64 {
-            stage_operation(
-                &mut tx,
-                RowOperation::InlineInsert {
-                    table_id: 1,
-                    schema_version: 0,
-                    begin_snapshot: 1,
-                    row_id_start: chunk * 2,
-                    row_count: 2,
-                    arrow_body: format!("chunk-{chunk}").into_bytes().into(),
-                },
-            );
+            let body = format!("chunk-{chunk}");
+            snapshot = insert_inline_rows(handle, table, b"schema", body.as_bytes(), 2, chunk * 2);
         }
-        stage_snapshot(&mut tx, &mut arena, 1);
-        commit(handle, tx);
 
         // SAFETY: `handle` is attached.
         let cursor = unsafe {
-            open_scan(handle, 1, /* SCAN_FOR_FLUSH */ 3, 1, true)
+            open_scan(handle, table, /* SCAN_FOR_FLUSH */ 3, snapshot, true)
         };
         for chunk in 0..2u64 {
             // SAFETY: `cursor` is open.
@@ -1269,7 +1277,7 @@ mod tests {
 
         // SAFETY: `handle` is attached.
         let bodiless = unsafe {
-            open_scan(handle, 1, /* SCAN_FOR_FLUSH */ 3, 1, false)
+            open_scan(handle, table, /* SCAN_FOR_FLUSH */ 3, snapshot, false)
         };
         // SAFETY: `bodiless` is open.
         let (rows, len, chunks, chunks_len) = unsafe { next_window(bodiless, usize::MAX) };
@@ -1290,53 +1298,30 @@ mod tests {
         unsafe { moraine_detach(handle) };
     }
 
-    /// End-to-end over the ABI: stage an inline schema + insert, commit; a
-    /// `Table` scan returns the row with the right
-    /// `row_id`/`begin_snapshot`/body, and `moraine_inline_schemas`/
-    /// `moraine_inline_registered_tables` see the schema. Staging an
-    /// `inline/inline_delete` then makes the row disappear from a `Table` scan
-    /// at or after its `end_snapshot`. Staging a flush-delete then empties
-    /// the scan and drops the table from the registered-tables list.
+    /// End-to-end over the ABI: an inline insert lands; a `Table` scan
+    /// returns the row with the right `row_id`/`begin_snapshot`/body, and
+    /// `moraine_inline_schemas`/`moraine_inline_registered_tables` see the
+    /// schema. An inline delete then makes the row disappear from a `Table`
+    /// scan at or after its `end_snapshot`. A flush then empties the scan
+    /// and keeps the table registered.
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn stage_scan_inline_delete_and_flush_delete_over_the_abi() {
+    fn insert_scan_inline_delete_and_flush_over_the_abi() {
         let dir = TempDir::new("scan");
         let handle = attach_ok(dir.path());
-
-        let mut tx = begin(handle);
         let mut arena = StrArena::new();
+        let table = seed_table(handle, &mut arena);
         let schema_bytes = b"schema";
-        stage_operation(
-            &mut tx,
-            RowOperation::InlineSchema {
-                table_id: 1,
-                schema_version: 0,
-                arrow_schema: schema_bytes.to_vec(),
-            },
-        );
-
         let body = b"chunk-body";
-        stage_operation(
-            &mut tx,
-            RowOperation::InlineInsert {
-                table_id: 1,
-                schema_version: 0,
-                begin_snapshot: 1,
-                row_id_start: 0,
-                row_count: 2,
-                arrow_body: body.to_vec().into(),
-            },
-        );
-        stage_snapshot(&mut tx, &mut arena, 1);
-        commit(handle, tx);
+        let inserted = insert_inline_rows(handle, table, schema_bytes, body, 2, 0);
 
         // SAFETY: `handle` is attached.
-        let (rows, len, chunks, chunks_len) = unsafe { scan_all(handle, 1, 0, 1) };
+        let (rows, len, chunks, chunks_len) = unsafe { scan_all(handle, table, 0, inserted) };
         assert_eq!(len, 2);
         // SAFETY: just populated above with `len` live elements.
         let slice = unsafe { std::slice::from_raw_parts(rows, len) };
         assert_eq!(slice[0].row_id, 0);
-        assert_eq!(slice[0].begin_snapshot, 1);
+        assert_eq!(slice[0].begin_snapshot, inserted);
         assert!(!slice[0].has_end_snapshot);
         assert_eq!(slice[0].offset_in_chunk, 0);
         // Both rows reference the one chunk, whose body crossed once.
@@ -1359,7 +1344,7 @@ mod tests {
         let code = unsafe {
             moraine_inline_schemas(
                 handle,
-                1,
+                table,
                 &raw mut schema_rows,
                 &raw mut schema_len,
                 None,
@@ -1369,15 +1354,14 @@ mod tests {
         };
         assert_eq!(code, codes::OK);
         assert_eq!(schema_len, 1);
-        // SAFETY: just populated above.
-        unsafe {
-            assert_eq!((*schema_rows).schema_version, 0);
-            let bytes = std::slice::from_raw_parts(
-                (*schema_rows).arrow_schema,
-                (*schema_rows).arrow_schema_len,
-            );
-            assert_eq!(bytes, schema_bytes);
-        }
+        // SAFETY: populated by the call above; null resolves to `None`.
+        let schema_row = unsafe { schema_rows.as_ref() }.expect("one schema row");
+        assert_eq!(schema_row.schema_version, 0);
+        // SAFETY: the row's bytes are live until the rows are freed below.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(schema_row.arrow_schema, schema_row.arrow_schema_len)
+        };
+        assert_eq!(bytes, schema_bytes);
         // SAFETY: matching allocator, not yet freed.
         unsafe { moraine_inline_schemas_free(schema_rows, schema_len) };
 
@@ -1397,31 +1381,23 @@ mod tests {
         };
         assert_eq!(code, codes::OK);
         assert_eq!(table_len, 1);
-        // SAFETY: just populated above.
-        unsafe {
-            assert_eq!((*table_rows).table_id, 1);
-            assert_eq!((*table_rows).schema_version, 0);
-        }
+        // SAFETY: populated by the call above; null resolves to `None`.
+        let table_row = unsafe { table_rows.as_ref() }.expect("one table row");
+        assert_eq!(table_row.table_id, table);
+        assert_eq!(table_row.schema_version, 0);
         // SAFETY: matching allocator, not yet freed.
         unsafe { moraine_inline_registered_tables_free(table_rows, table_len) };
 
-        // Tombstone row 0; a `Table` scan at snapshot 2 must no longer
-        // return it.
-        let mut inline_delete_tx = begin(handle);
-        stage_operation(
-            &mut inline_delete_tx,
-            RowOperation::InlineInlineDelete {
-                table_id: 1,
-                row_id: 0,
-                end_snapshot: 2,
-            },
-        );
-        let mut inline_delete_arena = StrArena::new();
-        stage_snapshot(&mut inline_delete_tx, &mut inline_delete_arena, 2);
-        commit(handle, inline_delete_tx);
+        // Tombstone row 0; a `Table` scan at the deleting snapshot must no
+        // longer return it.
+        let delete = new_request();
+        let [kind, id] = existing(table);
+        let cells = [kind, id, u64_cell(0)];
+        assert_eq!(add(delete, 29, &cells), codes::OK);
+        let deleted = submit_minting(handle, delete);
 
         // SAFETY: `handle` is attached.
-        let (rows2, len2, chunks2, chunks_len2) = unsafe { scan_all(handle, 1, 0, 2) };
+        let (rows2, len2, chunks2, chunks_len2) = unsafe { scan_all(handle, table, 0, deleted) };
         assert_eq!(len2, 1);
         // SAFETY: just populated above.
         unsafe {
@@ -1430,23 +1406,21 @@ mod tests {
         // SAFETY: matching allocator, not yet freed.
         unsafe { moraine_inline_scan_free(rows2, len2, chunks2, chunks_len2) };
 
-        // Flush: every chunk begun at or before snapshot 2 is removed,
-        // along with its consumed inline delete.
-        let mut flush_tx = begin(handle);
-        stage_operation(
-            &mut flush_tx,
-            RowOperation::InlineFlushDelete {
-                table_id: 1,
-                schema_version: 0,
-                flush_snapshot: 2,
-            },
+        // Flush: every chunk begun at or before the deleting snapshot is
+        // removed, along with its consumed inline delete.
+        let flush = new_request();
+        assert_eq!(
+            add(
+                flush,
+                30,
+                &[u64_cell(table), u64_cell(0), u64_cell(deleted)]
+            ),
+            codes::OK
         );
-        let mut flush_arena = StrArena::new();
-        stage_snapshot(&mut flush_tx, &mut flush_arena, 3);
-        commit(handle, flush_tx);
+        let flushed = submit_minting(handle, flush);
 
         // SAFETY: `handle` is attached.
-        let (rows3, len3, chunks3, chunks_len3) = unsafe { scan_all(handle, 1, 0, 3) };
+        let (rows3, len3, chunks3, chunks_len3) = unsafe { scan_all(handle, table, 0, flushed) };
         assert_eq!(len3, 0, "flushed chunk must be gone from the scan");
         // SAFETY: matching allocator (empty, but still owned per the
         // `write_reserved_array` contract), not yet freed.
@@ -1467,9 +1441,8 @@ mod tests {
             )
         };
         assert_eq!(code, codes::OK);
-        // Only the schema was untouched by flush-delete (drop is a
-        // separate op) — `ducklake_inlined_data_tables` still lists it
-        // until a `stage_inline_drop`.
+        // A flush empties the version; dropping its registration is the
+        // cleanup's separate step.
         assert_eq!(table_len2, 1);
         // SAFETY: matching allocator, not yet freed.
         unsafe { moraine_inline_registered_tables_free(table_rows2, table_len2) };

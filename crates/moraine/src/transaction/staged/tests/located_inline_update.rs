@@ -1,6 +1,6 @@
 //! An update over rows that are still inlined: one commit tombstones every
-//! targeted row and re-inserts it under its preserved id, the shape a
-//! staged update takes when its targets have not been flushed yet.
+//! targeted row and re-inserts it under its preserved id, the shape an
+//! update takes when its targets have not been flushed yet.
 
 use std::time::Duration;
 
@@ -9,12 +9,12 @@ use super::*;
 /// Four 1,000-row chunks, one per commit, so the targets span several
 /// chunks the way an hour of small commits does.
 async fn inline_four_chunks(catalog: &Catalog) {
-    for (chunk, snapshot) in (3..=6).enumerate() {
+    for chunk in 0..4 {
         let start = u64::try_from(chunk * 1_000).unwrap();
         let values: Vec<i64> = (0..1_000)
             .map(|offset| i64::try_from(start).unwrap() + offset)
             .collect();
-        inline_insert(catalog, snapshot, start, &values, chunk == 0).await;
+        inline_insert(catalog, start, &values).await;
     }
 }
 
@@ -38,43 +38,29 @@ fn preserved_runs(selected: &[u64]) -> Vec<(u64, Vec<i64>)> {
     runs
 }
 
-/// Stages the update's tombstones and re-inserts for `selected` at
-/// snapshot 7 and commits, failing if the commit takes over a minute.
+/// Commits the update's tombstones and re-inserts for `selected`, failing
+/// if the commit takes over a minute.
 async fn commit_update(catalog: &Catalog, selected: &[u64], tombstones: bool, reinserts: bool) {
-    let db_tx = catalog.begin_write_tx().unwrap();
-    let mut tx = StagedTransaction::begin_detached(catalog, db_tx);
-    if tombstones {
-        for &row_id in selected {
-            tx.stage(RowOperation::InlineInlineDelete {
-                table_id: 1,
-                row_id,
-                end_snapshot: 7,
-            });
+    let runs: Vec<(u64, InlineChunk)> = preserved_runs(selected)
+        .into_iter()
+        .map(|(row_id_start, values)| (row_id_start, bigint_chunk(&values)))
+        .collect();
+    let commit = catalog.commit(async |tx| {
+        if tombstones {
+            for &row_id in selected {
+                tx.inline_delete(TableId::new(1), row_id).await?;
+            }
         }
-    }
-    if reinserts {
-        for (row_id_start, values) in preserved_runs(selected) {
-            let (_, batch) = bigint_batch(&values);
-            tx.stage(RowOperation::InlineInsert {
-                table_id: 1,
-                schema_version: 0,
-                begin_snapshot: 7,
-                row_id_start,
-                row_count: u64::try_from(values.len()).unwrap(),
-                arrow_body: inline_body(&batch).into(),
-            });
+        if reinserts {
+            for (row_id_start, chunk) in &runs {
+                tx.inline_insert_at(TableId::new(1), chunk, *row_id_start)
+                    .await?;
+            }
         }
-    }
-    tx.stage(RowOperation::Insert {
-        table: TableKind::Snapshot,
-        cells: snapshot_row(7, 1, 2),
-    });
-    tx.stage(RowOperation::Insert {
-        table: TableKind::SnapshotChanges,
-        cells: snapshot_changes_row(7, "inlined_insert:1,inlined_delete:1"),
+        Ok(())
     });
 
-    tokio::time::timeout(Duration::from_mins(1), tx.commit())
+    tokio::time::timeout(Duration::from_mins(1), commit)
         .await
         .expect("the located update's commit stalled")
         .unwrap();

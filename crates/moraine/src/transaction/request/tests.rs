@@ -325,7 +325,7 @@ async fn commit_info_lands_on_the_snapshot_record() {
 
     let mut cursor = crate::ffi_support::metadata_cursor::MetadataCursor::open(
         &catalog,
-        crate::ffi_support::staged::TableKind::Snapshot,
+        crate::ffi_support::TableKind::Snapshot,
         None,
         None,
     )
@@ -607,7 +607,7 @@ async fn identity_and_initial_defaults_land_on_the_records() {
 
     let mut tables = crate::ffi_support::metadata_cursor::MetadataCursor::open(
         &catalog,
-        crate::ffi_support::staged::TableKind::Table,
+        crate::ffi_support::TableKind::Table,
         Some(events.get()),
         None,
     )
@@ -620,7 +620,7 @@ async fn identity_and_initial_defaults_land_on_the_records() {
 
     let mut columns = crate::ffi_support::metadata_cursor::MetadataCursor::open(
         &catalog,
-        crate::ffi_support::staged::TableKind::Column,
+        crate::ffi_support::TableKind::Column,
         Some(table.get()),
         None,
     )
@@ -685,7 +685,7 @@ async fn file_statistics_resolve_created_columns() {
 
     let mut stats = crate::ffi_support::metadata_cursor::MetadataCursor::open(
         &catalog,
-        crate::ffi_support::staged::TableKind::FileColumnStats,
+        crate::ffi_support::TableKind::FileColumnStats,
         Some(id.get()),
         None,
     )
@@ -725,7 +725,7 @@ async fn created_schemas_keep_their_identity() {
     };
     let mut schemas = crate::ffi_support::metadata_cursor::MetadataCursor::open(
         &catalog,
-        crate::ffi_support::staged::TableKind::Schema,
+        crate::ffi_support::TableKind::Schema,
         None,
         None,
     )
@@ -852,7 +852,7 @@ async fn a_replacing_delete_file_removes_the_old_record_outright() {
 
     let mut deletes = crate::ffi_support::metadata_cursor::MetadataCursor::open(
         &catalog,
-        crate::ffi_support::staged::TableKind::DeleteFile,
+        crate::ffi_support::TableKind::DeleteFile,
         Some(table.get()),
         None,
     )
@@ -869,7 +869,7 @@ async fn a_replacing_delete_file_removes_the_old_record_outright() {
     assert_eq!(records[0].partial_max, second.snapshot.map(SnapshotId::get));
     let mut scheduled = crate::ffi_support::metadata_cursor::MetadataCursor::open(
         &catalog,
-        crate::ffi_support::staged::TableKind::FilesScheduledForDeletion,
+        crate::ffi_support::TableKind::FilesScheduledForDeletion,
         None,
         None,
     )
@@ -1045,7 +1045,7 @@ async fn a_merge_replaces_its_sources_outright() {
     let merged = merge_two_files(&catalog).await;
     let files = crate::ffi_support::metadata_cursor::MetadataCursor::open(
         &catalog,
-        crate::ffi_support::staged::TableKind::DataFile,
+        crate::ffi_support::TableKind::DataFile,
         Some(merged.table.get()),
         None,
     )
@@ -1061,7 +1061,7 @@ async fn a_merge_replaces_its_sources_outright() {
     assert_eq!(files[0].row_id_start, Some(0));
     let stats = crate::ffi_support::metadata_cursor::MetadataCursor::open(
         &catalog,
-        crate::ffi_support::staged::TableKind::FileColumnStats,
+        crate::ffi_support::TableKind::FileColumnStats,
         Some(merged.table.get()),
         None,
     )
@@ -1086,7 +1086,7 @@ async fn a_merge_schedules_sources_and_keeps_counts() {
     let merged = merge_two_files(&catalog).await;
     let scheduled = crate::ffi_support::metadata_cursor::MetadataCursor::open(
         &catalog,
-        crate::ffi_support::staged::TableKind::FilesScheduledForDeletion,
+        crate::ffi_support::TableKind::FilesScheduledForDeletion,
         None,
         None,
     )
@@ -1167,7 +1167,7 @@ async fn a_rewrite_ends_its_source_with_history() {
 
     let records = crate::ffi_support::metadata_cursor::MetadataCursor::open(
         &catalog,
-        crate::ffi_support::staged::TableKind::DataFile,
+        crate::ffi_support::TableKind::DataFile,
         Some(table.get()),
         None,
     )
@@ -1190,7 +1190,7 @@ async fn a_rewrite_ends_its_source_with_history() {
     assert_eq!(output.row_id_start, Some(0));
     let delete_records = crate::ffi_support::metadata_cursor::MetadataCursor::open(
         &catalog,
-        crate::ffi_support::staged::TableKind::DeleteFile,
+        crate::ffi_support::TableKind::DeleteFile,
         Some(table.get()),
         None,
     )
@@ -1285,7 +1285,7 @@ async fn views_column_tags_and_defaults_land_on_the_records() {
 
     let views = crate::ffi_support::metadata_cursor::MetadataCursor::open(
         &catalog,
-        crate::ffi_support::staged::TableKind::View,
+        crate::ffi_support::TableKind::View,
         None,
         None,
     )
@@ -1301,7 +1301,7 @@ async fn views_column_tags_and_defaults_land_on_the_records() {
 
     let columns = crate::ffi_support::metadata_cursor::MetadataCursor::open(
         &catalog,
-        crate::ffi_support::staged::TableKind::Column,
+        crate::ffi_support::TableKind::Column,
         Some(table.get()),
         None,
     )
@@ -1592,7 +1592,7 @@ async fn name_mappings_and_created_entry_tags_resolve() {
     };
     let files = crate::ffi_support::metadata_cursor::MetadataCursor::open(
         &catalog,
-        crate::ffi_support::staged::TableKind::DataFile,
+        crate::ffi_support::TableKind::DataFile,
         Some(table.get()),
         None,
     )
@@ -1605,7 +1605,7 @@ async fn name_mappings_and_created_entry_tags_resolve() {
     assert!(files[0].mapping_id.is_some());
     let tags = crate::ffi_support::metadata_cursor::MetadataCursor::open(
         &catalog,
-        crate::ffi_support::staged::TableKind::Tag,
+        crate::ffi_support::TableKind::Tag,
         None,
         None,
     )
@@ -1712,7 +1712,7 @@ async fn a_dated_delete_file_drains_the_inline_file_deletes_it_carries() {
     );
     let mut deletes = crate::ffi_support::metadata_cursor::MetadataCursor::open(
         &catalog,
-        crate::ffi_support::staged::TableKind::DeleteFile,
+        crate::ffi_support::TableKind::DeleteFile,
         Some(table.get()),
         None,
     )
@@ -1793,7 +1793,7 @@ async fn view_column_tags_land_on_the_view_record() {
 
     let mut views = crate::ffi_support::metadata_cursor::MetadataCursor::open(
         &catalog,
-        crate::ffi_support::staged::TableKind::View,
+        crate::ffi_support::TableKind::View,
         None,
         None,
     )

@@ -2333,17 +2333,7 @@ impl Catalog {
             Some((store, prefix)) => (Some(store), prefix.to_owned()),
             None => (None, String::new()),
         };
-        let mut tx = StagedTransaction::begin(
-            self.begin_commit_session().await?,
-            Arc::clone(self.projections()),
-            Some(self.store()),
-            store,
-            prefix,
-            self.data_reads(),
-            self.cache_counters(),
-            Some(Arc::clone(self.commits())),
-            None,
-        );
+        let mut tx = StagedTransaction::begin_at_head(self, store, prefix).await?;
 
         let mut reclaimed_mappings = Vec::new();
         for operation in &request.operations {

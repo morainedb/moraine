@@ -548,68 +548,6 @@ pub(super) fn decode_name_mapping(cells: &[Cell]) -> Result<(u64, proto::NameMap
     Ok((mapping_id, row))
 }
 
-/// Decodes an `UPDATE ... SET end_snapshot` row into the ended entity's
-/// key and the new `end_snapshot` value. Defined only for the versioned
-/// kinds.
-pub(super) fn decode_end(table: TableKind, cells: &[Cell]) -> Result<(EntityKey, u64)> {
-    let mut c = Cursor::new(table, cells);
-    let key = match table {
-        TableKind::Schema => EntityKey::Schema {
-            schema_id: c.u64()?,
-        },
-        TableKind::Table => EntityKey::Table { table_id: c.u64()? },
-        TableKind::View => EntityKey::View { view_id: c.u64()? },
-        TableKind::Column => EntityKey::Column {
-            table_id: c.u64()?,
-            column_id: c.u64()?,
-        },
-        TableKind::DataFile => EntityKey::File {
-            table_id: c.u64()?,
-            data_file_id: c.u64()?,
-        },
-        TableKind::DeleteFile => EntityKey::DeleteFile {
-            table_id: c.u64()?,
-            delete_file_id: c.u64()?,
-        },
-        TableKind::PartitionInfo => EntityKey::Partition {
-            table_id: c.u64()?,
-            partition_id: c.u64()?,
-        },
-        TableKind::SortInfo => EntityKey::Sort {
-            table_id: c.u64()?,
-            sort_id: c.u64()?,
-        },
-        TableKind::Macro => EntityKey::Macro { macro_id: c.u64()? },
-        // Tag entries end via `apply_update_set_end`'s own path.
-        TableKind::Snapshot
-        | TableKind::SnapshotChanges
-        | TableKind::SchemaVersions
-        | TableKind::TableStats
-        | TableKind::TableColumnStats
-        | TableKind::FileColumnStats
-        | TableKind::PartitionColumn
-        | TableKind::FilePartitionValue
-        | TableKind::FileVariantStats
-        | TableKind::SortExpression
-        | TableKind::Tag
-        | TableKind::ColumnTag
-        | TableKind::ViewColumnTag
-        | TableKind::FilesScheduledForDeletion
-        | TableKind::MacroImpl
-        | TableKind::MacroParameters
-        | TableKind::ColumnMapping
-        | TableKind::NameMapping
-        | TableKind::Metadata => {
-            return Err(Error::Constraint(format!(
-                "update_set_end is not defined for {table:?}"
-            )));
-        }
-    };
-    let end_snapshot = c.u64()?;
-    c.finish()?;
-    Ok((key, end_snapshot))
-}
-
 /// The key of one unversioned statistics row.
 pub(super) enum StatsKey {
     Table(u64),

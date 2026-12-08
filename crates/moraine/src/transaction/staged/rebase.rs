@@ -13,7 +13,7 @@ use std::{
 
 use imbl::OrdMap;
 
-use super::{CatalogSnapshot, EntityKey, RowOperation, TableKind, decode, proto};
+use super::{CatalogSnapshot, RowOperation, TableKind, decode, proto};
 
 /// How far one table's row-id counter moved between a member's base and
 /// the premise it lands on.
@@ -254,82 +254,6 @@ impl Rebase {
     pub(super) fn file_column_stats(&self, value: &mut proto::FileColumnStatsValue) {
         value.data_file_id = self.file_id(value.data_file_id);
     }
-
-    /// An entity key naming a file the member may have allocated.
-    pub(super) fn entity_key(&self, key: EntityKey) -> EntityKey {
-        match key {
-            EntityKey::File {
-                table_id,
-                data_file_id,
-            } => EntityKey::File {
-                table_id,
-                data_file_id: self.file_id(data_file_id),
-            },
-            EntityKey::DeleteFile {
-                table_id,
-                delete_file_id,
-            } => EntityKey::DeleteFile {
-                table_id,
-                delete_file_id: self.file_id(delete_file_id),
-            },
-            other => other,
-        }
-    }
-
-    /// The inline operations with their references moved; every other
-    /// operation is carried as it was, its cells decoded under this rebase
-    /// where they are applied.
-    pub(super) fn inline_ops(&self, ops: &[RowOperation]) -> Vec<RowOperation> {
-        ops.iter()
-            .map(|op| match op {
-                RowOperation::InlineInsert {
-                    table_id,
-                    schema_version,
-                    begin_snapshot,
-                    row_id_start,
-                    row_count,
-                    arrow_body,
-                } => RowOperation::InlineInsert {
-                    table_id: *table_id,
-                    schema_version: *schema_version,
-                    begin_snapshot: self.snapshot(*begin_snapshot),
-                    row_id_start: self.row_id(*table_id, *row_id_start),
-                    row_count: *row_count,
-                    arrow_body: arrow_body.clone(),
-                },
-                RowOperation::InlineInlineDelete {
-                    table_id,
-                    row_id,
-                    end_snapshot,
-                } => RowOperation::InlineInlineDelete {
-                    table_id: *table_id,
-                    row_id: self.row_id(*table_id, *row_id),
-                    end_snapshot: self.snapshot(*end_snapshot),
-                },
-                RowOperation::InlineFileDelete {
-                    table_id,
-                    data_file_id,
-                    row_id,
-                    begin_snapshot,
-                } => RowOperation::InlineFileDelete {
-                    table_id: *table_id,
-                    data_file_id: self.file_id(*data_file_id),
-                    row_id: self.row_id(*table_id, *row_id),
-                    begin_snapshot: self.snapshot(*begin_snapshot),
-                },
-                RowOperation::InlineFileDeleteRemove {
-                    table_id,
-                    data_file_id,
-                    row_id,
-                } => RowOperation::InlineFileDeleteRemove {
-                    table_id: *table_id,
-                    data_file_id: self.file_id(*data_file_id),
-                    row_id: self.row_id(*table_id, *row_id),
-                },
-                other => other.clone(),
-            })
-            .collect()
-    }
 }
 
 /// Whether a staged commit's shape is one the rebase re-derives exactly: a
@@ -366,17 +290,6 @@ pub(super) fn joinable(ops: &[RowOperation]) -> bool {
                         | TableKind::FilePartitionValue
                 )
             }
-            RowOperation::UpdateSetBegin { table, .. } => *table == TableKind::DataFile,
-            RowOperation::UpdateSetEnd { table, .. } => {
-                matches!(table, TableKind::DataFile | TableKind::DeleteFile)
-            }
-            RowOperation::InlineInsert { table_id, .. } => {
-                appends_to.insert(*table_id);
-                true
-            }
-            RowOperation::InlineInlineDelete { .. }
-            | RowOperation::InlineFileDelete { .. }
-            | RowOperation::InlineFileDeleteRemove { .. } => true,
             _ => false,
         };
         if !allowed {
@@ -517,7 +430,6 @@ pub(crate) fn merge_exact(premise: Option<bool>, member: Option<bool>) -> Option
 
 #[cfg(test)]
 mod tests {
-    use bytes::Bytes;
 
     use super::{super::Cell, *};
 
@@ -666,53 +578,6 @@ mod tests {
     }
 
     #[test]
-    fn inline_operations_are_rewritten_on_a_copy() {
-        let rebase = rebase();
-        let ops = vec![
-            RowOperation::InlineInsert {
-                table_id: 1,
-                schema_version: 2,
-                begin_snapshot: 11,
-                row_id_start: 1_000,
-                row_count: 3,
-                arrow_body: Bytes::new(),
-            },
-            RowOperation::InlineInlineDelete {
-                table_id: 1,
-                row_id: 5,
-                end_snapshot: 11,
-            },
-        ];
-        let rebased = rebase.inline_ops(&ops);
-        match &rebased[0] {
-            RowOperation::InlineInsert {
-                begin_snapshot,
-                row_id_start,
-                ..
-            } => {
-                assert_eq!(*begin_snapshot, 14);
-                assert_eq!(*row_id_start, 1_250);
-            }
-            other => panic!("{other:?}"),
-        }
-        match &rebased[1] {
-            RowOperation::InlineInlineDelete {
-                row_id,
-                end_snapshot,
-                ..
-            } => {
-                assert_eq!(
-                    *row_id, 5,
-                    "an existing row is the target, not the member's"
-                );
-                assert_eq!(*end_snapshot, 14);
-            }
-            other => panic!("{other:?}"),
-        }
-        assert_eq!(ops.len(), rebased.len());
-    }
-
-    #[test]
     fn bounds_merge_by_the_columns_type_not_its_text() {
         assert_eq!(
             merge_bound("BIGINT", Some("9"), Some("10"), Bound::Lower).as_deref(),
@@ -782,14 +647,6 @@ mod tests {
         ]));
         assert!(!joinable(&[
             data(TableKind::Snapshot),
-            RowOperation::InlineSchema {
-                table_id: 1,
-                schema_version: 1,
-                arrow_schema: Vec::new(),
-            },
-        ]));
-        assert!(!joinable(&[
-            data(TableKind::Snapshot),
             RowOperation::Delete {
                 table: TableKind::Snapshot,
                 cells: Vec::new()
@@ -808,18 +665,7 @@ mod tests {
         };
         assert!(!joinable(&[snapshot.clone(), data_file(1)]));
         assert!(!joinable(&[snapshot.clone(), data_file(1), table_stats(2)]));
-        assert!(joinable(&[snapshot.clone(), data_file(1), table_stats(1)]));
-
-        let inline = RowOperation::InlineInsert {
-            table_id: 1,
-            schema_version: 0,
-            begin_snapshot: 2,
-            row_id_start: 0,
-            row_count: 1,
-            arrow_body: Bytes::new(),
-        };
-        assert!(!joinable(&[snapshot.clone(), inline.clone()]));
-        assert!(joinable(&[snapshot, inline, table_stats(1)]));
+        assert!(joinable(&[snapshot, data_file(1), table_stats(1)]));
     }
 
     fn data_file(table_id: u64) -> RowOperation {

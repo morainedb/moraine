@@ -12,10 +12,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use super::{
     Cell, EntityKey, Error, Result, RowOperation, TableKind,
-    decode::{
-        Cursor, decode_end, decode_hard_delete, decode_metadata, decode_metadata_key,
-        decode_tag_row,
-    },
+    decode::{Cursor, decode_hard_delete, decode_metadata, decode_metadata_key, decode_tag_row},
     proto,
 };
 use crate::store::read::{EntityRecord, EntityRecordKind};
@@ -38,14 +35,6 @@ pub(super) trait Versioned: Sized {
     /// `None` for the live version, `Some` for a history one.
     fn end_snapshot(&self) -> Option<u64>;
 
-    fn set_end_snapshot(&mut self, end: u64);
-
-    /// Rebases the live version's `begin_snapshot`. Defaulted to a no-op;
-    /// only `ducklake_data_file` reaches it.
-    fn set_begin_snapshot(&mut self, begin: u64) {
-        let _ = begin;
-    }
-
     /// Builds a record from one staged insert's cells.
     fn decode_row(cells: &[Cell]) -> Result<Self>;
 
@@ -58,9 +47,8 @@ pub(super) trait Versioned: Sized {
 }
 
 /// `rows` with the transaction's staged rows for `T::KIND` applied, in
-/// stage order: inserts append, a hard delete drops exactly the version it
-/// names, an `UPDATE ... SET end_snapshot` ends the live version, and an
-/// `UPDATE ... SET begin_snapshot` rebases it.
+/// stage order: inserts append and a hard delete drops exactly the version
+/// it names.
 pub(super) fn overlay_versioned<T: Versioned>(
     ops: &[RowOperation],
     rows: Vec<T>,
@@ -111,50 +99,11 @@ pub(super) fn overlay_versioned_with_inheritance<T: Versioned>(
                     }
                 }
             }
-            RowOperation::UpdateSetEnd { table, cells } if *table == T::KIND => {
-                let (key, end_snapshot) = decode_end(*table, cells)?;
-                for &index in positions.get(&key).into_iter().flatten() {
-                    if let Some(row) = rows[index].as_mut()
-                        && row.end_snapshot().is_none()
-                    {
-                        row.set_end_snapshot(end_snapshot);
-                    }
-                }
-            }
-            RowOperation::UpdateSetBegin { table, cells } if *table == T::KIND => {
-                let (key, begin_snapshot) = decode_begin(*table, cells)?;
-                for &index in positions.get(&key).into_iter().flatten() {
-                    if let Some(row) = rows[index].as_mut()
-                        && row.end_snapshot().is_none()
-                    {
-                        row.set_begin_snapshot(begin_snapshot);
-                    }
-                }
-            }
             _ => {}
         }
     }
 
     Ok(rows.into_iter().flatten().collect())
-}
-
-/// The `(entity, new begin_snapshot)` an `UPDATE ... SET begin_snapshot`
-/// names. DuckLake issues one only against `ducklake_data_file`, during a
-/// delete-rewrite.
-pub(super) fn decode_begin(table: TableKind, cells: &[Cell]) -> Result<(EntityKey, u64)> {
-    if table != TableKind::DataFile {
-        return Err(Error::Constraint(format!(
-            "update_set_begin is not defined for {table:?}"
-        )));
-    }
-    let mut c = Cursor::new(table, cells);
-    let key = EntityKey::File {
-        table_id: c.u64()?,
-        data_file_id: c.u64()?,
-    };
-    let begin_snapshot = c.u64()?;
-    c.finish()?;
-    Ok((key, begin_snapshot))
 }
 
 /// One unversioned kind's overlay vocabulary. These rows carry no
@@ -266,21 +215,6 @@ pub(super) fn overlay_tag_containers(
                     }),
                 }
             }
-            RowOperation::UpdateSetEnd { table, cells } if *table == TableKind::Tag => {
-                let mut cursor = Cursor::new(TableKind::Tag, cells);
-                let object_id = cursor.u64()?;
-                let key = cursor.string()?;
-                let end_snapshot = cursor.u64()?;
-                cursor.finish()?;
-                if let Some(container) = containers.iter_mut().find(|c| c.object_id == object_id)
-                    && let Some(entry) = container
-                        .entries
-                        .iter_mut()
-                        .find(|e| e.key == key && e.end_snapshot.is_none())
-                {
-                    entry.end_snapshot = Some(end_snapshot);
-                }
-            }
             RowOperation::Delete { table, cells } if *table == TableKind::Tag => {
                 let mut cursor = Cursor::new(TableKind::Tag, cells);
                 let object_id = cursor.u64()?;
@@ -360,11 +294,7 @@ pub(super) fn overlay_view_column_tags(
             } => {
                 rows.push(super::decode::decode_view_column_tag_row(cells)?);
             }
-            RowOperation::UpdateSetEnd {
-                table: TableKind::ViewColumnTag,
-                cells,
-            }
-            | RowOperation::Delete {
+            RowOperation::Delete {
                 table: TableKind::ViewColumnTag,
                 cells,
             } => {
@@ -374,24 +304,12 @@ pub(super) fn overlay_view_column_tags(
                 let key = cursor.string()?;
                 let snapshot = cursor.u64()?;
                 cursor.finish()?;
-                if matches!(op, RowOperation::Delete { .. }) {
-                    rows.retain(|(id, tag)| {
-                        !(*id == view_id
-                            && tag.column_name == column_name
-                            && tag.key == key
-                            && tag.begin_snapshot == snapshot)
-                    });
-                } else {
-                    for (id, tag) in &mut rows {
-                        if *id == view_id
-                            && tag.column_name == column_name
-                            && tag.key == key
-                            && tag.end_snapshot.is_none()
-                        {
-                            tag.end_snapshot = Some(snapshot);
-                        }
-                    }
-                }
+                rows.retain(|(id, tag)| {
+                    !(*id == view_id
+                        && tag.column_name == column_name
+                        && tag.key == key
+                        && tag.begin_snapshot == snapshot)
+                });
             }
             _ => {}
         }

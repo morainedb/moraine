@@ -65,33 +65,9 @@ impl Needed {
     fn operation(&mut self, operation: &RowOperation) -> Result<()> {
         let (table, cells, insert) = match operation {
             RowOperation::Insert { table, cells } => (*table, cells, true),
-            RowOperation::Delete { table, cells }
-            | RowOperation::UpdateSetEnd { table, cells }
-            | RowOperation::UpdateSetBegin { table, cells } => (*table, cells, false),
-            RowOperation::InlineFileDelete {
-                table_id,
-                data_file_id,
-                ..
-            }
-            | RowOperation::InlineFileDeleteRemove {
-                table_id,
-                data_file_id,
-                ..
-            } => {
-                self.entity(EntityKey::File {
-                    table_id: *table_id,
-                    data_file_id: *data_file_id,
-                });
-                return Ok(());
-            }
-            RowOperation::InlineSchema { table_id, .. }
-            | RowOperation::InlineInsert { table_id, .. }
-            | RowOperation::InlineInlineDelete { table_id, .. }
-            | RowOperation::InlineFileDeleteClear { table_id }
-            | RowOperation::InlineFileDeleteTableDrop { table_id }
+            RowOperation::Delete { table, cells } => (*table, cells, false),
+            RowOperation::InlineFileDeleteTableDrop { table_id }
             | RowOperation::InlineRowsDelete { table_id, .. }
-            | RowOperation::InlineFlushDelete { table_id, .. }
-            | RowOperation::InlineDrop { table_id }
             | RowOperation::InlineSchemaDrop { table_id, .. } => {
                 self.tables.insert(*table_id);
                 return Ok(());
@@ -171,14 +147,7 @@ impl Needed {
                 self.mappings.insert(cursor.u64()?);
                 return Ok(());
             }
-            _ => match operation {
-                RowOperation::UpdateSetEnd { .. } => decode::decode_end(table, cells)?.0,
-                RowOperation::UpdateSetBegin { .. } => EntityKey::File {
-                    table_id: cursor.u64()?,
-                    data_file_id: cursor.u64()?,
-                },
-                _ => decode::decode_hard_delete(table, cells)?.0,
-            },
+            _ => decode::decode_hard_delete(table, cells)?.0,
         };
         self.entity(key);
         Ok(())
