@@ -1780,6 +1780,11 @@ void moraine_fault_drop_next_commit_ack(void);
 // The shim consumes its session-owned arm before making this handoff.
 void moraine_fault_stall_next_read(uint64_t milliseconds);
 
+// Arms a stall for the commit entering on this thread, applied after the
+// commit has begun, where a slow store would hold a submitted write.
+// The shim consumes its session-owned arm before making this handoff.
+void moraine_fault_stall_next_commit(uint64_t milliseconds);
+
 // Creates an equality index, committing autonomously. With `staged`, runs
 // the multi-commit build — required when the table's backfill exceeds what
 // one commit may stage — and returns once the index is ready; interrupting
@@ -2920,6 +2925,18 @@ int32_t moraine_commit_request_inline_table(struct MoraineCommitRequestHandle *r
 // request stays intact, so a caller re-validating at a newer snapshot can
 // submit it again. A conflict returns `MORAINE_COMMIT_CONFLICT`; an
 // unacknowledged write returns `MORAINE_COMMIT_OUTCOME_UNKNOWN`.
+//
+// Cancellable: races the commit against `probe` (polled immediately, then
+// ~100 ms; a null `probe` disables polling). Where the cancellation lands
+// decides what it means:
+//
+// - Before the core future is polled: [`codes::INTERRUPTED`], catalog
+//   unchanged.
+// - After polling starts: cancellation returns
+//   [`codes::COMMIT_OUTCOME_UNKNOWN`]. A submitted write keeps running; retain
+//   its files and reconcile catalog state before resubmitting. Cancellation
+//   during preparation is conservatively reported the same way.
+// - A completed write reports its receipt normally.
 //
 // # Safety
 //

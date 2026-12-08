@@ -351,6 +351,18 @@ unsafe fn copy_bytes(bytes: *const u8, len: usize, name: &str) -> Result<Vec<u8>
 /// submit it again. A conflict returns `MORAINE_COMMIT_CONFLICT`; an
 /// unacknowledged write returns `MORAINE_COMMIT_OUTCOME_UNKNOWN`.
 ///
+/// Cancellable: races the commit against `probe` (polled immediately, then
+/// ~100 ms; a null `probe` disables polling). Where the cancellation lands
+/// decides what it means:
+///
+/// - Before the core future is polled: [`codes::INTERRUPTED`], catalog
+///   unchanged.
+/// - After polling starts: cancellation returns
+///   [`codes::COMMIT_OUTCOME_UNKNOWN`]. A submitted write keeps running; retain
+///   its files and reconcile catalog state before resubmitting. Cancellation
+///   during preparation is conservatively reported the same way.
+/// - A completed write reports its receipt normally.
+///
 /// # Safety
 ///
 /// `handle` must be a live catalog handle; `request` a live request
@@ -388,7 +400,7 @@ pub unsafe extern "C" fn moraine_commit_request_submit(
         // SAFETY: `probe`/`probe_ctx` validity is this function's own
         // safety contract.
         let receipt = unsafe {
-            handle_ref.block_on_cancellable(probe, probe_ctx, async {
+            handle_ref.block_on_commit(probe, probe_ctx, async {
                 let writer = handle_ref.catalog.writer()?;
                 match files.store {
                     Some(store) => {

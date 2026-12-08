@@ -1628,11 +1628,16 @@ void MoraineMetadataManager::FlushChangesTyped(duckdb::DuckLakeTransaction &flus
 	AddMerges(flush_transaction, transaction_snapshot, &request);
 	AddRewrites(flush_transaction, transaction_snapshot, &request);
 
-	// A fault the driving session armed loses the acknowledgement of this commit.
+	// Faults the driving session armed for this commit: a stall once it has
+	// begun, or the loss of its acknowledgement.
 	{
 		auto parent_state = context.registered_state->Get<ParentContextState>(ParentContextState::KEY);
 		auto parent = parent_state ? parent_state->parent.lock() : nullptr;
-		if (TakeMoraineDroppedCommitAck(parent ? *parent : context)) {
+		auto &faults = parent ? *parent : context;
+		if (auto stall = TakeMoraineCommitStall(faults)) {
+			moraine_fault_stall_next_commit(stall);
+		}
+		if (TakeMoraineDroppedCommitAck(faults)) {
 			moraine_fault_drop_next_commit_ack();
 		}
 	}

@@ -170,6 +170,43 @@ fn explicit_s3_endpoint_and_addressing_are_preserved() {
 }
 
 #[test]
+fn a_bare_s3_endpoint_takes_its_scheme_from_use_ssl() {
+    use object_store::aws::AmazonS3ConfigKey;
+
+    let endpoint = |host: &'static CStr, use_ssl: i32| {
+        let config = MoraineS3Config {
+            key_id: ptr::null(),
+            secret: ptr::null(),
+            region: c"us-east-1".as_ptr(),
+            session_token: ptr::null(),
+            endpoint: host.as_ptr(),
+            url_style: c"path".as_ptr(),
+            use_ssl,
+            credential_source: ptr::null(),
+        };
+        // SAFETY: config is live; all string pointers have static lifetime.
+        let credentials = unsafe { borrow_s3_creds(&raw const config) };
+        s3_builder("lake", credentials.as_ref()).get_config_value(&AmazonS3ConfigKey::Endpoint)
+    };
+    assert_eq!(
+        endpoint(c"127.0.0.1:9000", 0).as_deref(),
+        Some("http://127.0.0.1:9000")
+    );
+    assert_eq!(
+        endpoint(c"storage.example", 1).as_deref(),
+        Some("https://storage.example")
+    );
+    assert_eq!(
+        endpoint(c"storage.example", -1).as_deref(),
+        Some("https://storage.example")
+    );
+    assert_eq!(
+        endpoint(c"http://127.0.0.1:9000", 0).as_deref(),
+        Some("http://127.0.0.1:9000")
+    );
+}
+
+#[test]
 fn local_attaches_share_cache_identity_and_memory_attaches_do_not() {
     let root = TempDir::new("cache-identity");
     let path = root.path().to_str().unwrap();
@@ -2643,6 +2680,86 @@ fn probe_cancels_a_staged_commit_and_nothing_lands() {
         before,
         "an interrupted commit must not advance head"
     );
+
+    // SAFETY: freed exactly once.
+    unsafe { moraine_detach(handle) };
+}
+
+/// A dry run records nothing, so cancelling it is a plain interrupt.
+#[test]
+fn a_cancelled_dry_run_raise_is_a_plain_interrupt() {
+    let dir = TempDir::new("raise-dry-run-cancelled");
+    seed(dir.path());
+    let handle = attach_ok(dir.path());
+
+    let mut from = ptr::null_mut();
+    let mut to = ptr::null_mut();
+    let mut err = MoraineError::default();
+    // SAFETY: `handle` is live; the out-params are local slots;
+    // `probe_always` accepts a null context.
+    let code = unsafe {
+        moraine_raise_catalog_version(
+            handle,
+            true,
+            Some(probe_always),
+            ptr::null_mut(),
+            &raw mut from,
+            &raw mut to,
+            &raw mut err,
+        )
+    };
+    assert_eq!(code, codes::INTERRUPTED);
+    assert!(from.is_null() && to.is_null());
+    // SAFETY: populated by the failed call above, freed exactly once.
+    unsafe { moraine_error_free(err.message) };
+
+    // SAFETY: freed exactly once.
+    unsafe { moraine_detach(handle) };
+}
+
+/// A raise cancelled once it has begun may have landed, so it reports an
+/// unknown outcome rather than a plain interrupt.
+#[test]
+fn a_raise_cancelled_after_it_began_reports_an_unknown_outcome() {
+    // Counting polls would race the interrupt interval's first tick, which
+    // can fire before the commit future is polled once; after the first
+    // interval the commit has certainly begun its stall.
+    unsafe extern "C" fn once_the_commit_has_begun(context: *mut c_void) -> bool {
+        // SAFETY: the test passes a live start instant.
+        unsafe { &*context.cast::<std::time::Instant>() }.elapsed()
+            >= std::time::Duration::from_millis(50)
+    }
+
+    let dir = TempDir::new("raise-cancelled");
+    seed(dir.path());
+    let handle = attach_ok(dir.path());
+    let before = snapshot_id_of(handle);
+
+    let started = std::time::Instant::now();
+    moraine_fault_stall_next_commit(5_000);
+    let mut from = ptr::null_mut();
+    let mut to = ptr::null_mut();
+    let mut err = MoraineError::default();
+    // SAFETY: `handle` is live; the out-params are local slots; the probe
+    // context outlives the call.
+    let code = unsafe {
+        moraine_raise_catalog_version(
+            handle,
+            false,
+            Some(once_the_commit_has_begun),
+            (&raw const started).cast_mut().cast(),
+            &raw mut from,
+            &raw mut to,
+            &raw mut err,
+        )
+    };
+    assert_eq!(code, codes::COMMIT_OUTCOME_UNKNOWN);
+    assert!(from.is_null() && to.is_null());
+    // SAFETY: populated by the failed call above, freed exactly once.
+    unsafe { moraine_error_free(err.message) };
+
+    // The stall held the raise before it submitted, so nothing landed.
+    assert_eq!(snapshot_id_of(handle), before);
 
     // SAFETY: freed exactly once.
     unsafe { moraine_detach(handle) };

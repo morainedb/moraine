@@ -1,10 +1,12 @@
-//! Interrupting a statement cancels the metadata read it is blocked in.
+//! Interrupting a statement, or its `max_execution_time` passing, cancels the
+//! metadata read or commit it is blocked in.
 //!
 //! DuckLake issues its metadata SQL on a connection it creates and never
 //! hands out, so that context's own interrupt flag is one nobody can set.
 //! The registered metadata manager records the driving context on it, and a
 //! read blocked in the core polls that instead — without the hop a blocked
-//! read could only end by finishing.
+//! read could only end by finishing. A commit cancelled once it has begun may
+//! still land, so it reports an unknown outcome and keeps its files.
 
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
@@ -15,12 +17,12 @@ use std::{
 
 use crate::helpers::*;
 
-/// How long the armed read stalls: far longer than cancellation needs, so a
+/// How long an armed fault stalls: far longer than cancellation needs, so a
 /// statement that ends early can only have observed the interrupt. The
-/// statement deadline is an hour, so nothing else can end the read first.
+/// statement deadline is an hour, so nothing else can end the call first.
 const STALL: Duration = Duration::from_mins(1);
 
-/// How long the session is given to report the cancelled read.
+/// How long the session is given to report the cancelled call.
 const DEADLINE: Duration = Duration::from_secs(20);
 
 struct Session(Child);
@@ -115,6 +117,107 @@ fn interrupting_a_statement_cancels_the_metadata_read_it_blocked_on() {
         !remainder.contains("count_star()"),
         "the stalled read answered instead of being cancelled: {remainder}"
     );
+}
+
+/// How long a deadline-driven statement may run before the stalled call is
+/// cancelled: long enough for the statement to reach the stall first.
+const EXECUTION_TIME: Duration = Duration::from_secs(3);
+
+/// A read blocked in the core honors `max_execution_time`, which DuckDB
+/// itself enforces only where its own operators check in.
+#[test]
+#[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
+fn a_stalled_read_ends_at_the_execution_deadline() {
+    let store = TempDir::new("deadline-read-store");
+    let data = TempDir::new("deadline-read-data");
+    run_ducklake_sql(
+        store.path(),
+        data.path(),
+        "CREATE TABLE lake.main.t(a BIGINT); INSERT INTO lake.main.t VALUES (1);",
+    );
+
+    let started = Instant::now();
+    let output = run_ducklake_sql_expect_err(
+        store.path(),
+        data.path(),
+        &format!(
+            "SET max_execution_time = {};\n\
+             CALL moraine_fault_stall_next_read({});\n\
+             SELECT count(*) FROM lake.main.t;",
+            EXECUTION_TIME.as_millis(),
+            STALL.as_millis(),
+        ),
+    );
+    assert!(
+        started.elapsed() < STALL / 2,
+        "the session outlasted the stall, so the deadline never reached the blocked read"
+    );
+    assert!(
+        output.contains("INTERRUPT Error"),
+        "the read must end as interrupted: {output}"
+    );
+    assert!(
+        !output.contains("count_star()"),
+        "the stalled read answered instead of being cancelled: {output}"
+    );
+}
+
+/// The deadline passes after the commit has begun, so the statement reports
+/// the outcome as unknown rather than a plain interrupt and the Parquet it
+/// wrote stays on disk. The stall precedes the submit, so nothing landed.
+/// An autocommit commits after its statement's deadline is cleared, so the
+/// commit under test is an explicit `COMMIT`.
+#[test]
+#[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
+fn a_commit_cancelled_at_the_execution_deadline_reports_an_unknown_outcome() {
+    let store = TempDir::new("deadline-commit-store");
+    let data = TempDir::new("deadline-commit-data");
+    run_ducklake_sql(
+        store.path(),
+        data.path(),
+        "CREATE TABLE lake.main.t(a BIGINT);",
+    );
+    assert!(parquet_files_under(data.path()).is_empty());
+
+    let started = Instant::now();
+    let output = run_ducklake_sql_expect_err(
+        store.path(),
+        data.path(),
+        &format!(
+            "SET ducklake_default_data_inlining_row_limit = 0;\n\
+             SET max_execution_time = {};\n\
+             CALL moraine_fault_stall_next_commit({});\n\
+             BEGIN;\n\
+             INSERT INTO lake.main.t SELECT range FROM range(1000);\n\
+             COMMIT;",
+            EXECUTION_TIME.as_millis(),
+            STALL.as_millis(),
+        ),
+    );
+    assert!(
+        started.elapsed() < STALL / 2,
+        "the session outlasted the stall, so the deadline never reached the blocked commit"
+    );
+    assert!(
+        output.contains("DuckLake commit outcome unknown; files retained for reconciliation"),
+        "the cancelled commit must report an unknown outcome: {output}"
+    );
+
+    let files = parquet_files_under(data.path());
+    assert_eq!(
+        files.len(),
+        1,
+        "the Parquet the insert wrote must survive the unknown outcome: {files:?}"
+    );
+
+    // The stall held the commit before it submitted, so cancellation dropped
+    // it and no snapshot references the retained file.
+    let rows = csv_rows(&run_ducklake_sql(
+        store.path(),
+        data.path(),
+        "SELECT count(*) FROM lake.main.t;",
+    ));
+    assert_eq!(rows, vec![vec!["0".to_string()]]);
 }
 
 fn write_statements(session: &mut Session, sql: &str) {

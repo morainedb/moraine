@@ -3,6 +3,19 @@ cmake_minimum_required(VERSION 3.5)
 set(TARGET_NAME moraine)
 project(${TARGET_NAME} CXX)
 
+if(MSVC)
+    include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/msvc-runtime.cmake)
+    moraine_static_crt_flags(MORAINE_RUST_FLAGS)
+    set(MORAINE_SAVED_RUST_FLAGS "$ENV{CARGO_ENCODED_RUSTFLAGS}")
+    set(MORAINE_HAD_RUST_FLAGS FALSE)
+    if(DEFINED ENV{CARGO_ENCODED_RUSTFLAGS})
+        set(MORAINE_HAD_RUST_FLAGS TRUE)
+    endif()
+    # Corrosion's native-library probe must use the same CRT as the build.
+    set(ENV{CARGO_ENCODED_RUSTFLAGS} "${MORAINE_RUST_FLAGS}")
+    unset(Rust_CARGO_TARGET_LINK_NATIVE_LIBS CACHE)
+endif()
+
 # Build the moraine Rust core (crates/moraine-duckdb) as a static library and
 # expose it as the CMake target `moraine-duckdb`. Corrosion forwards the
 # crate's native link requirements (frameworks, system libs) to consumers.
@@ -13,6 +26,14 @@ FetchContent_Declare(
     GIT_TAG v0.5.1
 )
 FetchContent_MakeAvailable(Corrosion)
+
+if(MSVC)
+    if(MORAINE_HAD_RUST_FLAGS)
+        set(ENV{CARGO_ENCODED_RUSTFLAGS} "${MORAINE_SAVED_RUST_FLAGS}")
+    else()
+        unset(ENV{CARGO_ENCODED_RUSTFLAGS})
+    endif()
+endif()
 
 # A wrapping crate may supply the static library instead: one that links
 # this core with pieces kept outside this repository and exports
@@ -25,13 +46,20 @@ if(MORAINE_ENTERPRISE_MANIFEST)
         MANIFEST_PATH ${MORAINE_ENTERPRISE_MANIFEST}
         CRATE_TYPES staticlib
     )
-    set(MORAINE_RUST_LIBRARY moraine_duckdb_enterprise-static)
+    set(MORAINE_RUST_TARGET moraine_duckdb_enterprise)
 else()
     corrosion_import_crate(
         MANIFEST_PATH ${CMAKE_CURRENT_SOURCE_DIR}/crates/moraine-duckdb/Cargo.toml
         CRATE_TYPES staticlib
     )
-    set(MORAINE_RUST_LIBRARY moraine_duckdb-static)
+    set(MORAINE_RUST_TARGET moraine_duckdb)
+endif()
+set(MORAINE_RUST_LIBRARY ${MORAINE_RUST_TARGET}-static)
+
+if(MSVC)
+    # Apply to the whole Cargo dependency graph, including native build scripts.
+    corrosion_set_env_vars(${MORAINE_RUST_TARGET}
+        "CARGO_ENCODED_RUSTFLAGS=${MORAINE_RUST_FLAGS}")
 endif()
 
 set(CPP_DIR ${CMAKE_CURRENT_SOURCE_DIR}/crates/moraine-duckdb/cpp)
@@ -91,7 +119,9 @@ if(APPLE)
 elseif(UNIX)
     set(RUST_PLATFORM_LIBS m c resolv)
 else()
-    set(RUST_PLATFORM_LIBS "")
+    # rustls-platform-verifier reaches the Windows certificate store through
+    # the Cert* APIs, which live in crypt32.
+    set(RUST_PLATFORM_LIBS crypt32)
 endif()
 
 foreach(EXT_TARGET ${TARGET_NAME}_extension ${TARGET_NAME}_loadable_extension)

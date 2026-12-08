@@ -5,9 +5,10 @@
 //! behind. They run in sequence because they contend for the machine and
 //! would otherwise measure each other.
 
+#[cfg(unix)]
+use std::os::unix::process::CommandExt as _;
 use std::{
     fs,
-    os::unix::process::CommandExt as _,
     path::{Path, PathBuf},
     process::Command,
     time::{Duration, Instant},
@@ -452,6 +453,11 @@ fn is_benchmarks_run(cmdline: &[u8]) -> bool {
 
 /// `benchmarks [--out <dir>] [--clickbench <checkout>]`.
 pub fn run(arguments: &[String]) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        cfg!(unix),
+        "the benchmark runner requires Unix process groups for timeout cleanup"
+    );
+
     let Options {
         output,
         clickbench,
@@ -550,12 +556,14 @@ fn run_step(step: &Step, xtask: &Path, output: &Path) -> anyhow::Result<bool> {
     }
 
     // Its own process group, so a harness that has to be stopped takes
-    // the servers and sessions it started with it.
-    let mut child = command
+    // the servers and sessions it started with it. The runner requires Unix.
+    let command = command
         .current_dir(workspace_root())
         .stdout(file)
-        .stderr(errors)
-        .process_group(0)
+        .stderr(errors);
+    #[cfg(unix)]
+    command.process_group(0);
+    let mut child = command
         .spawn()
         .with_context(|| format!("running {}", step.name))?;
     let status = wait_for(&mut child, step)?;
@@ -609,6 +617,13 @@ fn signal_group(pid: u32, signal: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_refuses_benchmarks_before_parsing_or_starting_a_run() {
+        let error = run(&["--unknown".to_owned()]).unwrap_err();
+        assert!(error.to_string().contains("requires Unix process groups"));
+    }
 
     #[test]
     fn every_step_is_named_once_and_carries_a_command() {

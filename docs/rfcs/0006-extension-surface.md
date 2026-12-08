@@ -428,6 +428,7 @@ path as its first argument, as noted.
 | `moraine_index_verify` | catalog, schema, table, index | verifies and certifies an index | [indexes](0009-equality-indexes.md) |
 | `moraine_delete_positions` | catalog, schema, table, files, snapshot | stages deletes of located rows by file position, without a scan | [indexes](0009-equality-indexes.md) |
 | `moraine_fault_stall_next_read` | milliseconds | arms a stall in the next cancellable read, for cancellation tests | this document |
+| `moraine_fault_stall_next_commit` | milliseconds | arms a stall in the next commit once it has begun, for cancellation tests | this document |
 | `moraine_fault_drop_next_commit_ack` | | arms the next commit to land and report its outcome as unknown, for retention tests | this document |
 
 `CREATE INDEX` and `DROP INDEX` on a moraine-backed table are intercepted by
@@ -533,9 +534,12 @@ re-entrant FFI chain and no nested `block_on`.
 
 DuckDB offers no interrupt callback to a storage
 extension, only `ClientContext::IsInterrupted()`, an atomic load any thread may
-perform. Every cancellable entry point therefore takes a trailing
-`MoraineInterruptProbe probe, void *probe_ctx` pair, and the shim passes
-`moraine_shim_is_interrupted` with the `ClientContext`. A null probe makes the
+perform, and `BlockingInterruptCheck()`, which also throws once the statement's
+`max_execution_time` has passed. Every cancellable entry point therefore takes a
+trailing `MoraineInterruptProbe probe, void *probe_ctx` pair, and the shim
+passes `moraine_shim_is_interrupted` with the `ClientContext`; the probe reports
+an interrupt or an expired deadline alike, since DuckDB enforces the deadline
+only where its own operators check in. A null probe makes the
 call non-cancellable. `block_on_cancellable_within` races the core future in a
 `biased` `tokio::select!` against a loop that ticks the probe every
 `INTERRUPT_POLL_INTERVAL` of 100 ms, with the probe branch first so a standing
@@ -548,7 +552,7 @@ DuckLake runs its metadata SQL on a connection it creates and never hands out,
 so that context's flag cannot be set by a user. `MoraineMetadataManager::Query`
 and `AttachMetadata` record the driving context on that connection as
 `ParentContextState`, and `moraine_shim_is_interrupted` reads the driver's flag
-when the connection's own is clear.
+and deadline when the connection's own are clear.
 
 During `Catalog::open` and `Catalog::open_read_only`, authentication and
 authorization refusals from actual object-store operations fail the open without
@@ -577,16 +581,21 @@ Every entry point wraps its body, `block_on` included, in `catch_unwind` through
 with a fixed message that never derives from the panic payload, so no unwind
 crosses the C boundary.
 
-The extension ships two fault seams.
+The extension ships three fault seams.
 `moraine_fault_stall_next_read(milliseconds)` arms a sleep that the next
 cancellable call awaits inside its `select!`, in place of a slow store, for
 proving cancellation. One arming stalls one call, and only the probe hop
-transfers it. `moraine_fault_drop_next_commit_ack()` arms the session's next
-commit to land and then report `COMMIT_OUTCOME_UNKNOWN`, as a commit whose
-acknowledgement was lost does, for proving that the bundled DuckLake retains the
-files such a commit wrote. The commit runs on DuckLake's own metadata
-connection, so the transaction manager reads the arming from the driving session
-the metadata manager recorded.
+transfers it. `moraine_fault_stall_next_commit(milliseconds)` arms the same
+sleep in the session's next commit, placed after the commit has begun, where a
+cancellation reports `COMMIT_OUTCOME_UNKNOWN` rather than `INTERRUPTED`; the
+stalled commit never submits, so it proves the half of an unknown outcome where
+the write did not land. `moraine_fault_drop_next_commit_ack()` arms the
+session's next commit to land and then report `COMMIT_OUTCOME_UNKNOWN`, as a
+commit whose acknowledgement was lost does, for proving that the bundled
+DuckLake retains the files such a commit wrote. Both commit seams run on
+DuckLake's own metadata connection, so the commit sites read the arming from the
+driving session the metadata manager recorded, right before the call into the
+core.
 
 ## Logging
 

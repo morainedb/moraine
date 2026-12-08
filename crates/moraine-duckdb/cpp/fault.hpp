@@ -7,6 +7,9 @@ namespace moraine_duckdb {
 // Consumes only the driving session's armed read stall.
 uint64_t TakeMoraineReadStall(duckdb::ClientContext &context);
 
+// Consumes the driving session's armed stall for its next commit.
+uint64_t TakeMoraineCommitStall(duckdb::ClientContext &context);
+
 // Consumes the driving session's armed acknowledgement drop for its next
 // commit.
 bool TakeMoraineDroppedCommitAck(duckdb::ClientContext &context);

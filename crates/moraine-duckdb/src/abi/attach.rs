@@ -315,7 +315,7 @@ pub(super) fn s3_builder(bucket: &str, s3: Option<&S3Creds>) -> AmazonS3Builder 
             && !v.is_empty()
             && !matches!(v, "s3.amazonaws.com" | "https://s3.amazonaws.com")
         {
-            builder = builder.with_endpoint(v);
+            builder = builder.with_endpoint(endpoint_url(v, c.use_ssl));
         }
         if let Some(style @ ("path" | "vhost")) = c.url_style {
             builder = builder.with_virtual_hosted_style_request(style == "vhost");
@@ -325,6 +325,20 @@ pub(super) fn s3_builder(bucket: &str, s3: Option<&S3Creds>) -> AmazonS3Builder 
         }
     }
     builder
+}
+
+/// `endpoint` as a URL. A DuckDB secret names the endpoint without a
+/// scheme and says `USE_SSL` instead; `object_store` needs the scheme.
+fn endpoint_url(endpoint: &str, use_ssl: Option<bool>) -> String {
+    if endpoint.contains("://") {
+        return endpoint.to_owned();
+    }
+    let scheme = if use_ssl == Some(false) {
+        "http"
+    } else {
+        "https"
+    };
+    format!("{scheme}://{endpoint}")
 }
 
 /// Whether `bucket` is an S3 directory bucket — an S3 Express One Zone
@@ -465,13 +479,10 @@ fn open_data_files(path: &str, s3_creds: Option<&S3Creds>) -> Result<DataFiles, 
         })?;
         // A foreign file can carry an absolute path outside DATA_PATH.
         let store = LocalFileSystem::new();
-        let identity = moraine::CacheIdentity::local(&store).map_err(|error| {
-            AbiError::invalid_argument(format!("cannot identify local data store: {error}"))
-        })?;
         return Ok(DataFiles {
             store: Some(moraine::DataStore::with_cache_identity(
                 Arc::new(store),
-                identity,
+                moraine::CacheIdentity::unrooted_local(),
             )),
             prefix: prefix.to_string(),
         });
@@ -1040,13 +1051,16 @@ pub unsafe extern "C" fn moraine_raise_catalog_version(
         }
         // SAFETY: caller contract for `handle`.
         let handle_ref = unsafe { &*handle };
+        let raise = handle_ref.catalog.writer()?.raise_catalog_version(dry_run);
+        // A dry run records nothing, so cancelling it is a plain interrupt;
+        // a real raise may have landed once polled.
         // SAFETY: caller contract for `probe`/`probe_ctx`.
         let raised = unsafe {
-            handle_ref.block_on_cancellable(
-                probe,
-                probe_ctx,
-                handle_ref.catalog.writer()?.raise_catalog_version(dry_run),
-            )
+            if dry_run {
+                handle_ref.block_on_cancellable(probe, probe_ctx, raise)
+            } else {
+                handle_ref.block_on_commit(probe, probe_ctx, raise)
+            }
         }?;
         let from = to_c_string(raised.from)?.into_raw();
         let to = to_c_string(raised.to)?.into_raw();
