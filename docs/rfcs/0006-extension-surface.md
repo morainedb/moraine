@@ -550,6 +550,16 @@ and `AttachMetadata` record the driving context on that connection as
 `ParentContextState`, and `moraine_shim_is_interrupted` reads the driver's flag
 when the connection's own is clear.
 
+During `Catalog::open` and `Catalog::open_read_only`, authentication and
+authorization refusals from actual object-store operations fail the open without
+SlateDB retries. The catalog and separate WAL store share a per-open state;
+listing, reads (including response bodies), and writes preserve the original
+error under SlateDB's non-retryable marker. No credential-probe request is made.
+Transient transport failures retain normal retries. Once catalog initialization
+succeeds, that open's wrappers restore normal retry classification for later
+reader generations and background tasks. Failed or cancelled opens never
+enable normal auth retries. One open cannot change another's policy.
+
 A cancelled read returns `INTERRUPTED` and the handle stays usable. An attach is
 cancellable as well, in <!-- site:omit -->
 `moraine_attach_with_commit_log`<!-- /site:omit the ABI -->: a cancelled attach
