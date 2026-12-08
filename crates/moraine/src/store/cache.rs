@@ -1728,6 +1728,16 @@ mod tests {
                 _ => {}
             }
         }
+
+        // The disk tier writes on insertion but lands the write later; a
+        // phase exiting before the last block lands leaves it to the next
+        // phase as a miss.
+        let stores: Vec<Arc<StoreCache>> = caches().stores.values().cloned().collect();
+        for store in stores {
+            if let Tier::Hybrid(cache) = &store.tier {
+                cache.storage().wait().await;
+            }
+        }
     }
 
     /// Blocks one process read are served from disk to the next process
