@@ -468,6 +468,50 @@ fn staged_entry_stream(entries: Vec<StagedIndexEntry>) -> IndexEntryStream<'stat
     stream::iter(entries.into_iter().map(Ok)).boxed()
 }
 
+/// Records `file`'s row-id bounds from its footer, reading nothing else.
+async fn record_row_id_bounds(
+    base: &CatalogSnapshot,
+    file: &proto::DataFileValue,
+    context: &FileContext<'_>,
+) -> Result<()> {
+    let Some(data_store) = context.store else {
+        return Ok(());
+    };
+    let path = data_file_object_path(base, file, context.prefix)?;
+    let parquet = data_file::ParquetFile::new(
+        data_store.clone(),
+        path,
+        file.file_size_bytes,
+        file.footer_size,
+    )
+    .with_metrics(Arc::clone(&context.metrics));
+    push_row_id_bounds(&parquet, file, context).await
+}
+
+/// Stages the row-id bounds `parquet`'s footer records for `file`.
+async fn push_row_id_bounds(
+    parquet: &data_file::ParquetFile,
+    file: &proto::DataFileValue,
+    context: &FileContext<'_>,
+) -> Result<()> {
+    if let Some(bounds) =
+        data_file::row_id_bounds(parquet, file.row_id_start, file.record_count).await?
+    {
+        context
+            .bounds_writes
+            .lock()
+            .map_err(|_| {
+                Error::Interrupted("row-id bounds poisoned by a failed upkeep task".to_owned())
+            })?
+            .push(crate::transaction::row_id_bounds::staged_write(
+                file.table_id,
+                file.data_file_id,
+                bounds,
+            ));
+    }
+    Ok(())
+}
+
 /// Streams equality-index entries for one registered data file, one
 /// bounded read batch at a time.
 async fn stream_data_file_index_entries(
@@ -518,21 +562,7 @@ async fn stream_data_file_index_entries(
     if let Some(killed) = &killed {
         refuse_out_of_range(killed, &file)?;
     }
-    if let Some(bounds) =
-        data_file::row_id_bounds(&parquet, file.row_id_start, file.record_count).await?
-    {
-        context
-            .bounds_writes
-            .lock()
-            .map_err(|_| {
-                Error::Interrupted("row-id bounds poisoned by a failed upkeep task".to_owned())
-            })?
-            .push(crate::transaction::row_id_bounds::staged_write(
-                file.table_id,
-                file.data_file_id,
-                bounds,
-            ));
-    }
+    push_row_id_bounds(&parquet, &file, context).await?;
 
     // A row this same commit deletes out of the file it also registers is
     // never indexed: an entry's key carries no file, so a removal beside an
@@ -792,6 +822,10 @@ async fn produce_addition(
         Add::File { file, killed } => {
             stream_data_file_index_entries(base, &file, killed.as_deref(), context).await
         }
+        Add::Bounds { file } => {
+            record_row_id_bounds(base, &file, context).await?;
+            Ok(stream::empty().boxed())
+        }
         Add::Inline { table_id, chunk } => {
             let entries = inline_chunk_index_entries(
                 db_tx,
@@ -884,8 +918,16 @@ fn plan_adds(
     for file in &inputs.data_files {
         // A compacted file's entries are already stored under the same
         // keys; it is left out of `registered` too, since the commit
-        // stages no delete against it.
+        // stages no delete against it. Its row-id bounds are still new.
         if context.compacted.contains(&file.table_id) {
+            if !context
+                .indexing(base, TableId::new(file.table_id))?
+                .all
+                .indexes
+                .is_empty()
+            {
+                adds.push(Add::Bounds { file: file.clone() });
+            }
             continue;
         }
         deferred.extend(
@@ -956,6 +998,9 @@ enum Add {
         file: proto::DataFileValue,
         killed: Option<Arc<TargetDeletes>>,
     },
+    /// A compaction output on an indexed table: its entries are already
+    /// stored, so only its row-id bounds are read, from the footer.
+    Bounds { file: proto::DataFileValue },
     /// An inlined chunk the commit itself carries.
     Inline {
         table_id: u64,

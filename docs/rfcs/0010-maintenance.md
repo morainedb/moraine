@@ -128,8 +128,8 @@ rewrite's outputs carry a subset of theirs: the bundled DuckLake carries
 `patches/ducklake/0007-fix-keep-the-row-ids-a-merged-file-carries.patch`,
 under which a merge always writes the row-id column. The catalog takes the
 registered files as the compaction describes them and does not read their
-row ids back; what it derives from them (index entries, row-id bounds) it
-derives from the files it is handed.
+rows back; on an indexed table it reads each output's footer for the row-id
+bounds it records, and nothing else.
 
 ### Conflict grain
 

@@ -2007,6 +2007,7 @@ impl Transaction {
         });
         self.ops.push(Operation::FlushInlinedData {
             table_id: table.get(),
+            data_file_ids: Vec::new(),
         });
         Ok(())
     }
@@ -3000,6 +3001,7 @@ impl Transaction {
         });
         self.ops.push(Operation::FlushInlinedData {
             table_id: table.get(),
+            data_file_ids: ids.iter().map(|id| id.get()).collect(),
         });
 
         Ok(ids)

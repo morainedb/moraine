@@ -2021,9 +2021,9 @@ async fn replace_index_maintenance_overlaps_adds_and_removals() {
 }
 
 /// A pure compaction preserves row ids and values, so it stages no index
-/// entries and reads no data file.
+/// entries and reads only its output's footer, for the bounds it records.
 #[tokio::test]
-async fn compaction_only_index_maintenance_reads_no_data() {
+async fn compaction_only_index_maintenance_reads_only_the_footer() {
     let (catalog, index_id) = catalog_with_indexed_inline_table(false).await;
     let store = Arc::new(InFlightStore::with_read_delay(CONTROLLED_READ_DELAY));
     register_indexed_data_files(&catalog, &store, 1, 3).await;
@@ -2056,8 +2056,8 @@ async fn compaction_only_index_maintenance_reads_no_data() {
 
     assert_eq!(
         store.reads(),
-        0,
-        "a compaction derives nothing from its files"
+        1,
+        "a compaction reads only its output's footer, for the row ids it must keep"
     );
     assert_eq!(index_entry_keys(&catalog, false, index_id).await, before);
     catalog.close().await.unwrap();
@@ -2065,10 +2065,10 @@ async fn compaction_only_index_maintenance_reads_no_data() {
 
 /// Flushing inline rows into data and delete files only moves their physical
 /// representation. Their equality-index entries already name stable row ids,
-/// so the flush leaves those entries in place and records the flushed
-/// file's row-id bounds.
+/// so the flush leaves those entries in place and reads only its output's
+/// footer, for the row-id bounds it records.
 #[tokio::test]
-async fn an_inline_flush_leaves_the_index_entries_in_place() {
+async fn inline_flush_index_maintenance_reads_no_data() {
     let (catalog, index_id) = catalog_with_indexed_inline_table(false).await;
     let store = Arc::new(InFlightStore::new());
     let table = TableId::new(1);
@@ -2101,6 +2101,8 @@ async fn an_inline_flush_leaves_the_index_entries_in_place() {
         &[1, 3],
     )
     .await;
+
+    store.reset();
 
     let flushed = Placeholder::new(1);
     let receipt = request_with_store(
@@ -2137,6 +2139,11 @@ async fn an_inline_flush_leaves_the_index_entries_in_place() {
     .unwrap();
     let (_, output) = receipt.registered_files[0];
 
+    assert_eq!(
+        store.reads(),
+        1,
+        "a flush reads only its output's footer, for the row ids it must keep"
+    );
     assert_eq!(index_entry_keys(&catalog, false, index_id).await, before);
     assert_eq!(
         row_id_bounds_of(&catalog, output.get()).await,
@@ -2285,9 +2292,9 @@ async fn commit_compaction(
 
 /// Compaction re-homes rows without renumbering or rewriting them, so
 /// every entry it would derive is already stored under the same key.
-/// The commit stages no index work at all: it reads the file it
-/// registers for its row ids alone, which is what keeps a merge of a
-/// large indexed table under the per-commit entry limit.
+/// The commit stages no index work at all and records the output's row-id
+/// bounds from its footer, which is what keeps a merge of a large indexed
+/// table under the per-commit entry limit.
 #[tokio::test]
 async fn compaction_registration_stages_no_index_work() {
     for (kind, row_id_start) in [
@@ -2301,7 +2308,7 @@ async fn compaction_registration_stages_no_index_work() {
         let before = index_entry_keys(&catalog, true, index_id).await;
         assert_eq!(before.len(), 3);
 
-        commit_compaction(&catalog, &store, row_id_start)
+        let receipt = commit_compaction(&catalog, &store, row_id_start)
             .await
             .unwrap_or_else(|err| panic!("{kind} must not derive from the file: {err}"));
 
@@ -2309,6 +2316,12 @@ async fn compaction_registration_stages_no_index_work() {
             index_entry_keys(&catalog, true, index_id).await,
             before,
             "{kind} leaves the index range untouched"
+        );
+        let (_, output) = receipt.registered_files[0];
+        assert_eq!(
+            row_id_bounds_of(&catalog, output.get()).await,
+            Some(("0".to_owned(), "2".to_owned())),
+            "{kind} records its output's row-id bounds"
         );
         catalog.close().await.unwrap();
     }

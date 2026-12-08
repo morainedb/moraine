@@ -325,10 +325,11 @@ Moraine records each data file's row-id bounds itself, as a
 `ducklake_file_column_stats` row under `ROW_ID_FIELD_ID`: at commit for an
 indexed table's new files, dense ones from `row_id_start` and the record count
 and per-row-id ones from the embedded column's footer statistics; for every
-flushed or compacted file, whose row ids the commit reads anyway; and for every
-file an index build reads. The file directory reads them to defer files whose
-range cannot hold a requested id, and a delete file's registration is checked
-against them. A file without them is always summarized.
+flushed or compacted file on an indexed table, from its footer alone, since
+its entries are already stored; and for every file an index build reads. The
+file directory reads them to defer files whose range cannot hold a requested
+id, and a delete file's registration is checked against them. A file without
+them is always summarized.
 
 Deleted positions are passed to the target's scoped read, and an entry is
 removed when its ordinal is named by a delete file or an inline file-delete.
