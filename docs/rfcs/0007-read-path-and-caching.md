@@ -650,33 +650,39 @@ how those budgets compose in wall-clock time, how cancellation reaches each
 path, what a caller does once a budget is spent, and what the layers report
 while they retry. Consistency means explicit ownership and failure semantics,
 not identical budgets: a running store retries without bound, an open fails on
-a refusal, and a data-file read gives up when its store's client does. What
-bounds a statement's wait on any of them is one wall-clock storage timeout,
-owned by the extension and specified last.
+a refusal, and a background lane's read fails back to the lane. What bounds a
+statement's wait on any of them is one wall-clock storage timeout, owned by
+the extension and specified last; every layer beneath it retries a transient
+failure until that bound, or its own caller, ends the wait.
 
 ### The layers
 
 | Layer | Code | Owns | Budget |
 |---|---|---|---|
-| The store's client | `object_store`'s HTTP client, built with its defaults by `s3_builder` in `crates/moraine-duckdb/src/abi/attach.rs` | A request that fails before any body arrives: a 5xx, 429, or 408 status, a connection or send error, and a timeout or interrupted request when the request is one `object_store` marks idempotent | 10 retries inside a three-minute window, backing off from 100 ms and doubling to 15 s; 30 s per attempt, headers and body together; 5 s to connect |
-| Body retries | `retrying` and `Store` in `crates/moraine/src/store/retry.rs` | A body that dies after its headers arrived, or ends short of the range the store said it served | `MAX_READ_ATTEMPTS`, six, backing off from 100 ms and doubling to 2 s |
+| The store's client | `object_store`'s HTTP client, built by `s3_builder` in `crates/moraine-duckdb/src/abi/attach.rs` | A request that fails before any body arrives: a 5xx, 429, or 408 status, a connection or send error, and a timeout or interrupted request when the request is one `object_store` marks idempotent | Up to 10 retries inside `CLIENT_RETRY_WINDOW`, 30 s, backing off from 100 ms and doubling to 15 s; 30 s per attempt, headers and body together; 5 s to connect. The window is the one default Moraine changes, from three minutes, so a failure surfaces inside the storage timeout |
+| Read retries | `retrying` and `Store` in `crates/moraine/src/store/retry.rs` | A body that dies after its headers arrived, or ends short of the range the store said it served, on every read it wraps; and the client's surfaced request failure, on a read bounded by its caller alone | `Bound::Attempts`: `MAX_READ_ATTEMPTS`, six, on bodies, backing off from 100 ms and doubling to 2 s. `Bound::Caller`: every transient failure, with the same backoff, until the caller stops waiting |
 | Opening classification | `Opening` in `crates/moraine/src/store/retry/opening.rs` | Nothing. It marks an authentication or authorization refusal from any real operation as `NonRetryable` while an open is in progress | None |
 | SlateDB's own retries | `RetryingObjectStore` in the `slatedb` crate, which SlateDB wraps around the store it is handed | Every object-store call SlateDB makes on an opened store: its manifest, SST, and write-ahead-log reads and writes, whether a foreground `get`, `put`, or commit issued them or a background flush, compaction, or collection did | Unbounded, backing off from 100 ms to 1 s with jitter. Moraine never sets `object_store_max_retries` |
 
-The client never sees a body after it returns the headers, and nothing above
-it retries a failure it has already given up on: `retry::Failure::Request`
-passes through as it came, with the client's own `after N retries` text. The
-body layer is the only one that sees a dying body on an unranged read, which
-is the manifest read every commit takes, and on every data-file and sidecar
-read. SlateDB drains a ranged body inside its own attempt, so the body layer
-passes ranged and metadata-only reads straight through. Writes have no body
-retry: `DataStore::write` is one request, and SlateDB's own writes are its
-wrapper's.
+The client never sees a body after it returns the headers, and the read layer
+is the only one that sees a dying body on an unranged read, which is the
+manifest read every commit takes, and on every data-file and sidecar read.
+SlateDB drains a ranged body inside its own attempt, so the read layer passes
+ranged and metadata-only reads straight through. A request failure the client
+has given up on, `retry::Failure::Request`, goes to whoever bounds the read.
+On the store SlateDB is handed, `Store` passes it up as it came, with the
+client's own `after N retries` text, and SlateDB's wrapper retries it. On a
+foreground data-file or sidecar read nothing sits above the read layer but
+the statement, so `DataStore` runs it under `Bound::Caller` and takes the
+request again until the statement stops waiting; a background lane's read
+runs under `Bound::Attempts` and fails back to the lane, which reschedules
+on its own cadence. Writes have no retry here: `DataStore::write` is one
+request, and SlateDB's own writes are its wrapper's.
 
-Terminal for the body layer and for SlateDB alike are the store's answers
+Terminal for the read layer and for SlateDB alike are the store's answers
 about the object or the operation: `NotFound`, `AlreadyExists`,
 `Precondition`, `NotModified`, `NotImplemented`, `NotSupported`, and anything
-carrying SlateDB's `NonRetryable` marker. The body layer also treats
+carrying SlateDB's `NonRetryable` marker. The read layer also treats
 `PermissionDenied` and `Unauthenticated` as terminal; SlateDB treats them as
 transient on an opened store, which is the point of the next section.
 
@@ -725,12 +731,13 @@ minted.
 | Attach, `Catalog::open` or `Catalog::open_read_only` | SlateDB retries without bound; the attach is cancellable, and the storage timeout or a cancellation is what ends the wait | Fails promptly with the store's error. A read-only open refused its checkpoint write fails with `Error::Configuration` naming the ways in | Fix the credentials or the endpoint and attach again. Nothing to reconcile |
 | A reader generation's open | As attach, under the statement's interrupt and storage timeout | As a read-only attach | Run the statement again |
 | A catalog read served by SlateDB | SlateDB retries without bound; the statement waits until its storage timeout or an interrupt | Retried like a transient failure, so a reader resumes when permissions return | Run the statement again |
-| A data-file or sidecar read | The client's budget on the request, under the statement's storage timeout; six attempts on the body | The client's error, once | The statement fails with the store's error. Run it again; nothing was written |
+| A foreground data-file or sidecar read | The client's 30 s window on each request, then taken again, until the statement's storage timeout or interrupt | The client's error, once | The storage timeout reports `STORAGE_UNAVAILABLE` with the last failure's text. Run the statement again; nothing was written |
+| A background lane's data-file or sidecar read | The client's 30 s window, then six attempts on a body; a request failure fails back to the lane | The client's error, once | The lane retries on its own cadence, below |
 | A commit's batch write | SlateDB retries without bound while `reporting_stalls` warns every `STALL_INTERVAL`, 10 s; the caller waits until its storage timeout | Retried like a transient failure | `FLIGHT_WRITE_DEADLINE`, five minutes, reports `Error::CommitOutcomeUnknown`; so does any error but a lost race or a fence, since the write may still land, and so does the storage timeout. Retain the files and reconcile as [the commit protocol](0003-commit-protocol.md#retry-and-the-error-contract) specifies |
 | A commit's durability wait | Unbounded, with the same stall warnings; the caller waits until its storage timeout | As above | A store closed by a fatal background failure fails the wait; reopen the catalog. The storage timeout reports `Error::CommitOutcomeUnknown`, since the flush continues |
 | SlateDB's background work: flush, compaction, collection | Retried without bound | Retried like a transient failure | A non-retryable failure closes the database. Every later call returns the closing error; detach and attach again |
 | Moraine's background lanes: warming, publication, backfill | Retried from one second to one minute while attached, as the background jobs above specify | The lane's attempt fails and is retried | Detach cancels the lanes; the next attach's lanes start over |
-| A sidecar write | The client's budget, once | The client's error, once | The publication that attempted it retries on its lane |
+| A sidecar write | The client's 30 s window, once | The client's error, once | The publication that attempted it retries on its lane |
 
 Moraine's own budgets above storage are not transport retries and keep their
 own RFCs: a commit's ten attempts on benign races, a read-only pass's eight
@@ -743,19 +750,27 @@ re-drive the work, usually smaller.
 
 A retry-count limit is not a deadline. What bounds each owner:
 
-- The client resolves a request-level failure within its three-minute retry
-  window plus one attempt's 30 s, whether by succeeding or by surfacing the
-  error.
-- The body layer spends at most six attempts, each bounded by the client's
-  30 s per request, plus about three seconds of backoff. A store that is down
-  fails at the request, once, and never reaches this layer.
+- The client resolves a request-level failure within its 30 s retry window
+  plus one attempt's 30 s, whether by succeeding or by surfacing the error.
+  Against a dead endpoint that is a reported, logged failure roughly every
+  half minute, so the two-minute storage timeout sees four of them and names
+  the last. With the client's three-minute default the first would have
+  arrived after the statement failed, and the timeout could only report a
+  request pending.
+- Under `Bound::Attempts` the read layer spends at most six attempts on a
+  body, each bounded by the client's window, plus about three seconds of
+  backoff; a request failure passes up at once. Under `Bound::Caller` it has
+  no bound of its own: the statement's storage timeout or interrupt is the
+  bound, as it is for SlateDB.
 - SlateDB has no bound on an opened store. The bound is the caller's
   storage timeout or cancellation, or an operator restoring the store.
 
 Because each failure class has one owner, an operation's worst case is that
-owner's bound, not a product of the layers'. Before this contract the body
-layer also retried request failures, so a data-file read against a store that
-was down spent six client budgets, about twenty minutes, before failing.
+owner's bound, not a product of the layers'. Before this contract the read
+layer retried request failures six times under no outer bound, so a
+data-file read against a store that was down spent six client budgets, about
+twenty minutes, before failing; now the statement's timeout is the only
+figure, and the layers beneath it retry until it fires.
 
 ### Cancellation
 
@@ -781,7 +796,11 @@ default; an explicit zero waits without bound. The timeout is the
 extension's, not the core's: the core keeps retrying as the layers above
 specify, and a pure-Rust host chooses its own bound.
 
-The attach wraps the catalog store, the log store, and the data store in a
+With the client's retry window shorter than the timeout, every layer beneath
+the statement can retry without bound and the timeout is the one number a
+user reasons about: a foreground read fails with the store's last reported
+error after the timeout, however many layers retried it on the way. The
+attach wraps the catalog store, the log store, and the data store in a
 `StorageHealth` observer (`crates/moraine-duckdb/src/storage_health.rs`)
 beneath every retrying layer, so each attempt a layer makes is a request the
 observer sees. It records the requests in flight, the instant of the last
@@ -811,11 +830,11 @@ would turn a recoverable stall into a reopen.
 
 ### Diagnostics
 
-- The body layer warns on every retry with `location`, `attempt`, `delay_ms`,
-  and the error, and once more when it spends every attempt, with `attempts`
-  and `elapsed_ms` beside the last error.
+- The read layer warns on every retry with `location`, `attempt`, `delay_ms`,
+  and the error, and once more when a bounded read spends every attempt, with
+  `attempts` and `elapsed_ms` beside the last error.
 - The client's surfaced error carries its own accounting: `after N retries,
-  max_retries: 10, retry_timeout: 180s`.
+  max_retries: 10, retry_timeout: 30s`.
 - SlateDB reports each of its retries at `info` through the `log` facade, as
   `retrying object store operation [error=..., duration=...]`. The extension
   buffers `log` records beside its own events (`capture_log_records` in
@@ -854,8 +873,10 @@ settable is a question for after this contract has run in production.
   after six attempts; a failure before the body, and a missing object, are
   reported after one attempt; a ranged read passes through.
 - `crates/moraine/src/data_file/data_store/tests.rs`: a data-file read and a
-  range batch take a dropped body again and leave a request failure to the
-  store; a sidecar write is one request.
+  range batch take a dropped body again; a foreground read and batch outlast
+  more request failures than a body gets attempts, and a missing file is not
+  retried; a background read and batch leave a request failure to their lane;
+  a sidecar write is one request.
 - `crates/moraine/src/catalog/handle/reader_scopes/tests.rs`: a reader
   generation opened after the attach is refused its checkpoint on the store's
   first answer, and outlasts transient write failures.
@@ -891,6 +912,13 @@ settable is a question for after this contract has run in production.
 - **Cap SlateDB's retries for every store.** Rejected: a long outage would close
   a running writer and force a reopen, which is the failure upstream designed
   the unbounded default to avoid.
+- **Keep the client's three-minute window.** Rejected: nested under a
+  two-minute statement timeout it never reports, so the timeout can name only
+  a pending request, no retry is logged, and the client's count is dead
+  configuration. Removing the client's retries instead was also rejected:
+  SlateDB's one-second ceiling is the right cadence for noticing recovery and
+  the wrong one for a throttling bucket, which the client's doubling backoff
+  respects.
 - **Close the store after a long unbroken outage.** Deferred: no acknowledged
   commit depends on the background work that would keep retrying, and a close
   turns a stall an operator can end into a reopen. The statement's storage

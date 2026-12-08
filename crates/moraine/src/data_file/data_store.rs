@@ -147,6 +147,16 @@ impl DataStore {
         self.background
     }
 
+    /// A foreground read is bounded by the statement waiting on it and by
+    /// nothing else; a background lane reschedules a failed read itself.
+    fn retry_bound(&self) -> retry::Bound {
+        if self.background {
+            retry::Bound::Attempts
+        } else {
+            retry::Bound::Caller
+        }
+    }
+
     /// The store itself, as it was handed over. A read taken from it
     /// directly carries none of the retries this type wraps its own
     /// data-file reads in.
@@ -180,7 +190,7 @@ impl DataStore {
 
     /// One admitted read of `range`, body included.
     async fn fetch(&self, path: &Path, range: Range<u64>) -> object_store::Result<Bytes> {
-        retry::retrying("a data-file read", path, || async {
+        retry::retrying("a data-file read", path, self.retry_bound(), || async {
             let result = crate::telemetry::storage::get(
                 self.store.as_ref(),
                 path,
@@ -209,7 +219,7 @@ impl DataStore {
         let bytes = ADMISSION
             .run(
                 self.background,
-                retry::retrying("a sidecar read", path, || async {
+                retry::retrying("a sidecar read", path, self.retry_bound(), || async {
                     let result =
                         crate::telemetry::storage::get(self.store.as_ref(), path, options.clone())
                             .await

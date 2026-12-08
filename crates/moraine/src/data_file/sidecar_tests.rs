@@ -306,7 +306,9 @@ async fn publication_probe_reports_io_errors_instead_of_absence() {
     let objects = std::sync::Arc::new(
         object_store::local::LocalFileSystem::new_with_prefix(root.path()).unwrap(),
     );
-    let store = super::DataStore::new(objects);
+    // The publication lane's store: a foreground store would retry the
+    // error until its caller stopped waiting.
+    let store = super::DataStore::new(objects).background();
     let path = Path::from("table/data-0.parquet");
     assert!(
         sidecar::is_published(&store, &path, identity())

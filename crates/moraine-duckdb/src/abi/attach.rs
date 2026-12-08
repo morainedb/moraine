@@ -8,7 +8,9 @@ use std::{
 };
 
 use moraine::CatalogOptions;
-use object_store::{ObjectStore, aws::AmazonS3Builder, local::LocalFileSystem, memory::InMemory};
+use object_store::{
+    ObjectStore, RetryConfig, aws::AmazonS3Builder, local::LocalFileSystem, memory::InMemory,
+};
 use tracing::{info, warn};
 
 use super::{
@@ -276,6 +278,11 @@ impl StoreKind {
     }
 }
 
+/// How long the S3 client keeps retrying one request before reporting its
+/// failure. Shorter than the default storage timeout, so the failure is
+/// reported, logged, and retried above well inside a statement's wait.
+const CLIENT_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// The configured S3 bucket, with the credentials a secret supplied and
 /// whatever the bucket's own name settles.
 pub(super) fn s3_builder(bucket: &str, s3: Option<&S3Creds>) -> AmazonS3Builder {
@@ -286,7 +293,10 @@ pub(super) fn s3_builder(bucket: &str, s3: Option<&S3Creds>) -> AmazonS3Builder 
     } else {
         AmazonS3Builder::from_env()
     };
-    let mut builder = base.with_bucket_name(bucket);
+    let mut builder = base.with_bucket_name(bucket).with_retry(RetryConfig {
+        retry_timeout: CLIENT_RETRY_WINDOW,
+        ..RetryConfig::default()
+    });
     // A directory bucket is addressed zonally and signed with a session
     // token, which is a different request shape rather than an option: the
     // name is what says so, and AWS reserves the suffix for it.

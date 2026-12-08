@@ -2422,8 +2422,9 @@ async fn a_data_file_read_whose_body_dies_partway_is_taken_again() {
     assert_eq!(flaky.reads(), 3, "two dropped bodies, then the whole range");
 }
 
-/// A body that never settles surfaces its own error, once the read's
-/// budget is spent.
+/// A body that never settles under a background read surfaces its own
+/// error once the read's budget is spent; a foreground read is bounded by
+/// its caller instead.
 #[tokio::test(start_paused = true)]
 async fn a_data_file_body_that_never_settles_surfaces_its_error() {
     let flaky = Arc::new(DroppedBodies::new(usize::MAX));
@@ -2433,7 +2434,7 @@ async fn a_data_file_body_that_never_settles_surfaces_its_error() {
         .put(&path, PutPayload::from_static(b"parquet bytes"))
         .await
         .unwrap();
-    let data = DataStore::new(Arc::clone(&flaky) as Arc<dyn ObjectStore>);
+    let data = DataStore::new(Arc::clone(&flaky) as Arc<dyn ObjectStore>).background();
 
     let error = data.read_range(&path, 0..7).await.unwrap_err();
 

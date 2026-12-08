@@ -1,12 +1,13 @@
-//! Reads taken again when their body dies under them.
+//! Reads taken again when they fail under their caller.
 //!
-//! The store's own client retries a request that fails before any body
-//! arrives, so nothing here does: a second owner of that failure would
-//! multiply its budget. A body that dies or ends short after the headers
-//! arrived is the one failure that client never sees, and [`retrying`]
-//! takes such a read again. A caller that owns its own reads, a data
-//! file's, calls it directly; the store SlateDB is handed does not, so
-//! [`Store`] wraps it.
+//! A body that dies or ends short after the headers arrived is the one
+//! failure the store's own client never sees, and [`retrying`] takes such
+//! a read again wherever it runs. A failure before the body is the
+//! client's, and above it the layer that bounds the read decides: on the
+//! store SlateDB is handed, [`Store`] passes it to SlateDB's own retries;
+//! on a foreground data-file read, whose only bound is the statement that
+//! waits on it, [`retrying`] takes it again until that caller stops
+//! waiting.
 
 use std::{
     sync::Arc,
@@ -25,9 +26,9 @@ pub(crate) mod opening;
 #[cfg(test)]
 pub(crate) mod test_stores;
 
-/// Attempts one read is given before its error surfaces; the first is not
-/// a retry.
-const MAX_READ_ATTEMPTS: u32 = 6;
+/// Attempts one body is given under [`Bound::Attempts`] before its error
+/// surfaces; the first is not a retry.
+pub(crate) const MAX_READ_ATTEMPTS: u32 = 6;
 
 /// Delay before a read's second attempt; each further one doubles it, up
 /// to [`MAX_READ_DELAY`].
@@ -39,13 +40,25 @@ const MAX_READ_DELAY: Duration = Duration::from_secs(2);
 /// Where a read attempt failed, which decides whose failure it is.
 #[derive(Debug)]
 pub(crate) enum Failure {
-    /// Before any body arrived. The store's own client retries these, so
-    /// the error surfaces as it came.
+    /// Before any body arrived, after the store's own client gave up on
+    /// it. Taken again only under [`Bound::Caller`].
     Request(object_store::Error),
     /// While the body streamed, or in a body that ended short of what the
     /// store said it served. Nothing below sees that, so the read is taken
     /// again.
     Body(object_store::Error),
+}
+
+/// What ends a read's retries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Bound {
+    /// Bodies alone, up to [`MAX_READ_ATTEMPTS`]; a request failure passes
+    /// to the layer above, which retries it. For reads a layer above
+    /// bounds, or no caller waits on.
+    Attempts,
+    /// Every transient failure, until the caller stops waiting. For a
+    /// read a statement waits on and nothing else bounds.
+    Caller,
 }
 
 impl Failure {
@@ -56,12 +69,12 @@ impl Failure {
     }
 }
 
-/// Runs `attempt` until it succeeds, fails on its request, fails its body
-/// terminally, or spends [`MAX_READ_ATTEMPTS`]. `what` names the read in
-/// the retry warnings.
+/// Runs `attempt` until it succeeds, fails terminally, or reaches `bound`.
+/// `what` names the read in the retry warnings.
 pub(crate) async fn retrying<T, F, Fut>(
     what: &str,
     location: &Path,
+    bound: Bound,
     attempt: F,
 ) -> object_store::Result<T>
 where
@@ -69,34 +82,42 @@ where
     Fut: Future<Output = Result<T, Failure>>,
 {
     let started = Instant::now();
-    for spent in 1..MAX_READ_ATTEMPTS {
-        match attempt().await {
+    let mut spent = 1;
+    loop {
+        let failure = match attempt().await {
             Ok(read) => return Ok(read),
-            Err(Failure::Body(error)) if transient(&error) => {
-                let delay = read_backoff(spent);
-                warn!(
-                    %location,
-                    attempt = spent,
-                    delay_ms = delay.as_millis(),
-                    error = %error,
-                    "{what} lost its body partway; taking it again"
-                );
-                tokio::time::sleep(delay).await;
-            }
-            Err(failure) => return Err(failure.into_error()),
+            Err(failure) => failure,
+        };
+        let (error, lost) = match (&failure, bound) {
+            (Failure::Request(_), Bound::Attempts) => return Err(failure.into_error()),
+            (Failure::Request(error), Bound::Caller) => (error, "failed before its body"),
+            (Failure::Body(error), _) => (error, "lost its body partway"),
+        };
+        if !transient(error) {
+            return Err(failure.into_error());
         }
-    }
-    attempt().await.map_err(|failure| {
-        let error = failure.into_error();
+        if bound == Bound::Attempts && spent >= MAX_READ_ATTEMPTS {
+            warn!(
+                %location,
+                attempts = spent,
+                elapsed_ms = started.elapsed().as_millis(),
+                error = %error,
+                "{what} spent every attempt; reporting the last error"
+            );
+            return Err(failure.into_error());
+        }
+
+        let delay = read_backoff(spent);
         warn!(
             %location,
-            attempts = MAX_READ_ATTEMPTS,
-            elapsed_ms = started.elapsed().as_millis(),
+            attempt = spent,
+            delay_ms = delay.as_millis(),
             error = %error,
-            "{what} spent every attempt; reporting the last error"
+            "{what} {lost}; taking it again"
         );
-        error
-    })
+        tokio::time::sleep(delay).await;
+        spent += 1;
+    }
 }
 
 /// Drains `result`'s body as one read attempt: a body that fails partway,
@@ -130,7 +151,7 @@ fn read_backoff(spent: u32) -> Duration {
         .min(MAX_READ_DELAY)
 }
 
-/// Whether a body failure is worth another attempt: everything except the
+/// Whether a failure is worth another attempt: everything except the
 /// terminal answers a store gives about the object itself, the operation,
 /// or the credentials.
 fn transient(error: &object_store::Error) -> bool {
@@ -230,7 +251,10 @@ impl ObjectStore for Store {
         if options.head || options.range.is_some() {
             return crate::telemetry::storage::get(self.inner.as_ref(), location, options).await;
         }
-        retrying("a read", location, || self.read(location, options.clone())).await
+        retrying("a read", location, Bound::Attempts, || {
+            self.read(location, options.clone())
+        })
+        .await
     }
 
     fn delete_stream(
