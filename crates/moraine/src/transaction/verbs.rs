@@ -2670,11 +2670,12 @@ impl Transaction {
     }
 
     /// Merges live data files into files the caller already wrote. Each
-    /// source's records go outright, with its statistics and delete files,
-    /// and its file is scheduled for removal; the outputs are registered
-    /// backdated as flushed files are, keeping the sources' row ids and
-    /// snapshots so time travel reads them in place of the sources. Row
-    /// counts are unchanged; the table's bytes move from sources to outputs.
+    /// source's records go outright, with its statistics, delete files, and
+    /// inlined deletions, and its file is scheduled for removal; the outputs
+    /// are registered backdated as flushed files are, keeping the sources'
+    /// row ids and snapshots so time travel reads them in place of the
+    /// sources. Row counts are unchanged; the table's bytes move from
+    /// sources to outputs.
     ///
     /// # Errors
     ///
@@ -2881,9 +2882,13 @@ impl Transaction {
         Ok(DataFileId::new(data_file_id))
     }
 
-    /// Removes a data file's record, statistics, and delete files without
-    /// history mirrors.
+    /// Removes a data file's record, statistics, delete files, and inlined
+    /// deletions without history mirrors.
     fn remove_data_file_outright(&mut self, table: TableId, file: DataFileId) {
+        self.inline_ops.push(InlineStage::FileDeleteRemoval {
+            table_id: table.get(),
+            data_file_id: file.get(),
+        });
         let cascaded: Vec<u64> = self
             .state
             .delete_files_targeting(table.get(), file.get())
