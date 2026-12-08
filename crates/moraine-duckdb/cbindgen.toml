@@ -45,6 +45,7 @@ enum {
 	MORAINE_UNSUPPORTED = 14,
 	MORAINE_OPEN_RACED = 15,
 	MORAINE_COMMIT_OUTCOME_UNKNOWN = 16,
+	MORAINE_STORAGE_UNAVAILABLE = 17,
 };
 """
 
@@ -72,6 +73,7 @@ exclude = [
     "UNSUPPORTED",
     "OPEN_RACED",
     "COMMIT_OUTCOME_UNKNOWN",
+    "STORAGE_UNAVAILABLE",
     # `logging::levels` mirrors DuckDB's own `LogLevel` values for the sink
     # to forward. Exported, these become `#define ERROR 50` and friends in a
     # header DuckDB's C++ includes — the very collision DuckDB's own logging

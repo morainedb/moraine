@@ -29,6 +29,7 @@ use std::ffi::{CString, c_char};
 /// | [`INTERNAL`](codes::INTERNAL) | a panic was caught at the FFI boundary | `InternalException` |
 /// | [`COMMIT_OUTCOME_UNKNOWN`](codes::COMMIT_OUTCOME_UNKNOWN) | unacknowledged commit; reconcile before resubmitting | `IOException` |
 /// | [`INTERRUPTED`](codes::INTERRUPTED) | cancellation — the call's interrupt probe cancelled the read in flight (or about to start) on this handle | `InterruptException` |
+/// | [`STORAGE_UNAVAILABLE`](codes::STORAGE_UNAVAILABLE) | the call waited its storage timeout on a store that answered nothing; the message carries the last failure or the requests pending | `IOException` |
 pub mod codes {
     /// Success; no error occurred.
     pub const OK: i32 = 0;
@@ -75,6 +76,9 @@ pub mod codes {
     /// A commit may have landed; retain its files and reconcile before
     /// resubmitting.
     pub const COMMIT_OUTCOME_UNKNOWN: i32 = 16;
+    /// The call waited its storage timeout on a store that answered
+    /// nothing. ABI-layer only.
+    pub const STORAGE_UNAVAILABLE: i32 = 17;
 }
 
 /// Fixed message for a caught panic; never derived from the panic
@@ -135,6 +139,15 @@ impl AbiError {
         Self::new(
             codes::INTERRUPTED,
             format!("moraine-duckdb: operation outran the {deadline:?} statement deadline"),
+        )
+    }
+
+    /// The error a call reports when it waited its storage timeout on a
+    /// store that answered nothing.
+    pub(crate) fn storage_unavailable(stall: &crate::storage_health::StorageStall) -> Self {
+        Self::new(
+            codes::STORAGE_UNAVAILABLE,
+            format!("moraine-duckdb: {stall}"),
         )
     }
 
@@ -311,6 +324,7 @@ mod tests {
             ("UNSUPPORTED", codes::UNSUPPORTED),
             ("OPEN_RACED", codes::OPEN_RACED),
             ("COMMIT_OUTCOME_UNKNOWN", codes::COMMIT_OUTCOME_UNKNOWN),
+            ("STORAGE_UNAVAILABLE", codes::STORAGE_UNAVAILABLE),
         ];
 
         assert_eq!(

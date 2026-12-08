@@ -38,6 +38,7 @@ enum {
 	MORAINE_UNSUPPORTED = 14,
 	MORAINE_OPEN_RACED = 15,
 	MORAINE_COMMIT_OUTCOME_UNKNOWN = 16,
+	MORAINE_STORAGE_UNAVAILABLE = 17,
 };
 
 
@@ -1497,6 +1498,12 @@ void moraine_error_free(char *message);
 // the handle's worker pool is that count clamped to `[2, 8]`, with `0`
 // taking the floor. The size is fixed for the handle's life.
 //
+// `storage_timeout_ms` is how long this attach and every cancellable call
+// on its handle wait on stores that answer nothing before failing with
+// [`codes::STORAGE_UNAVAILABLE`]; `0` takes the default of two minutes,
+// and `u64::MAX` waits without bound. It covers the catalog, log, and
+// data stores alike.
+//
 // Cancellable via `probe`/`probe_ctx`, exactly as the read entry points
 // are. A cancelled attach returns [`codes::INTERRUPTED`], writes no
 // handle, and leaves nothing attached; it may still have fenced a writer
@@ -1516,10 +1523,11 @@ void moraine_error_free(char *message);
 // valid [`MoraineS3Config`].
 // `cache_size_bytes`, `cache_memory_bytes`, `cache_puts`,
 // `cache_compaction_puts`, `flush_on_commit`, `reader_poll_interval_ms`,
-// and `host_threads` are unconstrained. `probe`, if non-null, must be safe to
-// call with `probe_ctx` from any thread. `out` must be a valid, writable `*mut
-// *mut MoraineCatalogHandle`. `err`, if non-null, must be a valid, writable
-// [`MoraineError`]. All for the duration of this call.
+// `host_threads`, and `storage_timeout_ms` are unconstrained. `probe`, if
+// non-null, must be safe to call with `probe_ctx` from any thread. `out` must
+// be a valid, writable `*mut *mut MoraineCatalogHandle`. `err`, if non-null,
+// must be a valid, writable [`MoraineError`]. All for the duration of this
+// call.
 int32_t moraine_attach_with_options(const char *path,
                                     const struct MoraineS3Config *s3,
                                     bool read_only,
@@ -1537,6 +1545,7 @@ int32_t moraine_attach_with_options(const char *path,
                                     const struct MoraineWalStore *wal,
                                     const char *checkpoint,
                                     uint64_t host_threads,
+                                    uint64_t storage_timeout_ms,
                                     MoraineInterruptProbe probe,
                                     void *probe_ctx,
                                     struct MoraineCatalogHandle **out,

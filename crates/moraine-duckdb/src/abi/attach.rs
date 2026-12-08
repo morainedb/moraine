@@ -8,7 +8,9 @@ use std::{
 };
 
 use moraine::CatalogOptions;
-use object_store::{ObjectStore, aws::AmazonS3Builder, local::LocalFileSystem, memory::InMemory};
+use object_store::{
+    ObjectStore, RetryConfig, aws::AmazonS3Builder, local::LocalFileSystem, memory::InMemory,
+};
 use tracing::{info, warn};
 
 use super::{
@@ -22,8 +24,9 @@ use crate::{
     error::{AbiError, MoraineError, codes},
     runtime::{
         AttachedCatalog, CANCELLED_ATTACH_SHUTDOWN, DataFiles, DataSlot, MoraineCatalogHandle,
-        MoraineInterruptProbe, block_on_cancellable_in, new_runtime,
+        MoraineInterruptProbe, StorageWatch, block_on_cancellable_in, new_runtime,
     },
+    storage_health::StorageHealth,
 };
 
 /// Mirrors the C `MoraineS3Config`: S3 credentials for an `s3://` store,
@@ -275,6 +278,11 @@ impl StoreKind {
     }
 }
 
+/// How long the S3 client keeps retrying one request before reporting its
+/// failure. Shorter than the default storage timeout, so the failure is
+/// reported, logged, and retried above well inside a statement's wait.
+const CLIENT_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// The configured S3 bucket, with the credentials a secret supplied and
 /// whatever the bucket's own name settles.
 pub(super) fn s3_builder(bucket: &str, s3: Option<&S3Creds>) -> AmazonS3Builder {
@@ -285,7 +293,10 @@ pub(super) fn s3_builder(bucket: &str, s3: Option<&S3Creds>) -> AmazonS3Builder 
     } else {
         AmazonS3Builder::from_env()
     };
-    let mut builder = base.with_bucket_name(bucket);
+    let mut builder = base.with_bucket_name(bucket).with_retry(RetryConfig {
+        retry_timeout: CLIENT_RETRY_WINDOW,
+        ..RetryConfig::default()
+    });
     // A directory bucket is addressed zonally and signed with a session
     // token, which is a different request shape rather than an option: the
     // name is what says so, and AWS reserves the suffix for it.
@@ -447,6 +458,8 @@ pub(super) struct DataStoreArguments<'a> {
     pub(super) wal_store: Option<&'a moraine::WalStore>,
     pub(super) read_only: bool,
     pub(super) s3_creds: Option<&'a S3Creds<'a>>,
+    /// Observes the data store beside the attach's other stores.
+    pub(super) health: &'a Arc<StorageHealth>,
 }
 
 /// What adopting a data root the lake records after attach takes: the
@@ -455,6 +468,7 @@ pub(crate) struct DataSource {
     store_path: String,
     wal_store: Option<moraine::WalStore>,
     s3: Option<OwnedS3Creds>,
+    health: Arc<StorageHealth>,
 }
 
 /// Refuses a data root nested with the catalog store or the log store,
@@ -464,11 +478,15 @@ pub(crate) fn adopt_data_root(source: &DataSource, root: &str) -> Result<DataFil
     refuse_overlapping_data_path(&source.store_path, root)?;
     refuse_wal_store_in_data_path(source.wal_store.as_ref(), root)?;
     let s3 = source.s3.as_ref().map(OwnedS3Creds::borrow);
-    open_data_files(root, s3.as_ref())
+    open_data_files(root, s3.as_ref(), &source.health)
 }
 
 /// Opens the data root with its bucket-relative key prefix.
-fn open_data_files(path: &str, s3_creds: Option<&S3Creds>) -> Result<DataFiles, AbiError> {
+fn open_data_files(
+    path: &str,
+    s3_creds: Option<&S3Creds>,
+    health: &Arc<StorageHealth>,
+) -> Result<DataFiles, AbiError> {
     let (kind, prefix) = StoreKind::from_path(path)?;
     if matches!(kind, StoreKind::LocalFile) {
         std::fs::create_dir_all(path).map_err(|error| {
@@ -481,7 +499,7 @@ fn open_data_files(path: &str, s3_creds: Option<&S3Creds>) -> Result<DataFiles, 
         let store = LocalFileSystem::new();
         return Ok(DataFiles {
             store: Some(moraine::DataStore::with_cache_identity(
-                Arc::new(store),
+                health.observe(Arc::new(store)),
                 moraine::CacheIdentity::unrooted_local(),
             )),
             prefix: prefix.to_string(),
@@ -489,7 +507,10 @@ fn open_data_files(path: &str, s3_creds: Option<&S3Creds>) -> Result<DataFiles, 
     }
     let (store, identity) = kind.open(path, s3_creds)?;
     Ok(DataFiles {
-        store: Some(moraine::DataStore::with_cache_identity(store, identity)),
+        store: Some(moraine::DataStore::with_cache_identity(
+            health.observe(store),
+            identity,
+        )),
         prefix,
     })
 }
@@ -519,6 +540,7 @@ fn resolve_data_store(
         wal_store,
         read_only,
         s3_creds,
+        health,
     } = arguments;
     let recorded = runtime
         .block_on(moraine::ffi_support::catalog_read::global_option(
@@ -561,7 +583,7 @@ fn resolve_data_store(
     if runtime.block_on(lake_is_encrypted(catalog.reads()))? {
         return Ok(Some(DataFiles::default()));
     }
-    open_data_files(&root, s3_creds).map(Some)
+    open_data_files(&root, s3_creds, health).map(Some)
 }
 
 /// Turns an opened catalog into the handle the caller gets, resolving the
@@ -571,12 +593,14 @@ fn handle_for_catalog(
     runtime: tokio::runtime::Runtime,
     catalog: AttachedCatalog,
     log_id: crate::logging::HandleId,
+    storage: Option<StorageWatch>,
     arguments: DataStoreArguments<'_>,
 ) -> Result<Box<MoraineCatalogHandle>, AbiError> {
     let source = DataSource {
         store_path: arguments.store_path.to_owned(),
         wal_store: arguments.wal_store.cloned(),
         s3: arguments.s3_creds.map(S3Creds::to_owned),
+        health: Arc::clone(arguments.health),
     };
     let resolved = match resolve_data_store(&runtime, &catalog, arguments) {
         Ok(resolved) => resolved,
@@ -589,6 +613,7 @@ fn handle_for_catalog(
 
     let mut handle = MoraineCatalogHandle::new(runtime, catalog, log_id);
     handle.data = Arc::new(DataSlot::new(resolved, source));
+    handle.storage = storage;
     handle.spawn_backfill_at_attach();
     Ok(Box::new(handle))
 }
@@ -709,6 +734,12 @@ fn flush_interval_option(flush_interval_ms: u64) -> Option<std::time::Duration> 
 /// the handle's worker pool is that count clamped to `[2, 8]`, with `0`
 /// taking the floor. The size is fixed for the handle's life.
 ///
+/// `storage_timeout_ms` is how long this attach and every cancellable call
+/// on its handle wait on stores that answer nothing before failing with
+/// [`codes::STORAGE_UNAVAILABLE`]; `0` takes the default of two minutes,
+/// and `u64::MAX` waits without bound. It covers the catalog, log, and
+/// data stores alike.
+///
 /// Cancellable via `probe`/`probe_ctx`, exactly as the read entry points
 /// are. A cancelled attach returns [`codes::INTERRUPTED`], writes no
 /// handle, and leaves nothing attached; it may still have fenced a writer
@@ -728,10 +759,11 @@ fn flush_interval_option(flush_interval_ms: u64) -> Option<std::time::Duration> 
 /// valid [`MoraineS3Config`].
 /// `cache_size_bytes`, `cache_memory_bytes`, `cache_puts`,
 /// `cache_compaction_puts`, `flush_on_commit`, `reader_poll_interval_ms`,
-/// and `host_threads` are unconstrained. `probe`, if non-null, must be safe to
-/// call with `probe_ctx` from any thread. `out` must be a valid, writable `*mut
-/// *mut MoraineCatalogHandle`. `err`, if non-null, must be a valid, writable
-/// [`MoraineError`]. All for the duration of this call.
+/// `host_threads`, and `storage_timeout_ms` are unconstrained. `probe`, if
+/// non-null, must be safe to call with `probe_ctx` from any thread. `out` must
+/// be a valid, writable `*mut *mut MoraineCatalogHandle`. `err`, if non-null,
+/// must be a valid, writable [`MoraineError`]. All for the duration of this
+/// call.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_lines)]
 pub unsafe extern "C" fn moraine_attach_with_options(
@@ -752,6 +784,7 @@ pub unsafe extern "C" fn moraine_attach_with_options(
     wal: *const MoraineWalStore,
     checkpoint: *const c_char,
     host_threads: u64,
+    storage_timeout_ms: u64,
     probe: MoraineInterruptProbe,
     probe_ctx: *mut c_void,
     out: *mut *mut MoraineCatalogHandle,
@@ -781,6 +814,11 @@ pub unsafe extern "C" fn moraine_attach_with_options(
         let s3_creds = unsafe { borrow_s3_creds(s3) };
 
         let (object_store, cache_identity) = store_kind.open(path_str, s3_creds.as_ref())?;
+        // Below every retrying layer, so each attempt they make is a
+        // request the watch sees.
+        let health = Arc::new(StorageHealth::default());
+        let object_store = health.observe(object_store);
+        let storage = StorageWatch::from_milliseconds(Arc::clone(&health), storage_timeout_ms);
         // Allocated before the runtime so its worker threads are tagged
         // from their first instant.
         let log_id = crate::logging::allocate_handle_id();
@@ -790,7 +828,9 @@ pub unsafe extern "C" fn moraine_attach_with_options(
         // SAFETY: `data_path` validity is this function's own safety contract.
         let data_path_arg = unsafe { opt_borrow_str(data_path, "data_path") }?.map(str::to_owned);
         // SAFETY: `wal` validity is this function's own safety contract.
-        let wal_store = unsafe { borrow_wal_store(wal) }?;
+        let wal_store = unsafe { borrow_wal_store(wal) }?.map(|wal| {
+            moraine::WalStore::new(wal.name(), health.observe(wal.object_store().clone()))
+        });
 
         // Checked before the open, which records `data_path` and the log
         // store when it bootstraps a fresh store. `resolve_data_store`
@@ -834,6 +874,7 @@ pub unsafe extern "C" fn moraine_attach_with_options(
                     probe,
                     probe_ctx,
                     moraine::Catalog::open_read_only(object_store, options),
+                    storage.as_ref(),
                 )
                 .map(AttachedCatalog::Reader)
                 // A read-only attach never bootstraps, so a fresh store fails
@@ -845,6 +886,7 @@ pub unsafe extern "C" fn moraine_attach_with_options(
                     probe,
                     probe_ctx,
                     moraine::Catalog::open(object_store, options),
+                    storage.as_ref(),
                 )
                 .map(AttachedCatalog::Writer)
             }
@@ -859,12 +901,14 @@ pub unsafe extern "C" fn moraine_attach_with_options(
             runtime,
             catalog,
             log_id,
+            storage,
             DataStoreArguments {
                 store_path: path_str,
                 data_path_arg,
                 wal_store: wal_store.as_ref(),
                 read_only,
                 s3_creds: s3_creds.as_ref(),
+                health: &health,
             },
         )
     };
@@ -923,6 +967,7 @@ pub unsafe extern "C" fn moraine_attach_with_wal_store(
             wal,
             checkpoint,
             host_threads,
+            0,
             probe,
             probe_ctx,
             out,

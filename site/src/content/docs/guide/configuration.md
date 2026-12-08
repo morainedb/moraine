@@ -58,6 +58,7 @@ prefix.
 |---|---|---|
 | `META_CHECKPOINT` | Unset | Pin a read-only attach to a SlateDB checkpoint id: a fixed cut that never sees later commits. Requires `READ_ONLY`. |
 | `META_READER_POLL_INTERVAL_MS` | 10000 | How stale a read-only attach may be before it looks for new commits. |
+| `META_STORAGE_TIMEOUT_MS` | 120000 | How long the attach and each statement wait on object storage that answers nothing before failing. Zero waits without bound. |
 | `META_FLUSH_INTERVAL_MS` | 100 | Minimum spacing between two write-ahead-log flushes. |
 | `META_FLUSH_ON_COMMIT` | false | Flush on every commit, one PUT each, whatever the interval. |
 | `META_WAL_PATH` | The catalog store | A separate object store for the write-ahead log. Recorded in the lake; every attach must name the same one. |

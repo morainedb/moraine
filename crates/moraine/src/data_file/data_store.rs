@@ -1,5 +1,6 @@
 //! The object store data files live in, named once for the caches, and
-//! read through the retries a blipping transport needs.
+//! read whole or taken again: a body that dies partway is re-read here,
+//! while a request that fails is the store's own client's to retry.
 
 use std::{
     future::Future,
@@ -146,6 +147,16 @@ impl DataStore {
         self.background
     }
 
+    /// A foreground read is bounded by the statement waiting on it and by
+    /// nothing else; a background lane reschedules a failed read itself.
+    fn retry_bound(&self) -> retry::Bound {
+        if self.background {
+            retry::Bound::Attempts
+        } else {
+            retry::Bound::Caller
+        }
+    }
+
     /// The store itself, as it was handed over. A read taken from it
     /// directly carries none of the retries this type wraps its own
     /// data-file reads in.
@@ -158,8 +169,8 @@ impl DataStore {
         self.identity
     }
 
-    /// Reads `range` of the file at `path`, taking the whole read again
-    /// when the transport under it fails partway.
+    /// Reads `range` of the file at `path`, taking the read again when its
+    /// body dies partway.
     pub(crate) async fn read_range(
         &self,
         path: &Path,
@@ -172,24 +183,27 @@ impl DataStore {
         })?;
         let reservation = MemoryReservation::reserve(bytes).map_err(memory_error)?;
         let bytes = ADMISSION
-            .run(
-                self.background,
-                retry::retrying("a data-file read", path, || async {
-                    crate::telemetry::storage::get(
-                        self.store.as_ref(),
-                        path,
-                        object_store::GetOptions {
-                            range: Some(object_store::GetRange::Bounded(range.clone())),
-                            ..Default::default()
-                        },
-                    )
-                    .await?
-                    .bytes()
-                    .await
-                }),
-            )
+            .run(self.background, self.fetch(path, range))
             .await?;
         reservation.into_bytes(bytes).map_err(memory_error)
+    }
+
+    /// One admitted read of `range`, body included.
+    async fn fetch(&self, path: &Path, range: Range<u64>) -> object_store::Result<Bytes> {
+        retry::retrying("a data-file read", path, self.retry_bound(), || async {
+            let result = crate::telemetry::storage::get(
+                self.store.as_ref(),
+                path,
+                object_store::GetOptions {
+                    range: Some(object_store::GetRange::Bounded(range.clone())),
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(retry::Failure::Request)?;
+            retry::body(result, path).await
+        })
+        .await
     }
 
     /// Reads at most `len` bytes from the start of `path`, returning what
@@ -205,33 +219,31 @@ impl DataStore {
         let bytes = ADMISSION
             .run(
                 self.background,
-                retry::retrying("a sidecar read", path, || async {
-                    crate::telemetry::storage::get(self.store.as_ref(), path, options.clone())
-                        .await?
-                        .bytes()
-                        .await
+                retry::retrying("a sidecar read", path, self.retry_bound(), || async {
+                    let result =
+                        crate::telemetry::storage::get(self.store.as_ref(), path, options.clone())
+                            .await
+                            .map_err(retry::Failure::Request)?;
+                    retry::body(result, path).await
                 }),
             )
             .await?;
         reservation.into_bytes(bytes).map_err(memory_error)
     }
 
-    /// Replaces whatever is at `path`. A sidecar's contents are a function
-    /// of the file it describes, so a racing writer writes the same bytes.
+    /// Replaces whatever is at `path`, in one request. A sidecar's contents
+    /// are a function of the file it describes, so a racing writer writes
+    /// the same bytes.
     pub(crate) async fn write(&self, path: &Path, bytes: Bytes) -> object_store::Result<()> {
         ADMISSION
-            .run(
-                self.background,
-                retry::retrying("a sidecar write", path, || {
-                    self.store.put(path, bytes.clone().into())
-                }),
-            )
+            .run(self.background, self.store.put(path, bytes.into()))
             .await
             .map(|_| ())
     }
 
-    /// [`Self::read_range`] over several ranges in one request, so the
-    /// store can still coalesce adjacent chunks.
+    /// [`Self::read_range`] over several ranges, coalesced across the
+    /// distance `object_store`'s own HTTP stores coalesce, so each request
+    /// is one read whose body is this type's to take again.
     pub(crate) async fn read_ranges(
         &self,
         path: &Path,
@@ -254,9 +266,16 @@ impl DataStore {
         let bytes = ADMISSION
             .run(
                 self.background,
-                retry::retrying("a data-file read", path, || {
-                    crate::telemetry::storage::ranges(self.store.as_ref(), path, ranges)
-                }),
+                crate::telemetry::storage::ranges(
+                    self.store.as_ref(),
+                    path,
+                    ranges,
+                    object_store::coalesce_ranges(
+                        ranges,
+                        |range| self.fetch(path, range),
+                        object_store::OBJECT_STORE_COALESCE_DEFAULT,
+                    ),
+                ),
             )
             .await?;
         let actual = bytes

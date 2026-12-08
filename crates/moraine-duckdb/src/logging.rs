@@ -481,7 +481,65 @@ pub fn install() {
     INSTALLED.get_or_init(|| {
         // `try_init` fails only when a global subscriber already exists.
         let _ = tracing_subscriber::registry().with(BufferLayer).try_init();
+        capture_log_records();
     });
+}
+
+/// Buffers the `log` records moraine's dependencies emit, once per
+/// process: SlateDB reports its storage retries that way. Records below
+/// the dependency floor are dropped at the macro, and a host that already
+/// installed a logger wins.
+fn capture_log_records() {
+    static CAPTURED: OnceLock<()> = OnceLock::new();
+    CAPTURED.get_or_init(|| {
+        // `set_logger` fails only when a logger is already installed.
+        if log::set_logger(&DependencyLogger).is_ok() {
+            log::set_max_level(log_filter(dependency_capture_level()));
+        }
+    });
+}
+
+/// Buffers a `log` record as [`BufferLayer`] buffers an event, under the
+/// record's own target.
+struct DependencyLogger;
+
+impl log::Log for DependencyLogger {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        tracing_level(metadata.level()) <= floor_for(metadata.target())
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        enqueue_for_delivery(LogRecord {
+            handle: CURRENT_HANDLE.get(),
+            level: duckdb_level(tracing_level(record.level())),
+            message: format!("{}: {}", record.target(), record.args()),
+        });
+    }
+
+    fn flush(&self) {}
+}
+
+fn tracing_level(level: log::Level) -> Level {
+    match level {
+        log::Level::Trace => Level::TRACE,
+        log::Level::Debug => Level::DEBUG,
+        log::Level::Info => Level::INFO,
+        log::Level::Warn => Level::WARN,
+        log::Level::Error => Level::ERROR,
+    }
+}
+
+fn log_filter(level: Level) -> log::LevelFilter {
+    match level {
+        Level::TRACE => log::LevelFilter::Trace,
+        Level::DEBUG => log::LevelFilter::Debug,
+        Level::INFO => log::LevelFilter::Info,
+        Level::WARN => log::LevelFilter::Warn,
+        Level::ERROR => log::LevelFilter::Error,
+    }
 }
 
 /// Receives one buffered log record: its DuckDB `LogLevel` value and a
@@ -726,6 +784,53 @@ mod tests {
     fn draining_without_a_sink_is_a_no_op() {
         // SAFETY: a null sink is the documented no-op case.
         unsafe { moraine_drain_logs(None, std::ptr::null_mut()) };
+    }
+
+    /// What the bridged-record test's sink received, kept apart from the
+    /// routing test's since both run in one process.
+    fn bridged() -> &'static Mutex<Vec<String>> {
+        static BRIDGED: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+        BRIDGED.get_or_init(|| Mutex::new(Vec::new()))
+    }
+
+    unsafe extern "C" fn receive_bridged(_ctx: *mut c_void, _level: i32, message: *const c_char) {
+        // SAFETY: the sink contract — `message` is a valid NUL-terminated
+        // string for the duration of this call.
+        let text = unsafe { std::ffi::CStr::from_ptr(message) }
+            .to_string_lossy()
+            .into_owned();
+        if let Ok(mut bridged) = bridged().lock() {
+            bridged.push(text);
+        }
+    }
+
+    /// A dependency's `log` records reach a handle's sink like its tracing
+    /// events do, under their own target: SlateDB reports its storage
+    /// retries through `log`.
+    #[test]
+    fn a_dependencys_log_records_are_captured() {
+        let ours = allocate_handle_id();
+        capture_log_records();
+
+        // SAFETY: `receive_bridged` is a valid sink that never unwinds,
+        // emits no events, and re-enters nothing.
+        unsafe { register_sink(ours, receive_bridged, std::ptr::null_mut()) };
+        {
+            let _guard = enter_handle(ours);
+            log::info!(
+                target: "slatedb::retrying_object_store",
+                "retrying object store operation [error=timeout]"
+            );
+        }
+        flush_delivery(std::time::Duration::from_secs(5));
+        unregister_sink(ours);
+
+        let pushed = std::mem::take(&mut *bridged().lock().unwrap());
+        assert!(
+            pushed.iter().any(|message| message
+                .starts_with("slatedb::retrying_object_store: retrying object store operation")),
+            "the log record should reach the handle's sink under its own target: {pushed:?}"
+        );
     }
 
     /// What the routing test's sinks received: `(ctx-as-number, message)`.

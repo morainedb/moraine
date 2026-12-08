@@ -2039,13 +2039,15 @@ async fn an_empty_selection_reads_nothing() {
 /// Bytes are the observable proxy. They do not fall as far as the decode
 /// does: a selective read still pays for the page index it needs to skip
 /// pages with, and for the column's dictionary page, which any page of
-/// the chunk needs to decode. Measured ≈3x here; the assertion leaves
-/// room, since the point is that the selection reaches the reader at all.
+/// the chunk needs to decode. The selected pages sit further apart than
+/// the distance a range batch coalesces across, so the bytes follow the
+/// pages. The assertion leaves room, since the point is that the
+/// selection reaches the reader at all.
 #[tokio::test]
 async fn selective_read_costs_a_fraction_of_a_full_read() {
-    const ROWS: usize = 400_000;
+    const ROWS: usize = 1_000_000;
     let path = Path::from("paged.parquet");
-    let wanted: RowPositions = [7, 200_000, 399_999].into_iter().collect();
+    let wanted: RowPositions = [7, 500_000, 999_999].into_iter().collect();
 
     let full_store = Arc::new(CountingStore::new());
     write_paged_fixture(full_store.as_ref(), &path, ROWS).await;
@@ -2420,8 +2422,9 @@ async fn a_data_file_read_whose_body_dies_partway_is_taken_again() {
     assert_eq!(flaky.reads(), 3, "two dropped bodies, then the whole range");
 }
 
-/// A body that never settles surfaces its own error, once the read's
-/// budget is spent.
+/// A body that never settles under a background read surfaces its own
+/// error once the read's budget is spent; a foreground read is bounded by
+/// its caller instead.
 #[tokio::test(start_paused = true)]
 async fn a_data_file_body_that_never_settles_surfaces_its_error() {
     let flaky = Arc::new(DroppedBodies::new(usize::MAX));
@@ -2431,7 +2434,7 @@ async fn a_data_file_body_that_never_settles_surfaces_its_error() {
         .put(&path, PutPayload::from_static(b"parquet bytes"))
         .await
         .unwrap();
-    let data = DataStore::new(Arc::clone(&flaky) as Arc<dyn ObjectStore>);
+    let data = DataStore::new(Arc::clone(&flaky) as Arc<dyn ObjectStore>).background();
 
     let error = data.read_range(&path, 0..7).await.unwrap_err();
 

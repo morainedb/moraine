@@ -9,7 +9,7 @@ use std::{
 };
 
 use crate::{
-    abi::moraine_attach_with_wal_store,
+    abi::{moraine_attach_with_options, moraine_attach_with_wal_store},
     commit_request::{
         MoraineCell, MoraineCommitReceipt, MoraineCommitRequestHandle, moraine_commit_receipt_free,
         moraine_commit_request_add, moraine_commit_request_add_detail, moraine_commit_request_free,
@@ -89,6 +89,47 @@ pub(crate) fn attach_mode(dir: &Path, read_only: bool) -> *mut MoraineCatalogHan
             .map(|c| CStr::from_ptr(c).to_string_lossy())
     };
     assert_eq!(code, codes::OK, "attach failed: {err_message:?}");
+    assert!(!handle.is_null());
+    handle
+}
+
+/// Attaches read-write to `dir` with `milliseconds` as the storage timeout,
+/// and asserts success.
+pub(crate) fn attach_with_storage_timeout(
+    dir: &Path,
+    milliseconds: u64,
+) -> *mut MoraineCatalogHandle {
+    let c_path = CString::new(dir.to_str().expect("test path is UTF-8")).expect("no NUL in path");
+    let mut handle: *mut MoraineCatalogHandle = ptr::null_mut();
+    let mut err = MoraineError::default();
+    // SAFETY: `c_path` is a valid C string; outputs are valid local slots.
+    let code = unsafe {
+        moraine_attach_with_options(
+            c_path.as_ptr(),
+            ptr::null(),
+            false,
+            false,
+            0,
+            false,
+            0,
+            ptr::null(),
+            0,
+            0,
+            0,
+            false,
+            false,
+            ptr::null(),
+            ptr::null(),
+            ptr::null(),
+            0,
+            milliseconds,
+            None,
+            ptr::null_mut(),
+            &raw mut handle,
+            &raw mut err,
+        )
+    };
+    assert_eq!(code, codes::OK, "attach failed: {}", message(&err));
     assert!(!handle.is_null());
     handle
 }

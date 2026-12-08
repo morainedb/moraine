@@ -209,5 +209,6 @@ pub mod logging;
 mod memory;
 pub mod metadata_cursor;
 pub mod runtime;
+mod storage_health;
 #[cfg(test)]
 mod test_support;

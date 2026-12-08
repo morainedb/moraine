@@ -21,6 +21,7 @@ async-trait = { workspace = true }
 arrow = { workspace = true, features = ["ffi", "ipc"] }
 bytes = { workspace = true }
 futures = { workspace = true }
+log = { workspace = true }
 moraine = { workspace = true }
 object_store = { workspace = true, features = ["aws"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "macros"] }

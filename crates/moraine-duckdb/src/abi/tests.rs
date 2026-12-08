@@ -6,13 +6,14 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    time::Duration,
 };
 
 use moraine::{ColumnDef, DataFile};
 use object_store::{aws::AmazonS3Builder, local::LocalFileSystem};
 
 use super::*;
-use crate::test_support::{TempDir, attach_ok, attached};
+use crate::test_support::{TempDir, attach_ok, attach_with_storage_timeout, attached};
 
 #[test]
 fn empty_s3_configuration_uses_the_environment() {
@@ -2970,6 +2971,99 @@ fn attach_is_cancelled_by_a_firing_probe() {
     let handle = attach_ok(dir.path());
     // SAFETY: freed exactly once.
     unsafe { moraine_detach(handle) };
+}
+
+/// `storage_timeout_ms` is the handle's storage timeout: zero takes the
+/// default, and `u64::MAX` watches nothing.
+#[test]
+fn an_attach_takes_its_storage_timeout() {
+    use crate::runtime::DEFAULT_STORAGE_TIMEOUT;
+
+    for (milliseconds, expected) in [
+        (0, Some(DEFAULT_STORAGE_TIMEOUT)),
+        (1234, Some(Duration::from_millis(1234))),
+        (u64::MAX, None),
+    ] {
+        let dir = TempDir::new("storage-timeout-option");
+        let handle = attach_with_storage_timeout(dir.path(), milliseconds);
+        let watch = attached(handle).storage.as_ref().map(|watch| watch.timeout);
+        assert_eq!(watch, expected, "storage_timeout_ms {milliseconds}");
+        // SAFETY: attached above and not yet detached.
+        unsafe { moraine_detach(handle) };
+    }
+}
+
+/// An attach against a store that accepts connections and answers nothing
+/// fails within its storage timeout, naming the stall, rather than waiting
+/// out the client's budget.
+#[test]
+fn an_attach_against_storage_that_answers_nothing_fails_within_its_timeout() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    // Holds every connection open without answering, as a hung endpoint
+    // does; ends with the test process.
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for connection in listener.incoming() {
+            held.extend(connection.ok());
+        }
+    });
+
+    let endpoint = CString::new(format!("http://127.0.0.1:{port}")).unwrap();
+    let s3 = MoraineS3Config {
+        key_id: c"key".as_ptr(),
+        secret: c"secret".as_ptr(),
+        region: c"us-east-1".as_ptr(),
+        session_token: ptr::null(),
+        endpoint: endpoint.as_ptr(),
+        url_style: c"path".as_ptr(),
+        use_ssl: 0,
+        credential_source: ptr::null(),
+    };
+    let mut handle: *mut MoraineCatalogHandle = ptr::null_mut();
+    let mut err = MoraineError::default();
+    let started = std::time::Instant::now();
+    // SAFETY: every C string outlives the call; `s3` borrows them; the
+    // out-params are local slots.
+    let code = unsafe {
+        moraine_attach_with_options(
+            c"s3://unanswering/lake".as_ptr(),
+            &raw const s3,
+            false,
+            false,
+            0,
+            false,
+            0,
+            ptr::null(),
+            0,
+            0,
+            0,
+            false,
+            false,
+            ptr::null(),
+            ptr::null(),
+            ptr::null(),
+            0,
+            300,
+            None,
+            ptr::null_mut(),
+            &raw mut handle,
+            &raw mut err,
+        )
+    };
+    let elapsed = started.elapsed();
+    let message = crate::test_support::message(&err);
+    assert_eq!(code, codes::STORAGE_UNAVAILABLE, "{message}");
+    assert!(handle.is_null(), "a failed attach writes no handle");
+    assert!(
+        message.contains("storage unavailable for") && message.contains("pending, none answered"),
+        "{message}"
+    );
+    // Well inside the client's own 30 s per request, which the timeout
+    // does not wait for; the slack is the abandoned runtime's shutdown.
+    assert!(elapsed < Duration::from_secs(20), "attach took {elapsed:?}");
+    // SAFETY: populated by the failed call above, freed exactly once.
+    unsafe { moraine_error_free(err.message) };
 }
 
 /// A lookup value coerces to the same canonical `IndexKeyValue` the

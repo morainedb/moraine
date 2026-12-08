@@ -257,7 +257,10 @@ Public values are hand-written structs, decoupled from the protobuf messages
 `ViewId`, `MacroId`, `MappingId`, `IndexId`, `PartitionId`, `SortId`. Instants
 cross the API as `Timestamp`, a signed microsecond count from the Unix epoch.
 `DataStore` wraps the `DATA_PATH` object store with the `CacheIdentity` the
-footer and row-summary caches key on. `WalStore` pairs a log store with its
+footer and row-summary caches key on. Its reads retry a transient storage
+failure until the caller drops the future, so a host bounds them by
+cancellation, as [the read path](0007-read-path-and-caching.md#storage-retries)
+specifies. `WalStore` pairs a log store with its
 recorded name. `MemoryReservation` holds a working-memory admission, and
 `configure_memory(MemoryBudgets)` sets the process's budgets once, ahead of
 their environment variables; `store_memory_budget` reads the store's.
