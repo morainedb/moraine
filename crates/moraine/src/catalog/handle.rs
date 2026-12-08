@@ -2281,7 +2281,7 @@ impl Catalog {
         request: &crate::transaction::CommitRequest,
     ) -> Result<crate::transaction::CommitReceipt> {
         if request.is_maintenance()? {
-            return self.commit_maintenance_request(request, None).await;
+            return self.commit_maintenance_request(request).await;
         }
         let member = crate::transaction::request::RequestMember::new(
             request,
@@ -2306,9 +2306,7 @@ impl Catalog {
         data_prefix: &str,
     ) -> Result<crate::transaction::CommitReceipt> {
         if request.is_maintenance()? {
-            return self
-                .commit_maintenance_request(request, Some((data_store, data_prefix)))
-                .await;
+            return self.commit_maintenance_request(request).await;
         }
         let member = crate::transaction::request::RequestMember::new(
             request,
@@ -2325,15 +2323,10 @@ impl Catalog {
     async fn commit_maintenance_request(
         &self,
         request: &crate::transaction::CommitRequest,
-        data_store: Option<(crate::data_file::DataStore, &str)>,
     ) -> Result<crate::transaction::CommitReceipt> {
         use crate::transaction::{RequestOperation, staged::StagedTransaction};
 
-        let (store, prefix) = match data_store {
-            Some((store, prefix)) => (Some(store), prefix.to_owned()),
-            None => (None, String::new()),
-        };
-        let mut tx = StagedTransaction::begin_at_head(self, store, prefix).await?;
+        let mut tx = StagedTransaction::begin_at_head(self).await?;
 
         let mut reclaimed_mappings = Vec::new();
         for operation in &request.operations {
@@ -2363,11 +2356,11 @@ impl Catalog {
             }
         }
 
-        let report = Box::pin(tx.commit_reporting()).await?;
+        Box::pin(tx.commit()).await?;
         Ok(crate::transaction::CommitReceipt {
             snapshot: None,
             created: Vec::new(),
-            deferred_indexes: report.deferred_indexes,
+            deferred_indexes: Vec::new(),
             registered_files: Vec::new(),
             reclaimed_mappings,
         })

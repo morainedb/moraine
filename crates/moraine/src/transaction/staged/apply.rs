@@ -1,42 +1,18 @@
 //! Snapshot application: replaying decoded row operations onto the
-//! working `CatalogSnapshot`, and assembling the commit's snapshot
-//! record.
+//! working `CatalogSnapshot`.
 
 use std::sync::Arc;
 
 use super::{
-    BTreeSet, CatalogSnapshot, Cell, EntityKey, Error, HashMap, Key, Result, RowOperation,
-    TableKind, commit,
+    BTreeSet, CatalogSnapshot, Cell, EntityKey, Error, Key, Result, RowOperation, TableKind,
+    commit,
     commit::Touched,
     corrupt_row,
     decode::{
-        Cursor, StatsKey, decode_column, decode_column_mapping, decode_column_tag_row,
-        decode_data_file, decode_delete_file, decode_delete_key, decode_file_column_stats,
-        decode_file_partition_value, decode_file_variant_stats, decode_gc_file_row,
-        decode_hard_delete, decode_macro, decode_macro_impl, decode_macro_parameter,
-        decode_metadata, decode_metadata_key, decode_name_mapping, decode_partition_column,
-        decode_partition_info, decode_schema, decode_sort_expression, decode_sort_info,
-        decode_table, decode_table_column_stats, decode_table_stats, decode_tag_row, decode_view,
-        decode_view_column_tag_row, table_value,
+        Cursor, StatsKey, decode_delete_key, decode_gc_file_row, decode_hard_delete,
+        decode_metadata, decode_metadata_key,
     },
-    proto,
-    rebase::Rebase,
 };
-
-/// Child-table rows collected before the insert pass: each is folded
-/// into its parent record when the parent's insert applies, and a
-/// leftover after the pass means a child row named a parent this commit
-/// never inserted — a shape error.
-#[derive(Default)]
-pub(super) struct ChildRows {
-    pub(super) partition_columns: HashMap<u64, Vec<proto::PartitionColumn>>,
-    pub(super) sort_expressions: HashMap<u64, Vec<proto::SortExpression>>,
-    pub(super) file_partition_values: HashMap<(u64, u64), Vec<proto::FilePartitionValue>>,
-    pub(super) file_variant_stats: HashMap<(u64, u64, u64), Vec<proto::FileVariantStats>>,
-    pub(super) macro_implementations: HashMap<u64, Vec<proto::MacroImplementation>>,
-    pub(super) macro_parameters: HashMap<(u64, u64), Vec<proto::MacroParameter>>,
-    pub(super) name_mappings: HashMap<u64, Vec<proto::NameMapping>>,
-}
 
 /// The entities this batch hard-deletes, gathered before anything is
 /// applied. A hard delete leaves the working state untouched, so a parent
@@ -67,123 +43,16 @@ pub(super) fn collect_hard_deletes(ops: &[RowOperation]) -> Result<BTreeSet<Enti
         .collect()
 }
 
-pub(super) fn collect_child_rows(ops: &[RowOperation], rebase: &Rebase) -> Result<ChildRows> {
-    let mut children = ChildRows::default();
-
-    for op in ops {
-        if let RowOperation::Insert { table, cells } = op {
-            match table {
-                TableKind::PartitionColumn => {
-                    let (partition_id, column) = decode_partition_column(cells)?;
-                    children
-                        .partition_columns
-                        .entry(partition_id)
-                        .or_default()
-                        .push(column);
-                }
-                TableKind::SortExpression => {
-                    let (sort_id, expression) = decode_sort_expression(cells)?;
-                    children
-                        .sort_expressions
-                        .entry(sort_id)
-                        .or_default()
-                        .push(expression);
-                }
-                TableKind::FilePartitionValue => {
-                    let ((table_id, data_file_id), value) = decode_file_partition_value(cells)?;
-                    let file = (table_id, rebase.file_id(data_file_id));
-                    children
-                        .file_partition_values
-                        .entry(file)
-                        .or_default()
-                        .push(value);
-                }
-                TableKind::FileVariantStats => {
-                    let ((table_id, data_file_id, column_id), value) =
-                        decode_file_variant_stats(cells)?;
-                    let column = (table_id, rebase.file_id(data_file_id), column_id);
-                    children
-                        .file_variant_stats
-                        .entry(column)
-                        .or_default()
-                        .push(value);
-                }
-                TableKind::MacroImpl => {
-                    let (macro_id, implementation) = decode_macro_impl(cells)?;
-                    children
-                        .macro_implementations
-                        .entry(macro_id)
-                        .or_default()
-                        .push(implementation);
-                }
-                TableKind::MacroParameters => {
-                    let (key, parameter) = decode_macro_parameter(cells)?;
-                    children
-                        .macro_parameters
-                        .entry(key)
-                        .or_default()
-                        .push(parameter);
-                }
-                TableKind::NameMapping => {
-                    let (mapping_id, row) = decode_name_mapping(cells)?;
-                    children
-                        .name_mappings
-                        .entry(mapping_id)
-                        .or_default()
-                        .push(row);
-                }
-                _ => {}
-            }
-        }
-    }
-
-    for columns in children.partition_columns.values_mut() {
-        columns.sort_by_key(|c| c.partition_key_index);
-    }
-
-    for expressions in children.sort_expressions.values_mut() {
-        expressions.sort_by_key(|e| e.sort_key_index);
-    }
-
-    for values in children.file_partition_values.values_mut() {
-        values.sort_by_key(|v| v.partition_key_index);
-    }
-
-    for stats in children.file_variant_stats.values_mut() {
-        stats.sort_by(|left, right| left.variant_path.cmp(&right.variant_path));
-    }
-
-    for implementations in children.macro_implementations.values_mut() {
-        implementations.sort_by_key(|i| i.impl_id);
-    }
-
-    for parameters in children.macro_parameters.values_mut() {
-        parameters.sort_by_key(|p| p.column_id);
-    }
-
-    for rows in children.name_mappings.values_mut() {
-        rows.sort_by_key(|r| r.column_id);
-    }
-
-    Ok(children)
-}
-
 /// Applies one staged row to the working snapshot.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn apply_op(
-    base: &CatalogSnapshot,
     state: &mut CatalogSnapshot,
     op: &RowOperation,
-    rebase: &Rebase,
-    children: &mut ChildRows,
     direct: &mut Vec<commit::StagedWrite>,
     hard_deleted: &BTreeSet<EntityKey>,
     touched: &mut Touched,
 ) -> Result<()> {
     match op {
-        RowOperation::Insert { table, cells } => {
-            apply_insert(base, state, *table, cells, rebase, children, touched)
-        }
+        RowOperation::Insert { table, cells } => apply_insert(state, *table, cells, touched),
         RowOperation::Delete { table, cells } => {
             apply_delete(state, *table, cells, direct, hard_deleted, touched)
         }
@@ -204,331 +73,15 @@ pub(super) fn is_inline_op(op: &RowOperation) -> bool {
     )
 }
 
-/// Folds a `ducklake_macro` insert with its collected impl and parameter
-/// rows into one record: at least one impl, ordinals contiguous from
-/// zero, one `macro_type` across the macro.
-pub(super) fn apply_macro_insert(
-    state: &mut CatalogSnapshot,
-    cells: &[Cell],
-    children: &mut ChildRows,
-    touched: &mut Touched,
-) -> Result<()> {
-    let mut value = decode_macro(cells)?;
-    let mut implementations = children
-        .macro_implementations
-        .remove(&value.macro_id)
-        .unwrap_or_default();
-    if implementations.is_empty() {
-        return Err(corrupt_row(
-            TableKind::Macro,
-            "a macro insert requires at least one macro_impl row in the same commit",
-        ));
-    }
-    for (index, implementation) in implementations.iter().enumerate() {
-        if implementation.impl_id != index as u64 {
-            return Err(corrupt_row(
-                TableKind::MacroImpl,
-                "impl_id values must be contiguous from zero",
-            ));
-        }
-        if implementation.macro_type != implementations[0].macro_type {
-            return Err(corrupt_row(
-                TableKind::MacroImpl,
-                "all implementations of one macro must share a type",
-            ));
-        }
-    }
-    for implementation in &mut implementations {
-        let parameters = children
-            .macro_parameters
-            .remove(&(value.macro_id, implementation.impl_id))
-            .unwrap_or_default();
-        for (index, parameter) in parameters.iter().enumerate() {
-            if parameter.column_id != index as u64 {
-                return Err(corrupt_row(
-                    TableKind::MacroParameters,
-                    "column_id values must be contiguous from zero",
-                ));
-            }
-        }
-        implementation.parameters = parameters;
-    }
-    value.implementations = implementations;
-    touched.touch(EntityKey::Macro {
-        macro_id: value.macro_id,
-    });
-    state.put_macro(value);
-
-    Ok(())
-}
-
-/// Folds a `ducklake_column_mapping` insert with its collected
-/// name-mapping rows into one record: at least one row, unique ordinals,
-/// parents preceding children, and a mapping id never written before.
-pub(super) fn apply_mapping_insert(
-    state: &mut CatalogSnapshot,
-    cells: &[Cell],
-    children: &mut ChildRows,
-    touched: &mut Touched,
-) -> Result<()> {
-    let mut value = decode_column_mapping(cells)?;
-    let rows = children
-        .name_mappings
-        .remove(&value.mapping_id)
-        .unwrap_or_default();
-    if rows.is_empty() {
-        return Err(corrupt_row(
-            TableKind::ColumnMapping,
-            "a column_mapping insert requires name_mapping rows in the same commit",
-        ));
-    }
-    for (index, row) in rows.iter().enumerate() {
-        if index > 0 && rows[index - 1].column_id == row.column_id {
-            return Err(corrupt_row(
-                TableKind::NameMapping,
-                "column_id values must be unique within a mapping",
-            ));
-        }
-        if row
-            .parent_column
-            .is_some_and(|parent| parent >= row.column_id)
-        {
-            return Err(corrupt_row(
-                TableKind::NameMapping,
-                "parent_column must reference an earlier column_id",
-            ));
-        }
-    }
-    if state
-        .mappings
-        .get(&value.table_id)
-        .is_some_and(|per_table| per_table.contains_key(&value.mapping_id))
-    {
-        return Err(corrupt_row(
-            TableKind::ColumnMapping,
-            "mapping_id already exists for this table",
-        ));
-    }
-    value.name_mappings = rows;
-    touched.touch(EntityKey::Mapping {
-        table_id: value.table_id,
-        mapping_id: value.mapping_id,
-    });
-    state.put_mapping(value);
-
-    Ok(())
-}
-
-/// Refuses an insert whose id already names a live row, for the kinds
-/// DuckLake's schema declares a `PRIMARY KEY` on. Checked against the
-/// working state (ends apply first, freeing the id). The message must not
-/// contain `conflict`: DuckLake would retry, and re-driving reproduces the
-/// row.
-fn refuse_live_id(table: TableKind, live: bool, named: &str) -> Result<()> {
-    if live {
-        return Err(Error::Constraint(format!(
-            "{table:?}: {named} is already live; DuckLake authors this id and \
-             its own catalog would refuse the duplicate row"
-        )));
-    }
-    Ok(())
-}
-
-fn apply_schema_insert(
-    state: &mut CatalogSnapshot,
-    cells: &[Cell],
-    touched: &mut Touched,
-) -> Result<()> {
-    let value = decode_schema(cells)?;
-    refuse_live_id(
-        TableKind::Schema,
-        state.schemas.contains_key(&value.schema_id),
-        &format!("schema_id {}", value.schema_id),
-    )?;
-    touched.touch(EntityKey::Schema {
-        schema_id: value.schema_id,
-    });
-    state.put_schema(value);
-    Ok(())
-}
-
-fn apply_data_file_insert(
-    state: &mut CatalogSnapshot,
-    cells: &[Cell],
-    rebase: &Rebase,
-    children: &mut ChildRows,
-    touched: &mut Touched,
-) -> Result<()> {
-    let mut value = decode_data_file(cells)?;
-    rebase.data_file(&mut value);
-    refuse_live_id(
-        TableKind::DataFile,
-        state
-            .data_files
-            .get(&value.table_id)
-            .is_some_and(|files| files.contains_key(&value.data_file_id)),
-        &format!("data_file_id {}", value.data_file_id),
-    )?;
-    value.partition_values = children
-        .file_partition_values
-        .remove(&(value.table_id, value.data_file_id))
-        .unwrap_or_default();
-    touched.touch(EntityKey::File {
-        table_id: value.table_id,
-        data_file_id: value.data_file_id,
-    });
-    state.put_data_file(value);
-    Ok(())
-}
-
-fn apply_delete_file_insert(
-    state: &mut CatalogSnapshot,
-    cells: &[Cell],
-    rebase: &Rebase,
-    touched: &mut Touched,
-) -> Result<()> {
-    let mut value = decode_delete_file(cells)?;
-    rebase.delete_file(&mut value);
-    refuse_live_id(
-        TableKind::DeleteFile,
-        state
-            .delete_files
-            .get(&value.table_id)
-            .is_some_and(|files| files.contains_key(&value.delete_file_id)),
-        &format!("delete_file_id {}", value.delete_file_id),
-    )?;
-    touched.touch(EntityKey::DeleteFile {
-        table_id: value.table_id,
-        delete_file_id: value.delete_file_id,
-    });
-    state.put_delete_file(value);
-    Ok(())
-}
-
-/// Applies one tag insert: a container entry, or an entry embedded in
-/// the column record it annotates.
-fn apply_tag_insert(
-    state: &mut CatalogSnapshot,
-    table: TableKind,
-    cells: &[Cell],
-    touched: &mut Touched,
-) -> Result<()> {
-    if table == TableKind::Tag {
-        let (object_id, entry) = decode_tag_row(cells)?;
-        touched.touch(EntityKey::Tag { object_id });
-        let container = state.tags.entry(object_id).or_insert_with(|| {
-            Arc::new(proto::TagValue {
-                object_id,
-                entries: Vec::new(),
-            })
-        });
-        Arc::make_mut(container).entries.push(entry);
-        return Ok(());
-    }
-
-    if table == TableKind::ViewColumnTag {
-        let (view_id, tag) = decode_view_column_tag_row(cells)?;
-        let Some(view) = state.views.get_mut(&view_id) else {
-            return Err(corrupt_row(
-                table,
-                format!("view column tag names an absent view ({view_id})"),
-            ));
-        };
-        let view = Arc::make_mut(view);
-        view.column_tags.push(tag);
-        touched.touch(EntityKey::View { view_id });
-        return Ok(());
-    }
-
-    let ((table_id, column_id), tag) = decode_column_tag_row(cells)?;
-    let Some(column) = state
-        .columns
-        .get_mut(&table_id)
-        .and_then(|cols| cols.get_mut(&column_id))
-    else {
-        return Err(corrupt_row(
-            table,
-            format!("column tag names an absent column ({table_id}, {column_id})"),
-        ));
-    };
-    let column = Arc::make_mut(column);
-    column.tags.push(tag);
-    touched.touch(EntityKey::Column {
-        table_id,
-        column_id,
-    });
-    Ok(())
-}
-
-/// Applies one unversioned statistics insert, folding in the variant
-/// entries staged for the column it describes.
-fn apply_stats_insert(
-    state: &mut CatalogSnapshot,
-    table: TableKind,
-    cells: &[Cell],
-    rebase: &Rebase,
-    children: &mut ChildRows,
-    touched: &mut Touched,
-) -> Result<()> {
-    match table {
-        TableKind::TableStats => {
-            let mut value = decode_table_stats(cells)?;
-            rebase.table_stats(&mut value);
-            touched.touch(EntityKey::TableStats {
-                table_id: value.table_id,
-            });
-            state.put_table_stats(value);
-        }
-        TableKind::TableColumnStats => {
-            let mut value = decode_table_column_stats(cells)?;
-            rebase.table_column_stats(&mut value);
-            touched.touch(EntityKey::TableColumnStats {
-                table_id: value.table_id,
-                column_id: value.column_id,
-            });
-            state.put_table_column_stats(value);
-        }
-        TableKind::FileColumnStats => {
-            let mut value = decode_file_column_stats(cells)?;
-            rebase.file_column_stats(&mut value);
-            value.variant_stats = children
-                .file_variant_stats
-                .remove(&(value.table_id, value.data_file_id, value.column_id))
-                .unwrap_or_default();
-            touched.touch(EntityKey::FileColumnStats {
-                table_id: value.table_id,
-                data_file_id: value.data_file_id,
-                column_id: value.column_id,
-            });
-            state.put_file_column_stats(value);
-        }
-        _ => return Err(corrupt_row(table, "not a statistics kind")),
-    }
-    Ok(())
-}
-
+/// Applies one unversioned insert: a deletion-schedule row or an option
+/// row. Every other kind is refused before translation reaches here.
 pub(super) fn apply_insert(
-    base: &CatalogSnapshot,
     state: &mut CatalogSnapshot,
     table: TableKind,
     cells: &[Cell],
-    rebase: &Rebase,
-    children: &mut ChildRows,
     touched: &mut Touched,
 ) -> Result<()> {
     match table {
-        // Snapshot rows fold into the snapshot record; child rows fold into
-        // their parent records via `collect_child_rows`.
-        TableKind::Snapshot
-        | TableKind::SnapshotChanges
-        | TableKind::SchemaVersions
-        | TableKind::PartitionColumn
-        | TableKind::SortExpression
-        | TableKind::FilePartitionValue
-        | TableKind::FileVariantStats
-        | TableKind::MacroImpl
-        | TableKind::MacroParameters
-        | TableKind::NameMapping => {}
         // An option row overwrites its key in the scope's record.
         TableKind::Metadata => {
             let (components, key, value) = decode_metadata(cells)?;
@@ -540,76 +93,15 @@ pub(super) fn apply_insert(
                 .options
                 .insert(key, value);
         }
-        TableKind::Schema => apply_schema_insert(state, cells, touched)?,
-        TableKind::Table => {
-            let value = table_value(base, decode_table(cells)?);
-            touched.touch(EntityKey::Table {
-                table_id: value.table_id,
-            });
-            state.put_table(value);
-        }
-        TableKind::View => {
-            let value = decode_view(cells)?;
-            touched.touch(EntityKey::View {
-                view_id: value.view_id,
-            });
-            state.put_view(value);
-        }
-        TableKind::Column => {
-            let mut value = decode_column(cells)?;
-            // Column tags outlive column versions: a new version carries
-            // the prior version's entries forward.
-            if let Some(prior) = base
-                .columns
-                .get(&value.table_id)
-                .and_then(|cols| cols.get(&value.column_id))
-            {
-                value.tags.clone_from(&prior.tags);
-            }
-            touched.touch(EntityKey::Column {
-                table_id: value.table_id,
-                column_id: value.column_id,
-            });
-            state.put_column(value);
-        }
-        TableKind::DataFile => apply_data_file_insert(state, cells, rebase, children, touched)?,
-        TableKind::DeleteFile => apply_delete_file_insert(state, cells, rebase, touched)?,
-        TableKind::PartitionInfo => {
-            let mut value = decode_partition_info(cells)?;
-            value.columns = children
-                .partition_columns
-                .remove(&value.partition_id)
-                .unwrap_or_default();
-            touched.touch(EntityKey::Partition {
-                table_id: value.table_id,
-                partition_id: value.partition_id,
-            });
-            state.put_partition(value);
-        }
-        TableKind::SortInfo => {
-            let mut value = decode_sort_info(cells)?;
-            value.expressions = children
-                .sort_expressions
-                .remove(&value.sort_id)
-                .unwrap_or_default();
-            touched.touch(EntityKey::Sort {
-                table_id: value.table_id,
-                sort_id: value.sort_id,
-            });
-            state.put_sort(value);
-        }
-        TableKind::Macro => apply_macro_insert(state, cells, children, touched)?,
-        TableKind::ColumnMapping => apply_mapping_insert(state, cells, children, touched)?,
-        TableKind::TableStats | TableKind::TableColumnStats | TableKind::FileColumnStats => {
-            apply_stats_insert(state, table, cells, rebase, children, touched)?;
-        }
         TableKind::FilesScheduledForDeletion => {
             let value = decode_gc_file_row(cells)?;
             touched.touch_gc_file(value.data_file_id);
             state.put_gc_file(value);
         }
-        TableKind::Tag | TableKind::ColumnTag | TableKind::ViewColumnTag => {
-            apply_tag_insert(state, table, cells, touched)?;
+        _ => {
+            return Err(Error::Constraint(format!(
+                "a staged commit may not insert {table:?} rows"
+            )));
         }
     }
     Ok(())
@@ -994,103 +486,4 @@ pub(super) fn apply_stats_delete(
         }
     }
     Ok(())
-}
-
-/// The `ducklake_snapshot` and `ducklake_snapshot_changes` rows DuckLake
-/// always inserts as one pair; both are required for a staged commit.
-pub(super) fn find_snapshot_rows(ops: &[RowOperation]) -> Result<(&[Cell], &[Cell])> {
-    let mut snapshot = None;
-    let mut changes = None;
-    for op in ops {
-        if let RowOperation::Insert { table, cells } = op {
-            match table {
-                TableKind::Snapshot => snapshot = Some(cells.as_slice()),
-                TableKind::SnapshotChanges => changes = Some(cells.as_slice()),
-                _ => {}
-            }
-        }
-    }
-    let snapshot = snapshot.ok_or_else(|| {
-        Error::Constraint("staged commit requires a ducklake_snapshot insert".to_string())
-    })?;
-    let changes = changes.ok_or_else(|| {
-        Error::Constraint("staged commit requires a ducklake_snapshot_changes insert".to_string())
-    })?;
-    Ok((snapshot, changes))
-}
-
-pub(super) fn build_snapshot_value(ops: &[RowOperation]) -> Result<proto::SnapshotValue> {
-    let (snapshot_cells, changes_cells) = find_snapshot_rows(ops)?;
-
-    let mut s = Cursor::new(TableKind::Snapshot, snapshot_cells);
-    let snapshot_id = s.u64()?;
-    let snapshot_time_micros = s.i64()?;
-    let schema_version = s.u64()?;
-    let next_catalog_id = s.u64()?;
-    let next_file_id = s.u64()?;
-    s.finish()?;
-
-    let mut c = Cursor::new(TableKind::SnapshotChanges, changes_cells);
-    let changes_snapshot_id = c.u64()?;
-    let changes_made = c.string()?;
-    let author = c.opt_string()?;
-    let commit_message = c.opt_string()?;
-    let commit_extra_info = c.opt_string()?;
-    c.finish()?;
-
-    if changes_snapshot_id != snapshot_id {
-        return Err(corrupt_row(
-            TableKind::SnapshotChanges,
-            format!(
-                "snapshot_id {changes_snapshot_id} does not match ducklake_snapshot's {snapshot_id}"
-            ),
-        ));
-    }
-
-    // `ducklake_schema_versions` rows must carry this commit's own
-    // snapshot id and schema version.
-    let schema_changed_table_ids = ops
-        .iter()
-        .filter_map(|op| match op {
-            RowOperation::Insert {
-                table: TableKind::SchemaVersions,
-                cells,
-            } => Some(cells),
-            _ => None,
-        })
-        .map(|cells| {
-            let mut cursor = Cursor::new(TableKind::SchemaVersions, cells);
-            let begin_snapshot = cursor.u64()?;
-            let row_schema_version = cursor.u64()?;
-            let table_id = cursor.u64()?;
-            cursor.finish()?;
-            if begin_snapshot != snapshot_id || row_schema_version != schema_version {
-                return Err(corrupt_row(
-                    TableKind::SchemaVersions,
-                    format!(
-                        "(begin_snapshot {begin_snapshot}, schema_version {row_schema_version}) \
-                         does not match ducklake_snapshot's ({snapshot_id}, {schema_version})"
-                    ),
-                ));
-            }
-            Ok(table_id)
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    Ok(proto::SnapshotValue {
-        snapshot_id,
-        snapshot_time_micros,
-        schema_version,
-        next_catalog_id,
-        next_file_id,
-        changes_made,
-        author,
-        commit_message,
-        commit_extra_info,
-        schema_changed_table_ids,
-        // DuckLake names only the tables it deleted from; a later commit
-        // classifies against this snapshot at table grain.
-        deleted_data_file_ids: Vec::new(),
-        deletes_untargeted_files: false,
-    })
 }

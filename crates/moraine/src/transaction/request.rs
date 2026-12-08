@@ -24,6 +24,7 @@ use crate::{
 };
 
 mod file_inputs;
+mod stats_merge;
 
 /// A caller-chosen id for an object the request creates, so later
 /// operations can reference it before the commit allocates its real id.
@@ -1192,7 +1193,7 @@ async fn rebased_counts(
 
 /// The client's column statistics carried onto the premise: verbatim when
 /// the premise still shows the baseline row, else widened over the premise's
-/// by the column's type, as a staged rebase widens them.
+/// by the column's type.
 async fn rebased_column_stats(
     tx: &mut Transaction,
     table: TableId,
@@ -1200,7 +1201,7 @@ async fn rebased_column_stats(
     stats: &ColumnStats,
     baseline: Option<&ColumnStats>,
 ) -> Result<ColumnStats> {
-    use crate::transaction::staged::rebase::{Bound, merge_bound, merge_exact, merge_flag};
+    use stats_merge::{Bound, merge_bound, merge_exact, merge_flag};
     // Loads the row into the base view, which is the premise before this
     // request's own operations.
     tx.column_stats(table, column).await?;

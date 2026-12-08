@@ -3,9 +3,10 @@
 //! rows into one atomic store write. No client stages rows.
 //!
 //! Every value a row supplies is stored **verbatim**; one commit is one
-//! atomic batch, reusing [`super::commit::diff_writes`]; and a lost race at
-//! commit is **never retried** here — the caller re-plans against the head
-//! it finds. The loser's error always carries the substring `conflict` (via
+//! atomic batch, reusing [`super::commit::diff_writes`]; and the commit is
+//! head-preserving: it mints no snapshot, so a lost head race is re-driven
+//! here against the head it finds, up to [`MAX_HEAD_PRESERVING_ATTEMPTS`].
+//! The error after the last attempt carries the substring `conflict` (via
 //! [`Error::CommitConflict`]'s `Display`).
 //!
 //! Translation applies every staged row to a cloned working
@@ -27,7 +28,7 @@ use tracing::{debug, warn};
 
 use crate::{
     catalog::{
-        CatalogSnapshot, ColumnInfo, IndexId, IndexInfo, SnapshotId, Store, TableId,
+        CatalogSnapshot, ColumnInfo, IndexInfo, SnapshotId, Store, TableId,
         inline::materialize_inline_rows, projection::ProjectionCache,
     },
     data_file::{self, DataStore},
@@ -36,41 +37,30 @@ use crate::{
         StagedBytes,
         handle::ReadHandle,
         inline as store_inline,
-        key::{CurrentKey, EntityKey, InlineKey, InlineOperation, Key},
+        key::{EntityKey, InlineKey, InlineOperation, Key},
         proto, read, value,
     },
     transaction::{
         commit,
-        index_maintenance::{
-            IndexMaintenanceMetrics, StagedEntries, StagedIndexEntry, apply_deferred_maintenance,
-            apply_poison, stage_index_entry_stream,
-        },
+        index_maintenance::{StagedEntries, StagedIndexEntry, stage_index_entry_stream},
         session::CommitSession,
     },
 };
 
 mod apply;
 mod decode;
-mod delete_targets;
 pub(crate) mod dependencies;
 mod expiry;
 pub(crate) mod index_upkeep;
 pub(crate) mod inline;
 mod memory;
 mod overlay;
-pub(crate) mod rebase;
-use rebase::Rebase;
 
-use crate::transaction::operations::ChangeSet;
 #[cfg(test)]
 mod tests;
 
-use apply::{
-    ChildRows, apply_op, build_snapshot_value, collect_child_rows, collect_hard_deletes,
-    is_inline_op,
-};
+use apply::{apply_op, collect_hard_deletes, is_inline_op};
 use decode::Cursor;
-use index_upkeep::stage_index_maintenance;
 use inline::translate_inline;
 
 use crate::telemetry::{milliseconds, reporting_phase};
@@ -84,23 +74,9 @@ fn next_diagnostic_id() -> u64 {
 struct CommitPhases {
     head_view: Duration,
     inline: Duration,
-    index_maintenance: Duration,
     translate: Duration,
     stage: Duration,
     land: Duration,
-    index_metrics: IndexMaintenanceMetrics,
-}
-
-fn mints_snapshot(operations: &[RowOperation]) -> bool {
-    operations.iter().any(|operation| {
-        matches!(
-            operation,
-            RowOperation::Insert {
-                table: TableKind::Snapshot,
-                ..
-            }
-        )
-    })
 }
 
 /// Which `ducklake_*` table a staged row targets. `Snapshot`,
@@ -315,19 +291,11 @@ pub struct StagedTransaction {
     ops: Vec<RowOperation>,
     staging: memory::StagingMemory,
     projections: Arc<std::sync::RwLock<ProjectionCache>>,
-    /// The open store, so a lost race can still read what it lost to after
-    /// its own transaction has been spent. Absent only in tests that drive
-    /// a transaction without a catalog.
+    /// The open store, so a lost head race can re-drive on a fresh
+    /// session. Absent only in tests that drive a transaction without a
+    /// catalog, where a lost race is final.
     store: Option<Arc<Store>>,
-    /// The `DATA_PATH` object store and its bucket-relative prefix, present
-    /// when the lake records a data path. Index maintenance
-    /// scoped-reads registered data files through it; absent it is skipped.
-    data_store: Option<DataStore>,
-    data_prefix: String,
-    data_reads: Arc<data_file::DataStoreCounters>,
     memory: Arc<crate::store::cache::CacheCounters>,
-    /// Where the commit joins concurrent ones; `None` commits alone.
-    commits: Option<Arc<commit::Coalescer>>,
 }
 
 impl StagedTransaction {
@@ -335,16 +303,11 @@ impl StagedTransaction {
     /// yet; [`stage`](Self::stage) accumulates rows in memory only. A
     /// successful commit folds its batch into `projections` (a catalog's
     /// shared maintained-projection state).
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn begin(
         db_tx: CommitSession,
         projections: Arc<std::sync::RwLock<ProjectionCache>>,
         store: Option<Arc<Store>>,
-        data_store: Option<DataStore>,
-        data_prefix: String,
-        data_reads: Arc<data_file::DataStoreCounters>,
         memory: Arc<crate::store::cache::CacheCounters>,
-        commits: Option<Arc<commit::Coalescer>>,
     ) -> Self {
         Self {
             diagnostic_id: next_diagnostic_id(),
@@ -353,51 +316,30 @@ impl StagedTransaction {
             staging: memory::StagingMemory::default(),
             projections,
             store,
-            data_store,
-            data_prefix,
-            data_reads,
             memory,
-            commits,
         }
     }
 
-    /// Opens a transaction at `catalog`'s head. `data_store` (with its
-    /// bucket-relative `data_prefix`) is the `DATA_PATH` store index
-    /// maintenance scoped-reads registered files from; `None` skips it.
-    pub(crate) async fn begin_at_head(
-        catalog: &crate::Catalog,
-        data_store: Option<DataStore>,
-        data_prefix: String,
-    ) -> Result<Self> {
+    /// Opens a transaction at `catalog`'s head.
+    pub(crate) async fn begin_at_head(catalog: &crate::Catalog) -> Result<Self> {
         Ok(Self::begin(
             catalog.begin_commit_session().await?,
             Arc::clone(catalog.projections()),
             Some(catalog.store()),
-            data_store,
-            data_prefix,
-            catalog.data_reads(),
             catalog.cache_counters(),
-            Some(Arc::clone(catalog.commits())),
         ))
     }
 
     /// As [`begin`](Self::begin), but with a throwaway, never-served
-    /// projection state and no `DATA_PATH` store — for tests that drive a
-    /// `StagedTransaction` directly without a `Catalog`.
-    /// A transaction over a projection cache of its own, so it commits
-    /// alone: a batch folds into the catalog's cache, which this one would
-    /// never read.
+    /// projection state — for tests that drive a `StagedTransaction`
+    /// directly without a `Catalog`.
     #[cfg(test)]
     pub(crate) fn begin_detached(catalog: &crate::Catalog, db_tx: DbTransaction) -> Self {
         Self::begin(
             CommitSession::folder(db_tx),
             Arc::new(std::sync::RwLock::new(ProjectionCache::empty())),
             Some(catalog.store()),
-            None,
-            String::new(),
             Arc::default(),
-            Arc::default(),
-            None,
         )
     }
 
@@ -410,31 +352,7 @@ impl StagedTransaction {
             CommitSession::folder(db_tx),
             Arc::clone(catalog.projections()),
             Some(catalog.store()),
-            None,
-            String::new(),
-            Arc::default(),
             catalog.cache_counters(),
-            Some(Arc::clone(catalog.commits())),
-        )
-    }
-
-    /// As [`begin_detached`](Self::begin_detached), but reading registered
-    /// files from `data_store` — for tests that exercise the file paths.
-    #[cfg(test)]
-    pub(crate) fn begin_detached_with_store(
-        catalog: &crate::Catalog,
-        db_tx: DbTransaction,
-        data_store: DataStore,
-    ) -> Self {
-        Self::begin(
-            CommitSession::folder(db_tx),
-            Arc::new(std::sync::RwLock::new(ProjectionCache::empty())),
-            Some(catalog.store()),
-            Some(data_store),
-            String::new(),
-            Arc::default(),
-            Arc::default(),
-            None,
         )
     }
 
@@ -836,20 +754,17 @@ impl StagedTransaction {
         Ok(records)
     }
 
-    /// Translates every staged row and lands them in one atomic batch.
-    ///
-    /// A commit with a `ducklake_snapshot` insert mints that snapshot and
-    /// advances head. A commit without one is a maintenance commit and
-    /// lands head-preserving: no new snapshot record, `sys/head` untouched.
+    /// Translates every staged row and lands them in one atomic batch,
+    /// head-preserving: no new snapshot record, and `sys/head` keeps its
+    /// snapshot id while its batch count advances. Returns that id.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Constraint`] or [`Error::Corruption`] if the
-    /// staged rows are malformed, mutate entities without the required
-    /// `ducklake_snapshot` / `ducklake_snapshot_changes` pair, or expire
-    /// the head snapshot. Returns [`Error::CommitConflict`] — **never
-    /// retried internally** — if a concurrent commit advanced the head
-    /// first; the store is left unchanged by the loser. An unacknowledged
+    /// staged rows are malformed, insert or update a versioned entity, or
+    /// expire the head snapshot. Returns [`Error::CommitConflict`] when
+    /// the head race is lost on every one of [`MAX_HEAD_PRESERVING_ATTEMPTS`];
+    /// the store is left unchanged by the loser. An unacknowledged
     /// submission returns [`Error::CommitOutcomeUnknown`]; retain external
     /// files and reconcile the operation before resubmitting.
     pub async fn commit(self) -> Result<SnapshotId> {
@@ -860,13 +775,11 @@ impl StagedTransaction {
             .map(|report| report.snapshot_id)
     }
 
-    /// As [`commit`](Self::commit), also naming the deferred-maintenance
-    /// indexes this commit left awaiting repair.
+    /// As [`commit`](Self::commit), also reporting what the batch weighed.
     ///
     /// # Errors
     ///
     /// As [`commit`](Self::commit).
-    #[allow(clippy::too_many_lines)]
     pub async fn commit_reporting(self) -> Result<CommitReport> {
         if let Err(error) = self.staging.check() {
             commit::rollback(self.db_tx);
@@ -877,162 +790,104 @@ impl StagedTransaction {
             diagnostic_id,
             db_tx,
             ops,
-            staging,
+            staging: _,
             projections,
-            store: catalog_store,
-            data_store,
-            data_prefix,
-            data_reads,
+            store,
             memory,
-            commits,
         } = self;
-        let durability = catalog_store
-            .as_deref()
-            .map(Store::commit_durability)
-            .unwrap_or_default();
-        let commit_log = catalog_store
-            .as_deref()
-            .and_then(Store::commit_log)
-            .cloned();
-        let staged_rows = ops.len();
-        let staged_cost = staged_cost(&ops);
-        if staged_cost > MAX_STAGED_COST_PER_COMMIT {
-            if !exempt_from_staged_cost(&ops) {
+        let staged_cost = match admit_staged_cost(&ops) {
+            Ok(cost) => cost,
+            Err(error) => {
                 commit::rollback(db_tx);
-                return Err(oversized_staged_cost(staged_cost));
+                return Err(error);
             }
-            // Reported rather than passed silently: the ceiling is there
-            // because a batch is held whole in memory and leaves as one
-            // PUT, and a flush over it pays that cost like any other.
-            warn!(
-                staged_cost,
-                limit = MAX_STAGED_COST_PER_COMMIT,
-                "a flush staged more than a commit's ceiling and was let through"
-            );
-        }
-        let mut phases = CommitPhases::default();
+        };
 
+        let mut phases = CommitPhases::default();
         let phase_started = Instant::now();
         let base = reporting_phase(
             "write-dependencies",
             dependencies::load(db_tx.handle(), &ops),
         )
-        .await
-        .map(Arc::new);
+        .await;
         let base = match base {
-            Ok(base) => base,
+            Ok(base) => Arc::new(base),
             Err(err) => {
                 commit::rollback(db_tx);
                 return Err(err);
             }
         };
         phases.head_view = phase_started.elapsed();
-        let mints_snapshot = mints_snapshot(&ops);
-        let context = StagingContext {
+
+        let landing = Landing {
             diagnostic_id,
-            projections: Arc::clone(&projections),
-            data_store,
-            data_prefix,
-            data_reads,
+            projections,
+            store,
+            memory,
+            size: StagedSize {
+                rows: ops.len(),
+                cost: staged_cost,
+                bytes: StagedBytes::default(),
+            },
+            started,
         };
-        let size = StagedSize {
-            rows: staged_rows,
-            cost: staged_cost,
-            bytes: StagedBytes::default(),
-        };
+        landing.drive(db_tx, base, &ops, phases).await
+    }
+}
 
-        // A data-only commit rides the batch, rebased onto whatever lands
-        // ahead of it; every other shape commits alone, where a lost race
-        // is DuckLake's to re-drive. Data-only by its rows and by what it
-        // declares: a snapshot-only commit can still say it altered a
-        // table.
-        let ours = if mints_snapshot && rebase::joinable(&ops) {
-            build_snapshot_value(&ops)
-                .ok()
-                .map(|snapshot| ChangeSet::parse(&snapshot.changes_made))
-                .filter(ChangeSet::is_data_only)
-        } else {
-            None
-        };
-        let store = catalog_store.as_deref();
-        if let (Some(ours), Some(commits), Some(db)) = (ours, commits.as_ref(), store) {
-            // The transaction's own read view is spent: the batch's carries
-            // the writes.
-            commit::rollback(db_tx);
-            let member = StagedMember {
-                _staging: staging,
-                ours,
-                base_head: proto::HeadValue {
-                    snapshot_id: base.snapshot.snapshot_id,
-                    batch_seq: base.batch_seq,
-                },
-                base,
-                ops,
-                context,
-                report: std::sync::Mutex::new(None),
-            };
-            let ids = Box::pin(reporting_phase(
-                "batch",
-                commit::commit_cycle(db, &member, commits),
-            ))
-            .await?;
-            let report = member
-                .report
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take()
-                .ok_or_else(|| {
-                    Error::Corruption("a batched staged commit landed without a report".into())
-                })?;
-            let snapshot_id = ids.first().copied().ok_or_else(|| {
-                Error::Corruption("a batched staged commit reported no snapshot".into())
-            })?;
-            memory.record_commit(report.index_entries, report.staged_bytes.0);
-            debug!(
-                transaction_id = diagnostic_id,
-                snapshot = snapshot_id.get(),
-                staged_rows,
-                staged_bytes = report.staged_bytes.0,
-                elapsed_ms = crate::telemetry::milliseconds(started.elapsed()),
-                "staged commit landed with its batch"
-            );
-            return Ok(CommitReport {
-                snapshot_id,
-                registered_files: report.registered_files,
-                deferred_indexes: report.deferred_indexes,
-                index_entries: report.index_entries,
-                staged_bytes: report.staged_bytes.0,
-            });
+/// Refuses a batch over [`MAX_STAGED_COST_PER_COMMIT`] unless its shape is
+/// exempt, returning the cost it was measured at.
+fn admit_staged_cost(ops: &[RowOperation]) -> Result<usize> {
+    let staged_cost = staged_cost(ops);
+    if staged_cost > MAX_STAGED_COST_PER_COMMIT {
+        if !exempt_from_staged_cost(ops) {
+            return Err(oversized_staged_cost(staged_cost));
         }
+        // Reported rather than passed silently: the ceiling is there
+        // because a batch is held whole in memory and leaves as one
+        // PUT, and a flush over it pays that cost like any other.
+        warn!(
+            staged_cost,
+            limit = MAX_STAGED_COST_PER_COMMIT,
+            "a flush staged more than a commit's ceiling and was let through"
+        );
+    }
+    Ok(staged_cost)
+}
 
-        let mut db_tx = db_tx;
-        let mut base = base;
+/// What landing a staged commit needs beside its rows and its session.
+struct Landing {
+    diagnostic_id: u64,
+    projections: Arc<std::sync::RwLock<ProjectionCache>>,
+    /// The open store, for a fresh session when the head race is lost.
+    store: Option<Arc<Store>>,
+    memory: Arc<crate::store::cache::CacheCounters>,
+    size: StagedSize,
+    started: Instant,
+}
+
+impl Landing {
+    /// Stages `ops` against `base` and lands them, re-driving a lost head
+    /// race against the head it finds up to [`MAX_HEAD_PRESERVING_ATTEMPTS`].
+    async fn drive(
+        self,
+        mut db_tx: Arc<CommitSession>,
+        mut base: Arc<CatalogSnapshot>,
+        ops: &[RowOperation],
+        mut phases: CommitPhases,
+    ) -> Result<CommitReport> {
+        let durability = self
+            .store
+            .as_deref()
+            .map(Store::commit_durability)
+            .unwrap_or_default();
+        let commit_log = self.store.as_deref().and_then(Store::commit_log).cloned();
         let mut attempt = 0_usize;
         loop {
-            let base_ref: &CatalogSnapshot = &base;
-            let rebase = Rebase::identity(base_ref);
-            let staged = match stage_rows(
-                &db_tx,
-                base_ref,
-                &ops,
-                &rebase,
-                &context,
-                mints_snapshot,
-                &mut phases,
-            )
-            .await
+            let staged = match stage_rows(&db_tx, &base, ops, &self.projections, &mut phases).await
             {
                 Ok(staged) => staged,
                 Err(err) => {
-                    // A minting commit whose rows already read as a lost
-                    // race goes back to DuckLake too; the batch yields
-                    // the same.
-                    if mints_snapshot
-                        && matches!(err, Error::CommitConflict(_))
-                        && let Some(commits) = commits.as_ref()
-                    {
-                        commits.yield_to_retry();
-                    }
                     commit::rollback(db_tx);
                     return Err(err);
                 }
@@ -1041,33 +896,23 @@ impl StagedTransaction {
                 result_id,
                 writes,
                 staged_bytes,
-                deferred_indexes,
             } = staged;
-            let size = StagedSize {
-                bytes: staged_bytes,
-                ..size
-            };
 
             // Landed off-task: the write cannot be retracted once issued, so a
             // host interrupt races the wait, not the write.
-            let head_before = proto::HeadValue {
-                snapshot_id: base_ref.snapshot.snapshot_id,
-                batch_seq: base_ref.batch_seq,
-            };
-            let registered_files = registered_files(&writes)?;
             let phase_started = Instant::now();
             let landed = reporting_phase(
                 "commit-batch",
                 commit::commit_batch_off_task(
                     db_tx,
                     commit::HeadTransition {
-                        before: head_before.snapshot_id,
+                        before: base.snapshot.snapshot_id,
                         after: result_id,
                     },
                     writes,
                     staged_bytes,
                     commit::OwnedLanding {
-                        projections: Arc::clone(&projections),
+                        projections: Arc::clone(&self.projections),
                         log: commit_log.clone(),
                     },
                     durability.clone(),
@@ -1077,85 +922,51 @@ impl StagedTransaction {
             phases.land = phase_started.elapsed();
             match landed {
                 commit::Landed::Committed(commit_timings) => {
-                    let index_entries = phases
-                        .index_metrics
-                        .additions
-                        .saturating_add(phases.index_metrics.deletions);
-                    memory.record_commit(index_entries, staged_bytes.0);
+                    self.memory.record_commit(0, staged_bytes.0);
+                    let size = StagedSize {
+                        bytes: staged_bytes,
+                        ..self.size
+                    };
                     staged_landed(
-                        diagnostic_id,
+                        self.diagnostic_id,
                         result_id,
                         size,
                         &phases,
                         commit_timings,
-                        started,
+                        self.started,
                     );
                     return Ok(CommitReport {
                         snapshot_id: SnapshotId::new(result_id),
-                        registered_files,
-                        deferred_indexes,
-                        index_entries,
                         staged_bytes: staged_bytes.0,
                     });
                 }
                 commit::Landed::LostRace => {
-                    // A head-preserving commit derives nothing from the head:
-                    // its rows are as good against the head it finds now, so
-                    // the race is moraine's own to re-drive. A minting commit's
-                    // rows are DuckLake's, and the race is DuckLake's.
-                    if !mints_snapshot && attempt < MAX_HEAD_PRESERVING_ATTEMPTS {
-                        attempt += 1;
-                        let Some(store) = catalog_store.as_deref() else {
-                            return Err(staged_lost_race(result_id, staged_rows));
-                        };
-                        tokio::time::sleep(commit::retry_backoff(attempt)).await;
-                        db_tx = Arc::new(store.begin_commit_session().await?);
-                        base =
-                            reporting_phase("head-view", dependencies::load(db_tx.handle(), &ops))
-                                .await
-                                .map(Arc::new)?;
-                        debug!(
-                            transaction_id = diagnostic_id,
-                            attempt,
-                            head = base.snapshot.snapshot_id,
-                            "head-preserving commit lost the head race; re-driving"
-                        );
-                        continue;
-                    }
-                    // Re-derived rather than threaded: this runs only on the
-                    // losing path.
-                    // DuckLake re-drives this from outside; the batch yields
-                    // so the retry is not beaten by a session that never
-                    // pauses.
-                    if let Some(commits) = commits.as_ref() {
-                        commits.yield_to_retry();
-                    }
-                    let snapshot = build_snapshot_value(&ops).ok();
-                    return Err(reporting_phase(
-                        "lost-race",
-                        staged_lost_race_against(
-                            catalog_store.as_deref(),
-                            head_before,
-                            snapshot.as_ref().map(|s| s.changes_made.as_str()),
-                            result_id,
-                            staged_rows,
-                        ),
-                    )
-                    .await);
+                    // The commit derives nothing from the head: its rows are
+                    // as good against the head it finds now, so the race is
+                    // moraine's own to re-drive.
+                    let Some(store) = self
+                        .store
+                        .as_deref()
+                        .filter(|_| attempt < MAX_HEAD_PRESERVING_ATTEMPTS)
+                    else {
+                        return Err(staged_lost_race(result_id, self.size.rows));
+                    };
+                    attempt += 1;
+                    tokio::time::sleep(commit::retry_backoff(attempt)).await;
+                    db_tx = Arc::new(store.begin_commit_session().await?);
+                    base = reporting_phase("head-view", dependencies::load(db_tx.handle(), ops))
+                        .await
+                        .map(Arc::new)?;
+                    debug!(
+                        transaction_id = self.diagnostic_id,
+                        attempt,
+                        head = base.snapshot.snapshot_id,
+                        "head-preserving commit lost the head race; re-driving"
+                    );
                 }
             }
         }
     }
-}
-
-/// What staging a commit's rows needs beside the rows: the catalog's
-/// projections and the data store its index upkeep reads.
-struct StagingContext {
-    diagnostic_id: u64,
-    projections: Arc<std::sync::RwLock<ProjectionCache>>,
-    data_store: Option<DataStore>,
-    data_prefix: String,
-    data_reads: Arc<data_file::DataStoreCounters>,
 }
 
 /// One commit's rows translated and staged onto a transaction.
@@ -1163,239 +974,46 @@ struct RowsStaged {
     result_id: u64,
     writes: Vec<commit::StagedWrite>,
     staged_bytes: StagedBytes,
-    deferred_indexes: Vec<IndexId>,
 }
 
-/// Translates `ops` against `base` under `rebase` and stages the result
-/// onto `db_tx`: inline translation and index upkeep side by side, then
-/// the entity diff, the head stamp, and the batch. Nothing is rolled back
-/// on an error; the transaction is the caller's.
+/// Translates `ops` against `base` and stages the result onto `db_tx`: the
+/// inline translation, then the entity diff, the head stamp, and the
+/// batch. Nothing is rolled back on an error; the transaction is the
+/// caller's.
 async fn stage_rows(
     db_tx: &Arc<CommitSession>,
     base: &CatalogSnapshot,
     ops: &[RowOperation],
-    rebase: &Rebase,
-    context: &StagingContext,
-    mints_snapshot: bool,
+    projections: &std::sync::RwLock<ProjectionCache>,
     phases: &mut CommitPhases,
 ) -> Result<RowsStaged> {
     db_tx.reserve_translation(memory::authored_bytes(ops).saturating_mul(4))?;
-    delete_targets::validate(base, ops, rebase)?;
-    let store = context.data_store.as_ref();
-    let read_metrics = Arc::new(data_file::ScopedReadMetrics::reporting_to(Arc::clone(
-        &context.data_reads,
-    )));
-    let projections = &context.projections;
-
-    // Both read `db_tx`'s pre-commit cut, so they run together.
-    // Maintenance stages only `index/*` keys as it streams — a subspace
-    // the inline translation never reads — and hands its directory
-    // repairs back unstaged; the translation stages nothing at all.
-    // (Index maintenance still runs before `translate_batch`, so a
-    // poisoned definition rides the writes it produces.)
-    let inline = async {
-        let phase_started = Instant::now();
-        let writes = reporting_phase(
-            "translate-inline",
-            translate_inline(db_tx, projections, ops),
-        )
-        .await?;
-        Ok::<_, Error>((writes, phase_started.elapsed()))
-    };
-    let maintenance = async {
-        let phase_started = Instant::now();
-        let entries = reporting_phase("index-maintenance", async {
-            let inputs = index_upkeep::MaintenanceInputs::from_rows(ops, rebase)?;
-            stage_index_maintenance(
-                db_tx,
-                base,
-                inputs,
-                store,
-                &context.data_prefix,
-                read_metrics,
-                projections,
-            )
-            .await
-        })
-        .await?;
-        Ok::<_, Error>((entries, phase_started.elapsed()))
-    };
-    let ((inline_writes, inline_elapsed), (entries, maintenance_elapsed)) =
-        futures::try_join!(inline, maintenance)?;
-    phases.inline = inline_elapsed;
-    phases.index_maintenance = maintenance_elapsed;
-
-    let StagedEntries {
-        poisoned,
-        deferred,
-        bytes: entry_bytes,
-        locator_writes,
-        metrics: index_metrics,
-    } = entries;
-    phases.index_metrics = index_metrics;
-
-    // A head-preserving commit never marks a definition maintaining.
-    let deferred_indexes = if mints_snapshot {
-        deferred.iter().copied().map(IndexId::new).collect()
-    } else {
-        Vec::new()
-    };
 
     let phase_started = Instant::now();
-    let (result_id, mut writes) =
-        translate_batch(base, ops, &poisoned, &deferred, mints_snapshot, rebase)?;
+    let inline_writes = reporting_phase(
+        "translate-inline",
+        translate_inline(db_tx, projections, ops),
+    )
+    .await?;
+    phases.inline = phase_started.elapsed();
+
+    let phase_started = Instant::now();
+    let result_id = base.snapshot.snapshot_id;
+    let mut writes = translate_maintenance(base, ops)?;
     phases.translate = phase_started.elapsed();
+
     let phase_started = Instant::now();
-    // Directory repairs go ahead of the inline writes, so a flush
-    // draining a repaired chunk still deletes its locator.
-    writes.extend(locator_writes);
     // A maintenance batch stamps the head too, reusing the standing
     // snapshot id.
     writes.push(commit::head_stamp(result_id, base.batch_seq));
-    let staged_bytes = stage_batch(db_tx, &mut writes, inline_writes, entry_bytes).await?;
+    let staged_bytes = stage_batch(db_tx, &mut writes, inline_writes).await?;
     phases.stage = phase_started.elapsed();
 
     Ok(RowsStaged {
         result_id,
         writes,
         staged_bytes,
-        deferred_indexes,
     })
-}
-
-/// A staged commit riding the batch: its rows and the head it authored
-/// them against, re-staged against each premise it is offered.
-struct StagedMember {
-    _staging: memory::StagingMemory,
-    ops: Vec<RowOperation>,
-    base: Arc<CatalogSnapshot>,
-    base_head: proto::HeadValue,
-    ours: ChangeSet,
-    context: StagingContext,
-    /// What the last attempt staged, for the report once it lands.
-    report: std::sync::Mutex<Option<MemberReport>>,
-}
-
-struct MemberReport {
-    registered_files: Vec<(TableId, crate::DataFileId)>,
-    deferred_indexes: Vec<IndexId>,
-    index_entries: u64,
-    staged_bytes: StagedBytes,
-}
-
-/// The refusal for a member that cannot ride the batch forming. Its text
-/// must contain `conflict`: DuckLake's retry loop scans for it.
-fn staged_declined(detail: &str) -> Error {
-    Error::CommitConflict(format!(
-        "commit conflict: a concurrent commit changed state this one read or wrote ({detail})"
-    ))
-}
-
-impl commit::StageOnto for StagedMember {
-    async fn stage_onto(
-        &self,
-        batch: &mut commit::Batch,
-        db: &Store,
-        _projections: &std::sync::RwLock<ProjectionCache>,
-    ) -> Result<commit::Staging> {
-        batch.count_member();
-        let mut premise = dependencies::load(batch.db_tx.handle(), &self.ops).await?;
-        batch.apply_pending(&mut premise)?;
-
-        // The premise may be past the head this member read: commits that
-        // landed in between, and members ahead of it on this batch. Either
-        // is benign unless it touched what this member did.
-        if premise.snapshot.snapshot_id > self.base_head.snapshot_id {
-            let (conflict, _, _) =
-                commit::conflicting_intervening_change(db, &self.base_head, &self.ours).await?;
-            if let Some(winner) = conflict {
-                return Ok(commit::Staging::Declined(staged_declined(&format!(
-                    "snapshot {winner} changed state this one read or wrote"
-                ))));
-            }
-        }
-        if batch
-            .change_sets()
-            .iter()
-            .any(|theirs| crate::transaction::operations::conflicts(&self.ours, theirs))
-        {
-            return Ok(commit::Staging::Declined(staged_declined(
-                "a commit ahead of it in the same batch touched the same state",
-            )));
-        }
-
-        let rebase = Rebase::between(&self.base, &premise);
-        let mut phases = CommitPhases::default();
-        let staged = match stage_rows(
-            &batch.db_tx,
-            &premise,
-            &self.ops,
-            &rebase,
-            &self.context,
-            true,
-            &mut phases,
-        )
-        .await
-        {
-            Ok(staged) => staged,
-            // A race the rows themselves lost is this member's to re-drive;
-            // the batch it would have joined goes on without it.
-            Err(err @ Error::CommitConflict(_)) => return Ok(commit::Staging::Declined(err)),
-            Err(err) => return Err(err),
-        };
-        let index_entries = phases
-            .index_metrics
-            .additions
-            .saturating_add(phases.index_metrics.deletions);
-        debug!(
-            transaction_id = self.context.diagnostic_id,
-            snapshot = staged.result_id,
-            rebased = !rebase.is_identity(),
-            inline_ms = crate::telemetry::milliseconds(phases.inline),
-            index_ms = crate::telemetry::milliseconds(phases.index_maintenance),
-            translate_ms = crate::telemetry::milliseconds(phases.translate),
-            stage_ms = crate::telemetry::milliseconds(phases.stage),
-            "staged commit staged onto its batch"
-        );
-        let registered_files = registered_files(&staged.writes)?;
-        batch.admit_member(
-            staged.result_id,
-            self.ours.clone(),
-            staged.writes,
-            staged.staged_bytes,
-        );
-        *self
-            .report
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(MemberReport {
-            registered_files,
-            deferred_indexes: staged.deferred_indexes,
-            index_entries,
-            staged_bytes: staged.staged_bytes,
-        });
-
-        Ok(commit::Staging::Staged {
-            ids: vec![SnapshotId::new(staged.result_id)],
-            ours: vec![self.ours.clone()],
-        })
-    }
-}
-
-fn registered_files(writes: &[commit::StagedWrite]) -> Result<Vec<(TableId, crate::DataFileId)>> {
-    let mut files = BTreeSet::new();
-    let prefix = crate::store::key::current_entity_kind_prefix(crate::store::key::EntityKind::File);
-    for (key, value) in writes {
-        if value.is_some()
-            && key.starts_with(&prefix)
-            && let Key::Current(CurrentKey::Entity(EntityKey::File {
-                table_id,
-                data_file_id,
-            })) = Key::decode(key)?
-        {
-            files.insert((TableId::new(table_id), crate::DataFileId::new(data_file_id)));
-        }
-    }
-    Ok(files.into_iter().collect())
 }
 
 /// What a landed commit produced.
@@ -1404,63 +1022,19 @@ fn registered_files(writes: &[commit::StagedWrite]) -> Result<Vec<(TableId, crat
 pub struct CommitReport {
     /// The snapshot the commit's rows are visible at.
     pub snapshot_id: SnapshotId,
-    /// Data files registered by this commit, using their final rebased IDs.
-    pub registered_files: Vec<(TableId, crate::DataFileId)>,
-    /// Deferred-maintenance indexes this commit left `Maintaining`.
-    pub deferred_indexes: Vec<IndexId>,
-    /// Equality-index entries derived by this commit.
-    pub index_entries: u64,
     /// Encoded key and value bytes in the committed store batch.
     pub staged_bytes: u64,
 }
 
-/// The resulting snapshot id and batch writes.
-/// Maintenance reuses the standing id and leaves index state alone.
-fn translate_batch(
-    base: &CatalogSnapshot,
-    ops: &[RowOperation],
-    poisoned: &[u64],
-    deferred: &[u64],
-    mints_snapshot: bool,
-    rebase: &Rebase,
-) -> Result<(u64, Vec<commit::StagedWrite>)> {
-    if !mints_snapshot {
-        return translate_maintenance(base, ops).map(|writes| (base.snapshot.snapshot_id, writes));
-    }
-
-    let Translated {
-        new_id,
-        mut writes,
-        snapshot: snap,
-    } = translate(base, ops, poisoned, deferred, rebase)?;
-    // Derived before the snapshot record joins the batch: the changelog
-    // names `current` keys, and that record is not.
-    let changelog = commit::changelog_writes(new_id, &writes);
-    writes.push((
-        Key::Snapshot {
-            snapshot_id: new_id,
-        }
-        .encode(),
-        Some(value::encode_value(&snap)),
-    ));
-    writes.extend(changelog);
-    Ok((new_id, writes))
-}
-
 /// Folds in the inline writes and stages the whole batch onto `db_tx`,
-/// returning what the batch weighs (`entry_bytes` included, since index
-/// entries stage directly and never join `writes`). The caller has already
-/// stamped the head.
+/// returning what the batch weighs. The caller has already stamped the head.
 async fn stage_batch(
     db_tx: &CommitSession,
     writes: &mut Vec<commit::StagedWrite>,
     inline_writes: Vec<commit::StagedWrite>,
-    entry_bytes: u64,
 ) -> Result<StagedBytes> {
     writes.extend(inline_writes);
-    let mut staged = commit::stage_writes_on(db_tx, writes).await?;
-    staged.0 = staged.0.saturating_add(entry_bytes);
-    Ok(staged)
+    commit::stage_writes_on(db_tx, writes).await
 }
 
 /// One landed staged commit's summary event.
@@ -1498,54 +1072,6 @@ fn staged_landed(
         projection_ms = milliseconds(commit_timings.projection),
         elapsed_ms = milliseconds(started.elapsed()),
         "staged commit landed"
-    );
-    index_upkeep_landed(transaction_id, result_id, phases);
-}
-
-/// The index-maintenance detail behind one landed commit, reported only
-/// when that commit touched an index: twenty-odd fields of zeroes on every
-/// other commit would bury the summary above them.
-fn index_upkeep_landed(transaction_id: u64, result_id: u64, phases: &CommitPhases) {
-    let metrics = &phases.index_metrics;
-    let touched_an_index = metrics.additions > 0
-        || metrics.deletions > 0
-        || metrics.guard_reads > 0
-        || metrics.unique_probes > 0;
-    if !touched_an_index {
-        return;
-    }
-    debug!(
-        transaction_id,
-        snapshot = result_id,
-        index_maintenance_ms = milliseconds(phases.index_maintenance),
-        index_delete_derivation_ms = milliseconds(phases.index_metrics.deletion_derivation),
-        index_add_derivation_ms = milliseconds(phases.index_metrics.addition_derivation),
-        index_probe_window_ms = milliseconds(phases.index_metrics.probe_window),
-        index_probe_service_ms = milliseconds(phases.index_metrics.probe_service),
-        index_stage_ms = milliseconds(phases.index_metrics.staging),
-        index_encode_ms = milliseconds(phases.index_metrics.scoped_read.encode_duration),
-        index_parquet_read_ms = milliseconds(phases.index_metrics.scoped_read.range_duration),
-        index_additions = phases.index_metrics.additions,
-        index_deletions = phases.index_metrics.deletions,
-        index_guard_reads = phases.index_metrics.guard_reads,
-        index_unique_probes = phases.index_metrics.unique_probes,
-        index_probe_hits = phases.index_metrics.probe_hits,
-        index_probe_misses = phases.index_metrics.probe_misses,
-        index_probe_peak_in_flight = phases.index_metrics.probe_peak_in_flight,
-        index_probe_store_misses = phases.index_metrics.probe_store_misses,
-        index_probe_metadata_disk_hits = phases.index_metrics.probe_metadata_disk_hits,
-        index_probe_block_disk_hits = phases.index_metrics.probe_block_disk_hits,
-        index_probes_completed_during_deletions =
-            phases.index_metrics.probes_completed_during_deletions,
-        index_metadata_hits = phases.index_metrics.scoped_read.metadata_hits,
-        index_metadata_misses = phases.index_metrics.scoped_read.metadata_misses,
-        index_range_fetches = phases.index_metrics.scoped_read.range_fetches,
-        index_ranges = phases.index_metrics.scoped_read.ranges,
-        index_range_bytes = phases.index_metrics.scoped_read.range_bytes,
-        index_files = phases.index_metrics.scoped_read.parquet_files,
-        index_inline_chunks = phases.index_metrics.scoped_read.inline_chunks,
-        index_arrow_batches = phases.index_metrics.scoped_read.arrow_batches,
-        "index upkeep landed"
     );
 }
 
@@ -1591,249 +1117,33 @@ fn oversized_staged_cost(staged: usize) -> Error {
     ))
 }
 
-/// The lost-race error for a staged commit, logged as it is built. Its
-/// text must contain `conflict`: DuckLake's retry loop scans for it.
+/// The lost-race error for a staged commit that exhausted its re-drives,
+/// logged as it is built. Its text must contain `conflict`: DuckLake's
+/// retry loop scans for it.
 fn staged_lost_race(result_id: u64, staged_rows: usize) -> Error {
     debug!(
         attempted_snapshot = result_id,
-        staged_rows, "staged commit lost a write-write race; DuckLake re-drives"
+        staged_rows, "staged commit lost the head race on every attempt; DuckLake re-drives"
     );
     Error::CommitConflict(format!(
         "a concurrent commit changed state this one read or wrote \
-         (attempted snapshot {result_id}); staged-row commits are never \
-         retried internally"
+         (attempted snapshot {result_id}); the commit lost the head race \
+         {MAX_HEAD_PRESERVING_ATTEMPTS} times"
     ))
 }
 
-/// As [`staged_lost_race`], naming what landed in between.
-///
-/// DuckLake states each commit's effect in the `changes_made` it authors,
-/// and every landed commit's is readable from its snapshot record, so the
-/// same conflict rule the verb path retries under decides here what to
-/// say. It only ever says: the loser still re-drives, because the ids in
-/// its batch were minted against the head it read.
-///
-/// Anything unreadable — a spent changelog, a missing store, an absent
-/// `changes_made` — reports the bare race rather than guessing.
-async fn staged_lost_race_against(
-    store: Option<&Store>,
-    head_before: proto::HeadValue,
-    changes_made: Option<&str>,
-    result_id: u64,
-    staged_rows: usize,
-) -> Error {
-    let bare = || staged_lost_race(result_id, staged_rows);
-    let (Some(db), Some(changes_made)) = (store, changes_made) else {
-        return bare();
-    };
-    let ours = crate::transaction::operations::ChangeSet::parse(changes_made);
-    let Ok((conflict, snapshot_ids, accounted)) =
-        commit::conflicting_intervening_change(db, &head_before, &ours).await
-    else {
-        return bare();
-    };
-    // Nothing to name, or a gap holding a batch the walk could not see:
-    // either way this says only that the race was lost.
-    if snapshot_ids.is_empty() || (conflict.is_none() && !accounted) {
-        return bare();
-    }
-
-    let landed = snapshot_ids
-        .iter()
-        .map(u64::to_string)
-        .collect::<Vec<_>>()
-        .join(", ");
-    debug!(
-        attempted_snapshot = result_id,
-        staged_rows,
-        head_before = head_before.snapshot_id,
-        conflicting_snapshot = conflict,
-        intervening = landed.as_str(),
-        "staged commit lost a write-write race; DuckLake re-drives"
-    );
-    let detail = match conflict {
-        Some(snapshot_id) => format!("snapshot {snapshot_id} changed state this one read or wrote"),
-        None => format!(
-            "snapshots {landed} landed in between, none of them touching what this one \
-             read or wrote"
-        ),
-    };
-
-    Error::CommitConflict(format!(
-        "a concurrent commit changed state this one read or wrote \
-         (attempted snapshot {result_id}, head was {}): {detail}; \
-         staged-row commits are never retried internally",
-        head_before.snapshot_id
-    ))
-}
-
-/// One translated batch: the writes it carries, the snapshot id it results
-/// in, and the head view when it could be completed.
-struct Translated {
-    new_id: u64,
-    writes: Vec<commit::StagedWrite>,
-    snapshot: proto::SnapshotValue,
-}
-
-/// Applies every op onto a clone of `base`, then diffs the two exactly as
-/// a verb-path commit diffs its closure's output.
-fn translate(
-    base: &CatalogSnapshot,
-    ops: &[RowOperation],
-    poisoned: &[u64],
-    deferred: &[u64],
-    rebase: &Rebase,
-) -> Result<Translated> {
-    let mut snapshot = build_snapshot_value(ops)?;
-
-    // DuckLake mints the id from the head it read; an id at or below that
-    // head means another commit landed in between, a lost race. Checked
-    // before the rebase moves it onto the head the commit lands on.
-    if snapshot.snapshot_id <= rebase.base_head {
-        return Err(staged_lost_race(snapshot.snapshot_id, ops.len()));
-    }
-    rebase.snapshot_value(&mut snapshot);
-    let new_id = snapshot.snapshot_id;
-
-    // Ends and deletes apply before inserts regardless of emit order (a
-    // rename ends and re-inserts under one id, and the insert must win the
-    // shared `current` key); begin-rebases apply last, targeting rows this
-    // commit inserted. Inline ops are translated by `translate_inline`.
-    let mut state = base.clone();
-    state.admit(memory::metadata_bytes(ops).saturating_mul(4))?;
-    let mut children = collect_child_rows(ops, rebase)?;
-    let mut direct = Vec::new();
-    let hard_deleted = collect_hard_deletes(ops)?;
-    let mut touched = commit::Touched::default();
-
-    let phases: [fn(&RowOperation) -> bool; 2] = [
-        |op| !is_inline_op(op) && !matches!(op, RowOperation::Insert { .. }),
-        |op| matches!(op, RowOperation::Insert { .. }),
-    ];
-    for phase in phases {
-        for op in ops.iter().filter(|op| phase(op)) {
-            apply_op(
-                base,
-                &mut state,
-                op,
-                rebase,
-                &mut children,
-                &mut direct,
-                &hard_deleted,
-                &mut touched,
-            )?;
-        }
-    }
-
-    refuse_orphaned_children(&children)?;
-
-    // DuckLake authors column ids itself; float each table's field-id
-    // counter above every live id so a later verb-path `add_column` cannot
-    // re-allocate one.
-    for (table_id, columns) in &state.columns {
-        let Some(max_id) = columns.keys().max() else {
-            continue;
-        };
-        if let Some(table) = state.tables.get_mut(table_id)
-            && table.next_column_id <= *max_id
-        {
-            Arc::make_mut(table).next_column_id = max_id + 1;
-            touched.touch(EntityKey::Table {
-                table_id: *table_id,
-            });
-        }
-    }
-
-    apply_poison(&mut state, poisoned);
-    apply_deferred_maintenance(base, &mut state, deferred, new_id);
-    // Both reach index records by id alone, across every table holding one.
-    for index_id in poisoned.iter().chain(deferred) {
-        for table_id in base.indexes.keys().chain(state.indexes.keys()) {
-            touched.touch(EntityKey::Index {
-                table_id: *table_id,
-                index_id: *index_id,
-            });
-        }
-    }
-    state.snapshot = snapshot.clone();
-
-    let mut writes = commit::diff_touched(base, &state, new_id, &touched);
-    writes.extend(direct);
-    // The `ducklake_schema_versions` rows this commit staged, as records
-    // of their own.
-    for table_id in &snapshot.schema_changed_table_ids {
-        writes.push(commit::schema_version_write(
-            *table_id,
-            new_id,
-            snapshot.schema_version,
-        ));
-    }
-
-    Ok(Translated {
-        new_id,
-        writes,
-        snapshot,
-    })
-}
-
-/// Refuses child rows left over after every parent was applied: an
-/// embedded child whose parent is not in the same commit has nowhere to
-/// live.
-fn refuse_orphaned_children(children: &ChildRows) -> Result<()> {
-    let orphans = [
-        (
-            children.partition_columns.is_empty(),
-            TableKind::PartitionColumn,
-            "partition_column rows without a matching partition_info insert in this commit",
-        ),
-        (
-            children.sort_expressions.is_empty(),
-            TableKind::SortExpression,
-            "sort_expression rows without a matching sort_info insert in this commit",
-        ),
-        (
-            children.file_partition_values.is_empty(),
-            TableKind::FilePartitionValue,
-            "file_partition_value rows without a matching data_file insert in this commit",
-        ),
-        (
-            children.macro_implementations.is_empty(),
-            TableKind::MacroImpl,
-            "macro_impl rows without a matching macro insert in this commit",
-        ),
-        (
-            children.macro_parameters.is_empty(),
-            TableKind::MacroParameters,
-            "macro_parameters rows without a matching macro_impl in this commit",
-        ),
-        (
-            children.name_mappings.is_empty(),
-            TableKind::NameMapping,
-            "name_mapping rows without a matching column_mapping insert in this commit",
-        ),
-    ];
-    for (applied, table, detail) in orphans {
-        if !applied {
-            return Err(corrupt_row(table, detail));
-        }
-    }
-    Ok(())
-}
-
-/// Translates a head-preserving maintenance commit (no `ducklake_snapshot`
-/// insert): the head snapshot id is retained and no snapshot record is
-/// written. Only raw deletes, schedule inserts, option writes, and inline
-/// ops are legal; anything versioned is a constraint violation.
+/// Translates a head-preserving maintenance commit: the head snapshot id
+/// is retained and no snapshot record is written. Only raw deletes,
+/// schedule inserts, option writes, and inline ops are legal; anything
+/// versioned is a constraint violation.
 fn translate_maintenance(
     base: &CatalogSnapshot,
     ops: &[RowOperation],
 ) -> Result<Vec<commit::StagedWrite>> {
     let head = base.snapshot.snapshot_id;
-    let rebase = Rebase::identity(base);
 
     let mut state = base.clone();
     state.admit(memory::metadata_bytes(ops).saturating_mul(4))?;
-    let mut children = ChildRows::default();
     let mut direct = Vec::new();
     let hard_deleted = collect_hard_deletes(ops)?;
     let mut touched = commit::Touched::default();
@@ -1848,22 +1158,12 @@ fn translate_maintenance(
         ) || is_inline_op(op);
         if !allowed {
             return Err(Error::Constraint(
-                "a staged commit without a ducklake_snapshot insert may only maintain \
-                 unversioned state (maintenance deletes, deletion-schedule inserts, \
-                 and ducklake_metadata writes)"
+                "a staged commit may only maintain unversioned state (maintenance \
+                 deletes, deletion-schedule inserts, and ducklake_metadata writes)"
                     .to_string(),
             ));
         }
-        apply_op(
-            base,
-            &mut state,
-            op,
-            &rebase,
-            &mut children,
-            &mut direct,
-            &hard_deleted,
-            &mut touched,
-        )?;
+        apply_op(&mut state, op, &mut direct, &hard_deleted, &mut touched)?;
     }
 
     let mut writes = commit::diff_touched(base, &state, head, &touched);

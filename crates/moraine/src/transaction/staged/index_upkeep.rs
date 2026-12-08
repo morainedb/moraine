@@ -15,39 +15,13 @@ use tokio::sync::OnceCell;
 
 use super::{
     Arc, CatalogSnapshot, ColumnInfo, DataStore, Error, HashMap, HashSet, IndexInfo,
-    InlineOperation, ReadHandle, Result, RowOperation, StagedEntries, StagedIndexEntry, TableId,
-    TableKind, commit, data_file,
-    decode::{Cursor, decode_data_file, decode_delete_file},
-    inline::inline_chunk_range_write,
-    proto,
-    rebase::Rebase,
-    stage_index_entry_stream, store_inline,
+    InlineOperation, ReadHandle, Result, StagedEntries, StagedIndexEntry, TableId, commit,
+    data_file, inline::inline_chunk_range_write, proto, stage_index_entry_stream, store_inline,
 };
 use crate::{
     catalog::projection::{self, ProjectionCache},
     transaction::{operations::ChangeSet, session::CommitSession},
 };
-
-/// Mapping parents and children authored by this commit, before publication.
-fn pending_mappings(ops: &[RowOperation]) -> Result<HashMap<(u64, u64), proto::MappingValue>> {
-    let mut children = super::apply::collect_child_rows(ops, &Rebase::none())?;
-    let mut mappings = HashMap::new();
-    for operation in ops {
-        if let RowOperation::Insert {
-            table: TableKind::ColumnMapping,
-            cells,
-        } = operation
-        {
-            let mut mapping = super::decode::decode_column_mapping(cells)?;
-            mapping.name_mappings = children
-                .name_mappings
-                .remove(&mapping.mapping_id)
-                .unwrap_or_default();
-            mappings.insert((mapping.table_id, mapping.mapping_id), mapping);
-        }
-    }
-    Ok(mappings)
-}
 
 /// How many files one upkeep phase reads at once.
 const FILE_READ_CONCURRENCY: usize = crate::data_file::WIDEST_PATH_FAN_OUT;
@@ -88,50 +62,6 @@ pub(crate) struct MaintenanceInputs<'a> {
 }
 
 impl<'a> MaintenanceInputs<'a> {
-    /// The inputs a staged-row commit carries, rebased onto its premise.
-    pub(super) fn from_rows(ops: &'a [RowOperation], rebase: &Rebase) -> Result<Self> {
-        let scope = change_scope(ops)?;
-        let mut inputs = Self {
-            compacted: scope.compacted,
-            deleted_from: scope.deleted_from,
-            mappings: pending_mappings(ops)?,
-            ..Self::default()
-        };
-        for op in ops {
-            match op {
-                RowOperation::Insert {
-                    table: TableKind::Column,
-                    cells,
-                } => {
-                    let column = super::decode::decode_column(cells)?;
-                    inputs
-                        .pending_columns
-                        .insert((column.table_id, column.column_id), column);
-                }
-                RowOperation::Insert {
-                    table: TableKind::DataFile,
-                    cells,
-                } => {
-                    let mut file = decode_data_file(cells)?;
-                    rebase.data_file(&mut file);
-                    inputs.data_files.push(file);
-                }
-                RowOperation::Insert {
-                    table: TableKind::DeleteFile,
-                    cells,
-                } => {
-                    let mut file = decode_delete_file(cells)?;
-                    rebase.delete_file(&mut file);
-                    inputs.delete_files.push(file);
-                }
-                _ => {}
-            }
-        }
-        Ok(inputs)
-    }
-
-    /// The inputs a typed transaction carries: its records against the
-    /// state it read, under the ids it allocated.
     pub(crate) fn from_transaction(
         parts: &'a crate::transaction::verbs::TransactionParts,
         base: &CatalogSnapshot,
@@ -1006,37 +936,6 @@ enum Add {
         table_id: u64,
         chunk: InlineChunk<'static>,
     },
-}
-
-/// What this commit's `ducklake_snapshot_changes` row says about the
-/// tables it touches; both sets empty without one.
-#[derive(Default)]
-struct ChangeScope {
-    /// Tables this commit compacts and otherwise leaves alone.
-    compacted: BTreeSet<u64>,
-    /// Tables this commit kills rows in.
-    deleted_from: BTreeSet<u64>,
-}
-
-fn change_scope(ops: &[RowOperation]) -> Result<ChangeScope> {
-    let Some(cells) = ops.iter().find_map(|op| match op {
-        RowOperation::Insert {
-            table: TableKind::SnapshotChanges,
-            cells,
-        } => Some(cells.as_slice()),
-        _ => None,
-    }) else {
-        return Ok(ChangeScope::default());
-    };
-
-    // The row's full shape is validated when the snapshot record is built.
-    let mut cursor = Cursor::new(TableKind::SnapshotChanges, cells);
-    cursor.u64()?;
-    let changes = ChangeSet::parse(&cursor.string()?);
-    Ok(ChangeScope {
-        compacted: changes.compaction_only_tables(),
-        deleted_from: changes.deleted_from_tables,
-    })
 }
 
 /// The inline chunks this commit stages, grouped by table.

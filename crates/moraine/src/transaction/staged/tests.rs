@@ -22,12 +22,11 @@ use crate::{
     },
     transaction::{
         CommitReceipt, CommitRequest, CreatedId, ObjectRef, Placeholder, RequestOperation,
-        session::CommitSession,
     },
 };
 
-mod batching;
 mod data_path;
+mod head_race;
 mod inline_history;
 mod inline_pruning;
 mod located_inline_update;
@@ -179,26 +178,6 @@ impl CapturedCommitEvents {
             })
             .count()
     }
-
-    /// A phase's milliseconds, from whichever of the two commit records
-    /// carries it: the summary, or the index-upkeep detail beside it.
-    fn phase_milliseconds(&self, transaction_id: u64, phase: &str) -> u64 {
-        let id = transaction_id.to_string();
-        let mut carrying = self.one("staged commit landed", &id);
-        if !carrying.contains_key(phase) {
-            // The index detail rides its own record, and a commit that
-            // touched no index emits none: its index phases are zero.
-            if self.count("index upkeep landed", &id) == 0 {
-                return 0;
-            }
-            carrying = self.one("index upkeep landed", &id);
-        }
-        carrying
-            .get(phase)
-            .unwrap_or_else(|| panic!("commit event has no {phase}"))
-            .parse()
-            .unwrap_or_else(|err| panic!("commit event has invalid {phase}: {err}"))
-    }
 }
 
 fn captured_commit_events() -> &'static CapturedCommitEvents {
@@ -215,7 +194,7 @@ fn captured_commit_events() -> &'static CapturedCommitEvents {
 }
 
 /// One identifier joins the pre-commit entity scan to the eventual commit,
-/// and the two events expose every phase needed to account for wall time.
+/// and the commit event exposes every phase needed to account for wall time.
 #[tokio::test]
 async fn staged_commit_diagnostics_join_scan_counts_and_commit_phases() {
     let events = captured_commit_events();
@@ -225,13 +204,15 @@ async fn staged_commit_diagnostics_join_scan_counts_and_commit_phases() {
     let mut tx = StagedTransaction::begin_detached(&catalog, db_tx);
     let transaction_id = tx.diagnostic_id.to_string();
     tx.visible_tables().await.unwrap();
-    tx.stage(insert_row(TableKind::Table, table_row(1, 0, "t", 1, None)));
-    tx.stage(insert_row(TableKind::Column, column_row(1, 1, "a", 0)));
-    tx.stage(insert_row(TableKind::Snapshot, snapshot_row(1, 1, 2)));
-    tx.stage(insert_row(
-        TableKind::SnapshotChanges,
-        snapshot_changes_row(1, r#"created_table:"main"."t""#),
-    ));
+    tx.stage(RowOperation::Insert {
+        table: TableKind::Metadata,
+        cells: vec![
+            Cell::Str("probe".into()),
+            Cell::Str("set".into()),
+            Cell::Null,
+            Cell::Null,
+        ],
+    });
     tx.commit().await.unwrap();
 
     let scan = events.one(
@@ -262,9 +243,6 @@ async fn staged_commit_diagnostics_join_scan_counts_and_commit_phases() {
             "{phase} is not integer ms: {value}"
         );
     }
-    // This commit touches no index, so the detail beside it is not
-    // reported at all rather than reported as a row of zeroes.
-    assert_eq!(events.count("index upkeep landed", &transaction_id), 0);
 
     catalog.close().await.unwrap();
 }
@@ -361,195 +339,6 @@ async fn restaging_a_key_moves_it_behind_the_keys_staged_since() {
     catalog.close().await.unwrap();
 }
 
-/// A DuckLake-shaped snapshot bump plus table create: table `t` (id
-/// 1, schema 0 = bootstrap's `main`) with one column, staged and
-/// committed as one batch, then verified through the ordinary
-/// snapshot read (the same view the dump ABI serves).
-#[tokio::test]
-async fn stages_table_create_and_snapshot_bump() {
-    let catalog = open().await;
-    let db_tx = catalog.begin_write_tx().unwrap();
-    let mut tx = StagedTransaction::begin_detached(&catalog, db_tx);
-
-    tx.stage(insert_row(TableKind::Table, table_row(1, 0, "t", 1, None)));
-    tx.stage(insert_row(TableKind::Column, column_row(1, 1, "a", 0)));
-    tx.stage(insert_row(TableKind::Snapshot, snapshot_row(1, 1, 2)));
-    tx.stage(insert_row(
-        TableKind::SnapshotChanges,
-        snapshot_changes_row(1, r#"created_table:"main"."t""#),
-    ));
-
-    let id = tx.commit().await.unwrap();
-    assert_eq!(id.get(), 1);
-
-    let snapshot = catalog.materialized().await.unwrap();
-    let tables = snapshot.tables_in(crate::catalog::SchemaId::new(0));
-    assert_eq!(tables.len(), 1);
-    assert_eq!(tables[0].name, "t");
-    let cols = snapshot.columns_of(tables[0].id);
-    assert_eq!(cols.len(), 1);
-    assert_eq!(cols[0].name, "a");
-}
-
-/// Staged column inserts advance the table's field-id counter: a later
-/// verb `add_column` — even after the highest staged column is dropped
-/// — must never re-allocate a DuckLake-authored field id.
-#[tokio::test]
-async fn staged_columns_advance_the_field_id_counter() {
-    use crate::catalog::{ColumnDef, ColumnId, SchemaId, TableId};
-
-    let catalog = open().await;
-    let db_tx = catalog.begin_write_tx().unwrap();
-    let mut tx = StagedTransaction::begin_detached(&catalog, db_tx);
-    tx.stage(insert_row(TableKind::Table, table_row(1, 0, "t", 1, None)));
-    tx.stage(insert_row(TableKind::Column, column_row(1, 2, "a", 0)));
-    tx.stage(insert_row(TableKind::Column, column_row(1, 5, "b", 1)));
-    tx.stage(insert_row(TableKind::Snapshot, snapshot_row(1, 1, 2)));
-    tx.stage(insert_row(
-        TableKind::SnapshotChanges,
-        snapshot_changes_row(1, r#"created_table:"main"."t""#),
-    ));
-    tx.commit().await.unwrap();
-
-    // Drop the max-id column, then add: the freed id must not return.
-    let table = TableId::new(1);
-    catalog
-        .commit_materialized(|tx| tx.drop_column(table, ColumnId::new(5)))
-        .await
-        .unwrap();
-    let added = std::cell::Cell::new(None);
-    catalog
-        .commit_materialized(|tx| {
-            added.set(Some(tx.add_column(
-                table,
-                &ColumnDef {
-                    name: "c".into(),
-                    column_type: "BIGINT".into(),
-                    nulls_allowed: true,
-                    default_value: None,
-                    children: Vec::new(),
-                    ..Default::default()
-                },
-            )?));
-            Ok(())
-        })
-        .await
-        .unwrap();
-    assert_eq!(
-        added.get(),
-        Some(ColumnId::new(6)),
-        "field id 5 must not be reused"
-    );
-
-    // The counter-only table update stayed in place: one live table
-    // row for snapshot 1's create, no counter-minted history version.
-    let snapshot = catalog.materialized().await.unwrap();
-    assert_eq!(snapshot.tables_in(SchemaId::new(0)).len(), 1);
-}
-
-/// DuckLake-authored data-file and delete-file rows carry
-/// `encryption_key` through commit and back out of the snapshot read
-/// verbatim — the faithful-conduit guarantee for key material.
-#[tokio::test]
-async fn encryption_keys_round_trip_through_staged_rows() {
-    let catalog = open().await;
-    let db_tx = catalog.begin_write_tx().unwrap();
-    let mut tx = StagedTransaction::begin_detached(&catalog, db_tx);
-
-    tx.stage(insert_row(TableKind::Table, table_row(1, 0, "t", 1, None)));
-    tx.stage(insert_row(TableKind::Column, column_row(1, 1, "a", 0)));
-    tx.stage(insert_row(
-        TableKind::DataFile,
-        vec![
-            Cell::U64(1),                     // data_file_id
-            Cell::U64(1),                     // table_id
-            Cell::U64(1),                     // begin_snapshot
-            Cell::Null,                       // end_snapshot
-            Cell::Null,                       // file_order
-            Cell::Str("data.parquet".into()), // path
-            Cell::Bool(true),                 // path_is_relative
-            Cell::Str("parquet".into()),      // file_format
-            Cell::U64(10),                    // record_count
-            Cell::U64(1024),                  // file_size_bytes
-            Cell::U64(64),                    // footer_size
-            Cell::U64(0),                     // row_id_start
-            Cell::Null,                       // partition_id
-            Cell::Str("ZGF0YS1rZXk=".into()), // encryption_key
-            Cell::Null,                       // mapping_id
-            Cell::Null,                       // partial_max
-        ],
-    ));
-    tx.stage(insert_row(
-        TableKind::DeleteFile,
-        vec![
-            Cell::U64(2),                         // delete_file_id
-            Cell::U64(1),                         // table_id
-            Cell::U64(1),                         // begin_snapshot
-            Cell::Null,                           // end_snapshot
-            Cell::U64(1),                         // data_file_id
-            Cell::Str("delete.parquet".into()),   // path
-            Cell::Bool(true),                     // path_is_relative
-            Cell::Str("parquet".into()),          // format
-            Cell::U64(2),                         // delete_count
-            Cell::U64(128),                       // file_size_bytes
-            Cell::U64(32),                        // footer_size
-            Cell::Str("ZGVsZXRlLWtleQ==".into()), // encryption_key
-            Cell::Null,                           // partial_max
-        ],
-    ));
-    tx.stage(insert_row(TableKind::Snapshot, snapshot_row(1, 1, 2)));
-    tx.stage(insert_row(
-        TableKind::SnapshotChanges,
-        snapshot_changes_row(1, r#"created_table:"main"."t""#),
-    ));
-    tx.commit().await.unwrap();
-
-    let head = catalog.materialized().await.unwrap();
-    let table = head.tables_in(crate::catalog::SchemaId::new(0))[0].id;
-    assert_eq!(
-        head.data_files_of(table)[0].encryption_key.as_deref(),
-        Some("ZGF0YS1rZXk=")
-    );
-    assert_eq!(
-        head.delete_files_of(table)[0].encryption_key.as_deref(),
-        Some("ZGVsZXRlLWtleQ==")
-    );
-}
-
-/// A lost race at commit is never retried: the loser's error carries
-/// the literal substring `conflict`, and the store is left exactly as
-/// the winner left it.
-#[tokio::test]
-async fn a_schema_creating_commit_commits_alone_and_surfaces_its_lost_race() {
-    let catalog = open().await;
-
-    let tx_a = catalog.begin_write_tx().unwrap();
-    let tx_b = catalog.begin_write_tx().unwrap();
-    let mut a = StagedTransaction::begin_detached(&catalog, tx_a);
-    let mut b = StagedTransaction::begin_detached(&catalog, tx_b);
-
-    for (tx, name) in [(&mut a, "a"), (&mut b, "b")] {
-        tx.stage(insert_row(TableKind::Schema, schema_row(1, name, 1)));
-        tx.stage(insert_row(TableKind::Snapshot, snapshot_row(1, 1, 2)));
-        tx.stage(insert_row(
-            TableKind::SnapshotChanges,
-            snapshot_changes_row(1, format!(r#"created_schema:"{name}""#).as_str()),
-        ));
-    }
-
-    a.commit().await.unwrap();
-    let err = b.commit().await.unwrap_err();
-    assert!(
-        err.to_string().contains("conflict"),
-        "error must carry the literal substring `conflict`: {err}"
-    );
-
-    // The store reflects only the winner: schema `a`, not `b`.
-    let head = catalog.materialized().await.unwrap();
-    assert!(head.schema_by_name("a").is_some());
-    assert!(head.schema_by_name("b").is_none());
-}
-
 /// A malformed staged row (wrong cell count) fails loudly as
 /// `Corruption` rather than panicking or silently truncating.
 #[tokio::test]
@@ -557,17 +346,14 @@ async fn malformed_row_is_corruption_not_a_panic() {
     let catalog = open().await;
     let db_tx = catalog.begin_write_tx().unwrap();
     let mut tx = StagedTransaction::begin_detached(&catalog, db_tx);
-    tx.stage(RowOperation::Insert {
+    // A schema delete names the schema and the version's end snapshot;
+    // this one stops short.
+    tx.stage(RowOperation::Delete {
         table: TableKind::Schema,
-        cells: vec![Cell::U64(1)], // far too few cells
+        cells: vec![Cell::U64(1)],
     });
-    tx.stage(insert_row(TableKind::Snapshot, snapshot_row(1, 1, 2)));
-    tx.stage(insert_row(
-        TableKind::SnapshotChanges,
-        snapshot_changes_row(1, ""),
-    ));
     let err = tx.commit().await.unwrap_err();
-    assert!(matches!(err, Error::Corruption(_)));
+    assert!(matches!(err, Error::Corruption(_)), "{err:?}");
 }
 
 /// The schema-only Arrow IPC stream stored once per inline schema
@@ -1085,39 +871,53 @@ async fn write_parquet(
     ParquetSize { file, footer }
 }
 
-/// A `ducklake_data_file` row for a file of `record_count` rows and
-/// `file_size_bytes` bytes on the store.
-fn indexed_data_file_row(record_count: u64, size: ParquetSize) -> Vec<Cell> {
-    indexed_data_file_row_at(1, "data.parquet", record_count, size, 0)
-}
-
-/// As [`indexed_data_file_row`], for one of several files a commit
-/// registers: its own id, path, and dense row-id range.
-fn indexed_data_file_row_at(
-    data_file_id: u64,
+/// Registers a file of `record_count` rows at `path` on table 1 under
+/// `placeholder`.
+fn data_file_operation(
+    placeholder: u64,
     path: &str,
     record_count: u64,
     size: ParquetSize,
-    row_id_start: u64,
-) -> Vec<Cell> {
-    vec![
-        Cell::U64(data_file_id),
-        Cell::U64(1),
-        Cell::U64(3),
-        Cell::Null,
-        Cell::Null,
-        Cell::Str(path.into()),
-        Cell::Bool(true),
-        Cell::Str("parquet".into()),
-        Cell::U64(record_count),
-        Cell::U64(size.file),
-        Cell::U64(size.footer),
-        Cell::U64(row_id_start),
-        Cell::Null,
-        Cell::Null,
-        Cell::Null,
-        Cell::Null,
-    ]
+) -> RequestOperation {
+    RequestOperation::RegisterDataFile {
+        placeholder: Placeholder::new(placeholder),
+        table: ObjectRef::Existing(TableId::new(1)),
+        file: parquet_file(path, record_count, size),
+        mapping: None,
+        column_refs: Vec::new(),
+    }
+}
+
+/// Registers a delete file at `path` naming `delete_count` positions of
+/// `target`, a data file of table 1, under `placeholder`.
+fn delete_file_operation(
+    placeholder: u64,
+    path: &str,
+    target: DataFileId,
+    delete_count: u64,
+    size: ParquetSize,
+) -> RequestOperation {
+    RequestOperation::RegisterDeleteFile {
+        placeholder: Placeholder::new(placeholder),
+        table: ObjectRef::Existing(TableId::new(1)),
+        data_file: ObjectRef::Existing(target),
+        file: parquet_delete_file(path, target, delete_count, size),
+        replacing: None,
+    }
+}
+
+/// The data files `receipt` created, in placeholder order.
+fn created_data_files(receipt: &CommitReceipt) -> Vec<DataFileId> {
+    let mut created: Vec<(u64, DataFileId)> = receipt
+        .created
+        .iter()
+        .filter_map(|(placeholder, id)| match id {
+            CreatedId::DataFile(id) => Some((placeholder.get(), *id)),
+            _ => None,
+        })
+        .collect();
+    created.sort_unstable_by_key(|(placeholder, _)| *placeholder);
+    created.into_iter().map(|(_, id)| id).collect()
 }
 
 /// A `DataFile` of `record_count` rows at `path` under the table's
@@ -1175,36 +975,40 @@ async fn request_with_store(
         .await
 }
 
-/// Registers a Parquet data file of `values` on the indexed table as
-/// data file 1, returning the store it lives on.
-async fn register_indexed_data_file(catalog: &Catalog, values: &[i64]) -> Arc<InMemory> {
+/// Registers the Parquet file `path`, read from `store`, on the indexed
+/// table, returning the id it was allocated.
+async fn register_data_file_request(
+    catalog: &Catalog,
+    store: Arc<dyn ObjectStore>,
+    path: &str,
+    record_count: u64,
+    size: ParquetSize,
+) -> DataFileId {
+    let receipt = request_with_store(
+        catalog,
+        DataStore::new(store),
+        vec![data_file_operation(1, path, record_count, size)],
+    )
+    .await
+    .unwrap();
+    created_data_files(&receipt)[0]
+}
+
+/// Registers a Parquet data file of `values` as `data.parquet` on the
+/// indexed table, returning the store it lives on and its id.
+async fn register_indexed_data_file(
+    catalog: &Catalog,
+    values: &[i64],
+) -> (Arc<InMemory>, DataFileId) {
     let store = Arc::new(InMemory::new());
     let (_, batch) = bigint_batch(values);
-    // `s/` and `t/` are the bootstrap schema and table path prefixes.
+    // `main/` and `t/` are the seeded schema and table path prefixes.
     let size = write_parquet(&store, "main/t/data.parquet", &batch).await;
     let rows = u64::try_from(values.len()).unwrap();
 
-    let db_tx = catalog.begin_write_tx().unwrap();
-    let mut tx =
-        StagedTransaction::begin_detached_with_store(catalog, db_tx, DataStore::new(store.clone()));
-    tx.stage(insert_row(
-        TableKind::DataFile,
-        indexed_data_file_row(rows, size),
-    ));
-    tx.stage(insert_row(
-        TableKind::TableStats,
-        table_stats_row(1, rows, rows, size.file),
-    ));
-    tx.stage(insert_row(
-        TableKind::Snapshot,
-        snapshot_row_allocating(3, 2, 2),
-    ));
-    tx.stage(insert_row(
-        TableKind::SnapshotChanges,
-        snapshot_changes_row(3, "inserted_into_table:1"),
-    ));
-    tx.commit().await.unwrap();
-    store
+    let data_file =
+        register_data_file_request(catalog, store.clone(), "data.parquet", rows, size).await;
+    (store, data_file)
 }
 
 /// As [`catalog_with_indexed_inline_table`], with the index under deferred
@@ -1247,30 +1051,22 @@ async fn commit_reports_the_deferred_indexes_it_leaves_maintaining() {
     let (_, batch) = bigint_batch(&[1, 2, 3]);
     let size = write_parquet(&store, "main/t/data.parquet", &batch).await;
 
-    let db_tx = catalog.begin_write_tx().unwrap();
-    let mut tx = StagedTransaction::begin(
-        CommitSession::folder(db_tx),
-        Arc::clone(catalog.projections()),
-        Some(catalog.store()),
-        Some(DataStore::new(store)),
-        String::new(),
-        Arc::default(),
-        catalog.cache_counters(),
-        Some(Arc::clone(catalog.commits())),
-    );
-    tx.stage(insert_row(
-        TableKind::DataFile,
-        indexed_data_file_row(3, size),
-    ));
-    tx.stage(insert_row(TableKind::Snapshot, snapshot_row(3, 1, 2)));
-    tx.stage(insert_row(
-        TableKind::SnapshotChanges,
-        snapshot_changes_row(3, "inserted_into_table:1"),
-    ));
-    let report = Box::pin(tx.commit_reporting()).await.unwrap();
+    let receipt = request_with_store(
+        &catalog,
+        DataStore::new(store),
+        vec![RequestOperation::RegisterDataFile {
+            placeholder: Placeholder::new(1),
+            table: ObjectRef::Existing(TableId::new(1)),
+            file: parquet_file("data.parquet", 3, size),
+            mapping: None,
+            column_refs: Vec::new(),
+        }],
+    )
+    .await
+    .unwrap();
 
-    assert_eq!(report.snapshot_id, SnapshotId::new(3));
-    assert_eq!(report.deferred_indexes, vec![IndexId::new(index_id)]);
+    assert_eq!(receipt.snapshot, Some(SnapshotId::new(3)));
+    assert_eq!(receipt.deferred_indexes, vec![IndexId::new(index_id)]);
     let snapshot = catalog.materialized().await.unwrap();
     assert_eq!(
         snapshot.indexes_of(crate::catalog::TableId::new(1))[0].state,
@@ -1283,18 +1079,23 @@ async fn commit_reports_the_deferred_indexes_it_leaves_maintaining() {
 async fn commit_touching_no_deferred_index_reports_none() {
     let (catalog, _) = catalog_with_deferred_indexed_table().await;
 
-    let db_tx = catalog.begin_write_tx().unwrap();
-    let mut tx = StagedTransaction::begin_detached_on(&catalog, db_tx);
-    tx.stage(insert_row(TableKind::Table, table_row(2, 0, "u", 3, None)));
-    tx.stage(insert_row(TableKind::Snapshot, snapshot_row(3, 1, 2)));
-    tx.stage(insert_row(
-        TableKind::SnapshotChanges,
-        snapshot_changes_row(3, "created_table:2"),
-    ));
-    let report = Box::pin(tx.commit_reporting()).await.unwrap();
+    let baseline = catalog.materialized().await.unwrap().current_snapshot().id;
+    let receipt = catalog
+        .commit_request(&CommitRequest {
+            baseline,
+            operations: vec![RequestOperation::CreateTable {
+                placeholder: Placeholder::new(1),
+                schema: ObjectRef::Existing(SchemaId::new(0)),
+                name: "u".to_string(),
+                columns: vec![bigint_column("v")],
+                identity: None,
+            }],
+        })
+        .await
+        .unwrap();
 
-    assert_eq!(report.snapshot_id, SnapshotId::new(3));
-    assert!(report.deferred_indexes.is_empty());
+    assert_eq!(receipt.snapshot, Some(SnapshotId::new(3)));
+    assert!(receipt.deferred_indexes.is_empty());
     catalog.close().await.unwrap();
 }
 
@@ -1471,32 +1272,18 @@ impl ObjectStore for InFlightStore {
 
 const CONTROLLED_READ_DELAY: std::time::Duration = std::time::Duration::from_millis(25);
 
-fn assert_index_phase_covers_read_waves(milliseconds: u64, waves: usize) {
-    let waves = u64::try_from(waves).unwrap();
-    let minimum = u64::try_from(CONTROLLED_READ_DELAY.as_millis()).unwrap() * waves;
-    assert!(
-        milliseconds >= minimum,
-        "index maintenance took {milliseconds} ms, below {waves} controlled read waves \
-         ({minimum} ms)"
-    );
-}
-
 /// Registers `files` Parquet data files of `rows_per_file` rows each on
-/// the indexed table, in one commit minting snapshot 3. Values are
-/// distinct throughout, so a unique index admits every row, and each file
-/// carries a dense row-id range of its own — file `n` is `f<n>.parquet`,
-/// data file id `n + 1`.
+/// the indexed table in one commit, returning their ids in file order.
+/// Values are distinct throughout, so a unique index admits every row, and
+/// each file carries a dense row-id range of its own — file `n` is
+/// `f<n>.parquet`, holding row ids from `n * rows_per_file`.
 async fn register_indexed_data_files(
     catalog: &Catalog,
     store: &Arc<InFlightStore>,
     files: usize,
     rows_per_file: usize,
-) -> u64 {
-    let db_tx = catalog.begin_write_tx().unwrap();
-    let mut tx =
-        StagedTransaction::begin_detached_with_store(catalog, db_tx, DataStore::new(store.clone()));
-    let transaction_id = tx.diagnostic_id;
-    let mut bytes = 0;
+) -> Vec<DataFileId> {
+    let mut operations = Vec::with_capacity(files);
     for file in 0..files {
         let first = file * rows_per_file;
         let values: Vec<i64> = (first..first + rows_per_file)
@@ -1505,34 +1292,21 @@ async fn register_indexed_data_files(
         let (_, batch) = bigint_batch(&values);
         let name = format!("f{file}.parquet");
         let size = write_parquet(&store.inner, &format!("main/t/{name}"), &batch).await;
-        bytes += size.file;
 
-        tx.stage(insert_row(
-            TableKind::DataFile,
-            indexed_data_file_row_at(
-                u64::try_from(file).unwrap() + 1,
-                &name,
-                u64::try_from(rows_per_file).unwrap(),
-                size,
-                u64::try_from(first).unwrap(),
-            ),
+        operations.push(data_file_operation(
+            u64::try_from(file).unwrap() + 1,
+            &name,
+            u64::try_from(rows_per_file).unwrap(),
+            size,
         ));
     }
-    let rows = u64::try_from(files * rows_per_file).unwrap();
-    tx.stage(insert_row(
-        TableKind::TableStats,
-        table_stats_row(1, rows, rows, bytes),
-    ));
-    tx.stage(insert_row(
-        TableKind::Snapshot,
-        snapshot_row_allocating(3, 2, u64::try_from(files).unwrap() + 1),
-    ));
-    tx.stage(insert_row(
-        TableKind::SnapshotChanges,
-        snapshot_changes_row(3, "inserted_into_table:1"),
-    ));
-    tx.commit().await.unwrap();
-    transaction_id
+    let receipt = request_with_store(catalog, DataStore::new(store.clone()), operations)
+        .await
+        .unwrap();
+
+    let ids = created_data_files(&receipt);
+    assert_eq!(ids.len(), files, "one data file per placeholder");
+    ids
 }
 
 /// A DuckLake delete file naming `positions` in `target`.
@@ -1566,32 +1340,6 @@ async fn write_delete_file(
     write_parquet(store, &format!("main/t/{name}"), &batch).await
 }
 
-/// A `ducklake_delete_file` row for one of several files a commit
-/// registers against `data_file_id`.
-fn delete_file_row_at(
-    delete_file_id: u64,
-    path: &str,
-    data_file_id: u64,
-    delete_count: u64,
-    size: ParquetSize,
-) -> Vec<Cell> {
-    vec![
-        Cell::U64(delete_file_id),
-        Cell::U64(1),
-        Cell::U64(4),
-        Cell::Null,
-        Cell::U64(data_file_id),
-        Cell::Str(path.into()),
-        Cell::Bool(true),
-        Cell::Str("parquet".into()),
-        Cell::U64(delete_count),
-        Cell::U64(size.file),
-        Cell::U64(size.footer),
-        Cell::Null,
-        Cell::Null,
-    ]
-}
-
 /// A commit registering several data files scoped-reads them concurrently.
 /// Each read is an independent fetch of an independent file, so a commit
 /// that awaited them in turn would cost one round trip of store latency
@@ -1620,48 +1368,43 @@ async fn registering_many_data_files_reads_them_concurrently() {
 /// A commit registering several delete files reads them concurrently too:
 /// collecting the positions they kill is one independent fetch apiece.
 ///
-/// Every delete file targets the same data file, so resolving the killed
-/// positions to their values costs a single scoped read, whose object is
-/// fetched beside the delete files rather than after them.
+/// A data file carries one live delete file, so each delete file names its
+/// own target; resolving the killed positions to their values reads every
+/// target beside the delete files rather than after them.
 #[tokio::test]
 async fn registering_many_delete_files_reads_them_concurrently() {
     const DELETES: usize = 8;
 
     let (catalog, index_id) = catalog_with_indexed_inline_table(true).await;
-    let store = Arc::new(InFlightStore::new());
-    register_indexed_data_files(&catalog, &store, 1, DELETES).await;
+    let store = Arc::new(InFlightStore::with_read_delay(CONTROLLED_READ_DELAY));
+    let targets = register_indexed_data_files(&catalog, &store, DELETES, 1).await;
     store.reset();
 
-    let db_tx = catalog.begin_write_tx().unwrap();
-    let mut tx = StagedTransaction::begin_detached_with_store(
-        &catalog,
-        db_tx,
-        DataStore::new(store.clone()),
-    );
-    for position in 0..DELETES {
-        let name = format!("d{position}.parquet");
-        let size = write_delete_file(&store.inner, &name, "f0.parquet", &[position]).await;
-        tx.stage(insert_row(
-            TableKind::DeleteFile,
-            delete_file_row_at(u64::try_from(position).unwrap() + 2, &name, 1, 1, size),
+    let mut deletes = Vec::with_capacity(DELETES);
+    for (file, target) in targets.into_iter().enumerate() {
+        let name = format!("d{file}.parquet");
+        let size = write_delete_file(&store.inner, &name, &format!("f{file}.parquet"), &[0]).await;
+        deletes.push(delete_file_operation(
+            u64::try_from(file).unwrap() + 1,
+            &name,
+            target,
+            1,
+            size,
         ));
     }
-    tx.stage(insert_row(TableKind::Snapshot, snapshot_row(4, 1, 20)));
-    tx.stage(insert_row(
-        TableKind::SnapshotChanges,
-        snapshot_changes_row(4, "deleted_from_table:1"),
-    ));
-    tx.commit().await.unwrap();
+    request_with_store(&catalog, DataStore::new(store.clone()), deletes)
+        .await
+        .unwrap();
 
     assert_eq!(
         index_entry_count(&catalog, true, index_id).await,
         0,
-        "every position is killed, so no entry survives"
+        "every file's only row is killed, so no entry survives"
     );
     assert_eq!(
         store.peak_in_flight(),
-        DELETES + 1,
-        "every delete file's read and the target's own are in flight at once"
+        DELETES * 2,
+        "every delete file's read and its target's own are in flight at once"
     );
 }
 
@@ -1679,13 +1422,14 @@ async fn deletes_against_many_data_files_read_them_concurrently() {
 
     let (catalog, index_id) = catalog_with_indexed_inline_table(true).await;
     let store = Arc::new(InFlightStore::new());
-    register_indexed_data_files(&catalog, &store, FILES, 1).await;
+    let targets = register_indexed_data_files(&catalog, &store, FILES, 1).await;
     store.reset();
 
-    let deletes = (0..FILES)
-        .map(|file| RequestOperation::InlineFileDelete {
+    let deletes = targets
+        .into_iter()
+        .map(|target| RequestOperation::InlineFileDelete {
             table: ObjectRef::Existing(TableId::new(1)),
-            data_file: ObjectRef::Existing(DataFileId::new(u64::try_from(file).unwrap() + 1)),
+            data_file: ObjectRef::Existing(target),
             row_ids: vec![0],
         })
         .collect();
@@ -1712,33 +1456,23 @@ async fn deletes_against_many_data_files_read_them_concurrently() {
 async fn target_removal_does_not_wait_for_unrelated_delete_discovery() {
     let (catalog, index_id) = catalog_with_indexed_inline_table(true).await;
     let store = Arc::new(InFlightStore::with_read_delay(CONTROLLED_READ_DELAY));
-    register_indexed_data_files(&catalog, &store, 2, 1).await;
+    let targets = register_indexed_data_files(&catalog, &store, 2, 1).await;
     store.reset();
 
     let first_size = write_delete_file(&store.inner, "d0.parquet", "f0.parquet", &[0]).await;
     let second_size = write_delete_file(&store.inner, "d1.parquet", "f1.parquet", &[0]).await;
     store.set_path_delay("main/t/d1.parquet", CONTROLLED_READ_DELAY.saturating_mul(4));
 
-    let db_tx = catalog.begin_write_tx().unwrap();
-    let mut tx = StagedTransaction::begin_detached_with_store(
+    request_with_store(
         &catalog,
-        db_tx,
         DataStore::new(store.clone()),
-    );
-    tx.stage(insert_row(
-        TableKind::DeleteFile,
-        delete_file_row_at(3, "d0.parquet", 1, 1, first_size),
-    ));
-    tx.stage(insert_row(
-        TableKind::DeleteFile,
-        delete_file_row_at(4, "d1.parquet", 2, 1, second_size),
-    ));
-    tx.stage(insert_row(TableKind::Snapshot, snapshot_row(4, 1, 20)));
-    tx.stage(insert_row(
-        TableKind::SnapshotChanges,
-        snapshot_changes_row(4, "deleted_from_table:1"),
-    ));
-    tx.commit().await.unwrap();
+        vec![
+            delete_file_operation(1, "d0.parquet", targets[0], 1, first_size),
+            delete_file_operation(2, "d1.parquet", targets[1], 1, second_size),
+        ],
+    )
+    .await
+    .unwrap();
 
     assert!(
         store.paths_overlapped("main/t/f0.parquet", "main/t/d1.parquet"),
@@ -1751,17 +1485,13 @@ async fn target_removal_does_not_wait_for_unrelated_delete_discovery() {
 /// columns come out of one read.
 #[tokio::test]
 async fn append_only_index_maintenance_is_one_whole_object_read() {
-    let events = captured_commit_events();
     let (catalog, index_id) = catalog_with_indexed_inline_table(false).await;
     let store = Arc::new(InFlightStore::with_read_delay(CONTROLLED_READ_DELAY));
 
-    let transaction_id = register_indexed_data_files(&catalog, &store, 1, 3).await;
-    let milliseconds = events.phase_milliseconds(transaction_id, "index_maintenance_ms");
+    register_indexed_data_files(&catalog, &store, 1, 3).await;
 
     assert_eq!(store.reads(), 1, "the small file is fetched whole");
-    assert_index_phase_covers_read_waves(milliseconds, 1);
     assert_eq!(index_entry_count(&catalog, false, index_id).await, 3);
-    eprintln!("append-only: reads=1 index_maintenance_ms={milliseconds}");
     catalog.close().await.unwrap();
 }
 
@@ -1769,31 +1499,19 @@ async fn append_only_index_maintenance_is_one_whole_object_read() {
 /// target's read does not wait for the delete file's positions.
 #[tokio::test]
 async fn delete_only_index_maintenance_reads_both_small_objects_at_once() {
-    let events = captured_commit_events();
     let (catalog, index_id) = catalog_with_indexed_inline_table(false).await;
     let store = Arc::new(InFlightStore::with_read_delay(CONTROLLED_READ_DELAY));
-    register_indexed_data_files(&catalog, &store, 1, 3).await;
+    let target = register_indexed_data_files(&catalog, &store, 1, 3).await[0];
     store.reset();
 
     let size = write_delete_file(&store.inner, "delete.parquet", "f0.parquet", &[0]).await;
-    let db_tx = catalog.begin_write_tx().unwrap();
-    let mut tx = StagedTransaction::begin_detached_with_store(
+    request_with_store(
         &catalog,
-        db_tx,
         DataStore::new(store.clone()),
-    );
-    let transaction_id = tx.diagnostic_id;
-    tx.stage(insert_row(
-        TableKind::DeleteFile,
-        delete_file_row_at(2, "delete.parquet", 1, 1, size),
-    ));
-    tx.stage(insert_row(TableKind::Snapshot, snapshot_row(4, 1, 20)));
-    tx.stage(insert_row(
-        TableKind::SnapshotChanges,
-        snapshot_changes_row(4, "deleted_from_table:1"),
-    ));
-    tx.commit().await.unwrap();
-    let milliseconds = events.phase_milliseconds(transaction_id, "index_maintenance_ms");
+        vec![delete_file_operation(1, "delete.parquet", target, 1, size)],
+    )
+    .await
+    .unwrap();
 
     assert_eq!(
         store.reads(),
@@ -1804,9 +1522,7 @@ async fn delete_only_index_maintenance_reads_both_small_objects_at_once() {
         store.paths_overlapped("main/t/f0.parquet", "main/t/delete.parquet"),
         "the target's read starts before its delete file's positions resolve"
     );
-    assert_index_phase_covers_read_waves(milliseconds, 1);
     assert_eq!(index_entry_count(&catalog, false, index_id).await, 2);
-    eprintln!("delete-only: reads=2 index_maintenance_ms={milliseconds}");
     catalog.close().await.unwrap();
 }
 
@@ -1818,26 +1534,17 @@ async fn a_delete_reads_a_large_targets_footer_beside_its_delete_file() {
 
     let (catalog, index_id) = catalog_with_indexed_inline_table(false).await;
     let store = Arc::new(InFlightStore::with_read_delay(CONTROLLED_READ_DELAY));
-    register_indexed_data_files(&catalog, &store, 1, ROWS).await;
+    let target = register_indexed_data_files(&catalog, &store, 1, ROWS).await[0];
     store.reset();
 
     let size = write_delete_file(&store.inner, "delete.parquet", "f0.parquet", &[0]).await;
-    let db_tx = catalog.begin_write_tx().unwrap();
-    let mut tx = StagedTransaction::begin_detached_with_store(
+    request_with_store(
         &catalog,
-        db_tx,
         DataStore::new(store.clone()),
-    );
-    tx.stage(insert_row(
-        TableKind::DeleteFile,
-        delete_file_row_at(2, "delete.parquet", 1, 1, size),
-    ));
-    tx.stage(insert_row(TableKind::Snapshot, snapshot_row(4, 1, 20)));
-    tx.stage(insert_row(
-        TableKind::SnapshotChanges,
-        snapshot_changes_row(4, "deleted_from_table:1"),
-    ));
-    tx.commit().await.unwrap();
+        vec![delete_file_operation(1, "delete.parquet", target, 1, size)],
+    )
+    .await
+    .unwrap();
 
     assert_eq!(
         store.reads(),
@@ -1869,9 +1576,8 @@ async fn a_cumulative_delete_file_keeps_a_value_reinserted_elsewhere() {
     let (catalog, index_id) = catalog_with_indexed_inline_table(true).await;
     let store = Arc::new(InFlightStore::with_read_delay(CONTROLLED_READ_DELAY));
     // f0 holds 0, 1, 2 at row ids 0, 1, 2.
-    register_indexed_data_files(&catalog, &store, 1, 3).await;
+    let target = register_indexed_data_files(&catalog, &store, 1, 3).await[0];
     let table = TableId::new(1);
-    let target = DataFileId::new(1);
 
     // Kill row 0 (value 0). Its unique entry goes with it.
     let first = write_delete_file(&store.inner, "d0.parquet", "f0.parquet", &[0]).await;
@@ -1966,39 +1672,26 @@ async fn a_cumulative_delete_file_keeps_a_value_reinserted_elsewhere() {
 /// for the positions, and its bytes are resident by then.
 #[tokio::test]
 async fn replace_index_maintenance_overlaps_adds_and_removals() {
-    let events = captured_commit_events();
     let (catalog, index_id) = catalog_with_indexed_inline_table(false).await;
     let store = Arc::new(InFlightStore::with_read_delay(CONTROLLED_READ_DELAY));
-    register_indexed_data_files(&catalog, &store, 1, 3).await;
+    let target = register_indexed_data_files(&catalog, &store, 1, 3).await[0];
     store.reset();
 
     let (_, replacement) = bigint_batch(&[10]);
     let replacement_size =
         write_parquet(&store.inner, "main/t/replacement.parquet", &replacement).await;
     let delete_size = write_delete_file(&store.inner, "delete.parquet", "f0.parquet", &[0]).await;
-    let mut replacement_row =
-        indexed_data_file_row_at(2, "replacement.parquet", 1, replacement_size, 3);
-    replacement_row[2] = Cell::U64(4);
 
-    let db_tx = catalog.begin_write_tx().unwrap();
-    let mut tx = StagedTransaction::begin_detached_with_store(
+    request_with_store(
         &catalog,
-        db_tx,
         DataStore::new(store.clone()),
-    );
-    let transaction_id = tx.diagnostic_id;
-    tx.stage(insert_row(
-        TableKind::DeleteFile,
-        delete_file_row_at(3, "delete.parquet", 1, 1, delete_size),
-    ));
-    tx.stage(insert_row(TableKind::DataFile, replacement_row));
-    tx.stage(insert_row(TableKind::Snapshot, snapshot_row(4, 1, 20)));
-    tx.stage(insert_row(
-        TableKind::SnapshotChanges,
-        snapshot_changes_row(4, "deleted_from_table:1,inserted_into_table:1"),
-    ));
-    tx.commit().await.unwrap();
-    let milliseconds = events.phase_milliseconds(transaction_id, "index_maintenance_ms");
+        vec![
+            delete_file_operation(1, "delete.parquet", target, 1, delete_size),
+            data_file_operation(2, "replacement.parquet", 1, replacement_size),
+        ],
+    )
+    .await
+    .unwrap();
 
     assert_eq!(
         store.reads(),
@@ -2014,9 +1707,7 @@ async fn replace_index_maintenance_overlaps_adds_and_removals() {
         store.paths_overlapped("main/t/delete.parquet", "main/t/replacement.parquet"),
         "the replacement read starts without waiting for delete discovery"
     );
-    assert_index_phase_covers_read_waves(milliseconds, 1);
     assert_eq!(index_entry_count(&catalog, false, index_id).await, 3);
-    eprintln!("replace: reads=3 index_maintenance_ms={milliseconds}");
     catalog.close().await.unwrap();
 }
 
@@ -2026,20 +1717,21 @@ async fn replace_index_maintenance_overlaps_adds_and_removals() {
 async fn compaction_only_index_maintenance_reads_only_the_footer() {
     let (catalog, index_id) = catalog_with_indexed_inline_table(false).await;
     let store = Arc::new(InFlightStore::with_read_delay(CONTROLLED_READ_DELAY));
-    register_indexed_data_files(&catalog, &store, 1, 3).await;
+    let source = register_indexed_data_files(&catalog, &store, 1, 3).await[0];
     let before = index_entry_keys(&catalog, false, index_id).await;
     let (_, batch) = bigint_batch(&[0, 1, 2]);
     let size = write_parquet(&store.inner, "main/t/merged.parquet", &batch).await;
     store.reset();
 
-    let begin_snapshot = catalog.materialized().await.unwrap().data_files[&1][&1].begin_snapshot;
+    let begin_snapshot =
+        catalog.materialized().await.unwrap().data_files[&1][&source.get()].begin_snapshot;
     request_with_store(
         &catalog,
         DataStore::new(store.clone()),
         vec![RequestOperation::MergeDataFiles {
             table: TableId::new(1),
             sources: vec![MergedSource {
-                id: DataFileId::new(1),
+                id: source,
                 path: "f0.parquet".to_string(),
                 path_is_relative: true,
             }],
@@ -2173,10 +1865,10 @@ async fn row_id_bounds_of(catalog: &Catalog, data_file_id: u64) -> Option<(Strin
 #[tokio::test]
 async fn registering_a_file_on_an_indexed_table_records_its_row_id_bounds() {
     let (catalog, _) = catalog_with_indexed_inline_table(true).await;
-    register_indexed_data_file(&catalog, &[10, 20, 30]).await;
+    let (_, data_file) = register_indexed_data_file(&catalog, &[10, 20, 30]).await;
 
     assert_eq!(
-        row_id_bounds_of(&catalog, 1).await,
+        row_id_bounds_of(&catalog, data_file.get()).await,
         Some(("0".to_owned(), "2".to_owned()))
     );
     catalog.close().await.unwrap();
@@ -2213,41 +1905,14 @@ async fn write_parquet_with_row_ids(
     write_parquet(store, path, &batch).await
 }
 
-/// A `ducklake_data_file` row for a rewrite file: per-row ids
-/// (`row_id_start` NULL), otherwise as `indexed_data_file_row`.
-fn rewrite_data_file_row(
-    data_file_id: u64,
-    begin: u64,
-    path: &str,
-    record_count: u64,
-    size: ParquetSize,
-) -> Vec<Cell> {
-    vec![
-        Cell::U64(data_file_id),
-        Cell::U64(1),
-        Cell::U64(begin),
-        Cell::Null,
-        Cell::Null,
-        Cell::Str(path.into()),
-        Cell::Bool(true),
-        Cell::Str("parquet".into()),
-        Cell::U64(record_count),
-        Cell::U64(size.file),
-        Cell::U64(size.footer),
-        Cell::Null, // row_id_start: this file carries per-row ids
-        Cell::Null,
-        Cell::Null,
-        Cell::Null,
-        Cell::Null,
-    ]
-}
-
-/// Replaces file 1 with `merged.parquet`, which holds file 1's rows under
-/// their ids: a merge keeping the dense range from `row_id_start`, or a
-/// rewrite carrying per-row ids when it is `None`.
+/// Replaces `source`, a file of rows 10, 20, 30 at ids 0, 1, 2, with
+/// `merged.parquet`, which holds those rows under their ids: a merge
+/// keeping the dense range from `row_id_start`, or a rewrite carrying
+/// per-row ids when it is `None`.
 async fn commit_compaction(
     catalog: &Catalog,
     store: &Arc<InMemory>,
+    source: DataFileId,
     row_id_start: Option<u64>,
 ) -> Result<CommitReceipt> {
     let size = if row_id_start.is_some() {
@@ -2257,12 +1922,12 @@ async fn commit_compaction(
         write_parquet_with_row_ids(store, "main/t/merged.parquet", &[10, 20, 30], &[0, 1, 2]).await
     };
     let table = TableId::new(1);
-    let source = DataFileId::new(1);
     let file = parquet_file("merged.parquet", 3, size);
 
     let operation = match row_id_start {
         Some(row_id_start) => {
-            let begin_snapshot = catalog.materialized().await?.data_files[&1][&1].begin_snapshot;
+            let begin_snapshot =
+                catalog.materialized().await?.data_files[&1][&source.get()].begin_snapshot;
             RequestOperation::MergeDataFiles {
                 table,
                 sources: vec![MergedSource {
@@ -2304,11 +1969,11 @@ async fn compaction_registration_stages_no_index_work() {
         ("a rewrite", None),
     ] {
         let (catalog, index_id) = catalog_with_indexed_inline_table(true).await;
-        let store = register_indexed_data_file(&catalog, &[10, 20, 30]).await;
+        let (store, source) = register_indexed_data_file(&catalog, &[10, 20, 30]).await;
         let before = index_entry_keys(&catalog, true, index_id).await;
         assert_eq!(before.len(), 3);
 
-        let receipt = commit_compaction(&catalog, &store, row_id_start)
+        let receipt = commit_compaction(&catalog, &store, source, row_id_start)
             .await
             .unwrap_or_else(|err| panic!("{kind} must not derive from the file: {err}"));
 
@@ -2332,26 +1997,11 @@ async fn compaction_registration_stages_no_index_work() {
 #[tokio::test]
 async fn update_shaped_registration_adds_changed_value_entries() {
     let (catalog, index_id) = catalog_with_indexed_inline_table(false).await;
-    let store = register_indexed_data_file(&catalog, &[10, 20, 30]).await;
+    let (store, _) = register_indexed_data_file(&catalog, &[10, 20, 30]).await;
 
     // Row 1's value changes 20 -> 99; its id is preserved.
     let size = write_parquet_with_row_ids(&store, "main/t/update.parquet", &[99], &[1]).await;
-    let db_tx = catalog.begin_write_tx().unwrap();
-    let mut tx = StagedTransaction::begin_detached_with_store(
-        &catalog,
-        db_tx,
-        DataStore::new(store.clone()),
-    );
-    tx.stage(insert_row(
-        TableKind::DataFile,
-        rewrite_data_file_row(12, 4, "update.parquet", 1, size),
-    ));
-    tx.stage(insert_row(TableKind::Snapshot, snapshot_row(4, 1, 2)));
-    tx.stage(insert_row(
-        TableKind::SnapshotChanges,
-        snapshot_changes_row(4, "inserted_into_table:1"),
-    ));
-    tx.commit().await.unwrap();
+    register_data_file_request(&catalog, store, "update.parquet", 1, size).await;
 
     assert_eq!(
         index_entry_count(&catalog, false, index_id).await,
@@ -2369,27 +2019,14 @@ async fn embedded_ids_win_over_a_recorded_dense_start() {
     let (catalog, index_id) = catalog_with_indexed_inline_table(true).await;
 
     // Ids 100 and 102 — the gap at 101 is a row deleted before the flush.
+    // Registration records the dense start the table allocates, 0.
     let store = Arc::new(InMemory::new());
     let size =
         write_parquet_with_row_ids(&store, "main/t/flushed.parquet", &[10, 30], &[100, 102]).await;
-    let mut cells = rewrite_data_file_row(1, 3, "flushed.parquet", 2, size);
-    cells[11] = Cell::U64(100); // row_id_start recorded, as a flush does
-    let db_tx = catalog.begin_write_tx().unwrap();
-    let mut tx = StagedTransaction::begin_detached_with_store(
-        &catalog,
-        db_tx,
-        DataStore::new(store.clone()),
-    );
-    tx.stage(insert_row(TableKind::DataFile, cells));
-    tx.stage(insert_row(TableKind::Snapshot, snapshot_row(3, 1, 2)));
-    tx.stage(insert_row(
-        TableKind::SnapshotChanges,
-        snapshot_changes_row(3, "inserted_into_table:1"),
-    ));
-    tx.commit().await.unwrap();
+    register_data_file_request(&catalog, store, "flushed.parquet", 2, size).await;
     assert_eq!(index_entry_count(&catalog, true, index_id).await, 2);
 
-    // The unique entries hold ids 100 and 102 — not 100 and 101.
+    // The unique entries hold ids 100 and 102 — not 0 and 1.
     let tx = catalog.begin_write_tx().unwrap();
     let mut iter = ReadHandle::Tx(&tx)
         .scan_prefix(
@@ -2408,91 +2045,42 @@ async fn embedded_ids_win_over_a_recorded_dense_start() {
     assert_eq!(row_ids, vec![100, 102]);
 }
 
-/// Registers values 10,20,30 in a per-row-id file (file 1, embedded ids
-/// 5,9,12) on the indexed table, returning the store it lives on.
-async fn register_per_row_id_file(catalog: &Catalog) -> Arc<InMemory> {
+/// Registers values 10,20,30 in a per-row-id file (embedded ids 5,9,12)
+/// on the indexed table, returning the store it lives on and its id.
+async fn register_per_row_id_file(catalog: &Catalog) -> (Arc<InMemory>, DataFileId) {
     let store = Arc::new(InMemory::new());
     let size =
         write_parquet_with_row_ids(&store, "main/t/rewrite.parquet", &[10, 20, 30], &[5, 9, 12])
             .await;
-    let db_tx = catalog.begin_write_tx().unwrap();
-    let mut tx =
-        StagedTransaction::begin_detached_with_store(catalog, db_tx, DataStore::new(store.clone()));
-    tx.stage(insert_row(
-        TableKind::DataFile,
-        rewrite_data_file_row(1, 3, "rewrite.parquet", 3, size),
-    ));
-    tx.stage(insert_row(
-        TableKind::TableStats,
-        table_stats_row(1, 3, 13, size.file),
-    ));
-    tx.stage(insert_row(
-        TableKind::Snapshot,
-        snapshot_row_allocating(3, 2, 2),
-    ));
-    tx.stage(insert_row(
-        TableKind::SnapshotChanges,
-        snapshot_changes_row(3, "inserted_into_table:1"),
-    ));
-    tx.commit().await.unwrap();
-    store
+    let data_file =
+        register_data_file_request(catalog, store.clone(), "rewrite.parquet", 3, size).await;
+    (store, data_file)
 }
 
 /// A delete file targeting a per-row-id file removes exactly the named
 /// positions' entries, resolved through the embedded ids.
 #[tokio::test]
 async fn delete_file_against_per_row_id_target_removes_named_positions() {
-    use arrow::{
-        array::{Int64Array, RecordBatch, StringArray},
-        datatypes::{DataType, Field, Schema},
-    };
-
     let (catalog, index_id) = catalog_with_indexed_inline_table(true).await;
-    let store = register_per_row_id_file(&catalog).await;
+    let (store, target) = register_per_row_id_file(&catalog).await;
     assert_eq!(index_entry_count(&catalog, true, index_id).await, 3);
 
     // Kill position 1 (value 20, embedded id 9): a DuckLake delete file
     // is a `file_path`/`pos` Parquet naming positions within the target.
-    let deletes = RecordBatch::try_new(
-        Arc::new(Schema::new(vec![
-            Field::new("file_path", DataType::Utf8, false),
-            Field::new("pos", DataType::Int64, false),
-        ])),
-        vec![
-            Arc::new(StringArray::from(vec!["rewrite.parquet"])),
-            Arc::new(Int64Array::from(vec![1])),
-        ],
+    let delete_size = write_delete_file(&store, "deletes.parquet", "rewrite.parquet", &[1]).await;
+    request_with_store(
+        &catalog,
+        DataStore::new(store),
+        vec![delete_file_operation(
+            1,
+            "deletes.parquet",
+            target,
+            1,
+            delete_size,
+        )],
     )
+    .await
     .unwrap();
-    let delete_size = write_parquet(&store, "main/t/deletes.parquet", &deletes).await;
-
-    let db_tx = catalog.begin_write_tx().unwrap();
-    let mut tx =
-        StagedTransaction::begin_detached_with_store(&catalog, db_tx, DataStore::new(store));
-    tx.stage(insert_row(
-        TableKind::DeleteFile,
-        vec![
-            Cell::U64(2),
-            Cell::U64(1),
-            Cell::U64(4),
-            Cell::Null,
-            Cell::U64(1), // data_file_id: the per-row-id target
-            Cell::Str("deletes.parquet".into()),
-            Cell::Bool(true),
-            Cell::Str("parquet".into()),
-            Cell::U64(1), // delete_count
-            Cell::U64(delete_size.file),
-            Cell::U64(delete_size.footer),
-            Cell::Null,
-            Cell::Null,
-        ],
-    ));
-    tx.stage(insert_row(TableKind::Snapshot, snapshot_row(4, 1, 2)));
-    tx.stage(insert_row(
-        TableKind::SnapshotChanges,
-        snapshot_changes_row(4, "deleted_from_table:1"),
-    ));
-    tx.commit().await.unwrap();
 
     assert_eq!(
         index_entry_count(&catalog, true, index_id).await,
@@ -2507,12 +2095,12 @@ async fn delete_file_against_per_row_id_target_removes_named_positions() {
 #[tokio::test]
 async fn inline_file_delete_against_per_row_id_target_removes_the_row() {
     let (catalog, index_id) = catalog_with_indexed_inline_table(true).await;
-    let store = register_per_row_id_file(&catalog).await;
+    let (store, target) = register_per_row_id_file(&catalog).await;
     assert_eq!(index_entry_count(&catalog, true, index_id).await, 3);
 
     // Position 1 holds value 20 (embedded id 9); the delete names the
     // position, and its entry resolves out of the file.
-    inline_file_delete_request(&catalog, store, 1).await;
+    inline_file_delete_request(&catalog, store, target, 1).await;
 
     assert_eq!(
         index_entry_count(&catalog, true, index_id).await,
@@ -2695,7 +2283,7 @@ async fn backfill_derives_per_row_id_file_entries_under_embedded_ids() {
     use crate::catalog::{ColumnId, TableId};
 
     let (catalog, _) = catalog_with_indexed_inline_table(true).await;
-    let store = register_per_row_id_file(&catalog).await;
+    let (store, _) = register_per_row_id_file(&catalog).await;
 
     let entries = catalog
         .scoped_backfill_entries(
@@ -2827,61 +2415,27 @@ async fn create_index_backfills_inline_null_rows() {
 /// re-inserted. Regression.
 #[tokio::test]
 async fn scoped_backfill_excludes_delete_file_rows() {
-    use arrow::{
-        array::{Int64Array, RecordBatch, StringArray},
-        datatypes::{DataType, Field, Schema},
-    };
-
     use crate::catalog::{ColumnId, TableId};
 
     let (catalog, _) = catalog_with_indexed_inline_table(true).await;
     // A data file with values 10, 20, 30 at positions/rows 0, 1, 2.
-    let store = register_indexed_data_file(&catalog, &[10, 20, 30]).await;
+    let (store, target) = register_indexed_data_file(&catalog, &[10, 20, 30]).await;
 
     // A delete file killing position 1 (value 20) of that data file.
-    let deletes = RecordBatch::try_new(
-        Arc::new(Schema::new(vec![
-            Field::new("file_path", DataType::Utf8, false),
-            Field::new("pos", DataType::Int64, false),
-        ])),
-        vec![
-            Arc::new(StringArray::from(vec!["data.parquet"])),
-            Arc::new(Int64Array::from(vec![1])),
-        ],
-    )
-    .unwrap();
-    let delete_size = write_parquet(&store, "main/t/deletes.parquet", &deletes).await;
-
-    let db_tx = catalog.begin_write_tx().unwrap();
-    let mut tx = StagedTransaction::begin_detached_with_store(
+    let delete_size = write_delete_file(&store, "deletes.parquet", "data.parquet", &[1]).await;
+    request_with_store(
         &catalog,
-        db_tx,
         DataStore::new(store.clone()),
-    );
-    tx.stage(insert_row(
-        TableKind::DeleteFile,
-        vec![
-            Cell::U64(2),
-            Cell::U64(1),
-            Cell::U64(4),
-            Cell::Null,
-            Cell::U64(1), // data_file_id: the target
-            Cell::Str("deletes.parquet".into()),
-            Cell::Bool(true),
-            Cell::Str("parquet".into()),
-            Cell::U64(1),
-            Cell::U64(delete_size.file),
-            Cell::U64(delete_size.footer),
-            Cell::Null,
-            Cell::Null,
-        ],
-    ));
-    tx.stage(insert_row(TableKind::Snapshot, snapshot_row(4, 1, 2)));
-    tx.stage(insert_row(
-        TableKind::SnapshotChanges,
-        snapshot_changes_row(4, "deleted_from_table:1"),
-    ));
-    tx.commit().await.unwrap();
+        vec![delete_file_operation(
+            1,
+            "deletes.parquet",
+            target,
+            1,
+            delete_size,
+        )],
+    )
+    .await
+    .unwrap();
 
     // Backfill must exclude the dead row 1 (value 20).
     let entries = catalog
@@ -2912,10 +2466,10 @@ async fn scoped_backfill_excludes_inline_file_deleted_rows_of_a_per_row_id_file(
 
     let (catalog, _) = catalog_with_indexed_inline_table(true).await;
     // Values 10, 20, 30 at positions 0, 1, 2 with embedded ids 5, 9, 12.
-    let store = register_per_row_id_file(&catalog).await;
+    let (store, target) = register_per_row_id_file(&catalog).await;
 
     // Kill position 1 (value 20, embedded id 9).
-    inline_file_delete_request(&catalog, store.clone(), 1).await;
+    inline_file_delete_request(&catalog, store.clone(), target, 1).await;
 
     let entries = catalog
         .scoped_backfill_entries(
@@ -2935,15 +2489,20 @@ async fn scoped_backfill_excludes_inline_file_deleted_rows_of_a_per_row_id_file(
     );
 }
 
-/// Inlines a deletion of `position` in data file 1 of table 1, reading the
+/// Inlines a deletion of `position` in `data_file` of table 1, reading the
 /// file from `store` for the entry it removes.
-async fn inline_file_delete_request(catalog: &Catalog, store: Arc<InMemory>, position: u64) {
+async fn inline_file_delete_request(
+    catalog: &Catalog,
+    store: Arc<InMemory>,
+    data_file: DataFileId,
+    position: u64,
+) {
     request_with_store(
         catalog,
         DataStore::new(store),
         vec![RequestOperation::InlineFileDelete {
             table: ObjectRef::Existing(TableId::new(1)),
-            data_file: ObjectRef::Existing(DataFileId::new(1)),
+            data_file: ObjectRef::Existing(data_file),
             row_ids: vec![position],
         }],
     )
@@ -2956,14 +2515,14 @@ async fn inline_file_delete_request(catalog: &Catalog, store: Arc<InMemory>, pos
 #[tokio::test]
 async fn inlined_file_delete_removes_the_killed_rows_index_entry() {
     let (catalog, index_id) = catalog_with_indexed_inline_table(true).await;
-    let store = register_indexed_data_file(&catalog, &[10, 20, 30]).await;
+    let (store, target) = register_indexed_data_file(&catalog, &[10, 20, 30]).await;
     assert_eq!(
         index_entry_count(&catalog, true, index_id).await,
         3,
         "the registered file lands one entry per row"
     );
 
-    inline_file_delete_request(&catalog, store, 1).await;
+    inline_file_delete_request(&catalog, store, target, 1).await;
 
     assert_eq!(
         index_entry_count(&catalog, true, index_id).await,
@@ -2976,82 +2535,41 @@ async fn inlined_file_delete_removes_the_killed_rows_index_entry() {
 /// reads those positions' values and removes exactly their entries.
 #[tokio::test]
 async fn registered_delete_file_removes_the_killed_rows_index_entries() {
-    use arrow::{
-        array::{Int64Array, RecordBatch, StringArray},
-        datatypes::{DataType, Field, Schema},
-    };
-
     let (catalog, index_id) = catalog_with_indexed_inline_table(true).await;
-    let store = register_indexed_data_file(&catalog, &[10, 20, 30]).await;
+    let (store, target) = register_indexed_data_file(&catalog, &[10, 20, 30]).await;
 
     // A DuckLake delete file: `file_path` plus the killed positions.
-    let deletes = RecordBatch::try_new(
-        Arc::new(Schema::new(vec![
-            Field::new("file_path", DataType::Utf8, false),
-            Field::new("pos", DataType::Int64, false),
-        ])),
-        vec![
-            Arc::new(StringArray::from(vec!["data.parquet", "data.parquet"])),
-            Arc::new(Int64Array::from(vec![0, 2])),
-        ],
+    let delete_size = write_delete_file(&store, "deletes.parquet", "data.parquet", &[0, 2]).await;
+    request_with_store(
+        &catalog,
+        DataStore::new(store),
+        vec![delete_file_operation(
+            1,
+            "deletes.parquet",
+            target,
+            2,
+            delete_size,
+        )],
     )
+    .await
     .unwrap();
-    let delete_size = write_parquet(&store, "main/t/deletes.parquet", &deletes).await;
-
-    let events = captured_commit_events();
-    let db_tx = catalog.begin_write_tx().unwrap();
-    let mut tx =
-        StagedTransaction::begin_detached_with_store(&catalog, db_tx, DataStore::new(store));
-    let transaction_id = tx.diagnostic_id.to_string();
-    tx.stage(insert_row(
-        TableKind::DeleteFile,
-        vec![
-            Cell::U64(2),
-            Cell::U64(1),
-            Cell::U64(4),
-            Cell::Null,
-            Cell::U64(1), // data_file_id
-            Cell::Str("deletes.parquet".into()),
-            Cell::Bool(true),
-            Cell::Str("parquet".into()),
-            Cell::U64(2), // delete_count
-            Cell::U64(delete_size.file),
-            Cell::U64(delete_size.footer),
-            Cell::Null,
-            Cell::Null,
-        ],
-    ));
-    tx.stage(insert_row(TableKind::Snapshot, snapshot_row(4, 1, 2)));
-    tx.stage(insert_row(
-        TableKind::SnapshotChanges,
-        snapshot_changes_row(4, "deleted_from_table:1"),
-    ));
-    tx.commit().await.unwrap();
 
     assert_eq!(
         index_entry_count(&catalog, true, index_id).await,
         1,
         "positions 0 and 2 are unindexed; only row 1 survives"
     );
-    // Derived deletions name rows live at the base, so the unique entries
-    // are removed without a guard read each.
-    let upkeep = events.one("index upkeep landed", &transaction_id);
-    assert_eq!(upkeep.get("index_deletions").map(String::as_str), Some("2"));
-    assert_eq!(
-        upkeep.get("index_guard_reads").map(String::as_str),
-        Some("0")
-    );
 }
 
-/// Drops data file 1 of table 1, reading it from `store` for the entries
+/// Drops `data_file` of table 1, reading it from `store` for the entries
 /// its surviving rows lose.
-async fn drop_data_file_request(catalog: &Catalog, store: Arc<InMemory>) {
+async fn drop_data_file_request(catalog: &Catalog, store: Arc<InMemory>, data_file: DataFileId) {
     request_with_store(
         catalog,
         DataStore::new(store),
         vec![RequestOperation::DropDataFile {
             table: TableId::new(1),
-            file: DataFileId::new(1),
+            file: data_file,
         }],
     )
     .await
@@ -3064,10 +2582,10 @@ async fn drop_data_file_request(catalog: &Catalog, store: Arc<InMemory>) {
 #[tokio::test]
 async fn dropping_a_data_file_removes_its_live_rows_index_entries() {
     let (catalog, index_id) = catalog_with_indexed_inline_table(true).await;
-    let store = register_indexed_data_file(&catalog, &[10, 20, 30]).await;
+    let (store, target) = register_indexed_data_file(&catalog, &[10, 20, 30]).await;
     assert_eq!(index_entry_count(&catalog, true, index_id).await, 3);
 
-    drop_data_file_request(&catalog, store).await;
+    drop_data_file_request(&catalog, store, target).await;
 
     assert_eq!(
         index_entry_count(&catalog, true, index_id).await,
@@ -3083,19 +2601,19 @@ async fn dropping_a_data_file_removes_its_live_rows_index_entries() {
 #[tokio::test]
 async fn dropping_a_partly_deleted_data_file_removes_only_the_surviving_entries() {
     let (catalog, index_id) = catalog_with_indexed_inline_table(true).await;
-    let store = register_indexed_data_file(&catalog, &[10, 20, 30]).await;
+    let (store, target) = register_indexed_data_file(&catalog, &[10, 20, 30]).await;
 
     let delete_size = write_delete_file(&store, "deletes.parquet", "data.parquet", &[0, 2]).await;
     request_with_store(
         &catalog,
         DataStore::new(store.clone()),
-        vec![RequestOperation::RegisterDeleteFile {
-            placeholder: Placeholder::new(1),
-            table: ObjectRef::Existing(TableId::new(1)),
-            data_file: ObjectRef::Existing(DataFileId::new(1)),
-            file: parquet_delete_file("deletes.parquet", DataFileId::new(1), 2, delete_size),
-            replacing: None,
-        }],
+        vec![delete_file_operation(
+            1,
+            "deletes.parquet",
+            target,
+            2,
+            delete_size,
+        )],
     )
     .await
     .unwrap();
@@ -3105,7 +2623,7 @@ async fn dropping_a_partly_deleted_data_file_removes_only_the_surviving_entries(
     inline_insert(&catalog, 100, &[10]).await;
     assert_eq!(index_entry_count(&catalog, true, index_id).await, 2);
 
-    drop_data_file_request(&catalog, store).await;
+    drop_data_file_request(&catalog, store, target).await;
 
     assert_eq!(
         index_entry_count(&catalog, true, index_id).await,
@@ -3123,63 +2641,30 @@ async fn dropping_a_partly_deleted_data_file_removes_only_the_surviving_entries(
 /// unindexed even though the same commit indexed the whole file.
 #[tokio::test]
 async fn delete_file_may_target_a_data_file_its_own_commit_registers() {
-    use arrow::{
-        array::{Int64Array, RecordBatch, StringArray},
-        datatypes::{DataType, Field, Schema},
-    };
-
     let (catalog, index_id) = catalog_with_indexed_inline_table(true).await;
 
     let store = Arc::new(InMemory::new());
     let (_, batch) = bigint_batch(&[10, 20, 30]);
     let file_size = write_parquet(&store, "main/t/data.parquet", &batch).await;
+    let delete_size = write_delete_file(&store, "deletes.parquet", "data.parquet", &[0, 2]).await;
 
-    let deletes = RecordBatch::try_new(
-        Arc::new(Schema::new(vec![
-            Field::new("file_path", DataType::Utf8, false),
-            Field::new("pos", DataType::Int64, false),
-        ])),
+    let registered = Placeholder::new(1);
+    request_with_store(
+        &catalog,
+        DataStore::new(store),
         vec![
-            Arc::new(StringArray::from(vec!["data.parquet", "data.parquet"])),
-            Arc::new(Int64Array::from(vec![0, 2])),
+            data_file_operation(1, "data.parquet", 3, file_size),
+            RequestOperation::RegisterDeleteFile {
+                placeholder: Placeholder::new(2),
+                table: ObjectRef::Existing(TableId::new(1)),
+                data_file: ObjectRef::Created(registered),
+                file: parquet_delete_file("deletes.parquet", DataFileId::new(0), 2, delete_size),
+                replacing: None,
+            },
         ],
     )
+    .await
     .unwrap();
-    let delete_size = write_parquet(&store, "main/t/deletes.parquet", &deletes).await;
-
-    let db_tx = catalog.begin_write_tx().unwrap();
-    let mut tx =
-        StagedTransaction::begin_detached_with_store(&catalog, db_tx, DataStore::new(store));
-    // The delete file is staged *before* its target, so the fix cannot
-    // rest on DuckLake's emit order.
-    tx.stage(insert_row(
-        TableKind::DeleteFile,
-        vec![
-            Cell::U64(2),
-            Cell::U64(1),
-            Cell::U64(3),
-            Cell::Null,
-            Cell::U64(1), // data_file_id, registered below
-            Cell::Str("deletes.parquet".into()),
-            Cell::Bool(true),
-            Cell::Str("parquet".into()),
-            Cell::U64(2), // delete_count
-            Cell::U64(delete_size.file),
-            Cell::U64(delete_size.footer),
-            Cell::Null,
-            Cell::Null,
-        ],
-    ));
-    tx.stage(insert_row(
-        TableKind::DataFile,
-        indexed_data_file_row(3, file_size),
-    ));
-    tx.stage(insert_row(TableKind::Snapshot, snapshot_row(3, 1, 2)));
-    tx.stage(insert_row(
-        TableKind::SnapshotChanges,
-        snapshot_changes_row(3, "inserted_into_table:1"),
-    ));
-    tx.commit().await.unwrap();
 
     assert_eq!(
         index_entry_count(&catalog, true, index_id).await,
@@ -3200,11 +2685,6 @@ async fn delete_file_may_target_a_data_file_its_own_commit_registers() {
 /// file under its preserved row id and must keep its entry.
 #[tokio::test]
 async fn a_row_deleted_out_of_the_file_its_own_commit_registers_is_never_indexed() {
-    use arrow::{
-        array::{Int64Array, RecordBatch, StringArray},
-        datatypes::{DataType, Field, Schema},
-    };
-
     let (catalog, index_id) = catalog_with_indexed_inline_table(false).await;
 
     let store = Arc::new(InMemory::new());
@@ -3212,51 +2692,25 @@ async fn a_row_deleted_out_of_the_file_its_own_commit_registers_is_never_indexed
     // survivor's differ only in the row id embedded in the key.
     let (_, batch) = bigint_batch(&[7, 7]);
     let file_size = write_parquet(&store, "main/t/data.parquet", &batch).await;
+    let delete_size = write_delete_file(&store, "deletes.parquet", "data.parquet", &[0]).await;
 
-    let deletes = RecordBatch::try_new(
-        Arc::new(Schema::new(vec![
-            Field::new("file_path", DataType::Utf8, false),
-            Field::new("pos", DataType::Int64, false),
-        ])),
+    let registered = Placeholder::new(1);
+    request_with_store(
+        &catalog,
+        DataStore::new(store),
         vec![
-            Arc::new(StringArray::from(vec!["data.parquet"])),
-            Arc::new(Int64Array::from(vec![0])),
+            data_file_operation(1, "data.parquet", 2, file_size),
+            RequestOperation::RegisterDeleteFile {
+                placeholder: Placeholder::new(2),
+                table: ObjectRef::Existing(TableId::new(1)),
+                data_file: ObjectRef::Created(registered),
+                file: parquet_delete_file("deletes.parquet", DataFileId::new(0), 1, delete_size),
+                replacing: None,
+            },
         ],
     )
+    .await
     .unwrap();
-    let delete_size = write_parquet(&store, "main/t/deletes.parquet", &deletes).await;
-
-    let db_tx = catalog.begin_write_tx().unwrap();
-    let mut tx =
-        StagedTransaction::begin_detached_with_store(&catalog, db_tx, DataStore::new(store));
-    tx.stage(insert_row(
-        TableKind::DataFile,
-        indexed_data_file_row(2, file_size),
-    ));
-    tx.stage(insert_row(
-        TableKind::DeleteFile,
-        vec![
-            Cell::U64(2),
-            Cell::U64(1),
-            Cell::U64(3),
-            Cell::Null,
-            Cell::U64(1),
-            Cell::Str("deletes.parquet".into()),
-            Cell::Bool(true),
-            Cell::Str("parquet".into()),
-            Cell::U64(1),
-            Cell::U64(delete_size.file),
-            Cell::U64(delete_size.footer),
-            Cell::Null,
-            Cell::Null,
-        ],
-    ));
-    tx.stage(insert_row(TableKind::Snapshot, snapshot_row(3, 1, 2)));
-    tx.stage(insert_row(
-        TableKind::SnapshotChanges,
-        snapshot_changes_row(3, "inserted_into_table:1"),
-    ));
-    tx.commit().await.unwrap();
 
     assert_eq!(
         index_entry_count(&catalog, false, index_id).await,
@@ -3270,62 +2724,31 @@ async fn a_row_deleted_out_of_the_file_its_own_commit_registers_is_never_indexed
 /// commit is refused.
 #[tokio::test]
 async fn registered_delete_file_naming_an_out_of_range_position_is_refused() {
-    use arrow::{
-        array::{Int64Array, RecordBatch, StringArray},
-        datatypes::{DataType, Field, Schema},
-    };
-
     let (catalog, _index_id) = catalog_with_indexed_inline_table(true).await;
-    let store = register_indexed_data_file(&catalog, &[10, 20, 30]).await;
+    let (store, target) = register_indexed_data_file(&catalog, &[10, 20, 30]).await;
 
     // The target holds 3 rows (positions 0..=2); position 5 names none.
-    let deletes = RecordBatch::try_new(
-        Arc::new(Schema::new(vec![
-            Field::new("file_path", DataType::Utf8, false),
-            Field::new("pos", DataType::Int64, false),
-        ])),
-        vec![
-            Arc::new(StringArray::from(vec!["data.parquet"])),
-            Arc::new(Int64Array::from(vec![5])),
-        ],
+    let delete_size = write_delete_file(&store, "deletes.parquet", "data.parquet", &[5]).await;
+    let err = request_with_store(
+        &catalog,
+        DataStore::new(store),
+        vec![delete_file_operation(
+            1,
+            "deletes.parquet",
+            target,
+            1,
+            delete_size,
+        )],
     )
-    .unwrap();
-    let delete_size = write_parquet(&store, "main/t/deletes.parquet", &deletes).await;
-
-    let db_tx = catalog.begin_write_tx().unwrap();
-    let mut tx =
-        StagedTransaction::begin_detached_with_store(&catalog, db_tx, DataStore::new(store));
-    tx.stage(insert_row(
-        TableKind::DeleteFile,
-        vec![
-            Cell::U64(2),
-            Cell::U64(1),
-            Cell::U64(4),
-            Cell::Null,
-            Cell::U64(1), // data_file_id
-            Cell::Str("deletes.parquet".into()),
-            Cell::Bool(true),
-            Cell::Str("parquet".into()),
-            Cell::U64(1), // delete_count
-            Cell::U64(delete_size.file),
-            Cell::U64(delete_size.footer),
-            Cell::Null,
-            Cell::Null,
-        ],
-    ));
-    tx.stage(insert_row(TableKind::Snapshot, snapshot_row(4, 1, 2)));
-    tx.stage(insert_row(
-        TableKind::SnapshotChanges,
-        snapshot_changes_row(4, "deleted_from_table:1"),
-    ));
-    let err = tx.commit().await.unwrap_err();
+    .await
+    .unwrap_err();
     assert!(matches!(err, Error::Constraint(_)), "{err}");
 }
 
 /// Commits planner operations head-preserving, in a transaction of their
 /// own.
 async fn commit_planner(catalog: &Catalog, operations: Vec<RowOperation>) -> Result<SnapshotId> {
-    let mut tx = StagedTransaction::begin_at_head(catalog, None, String::new()).await?;
+    let mut tx = StagedTransaction::begin_at_head(catalog).await?;
     for operation in operations {
         tx.try_stage(operation)?;
     }
@@ -3652,123 +3075,22 @@ fn a_data_file_row_decodes_with_or_without_its_row_group_count() {
     assert_eq!(with.path, without.path);
 }
 
-/// A partition spec, its columns, and a file's partition values fold into
-/// one record apiece.
-#[tokio::test]
-async fn partition_spec_rows_land_and_fold() {
-    let catalog = open().await;
-
-    // Table + column + spec 10 (identity on column 1) + one data file
-    // written under it, carrying one partition value.
-    let db_tx = catalog.begin_write_tx().unwrap();
-    let mut tx = StagedTransaction::begin_detached_on(&catalog, db_tx);
-    tx.stage(insert_row(TableKind::Table, table_row(1, 0, "t", 1, None)));
-    tx.stage(insert_row(
-        TableKind::Column,
-        column_row(1, 1, "part_key", 0),
-    ));
-    tx.stage(insert_row(
-        TableKind::PartitionInfo,
-        partition_info_row(10, 1, 1),
-    ));
-    tx.stage(insert_row(
-        TableKind::PartitionColumn,
-        partition_column_row(10, 1, 0, 1),
-    ));
-    let mut file = data_file_row(1, 1, 1);
-    file[12] = Cell::U64(10); // partition_id
-    tx.stage(insert_row(TableKind::DataFile, file));
-    tx.stage(insert_row(
-        TableKind::FilePartitionValue,
-        file_partition_value_row(1, 1, 0, "7"),
-    ));
-    tx.stage(insert_row(TableKind::Snapshot, snapshot_row(1, 1, 11)));
-    tx.stage(insert_row(
-        TableKind::SnapshotChanges,
-        snapshot_changes_row(1, r#"created_table:"main"."t""#),
-    ));
-    tx.commit().await.unwrap();
-
-    let head = catalog.materialized().await.unwrap();
-    let spec = &head.partitions[&1][&10];
-    assert_eq!(spec.begin_snapshot, 1);
-    assert_eq!(spec.columns.len(), 1);
-    assert_eq!(spec.columns[0].column_id, 1);
-    assert_eq!(spec.columns[0].transform, "identity");
-    let stored = &head.data_files[&1][&1];
-    assert_eq!(stored.partition_id, Some(10));
-    assert_eq!(stored.partition_values.len(), 1);
-    assert_eq!(stored.partition_values[0].partition_value, "7");
-
-    catalog.close().await.unwrap();
-}
-
-/// A sort spec and its expressions land verbatim — direction, null
-/// order, and dialect untouched.
-#[tokio::test]
-async fn sort_spec_rows_land_and_fold() {
-    let catalog = open().await;
-
-    let db_tx = catalog.begin_write_tx().unwrap();
-    let mut tx = StagedTransaction::begin_detached_on(&catalog, db_tx);
-    tx.stage(insert_row(TableKind::Table, table_row(1, 0, "t", 1, None)));
-    tx.stage(insert_row(TableKind::Column, column_row(1, 1, "v", 0)));
-    tx.stage(insert_row(TableKind::SortInfo, sort_info_row(20, 1, 1)));
-    tx.stage(insert_row(
-        TableKind::SortExpression,
-        sort_expression_row(20, 1, 0, "v"),
-    ));
-    tx.stage(insert_row(TableKind::Snapshot, snapshot_row(1, 1, 21)));
-    tx.stage(insert_row(
-        TableKind::SnapshotChanges,
-        snapshot_changes_row(1, r#"created_table:"main"."t""#),
-    ));
-    tx.commit().await.unwrap();
-
-    let head = catalog.materialized().await.unwrap();
-    let spec = &head.sorts[&1][&20];
-    assert_eq!(spec.begin_snapshot, 1);
-    assert_eq!(spec.expressions.len(), 1);
-    assert_eq!(spec.expressions[0].expression, "v");
-    assert_eq!(spec.expressions[0].dialect, "duckdb");
-    assert_eq!(spec.expressions[0].sort_direction, "DESC");
-    assert_eq!(spec.expressions[0].null_order, "NULLS_FIRST");
-
-    catalog.close().await.unwrap();
-}
-
-/// A `partition_column` row whose spec is not inserted in the same
-/// commit is a shape error, not a silent drop.
-#[tokio::test]
-async fn orphaned_partition_column_row_is_rejected() {
-    let catalog = open().await;
-    let db_tx = catalog.begin_write_tx().unwrap();
-    let mut tx = StagedTransaction::begin_detached(&catalog, db_tx);
-    tx.stage(insert_row(
-        TableKind::PartitionColumn,
-        partition_column_row(99, 1, 0, 1),
-    ));
-    tx.stage(insert_row(TableKind::Snapshot, snapshot_row(1, 1, 2)));
-    tx.stage(insert_row(
-        TableKind::SnapshotChanges,
-        snapshot_changes_row(1, "none"),
-    ));
-    let err = tx.commit().await.unwrap_err();
-    assert!(err.to_string().contains("partition"), "{err}");
-    catalog.close().await.unwrap();
-}
-
-async fn seed_table(catalog: &Catalog) {
-    let db_tx = catalog.begin_write_tx().unwrap();
-    let mut tx = StagedTransaction::begin_detached(catalog, db_tx);
-    tx.stage(insert_row(TableKind::Table, table_row(1, 0, "t", 1, None)));
-    tx.stage(insert_row(TableKind::Column, column_row(1, 1, "a", 0)));
-    tx.stage(insert_row(TableKind::Snapshot, snapshot_row(1, 1, 2)));
-    tx.stage(insert_row(
-        TableKind::SnapshotChanges,
-        snapshot_changes_row(1, r#"created_table:"main"."t""#),
-    ));
-    tx.commit().await.unwrap();
+/// Creates table `t` under `main` with one `BIGINT` column `a`, returning
+/// the table and the column.
+async fn seed_table(catalog: &Catalog) -> (TableId, crate::catalog::ColumnId) {
+    let created = Mutex::new(None);
+    catalog
+        .commit(async |tx| {
+            let table = tx
+                .create_table(SchemaId::new(0), "t", &[bigint_column("a")])
+                .await?;
+            let column = tx.columns_of(table).await?[0].id;
+            *created.lock().unwrap() = Some((table, column));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    created.into_inner().unwrap().unwrap()
 }
 
 /// A staged `ducklake_view_column_tag` row is visible to the transaction
@@ -3807,99 +3129,111 @@ async fn staged_view_column_tags_are_visible_to_their_own_transaction() {
     catalog.close().await.unwrap();
 }
 
-/// A column tag rides its column's record without minting a column
-/// version: after tagging, the column still has exactly one row on
-/// the dump surface, and the tag ends in place on a re-comment.
+/// A column tag rides its column's record without opening a column
+/// version: after tagging, the column still has exactly one row on the
+/// dump surface, dated to its creation.
 #[tokio::test]
 async fn column_tags_ride_the_column_record_without_a_version_transition() {
     let catalog = open().await;
-    seed_table(&catalog).await;
+    let (table, column) = seed_table(&catalog).await;
+    let created = catalog.materialized().await.unwrap().current_snapshot().id;
 
-    let db_tx = catalog.begin_write_tx().unwrap();
-    let mut tx = StagedTransaction::begin_detached(&catalog, db_tx);
-    tx.stage(insert_row(
-        TableKind::ColumnTag,
-        column_tag_row(1, 1, 2, "comment", "col comment"),
-    ));
-    tx.stage(insert_row(TableKind::Snapshot, snapshot_row(2, 1, 2)));
-    tx.stage(insert_row(
-        TableKind::SnapshotChanges,
-        snapshot_changes_row(2, "altered_table:1"),
-    ));
-    tx.commit().await.unwrap();
+    catalog
+        .commit(async |tx| {
+            tx.set_column_tag(table, column, "comment", "col comment")
+                .await
+        })
+        .await
+        .unwrap();
 
     let columns = crate::ffi_support::dump_columns(&catalog).await.unwrap();
-    let rows: Vec<_> = columns.iter().filter(|c| c.column_id == 1).collect();
+    let rows: Vec<_> = columns
+        .iter()
+        .filter(|c| c.table_id == table.get() && c.column_id == column.get())
+        .collect();
     assert_eq!(rows.len(), 1, "a tag change must not mint a column version");
-    assert_eq!(rows[0].begin_snapshot, 0);
+    assert_eq!(rows[0].begin_snapshot, created.get());
     assert!(rows[0].end_snapshot.is_none());
     assert_eq!(rows[0].tags.len(), 1);
     assert_eq!(rows[0].tags[0].value, "col comment");
     catalog.close().await.unwrap();
 }
 
-/// A column version transition (rename) carries the prior version's
-/// tag entries onto the new current record — DuckLake keys column
-/// tags by (table, column) with their own lifecycle, so an alter
-/// never re-authors them.
+/// A column version transition (rename) carries the prior version's tag
+/// entries onto the new current record.
 #[tokio::test]
 async fn column_alter_carries_tags_forward() {
     let catalog = open().await;
-    seed_table(&catalog).await;
-
-    let db_tx = catalog.begin_write_tx().unwrap();
-    let mut tx = StagedTransaction::begin_detached(&catalog, db_tx);
-    tx.stage(insert_row(
-        TableKind::ColumnTag,
-        column_tag_row(1, 1, 2, "comment", "kept"),
-    ));
-    tx.stage(insert_row(TableKind::Snapshot, snapshot_row(2, 1, 2)));
-    tx.stage(insert_row(
-        TableKind::SnapshotChanges,
-        snapshot_changes_row(2, "altered_table:1"),
-    ));
-    tx.commit().await.unwrap();
+    let (table, column) = seed_table(&catalog).await;
 
     catalog
-        .commit(async |tx| {
-            tx.rename_column(TableId::new(1), crate::catalog::ColumnId::new(1), "renamed")
-                .await
-        })
+        .commit(async |tx| tx.set_column_tag(table, column, "comment", "kept").await)
+        .await
+        .unwrap();
+    catalog
+        .commit(async |tx| tx.rename_column(table, column, "renamed").await)
         .await
         .unwrap();
 
     let head = catalog.materialized().await.unwrap();
-    let column = &head.columns[&1][&1];
-    assert_eq!(column.column_name, "renamed");
-    assert_eq!(column.tags.len(), 1);
-    assert_eq!(column.tags[0].value, "kept");
+    let renamed = &head.columns[&table.get()][&column.get()];
+    assert_eq!(renamed.column_name, "renamed");
+    assert_eq!(renamed.tags.len(), 1);
+    assert_eq!(renamed.tags[0].value, "kept");
     catalog.close().await.unwrap();
 }
 
-/// Seeds `t` (table 1) with data file 9 (snapshot 1), then drops the
-/// file at snapshot 2 — leaving one dead history row, the fixture the
-/// expiry tests prune.
-async fn seed_expired_file(catalog: &Catalog) {
-    let db_tx = catalog.begin_write_tx().unwrap();
-    let mut tx = StagedTransaction::begin_detached(catalog, db_tx);
-    tx.stage(insert_row(TableKind::Table, table_row(1, 0, "t", 1, None)));
-    tx.stage(insert_row(TableKind::Column, column_row(1, 1, "a", 0)));
-    tx.stage(insert_row(TableKind::DataFile, data_file_row(9, 1, 1)));
-    tx.stage(insert_row(
-        TableKind::TableStats,
-        table_stats_row(1, 10, 10, 1024),
-    ));
-    tx.stage(insert_row(TableKind::Snapshot, snapshot_row(1, 1, 2)));
-    tx.stage(insert_row(
-        TableKind::SnapshotChanges,
-        snapshot_changes_row(1, r#"created_table:"main"."t""#),
-    ));
-    tx.commit().await.unwrap();
+/// The fixture the expiry tests prune: a table whose one data file,
+/// registered with the table at `created`, was dropped at `dropped`.
+struct ExpiredFile {
+    table: TableId,
+    file: DataFileId,
+    created: SnapshotId,
+    dropped: SnapshotId,
+}
 
-    catalog
-        .commit(async |tx| tx.drop_data_file(TableId::new(1), DataFileId::new(9)).await)
+/// Creates `t` with one `BIGINT` column `a` and registers `data.parquet`
+/// (ten rows, with statistics on `a`) in the same commit, then drops the
+/// file in the next — leaving one dead history row.
+async fn seed_expired_file(catalog: &Catalog) -> ExpiredFile {
+    let registered = Mutex::new(None);
+    let created = catalog
+        .commit(async |tx| {
+            let table = tx
+                .create_table(SchemaId::new(0), "t", &[bigint_column("a")])
+                .await?;
+            let column = tx.columns_of(table).await?[0].id;
+            let mut file = parquet_file("data.parquet", 10, ParquetSize::recorded(1024, 64));
+            file.column_stats.push(crate::catalog::FileColumnStats {
+                column_id: column,
+                column_size_bytes: 64,
+                value_count: Some(10),
+                null_count: Some(0),
+                min_value: Some("0".to_string()),
+                max_value: Some("9".to_string()),
+                contains_nan: None,
+                extra_stats: None,
+                variant_stats: Vec::new(),
+            });
+            let file = tx.register_data_file(table, file).await?;
+            *registered.lock().unwrap() = Some((table, file));
+            Ok(())
+        })
         .await
         .unwrap();
+    let (table, file) = registered.into_inner().unwrap().unwrap();
+
+    let dropped = catalog
+        .commit(async |tx| tx.drop_data_file(table, file).await)
+        .await
+        .unwrap();
+
+    ExpiredFile {
+        table,
+        file,
+        created,
+        dropped,
+    }
 }
 
 /// The expiry cascade's staged shape: delete a dead snapshot, prune
@@ -3908,39 +3242,42 @@ async fn seed_expired_file(catalog: &Catalog) {
 #[tokio::test]
 async fn expiry_prunes_history_and_schedules_files_without_advancing_head() {
     let catalog = open().await;
-    seed_expired_file(&catalog).await;
+    let seed = seed_expired_file(&catalog).await;
 
-    let db_tx = catalog.begin_write_tx().unwrap();
-    let mut tx = StagedTransaction::begin_detached(&catalog, db_tx);
+    let mut tx = StagedTransaction::begin_at_head(&catalog).await.unwrap();
     tx.stage(RowOperation::Delete {
         table: TableKind::Snapshot,
-        cells: vec![Cell::U64(1)],
+        cells: vec![Cell::U64(seed.created.get())],
     });
     tx.stage(RowOperation::Delete {
         table: TableKind::SnapshotChanges,
-        cells: vec![Cell::U64(1)],
+        cells: vec![Cell::U64(seed.created.get())],
     });
     tx.stage(RowOperation::Delete {
         table: TableKind::DataFile,
-        cells: vec![Cell::U64(1), Cell::U64(9), Cell::U64(2)],
+        cells: vec![
+            Cell::U64(seed.table.get()),
+            Cell::U64(seed.file.get()),
+            Cell::U64(seed.dropped.get()),
+        ],
     });
     tx.stage(insert_row(
         TableKind::FilesScheduledForDeletion,
         vec![
-            Cell::U64(9),
+            Cell::U64(seed.file.get()),
             Cell::Str("f9.parquet".to_string()),
             Cell::Bool(true),
             Cell::I64(1_000),
         ],
     ));
     let id = tx.commit().await.unwrap();
-    assert_eq!(id.get(), 2, "maintenance must not advance head");
+    assert_eq!(id, seed.dropped, "maintenance must not advance head");
 
     let head = catalog.materialized().await.unwrap();
-    assert_eq!(head.current_snapshot().id.get(), 2);
+    assert_eq!(head.current_snapshot().id, seed.dropped);
     let schedule = head.scheduled_deletions();
     assert_eq!(schedule.len(), 1);
-    assert_eq!(schedule[0].data_file_id, 9);
+    assert_eq!(schedule[0].data_file_id, seed.file.get());
     assert_eq!(schedule[0].path, "f9.parquet");
     assert_eq!(
         schedule[0].schedule_start,
@@ -3951,20 +3288,10 @@ async fn expiry_prunes_history_and_schedules_files_without_advancing_head() {
     // The dead snapshot no longer resolves — below head with its record
     // reclaimed, so `SnapshotExpired`, not a plain miss; the survivor
     // resolves, and the pruned history row is gone from the dump surface.
-    let expired = catalog
-        .materialized_at(crate::catalog::SnapshotId::new(1))
-        .await
-        .unwrap_err();
+    let expired = catalog.materialized_at(seed.created).await.unwrap_err();
     assert!(matches!(expired, Error::SnapshotExpired(_)), "{expired}");
-    let surviving = catalog
-        .materialized_at(crate::catalog::SnapshotId::new(2))
-        .await
-        .unwrap();
-    assert!(
-        surviving
-            .data_files_of(crate::catalog::TableId::new(1))
-            .is_empty()
-    );
+    let surviving = catalog.materialized_at(seed.dropped).await.unwrap();
+    assert!(surviving.data_files_of(seed.table).is_empty());
     let files = crate::ffi_support::dump_data_files(&catalog).await.unwrap();
     assert!(files.is_empty(), "history row must be pruned: {files:?}");
 
@@ -3986,46 +3313,26 @@ async fn the_file_stats_sweep_reclaims_each_orphan_once() {
     let catalog = open().await;
 
     // A file registered with statistics, then dropped into history.
-    let db_tx = catalog.begin_write_tx().unwrap();
-    let mut tx = StagedTransaction::begin_detached(&catalog, db_tx);
-    tx.stage(insert_row(TableKind::Table, table_row(1, 0, "t", 1, None)));
-    tx.stage(insert_row(TableKind::Column, column_row(1, 1, "a", 0)));
-    tx.stage(insert_row(TableKind::DataFile, data_file_row(9, 1, 1)));
-    tx.stage(insert_row(
-        TableKind::FileColumnStats,
-        file_column_stats_row(9, 1, 1, "0", "9"),
-    ));
-    tx.stage(insert_row(
-        TableKind::TableStats,
-        table_stats_row(1, 10, 10, 1024),
-    ));
-    tx.stage(insert_row(TableKind::Snapshot, snapshot_row(1, 1, 2)));
-    tx.stage(insert_row(
-        TableKind::SnapshotChanges,
-        snapshot_changes_row(1, r#"created_table:"main"."t""#),
-    ));
-    tx.commit().await.unwrap();
-
-    catalog
-        .commit(async |tx| tx.drop_data_file(TableId::new(1), DataFileId::new(9)).await)
-        .await
-        .unwrap();
+    let seed = seed_expired_file(&catalog).await;
 
     // Prune the history row the file was still resolvable through, which is
     // what leaves its statistics orphaned.
-    let db_tx = catalog.begin_write_tx().unwrap();
-    let mut tx = StagedTransaction::begin_detached(&catalog, db_tx);
+    let mut tx = StagedTransaction::begin_at_head(&catalog).await.unwrap();
     tx.stage(RowOperation::Delete {
         table: TableKind::Snapshot,
-        cells: vec![Cell::U64(1)],
+        cells: vec![Cell::U64(seed.created.get())],
     });
     tx.stage(RowOperation::Delete {
         table: TableKind::SnapshotChanges,
-        cells: vec![Cell::U64(1)],
+        cells: vec![Cell::U64(seed.created.get())],
     });
     tx.stage(RowOperation::Delete {
         table: TableKind::DataFile,
-        cells: vec![Cell::U64(1), Cell::U64(9), Cell::U64(2)],
+        cells: vec![
+            Cell::U64(seed.table.get()),
+            Cell::U64(seed.file.get()),
+            Cell::U64(seed.dropped.get()),
+        ],
     });
     tx.commit().await.unwrap();
 
@@ -4041,7 +3348,7 @@ async fn the_file_stats_sweep_reclaims_each_orphan_once() {
             .await
             .unwrap()
             .file_column_stats
-            .get(&1)
+            .get(&seed.table.get())
             .is_none_or(imbl::OrdMap::is_empty),
         "the reclaimed row must be gone from the view the writer serves"
     );
@@ -4063,14 +3370,13 @@ async fn the_file_stats_sweep_reclaims_each_orphan_once() {
 #[tokio::test]
 async fn cleanup_forgets_the_schedule() {
     let catalog = open().await;
-    seed_expired_file(&catalog).await;
+    let seed = seed_expired_file(&catalog).await;
 
-    let db_tx = catalog.begin_write_tx().unwrap();
-    let mut tx = StagedTransaction::begin_detached(&catalog, db_tx);
+    let mut tx = StagedTransaction::begin_at_head(&catalog).await.unwrap();
     tx.stage(insert_row(
         TableKind::FilesScheduledForDeletion,
         vec![
-            Cell::U64(9),
+            Cell::U64(seed.file.get()),
             Cell::Str("f9.parquet".to_string()),
             Cell::Bool(true),
             Cell::I64(1_000),
@@ -4078,17 +3384,16 @@ async fn cleanup_forgets_the_schedule() {
     ));
     tx.commit().await.unwrap();
 
-    let db_tx = catalog.begin_write_tx().unwrap();
-    let mut tx = StagedTransaction::begin_detached(&catalog, db_tx);
+    let mut tx = StagedTransaction::begin_at_head(&catalog).await.unwrap();
     tx.stage(RowOperation::Delete {
         table: TableKind::FilesScheduledForDeletion,
-        cells: vec![Cell::U64(9)],
+        cells: vec![Cell::U64(seed.file.get())],
     });
     tx.commit().await.unwrap();
 
     let head = catalog.materialized().await.unwrap();
     assert!(head.scheduled_deletions().is_empty());
-    assert_eq!(head.current_snapshot().id.get(), 2);
+    assert_eq!(head.current_snapshot().id, seed.dropped);
     catalog.close().await.unwrap();
 }
 
@@ -4096,13 +3401,12 @@ async fn cleanup_forgets_the_schedule() {
 #[tokio::test]
 async fn deleting_the_head_snapshot_is_rejected() {
     let catalog = open().await;
-    seed_expired_file(&catalog).await;
+    let seed = seed_expired_file(&catalog).await;
 
-    let db_tx = catalog.begin_write_tx().unwrap();
-    let mut tx = StagedTransaction::begin_detached(&catalog, db_tx);
+    let mut tx = StagedTransaction::begin_at_head(&catalog).await.unwrap();
     tx.stage(RowOperation::Delete {
         table: TableKind::Snapshot,
-        cells: vec![Cell::U64(2)],
+        cells: vec![Cell::U64(seed.dropped.get())],
     });
     let err = tx.commit().await.unwrap_err();
     assert!(matches!(err, Error::Constraint(_)), "{err}");
@@ -4123,582 +3427,278 @@ async fn maintenance_commit_rejects_entity_inserts() {
     catalog.close().await.unwrap();
 }
 
-/// A file-stat insert is versioned state, so it is refused without a
-/// `ducklake_snapshot` insert — the reserved row-ID column included.
+/// A file-stat insert is versioned state, which a maintenance commit may
+/// not write, even against a registered file.
 #[tokio::test]
-async fn maintenance_commit_refuses_file_stats_without_minting_a_snapshot() {
+async fn maintenance_commit_rejects_file_stats_inserts() {
     let catalog = open().await;
+    let seed = seed_expired_file(&catalog).await;
 
-    let db_tx = catalog.begin_write_tx().unwrap();
-    let mut tx = StagedTransaction::begin_detached(&catalog, db_tx);
-    tx.stage(insert_row(TableKind::Table, table_row(1, 0, "t", 1, None)));
-    tx.stage(insert_row(TableKind::Column, column_row(1, 1, "a", 0)));
-    tx.stage(insert_row(TableKind::DataFile, data_file_row(9, 1, 1)));
-    tx.stage(insert_row(TableKind::Snapshot, snapshot_row(1, 1, 2)));
+    let mut tx = StagedTransaction::begin_at_head(&catalog).await.unwrap();
     tx.stage(insert_row(
-        TableKind::SnapshotChanges,
-        snapshot_changes_row(1, r#"created_table:"main"."t""#),
+        TableKind::FileColumnStats,
+        file_column_stats_row(seed.file.get(), seed.table.get(), 1, "0", "9"),
     ));
-    tx.commit().await.unwrap();
-
-    for column_id in [2_147_483_540, 1] {
-        let db_tx = catalog.begin_write_tx().unwrap();
-        let mut tx = StagedTransaction::begin_detached(&catalog, db_tx);
-        tx.stage(insert_row(
-            TableKind::FileColumnStats,
-            file_column_stats_row(9, 1, column_id, "0", "9"),
-        ));
-        let err = tx.commit().await.unwrap_err();
-        assert!(matches!(err, Error::Constraint(_)), "{column_id}: {err}");
-    }
+    let err = tx.commit().await.unwrap_err();
+    assert!(matches!(err, Error::Constraint(_)), "{err}");
 
     catalog.close().await.unwrap();
 }
 
-/// A merge-shaped compaction commit: the merged file lands backdated,
-/// the source rows (current and history alike) are hard-deleted, the
-/// source bytes are scheduled, and `next_row_id` is untouched — all
-/// in one ordinary snapshot-minting commit.
+/// Merging a partitioned table takes the sources' partition values with
+/// their rows: the `ducklake_file_partition_value` surface carries only
+/// the output's.
 #[tokio::test]
-async fn merge_shaped_commit_replaces_files_and_schedules_sources() {
+async fn a_merge_on_a_partitioned_table_drops_the_sources_partition_values() {
     let catalog = open().await;
 
-    // Seed: table 1 with files 9 and 10, both live.
-    let db_tx = catalog.begin_write_tx().unwrap();
-    let mut tx = StagedTransaction::begin_detached(&catalog, db_tx);
-    tx.stage(insert_row(TableKind::Table, table_row(1, 0, "t", 1, None)));
-    tx.stage(insert_row(TableKind::Column, column_row(1, 1, "a", 0)));
-    tx.stage(insert_row(TableKind::DataFile, data_file_row(9, 1, 1)));
-    tx.stage(insert_row(TableKind::DataFile, data_file_row(10, 1, 1)));
-    tx.stage(insert_row(
-        TableKind::TableStats,
-        vec![Cell::U64(1), Cell::U64(20), Cell::U64(20), Cell::U64(2048)],
-    ));
-    tx.stage(insert_row(TableKind::Snapshot, snapshot_row(1, 1, 2)));
-    tx.stage(insert_row(
-        TableKind::SnapshotChanges,
-        snapshot_changes_row(1, r#"created_table:"main"."t""#),
-    ));
-    tx.commit().await.unwrap();
-
-    // The merge: insert file 11 backdated to the sources' begin,
-    // hard-delete both sources, schedule their bytes.
-    let db_tx = catalog.begin_write_tx().unwrap();
-    let mut tx = StagedTransaction::begin_detached(&catalog, db_tx);
-    tx.stage(insert_row(TableKind::DataFile, data_file_row(11, 1, 1)));
-    tx.stage(RowOperation::Delete {
-        table: TableKind::DataFile,
-        cells: vec![Cell::U64(1), Cell::U64(9), Cell::Null],
-    });
-    tx.stage(RowOperation::Delete {
-        table: TableKind::DataFile,
-        cells: vec![Cell::U64(1), Cell::U64(10), Cell::Null],
-    });
-    tx.stage(insert_row(
-        TableKind::FilesScheduledForDeletion,
-        vec![
-            Cell::U64(9),
-            Cell::Str("data.parquet".to_string()),
-            Cell::Bool(true),
-            Cell::I64(1_000),
-        ],
-    ));
-    tx.stage(insert_row(
-        TableKind::FilesScheduledForDeletion,
-        vec![
-            Cell::U64(10),
-            Cell::Str("data.parquet".to_string()),
-            Cell::Bool(true),
-            Cell::I64(1_000),
-        ],
-    ));
-    tx.stage(insert_row(TableKind::Snapshot, snapshot_row(2, 1, 2)));
-    tx.stage(insert_row(
-        TableKind::SnapshotChanges,
-        snapshot_changes_row(2, "merge_adjacent:1"),
-    ));
-    let id = tx.commit().await.unwrap();
-    assert_eq!(id.get(), 2, "compaction mints an ordinary snapshot");
-
-    let head = catalog.materialized().await.unwrap();
-    let files = head.data_files_of(crate::catalog::TableId::new(1));
-    assert_eq!(files.len(), 1);
-    assert_eq!(files[0].id.get(), 11);
-    assert_eq!(
-        head.scheduled_deletions()
-            .iter()
-            .map(|d| d.data_file_id)
-            .collect::<Vec<_>>(),
-        vec![9, 10]
-    );
-    assert_eq!(
-        head.table_stats(crate::catalog::TableId::new(1))
-            .unwrap()
-            .next_row_id,
-        20,
-        "compaction never allocates row ids"
-    );
-
-    // The sources are gone outright — no history mirror.
-    let rows = crate::ffi_support::dump_data_files(&catalog).await.unwrap();
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].data_file_id, 11);
-    assert_eq!(rows[0].begin_snapshot, 1, "the merged file is backdated");
-    catalog.close().await.unwrap();
-}
-
-/// Merging a *partitioned* table: the sources carry
-/// `ducklake_file_partition_value` rows that die with them, so the batch
-/// hard-deletes a parent and its embedded child together. A hard delete
-/// deliberately leaves the working state alone, so the embedded-delete
-/// check cannot ask whether the parent survived by reading state alone —
-/// it has to know the batch is deleting it. Staged in both delete orders,
-/// since DuckLake's emission order is not part of the contract.
-#[tokio::test]
-async fn merge_of_a_partitioned_table_deletes_parent_and_partition_values() {
-    // Seeds one partitioned table with file 9 carrying a partition value,
-    // then stages a merge whose deletes are emitted in `child_first` order.
-    async fn merge_with(child_first: bool) -> Result<()> {
-        let catalog = open().await;
-
-        let db_tx = catalog.begin_write_tx().unwrap();
-        let mut tx = StagedTransaction::begin_detached(&catalog, db_tx);
-        tx.stage(insert_row(TableKind::Table, table_row(1, 0, "t", 1, None)));
-        tx.stage(insert_row(
-            TableKind::Column,
-            column_row(1, 1, "part_key", 0),
-        ));
-        tx.stage(insert_row(
-            TableKind::PartitionInfo,
-            partition_info_row(10, 1, 1),
-        ));
-        tx.stage(insert_row(
-            TableKind::PartitionColumn,
-            partition_column_row(10, 1, 0, 1),
-        ));
-        let mut file = data_file_row(9, 1, 1);
-        file[12] = Cell::U64(10);
-        tx.stage(insert_row(TableKind::DataFile, file));
-        tx.stage(insert_row(
-            TableKind::FilePartitionValue,
-            file_partition_value_row(9, 1, 0, "7"),
-        ));
-        tx.stage(insert_row(TableKind::Snapshot, snapshot_row(1, 1, 2)));
-        tx.stage(insert_row(
-            TableKind::SnapshotChanges,
-            snapshot_changes_row(1, r#"created_table:"main"."t""#),
-        ));
-        tx.commit().await.unwrap();
-
-        // The merge: a backdated replacement, then the source's rows
-        // hard-deleted — parent and embedded child.
-        let db_tx = catalog.begin_write_tx().unwrap();
-        let mut tx = StagedTransaction::begin_detached(&catalog, db_tx);
-        let mut merged = data_file_row(11, 1, 1);
-        merged[12] = Cell::U64(10);
-        tx.stage(insert_row(TableKind::DataFile, merged));
-        tx.stage(insert_row(
-            TableKind::FilePartitionValue,
-            file_partition_value_row(11, 1, 0, "7"),
-        ));
-
-        let child = RowOperation::Delete {
-            table: TableKind::FilePartitionValue,
-            cells: vec![Cell::U64(9), Cell::U64(1), Cell::U64(0)],
-        };
-        let parent = RowOperation::Delete {
-            table: TableKind::DataFile,
-            cells: vec![Cell::U64(1), Cell::U64(9), Cell::Null],
-        };
-        if child_first {
-            tx.stage(child);
-            tx.stage(parent);
-        } else {
-            tx.stage(parent);
-            tx.stage(child);
-        }
-
-        tx.stage(insert_row(TableKind::Snapshot, snapshot_row(2, 1, 2)));
-        tx.stage(insert_row(
-            TableKind::SnapshotChanges,
-            snapshot_changes_row(2, r#"compacted_table:"main"."t""#),
-        ));
-        let result = tx.commit().await.map(|_| ());
-        catalog.close().await.unwrap();
-        result
-    }
-
-    // Boxed: each run drives a whole staged commit, whose future outgrows
-    // the stack budget the lint allows.
-    Box::pin(merge_with(false))
+    let seeded = Mutex::new(None);
+    let registered = catalog
+        .commit(async |tx| {
+            let table = tx
+                .create_table(SchemaId::new(0), "t", &[bigint_column("part_key")])
+                .await?;
+            let column = tx.columns_of(table).await?[0].id;
+            tx.set_partitioning(
+                table,
+                &[crate::catalog::PartitionColumnDef {
+                    column,
+                    transform: "identity".to_string(),
+                }],
+            )
+            .await?;
+            let mut file = parquet_file("source.parquet", 10, ParquetSize::recorded(1024, 64));
+            file.partition_values.push("7".to_string());
+            let source = tx.register_data_file(table, file).await?;
+            *seeded.lock().unwrap() = Some((table, source));
+            Ok(())
+        })
         .await
-        .expect("merge with the parent deleted before its partition value");
-    Box::pin(merge_with(true))
+        .unwrap();
+    let (table, source) = seeded.into_inner().unwrap().unwrap();
+
+    let merged = Mutex::new(None);
+    catalog
+        .commit(async |tx| {
+            let mut file = parquet_file("merged.parquet", 10, ParquetSize::recorded(1024, 64));
+            file.partition_values.push("7".to_string());
+            let outputs = tx
+                .merge_data_files(
+                    table,
+                    &[MergedSource {
+                        id: source,
+                        path: "source.parquet".to_string(),
+                        path_is_relative: true,
+                    }],
+                    &[FlushedDataFile {
+                        file,
+                        row_id_start: 0,
+                        begin_snapshot: registered,
+                        partial_max: None,
+                    }],
+                )
+                .await?;
+            *merged.lock().unwrap() = Some(outputs[0]);
+            Ok(())
+        })
         .await
-        .expect("merge with the partition value deleted before its parent");
-}
+        .unwrap();
+    let merged = merged.into_inner().unwrap().unwrap();
 
-/// Stages one commit's rows plus the snapshot pair and returns the
-/// commit error, if any.
-async fn stage_macro_batch(
-    catalog: &Catalog,
-    snapshot_id: u64,
-    next_catalog_id: u64,
-    rows: Vec<(TableKind, Vec<Cell>)>,
-) -> Result<()> {
-    let db_tx = catalog.begin_write_tx().unwrap();
-    let mut tx = StagedTransaction::begin_detached(catalog, db_tx);
-    for (table, cells) in rows {
-        tx.stage(insert_row(table, cells));
-    }
-    tx.stage(insert_row(
-        TableKind::Snapshot,
-        snapshot_row(snapshot_id, 1, next_catalog_id),
-    ));
-    tx.stage(insert_row(
-        TableKind::SnapshotChanges,
-        snapshot_changes_row(snapshot_id, r#"created_scalar_macro:"main"."m""#),
-    ));
-    tx.commit().await.map(|_| ())
-}
-
-/// A macro insert with its impl and parameter rows folds into one
-/// record, children ordered by their ordinals regardless of emit order.
-#[tokio::test]
-async fn macro_rows_land_and_fold() {
-    let catalog = open().await;
-
-    // Rows deliberately emitted out of ordinal order.
-    stage_macro_batch(
-        &catalog,
-        1,
-        11,
-        vec![
-            (
-                TableKind::MacroParameters,
-                macro_parameter_row(10, 1, 1, "b", Some("5")),
-            ),
-            (
-                TableKind::MacroImpl,
-                macro_impl_row(10, 1, "(a + b)", "scalar"),
-            ),
-            (TableKind::Macro, macro_row(0, 10, "add", 1)),
-            (
-                TableKind::MacroImpl,
-                macro_impl_row(10, 0, "(a + 1)", "scalar"),
-            ),
-            (
-                TableKind::MacroParameters,
-                macro_parameter_row(10, 0, 0, "a", None),
-            ),
-            (
-                TableKind::MacroParameters,
-                macro_parameter_row(10, 1, 0, "a", None),
-            ),
-        ],
-    )
-    .await
-    .unwrap();
-
-    let head = catalog.materialized().await.unwrap();
-    let stored = &head.macros[&10];
-    assert_eq!(stored.begin_snapshot, 1);
-    assert_eq!(stored.implementations.len(), 2);
-    assert_eq!(stored.implementations[0].impl_id, 0);
-    assert_eq!(stored.implementations[0].sql, "(a + 1)");
-    assert_eq!(stored.implementations[1].parameters.len(), 2);
-    assert_eq!(stored.implementations[1].parameters[1].parameter_name, "b");
+    let values = crate::ffi_support::dump_file_partition_value_rows(&catalog)
+        .await
+        .unwrap();
     assert_eq!(
-        stored.implementations[1].parameters[1]
-            .default_value
-            .as_deref(),
-        Some("5")
+        values.len(),
+        1,
+        "the source's value went with its row: {values:?}"
+    );
+    assert_eq!(values[0].data_file_id, merged.get());
+    assert_eq!(values[0].partition_value, "7");
+    let files = crate::ffi_support::dump_data_files(&catalog).await.unwrap();
+    assert_eq!(
+        files.iter().map(|f| f.data_file_id).collect::<Vec<_>>(),
+        vec![merged.get()],
+        "the source left no history mirror"
     );
     catalog.close().await.unwrap();
 }
 
-#[tokio::test]
-async fn macro_insert_without_impl_rows_is_rejected() {
-    let catalog = open().await;
-    let err = stage_macro_batch(
-        &catalog,
-        1,
-        11,
-        vec![(TableKind::Macro, macro_row(0, 10, "m", 1))],
-    )
-    .await
-    .unwrap_err();
-    assert!(err.to_string().contains("macro_impl"), "{err}");
-    catalog.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn orphaned_macro_impl_row_is_rejected() {
-    let catalog = open().await;
-    let err = stage_macro_batch(
-        &catalog,
-        1,
-        11,
-        vec![(TableKind::MacroImpl, macro_impl_row(99, 0, "1", "scalar"))],
-    )
-    .await
-    .unwrap_err();
-    assert!(err.to_string().contains("macro_impl"), "{err}");
-    catalog.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn orphaned_macro_parameter_row_is_rejected() {
-    let catalog = open().await;
-    let err = stage_macro_batch(
-        &catalog,
-        1,
-        11,
-        vec![
-            (TableKind::Macro, macro_row(0, 10, "m", 1)),
-            (TableKind::MacroImpl, macro_impl_row(10, 0, "1", "scalar")),
-            (
-                TableKind::MacroParameters,
-                macro_parameter_row(10, 7, 0, "a", None),
-            ),
-        ],
-    )
-    .await
-    .unwrap_err();
-    assert!(err.to_string().contains("macro_parameters"), "{err}");
-    catalog.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn macro_impl_id_gap_is_rejected() {
-    let catalog = open().await;
-    let err = stage_macro_batch(
-        &catalog,
-        1,
-        11,
-        vec![
-            (TableKind::Macro, macro_row(0, 10, "m", 1)),
-            (TableKind::MacroImpl, macro_impl_row(10, 0, "1", "scalar")),
-            (TableKind::MacroImpl, macro_impl_row(10, 2, "2", "scalar")),
-        ],
-    )
-    .await
-    .unwrap_err();
-    assert!(err.to_string().contains("contiguous"), "{err}");
-    catalog.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn macro_parameter_column_id_gap_is_rejected() {
-    let catalog = open().await;
-    let err = stage_macro_batch(
-        &catalog,
-        1,
-        11,
-        vec![
-            (TableKind::Macro, macro_row(0, 10, "m", 1)),
-            (TableKind::MacroImpl, macro_impl_row(10, 0, "1", "scalar")),
-            (
-                TableKind::MacroParameters,
-                macro_parameter_row(10, 0, 1, "a", None),
-            ),
-        ],
-    )
-    .await
-    .unwrap_err();
-    assert!(err.to_string().contains("contiguous"), "{err}");
-    catalog.close().await.unwrap();
-}
-
-/// Stages one commit's rows plus the snapshot pair and returns the
-/// commit result.
-async fn stage_mapping_batch(
-    catalog: &Catalog,
-    snapshot_id: u64,
-    rows: Vec<(TableKind, Vec<Cell>)>,
-) -> Result<()> {
-    let db_tx = catalog.begin_write_tx().unwrap();
-    let mut tx = StagedTransaction::begin_detached(catalog, db_tx);
-    for (table, cells) in rows {
-        tx.stage(insert_row(table, cells));
+/// A parameterless macro implementation of `macro_type`.
+fn macro_implementation(sql: &str, macro_type: &str) -> crate::catalog::MacroImplementationDef {
+    crate::catalog::MacroImplementationDef {
+        dialect: "duckdb".into(),
+        sql: sql.into(),
+        macro_type: macro_type.into(),
+        parameters: Vec::new(),
     }
-    tx.stage(insert_row(
-        TableKind::Snapshot,
-        snapshot_row(snapshot_id, 1, 11),
-    ));
-    tx.stage(insert_row(
-        TableKind::SnapshotChanges,
-        snapshot_changes_row(snapshot_id, "inserted_into_table:1"),
-    ));
-    tx.commit().await.map(|_| ())
 }
 
-/// A column mapping folds its name-mapping rows (emitted out of
-/// ordinal order, one nested child, one hive-partition virtual
-/// column) and the added file carries its `mapping_id`; the record
-/// is served at any time-travel target.
+/// A macro needs at least one implementation.
 #[tokio::test]
-async fn mapping_rows_land_fold_and_serve_time_travel() {
+async fn a_macro_without_implementations_is_rejected() {
     let catalog = open().await;
+    let err = catalog
+        .commit(async |tx| {
+            tx.create_macro(SchemaId::new(0), "m", &[]).await?;
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Constraint(_)), "{err}");
+    assert!(err.to_string().contains("implementation"), "{err}");
+    catalog.close().await.unwrap();
+}
 
-    let mut file = data_file_row(7, 1, 1);
-    file[14] = Cell::U64(21); // mapping_id
-    stage_mapping_batch(
-        &catalog,
-        1,
-        vec![
-            (
-                TableKind::NameMapping,
-                name_mapping_row(21, 2, "region", 3, None, true),
-            ),
-            (TableKind::ColumnMapping, column_mapping_row(21, 1)),
-            (
-                TableKind::NameMapping,
-                name_mapping_row(21, 1, "id", 2, Some(0), false),
-            ),
-            (
-                TableKind::NameMapping,
-                name_mapping_row(21, 0, "payload", 1, None, false),
-            ),
-            (TableKind::DataFile, file),
-        ],
-    )
-    .await
-    .unwrap();
+/// Every implementation of one macro carries the same macro type.
+#[tokio::test]
+async fn mixed_macro_implementation_types_are_rejected() {
+    let catalog = open().await;
+    let err = catalog
+        .commit(async |tx| {
+            tx.create_macro(
+                SchemaId::new(0),
+                "m",
+                &[
+                    macro_implementation("1", "scalar"),
+                    macro_implementation("SELECT 1", "table"),
+                ],
+            )
+            .await?;
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Constraint(_)), "{err}");
+    assert!(err.to_string().contains("macro_type"), "{err}");
+    catalog.close().await.unwrap();
+}
+
+/// A table `mapped` with columns `payload`, `id` and `region`, and a name
+/// mapping over them with `id` nested under `payload` and `region` read
+/// from the hive path. Returns the table, the mapping and the snapshot
+/// that created them.
+async fn seed_mapped_table(catalog: &Catalog) -> (TableId, crate::catalog::MappingId, SnapshotId) {
+    let created = Mutex::new(None);
+    let snapshot = catalog
+        .commit(async |tx| {
+            let table = tx
+                .create_table(
+                    SchemaId::new(0),
+                    "mapped",
+                    &[
+                        bigint_column("payload"),
+                        bigint_column("id"),
+                        bigint_column("region"),
+                    ],
+                )
+                .await?;
+            let columns = tx.columns_of(table).await?;
+            let field = |name: &str| {
+                columns
+                    .iter()
+                    .find(|column| column.name == name)
+                    .expect("seeded column")
+                    .id
+                    .get()
+            };
+            let mapping = tx
+                .create_name_mapping(
+                    table,
+                    &[
+                        crate::catalog::NameMappingDef {
+                            column_id: 0,
+                            source_name: "payload".into(),
+                            target_field_id: field("payload"),
+                            parent_column: None,
+                            is_partition: false,
+                        },
+                        crate::catalog::NameMappingDef {
+                            column_id: 1,
+                            source_name: "id".into(),
+                            target_field_id: field("id"),
+                            parent_column: Some(0),
+                            is_partition: false,
+                        },
+                        crate::catalog::NameMappingDef {
+                            column_id: 2,
+                            source_name: "region".into(),
+                            target_field_id: field("region"),
+                            parent_column: None,
+                            is_partition: true,
+                        },
+                    ],
+                )
+                .await?;
+            *created.lock().unwrap() = Some((table, mapping));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (table, mapping) = created.into_inner().unwrap().unwrap();
+    (table, mapping, snapshot)
+}
+
+/// The staged `DELETE FROM ducklake_column_mapping` of `mapping`, keyed
+/// `(mapping_id, table_id)` with no `end_snapshot`, mappings being
+/// unversioned.
+fn delete_column_mapping(table: TableId, mapping: crate::catalog::MappingId) -> RowOperation {
+    RowOperation::Delete {
+        table: TableKind::ColumnMapping,
+        cells: vec![Cell::U64(mapping.get()), Cell::U64(table.get())],
+    }
+}
+
+/// A name mapping lands with its entries in order, a file registered
+/// through it carries its `mapping_id`, and the record is served at a
+/// time-travel target that predates it.
+#[tokio::test]
+async fn a_name_mapping_lands_and_serves_time_travel() {
+    let catalog = open().await;
+    let (table, mapping, mapped_at) = seed_mapped_table(&catalog).await;
+    let registered = Mutex::new(None);
+    catalog
+        .commit(async |tx| {
+            let file = tx
+                .register_data_file_mapped(
+                    table,
+                    parquet_file("mapped.parquet", 10, ParquetSize::recorded(1024, 64)),
+                    Some(mapping),
+                )
+                .await?;
+            *registered.lock().unwrap() = Some(file);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let file = registered.into_inner().unwrap().unwrap();
 
     let head = catalog.materialized().await.unwrap();
-    let stored = &head.mappings[&1][&21];
+    let stored = &head.mappings[&table.get()][&mapping.get()];
     assert_eq!(stored.map_type, "map_by_name");
     assert_eq!(stored.name_mappings.len(), 3);
     assert_eq!(stored.name_mappings[0].source_name, "payload");
     assert_eq!(stored.name_mappings[1].parent_column, Some(0));
     assert!(stored.name_mappings[2].is_partition);
-    assert_eq!(head.data_files[&1][&7].mapping_id, Some(21));
+    assert_eq!(
+        head.data_files[&table.get()][&file.get()].mapping_id,
+        Some(mapping.get())
+    );
 
-    // Unversioned: a time-travel view still serves the mapping.
-    let past = catalog.materialized_at(SnapshotId::new(1)).await.unwrap();
-    assert_eq!(past.mappings[&1][&21].name_mappings.len(), 3);
-    catalog.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn column_mapping_without_name_rows_is_rejected() {
-    let catalog = open().await;
-    let err = stage_mapping_batch(
-        &catalog,
-        1,
-        vec![(TableKind::ColumnMapping, column_mapping_row(21, 1))],
-    )
-    .await
-    .unwrap_err();
-    assert!(err.to_string().contains("name_mapping"), "{err}");
-    catalog.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn orphaned_name_mapping_row_is_rejected() {
-    let catalog = open().await;
-    let err = stage_mapping_batch(
-        &catalog,
-        1,
-        vec![(
-            TableKind::NameMapping,
-            name_mapping_row(99, 0, "id", 1, None, false),
-        )],
-    )
-    .await
-    .unwrap_err();
-    assert!(err.to_string().contains("name_mapping"), "{err}");
-    catalog.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn duplicate_name_mapping_ordinals_are_rejected() {
-    let catalog = open().await;
-    let err = stage_mapping_batch(
-        &catalog,
-        1,
-        vec![
-            (TableKind::ColumnMapping, column_mapping_row(21, 1)),
-            (
-                TableKind::NameMapping,
-                name_mapping_row(21, 0, "a", 1, None, false),
-            ),
-            (
-                TableKind::NameMapping,
-                name_mapping_row(21, 0, "b", 2, None, false),
-            ),
-        ],
-    )
-    .await
-    .unwrap_err();
-    assert!(err.to_string().contains("unique"), "{err}");
-    catalog.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn name_mapping_parent_after_child_is_rejected() {
-    let catalog = open().await;
-    let err = stage_mapping_batch(
-        &catalog,
-        1,
-        vec![
-            (TableKind::ColumnMapping, column_mapping_row(21, 1)),
-            (
-                TableKind::NameMapping,
-                name_mapping_row(21, 0, "a", 1, Some(1), false),
-            ),
-            (
-                TableKind::NameMapping,
-                name_mapping_row(21, 1, "b", 2, None, false),
-            ),
-        ],
-    )
-    .await
-    .unwrap_err();
-    assert!(err.to_string().contains("earlier"), "{err}");
-    catalog.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn duplicate_mapping_id_against_base_is_rejected() {
-    let catalog = open().await;
-    let mapping = || {
-        vec![
-            (TableKind::ColumnMapping, column_mapping_row(21, 1)),
-            (
-                TableKind::NameMapping,
-                name_mapping_row(21, 0, "id", 1, None, false),
-            ),
-        ]
-    };
-    stage_mapping_batch(&catalog, 1, mapping()).await.unwrap();
-    let err = stage_mapping_batch(&catalog, 2, mapping())
-        .await
-        .unwrap_err();
-    assert!(err.to_string().contains("already exists"), "{err}");
-    catalog.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn mixed_macro_impl_types_are_rejected() {
-    let catalog = open().await;
-    let err = stage_macro_batch(
-        &catalog,
-        1,
-        11,
-        vec![
-            (TableKind::Macro, macro_row(0, 10, "m", 1)),
-            (TableKind::MacroImpl, macro_impl_row(10, 0, "1", "scalar")),
-            (
-                TableKind::MacroImpl,
-                macro_impl_row(10, 1, "SELECT 1", "table"),
-            ),
-        ],
-    )
-    .await
-    .unwrap_err();
-    assert!(err.to_string().contains("share a type"), "{err}");
+    // Unversioned: a view from before the file still serves the mapping.
+    let past = catalog.materialized_at(mapped_at).await.unwrap();
+    assert_eq!(
+        past.mappings[&table.get()][&mapping.get()]
+            .name_mappings
+            .len(),
+        3
+    );
+    assert!(
+        past.data_files
+            .get(&table.get())
+            .is_none_or(|files| !files.contains_key(&file.get())),
+        "the file must not predate its registration"
+    );
     catalog.close().await.unwrap();
 }
 
@@ -4749,259 +3749,94 @@ fn table_kind_wire_order_is_pinned() {
     }
 }
 
-/// A lost race says what landed in between, taken from the `changes_made`
-/// each commit authors — and whether any of it touched what the loser
-/// read or wrote. It still surfaces: the ids in the batch were minted
-/// against the head it read, so only DuckLake can re-drive it.
-#[tokio::test]
-async fn a_lost_race_names_the_commits_it_lost_to() {
-    for (theirs, ours, expected) in [
-        // Both alter table 1: a real conflict, named by snapshot.
-        (
-            "altered_table:1",
-            "altered_table:1",
-            "changed state this one read or wrote",
-        ),
-        // Disjoint tables: the race is benign, and says so.
-        (
-            "altered_table:1",
-            "altered_table:2",
-            "none of them touching what this one",
-        ),
-    ] {
-        let catalog = open().await;
-        let db_tx = catalog.begin_write_tx().unwrap();
-        let mut setup = StagedTransaction::begin_detached_on(&catalog, db_tx);
-        for (id, name) in [(1u64, "t"), (2, "u")] {
-            setup.stage(insert_row(
-                TableKind::Table,
-                table_row(id, 0, name, 1, None),
-            ));
-        }
-        setup.stage(insert_row(TableKind::Snapshot, snapshot_row(1, 1, 3)));
-        setup.stage(insert_row(
-            TableKind::SnapshotChanges,
-            snapshot_changes_row(1, r#"created_table:"main"."t""#),
-        ));
-        setup.commit().await.unwrap();
-
-        // Both read head 1. The winner lands snapshot 2; the loser
-        // authored the same id against the head it read.
-        let loser_tx = catalog.begin_write_tx().unwrap();
-        let mut loser = StagedTransaction::begin_detached_on(&catalog, loser_tx);
-
-        let winner_tx = catalog.begin_write_tx().unwrap();
-        let mut winner = StagedTransaction::begin_detached_on(&catalog, winner_tx);
-        winner.stage(insert_row(TableKind::Snapshot, snapshot_row(2, 1, 3)));
-        winner.stage(insert_row(
-            TableKind::SnapshotChanges,
-            snapshot_changes_row(2, theirs),
-        ));
-        winner.commit().await.unwrap();
-
-        loser.stage(insert_row(TableKind::Snapshot, snapshot_row(2, 1, 3)));
-        loser.stage(insert_row(
-            TableKind::SnapshotChanges,
-            snapshot_changes_row(2, ours),
-        ));
-        let err = loser.commit().await.unwrap_err();
-
-        assert!(matches!(&err, Error::CommitConflict(_)), "{err:?}");
-        let message = err.to_string();
-        assert!(
-            message.to_lowercase().contains("conflict"),
-            "the loser must carry the text DuckLake's commit loop retries on: {message}"
-        );
-        assert!(message.contains("head was 1"), "{message}");
-        assert!(message.contains(expected), "{ours} vs {theirs}: {message}");
-
-        catalog.close().await.unwrap();
-    }
-}
-
-/// A head-preserving batch mints no snapshot id and states no changes, so
-/// a walk over the ids never visits it. A race whose gap holds one cannot
-/// be called benign — it reports the bare loss instead of claiming
-/// nothing touched it.
-#[tokio::test]
-async fn a_race_it_cannot_fully_account_for_is_not_called_benign() {
-    let catalog = open().await;
-    let db_tx = catalog.begin_write_tx().unwrap();
-    let mut setup = StagedTransaction::begin_detached_on(&catalog, db_tx);
-    for (id, name) in [(1u64, "t"), (2, "u")] {
-        setup.stage(insert_row(
-            TableKind::Table,
-            table_row(id, 0, name, 1, None),
-        ));
-    }
-    setup.stage(insert_row(TableKind::Snapshot, snapshot_row(1, 1, 3)));
-    setup.stage(insert_row(
-        TableKind::SnapshotChanges,
-        snapshot_changes_row(1, r#"created_table:"main"."t""#),
-    ));
-    setup.commit().await.unwrap();
-
-    let loser_tx = catalog.begin_write_tx().unwrap();
-    let mut loser = StagedTransaction::begin_detached_on(&catalog, loser_tx);
-
-    // A head-preserving batch: no `ducklake_snapshot` insert, so it moves
-    // the batch count without minting an id.
-    let maintenance_tx = catalog.begin_write_tx().unwrap();
-    let mut maintenance = StagedTransaction::begin_detached_on(&catalog, maintenance_tx);
-    maintenance.stage(insert_row(
-        TableKind::FilesScheduledForDeletion,
-        vec![
-            Cell::U64(77),
-            Cell::Str("gone.parquet".to_string()),
-            Cell::Bool(true),
-            Cell::I64(7),
-        ],
-    ));
-    maintenance.commit().await.unwrap();
-
-    // A minting commit over disjoint state, which on its own would read
-    // as benign.
-    let winner_tx = catalog.begin_write_tx().unwrap();
-    let mut winner = StagedTransaction::begin_detached_on(&catalog, winner_tx);
-    winner.stage(insert_row(TableKind::Snapshot, snapshot_row(2, 1, 3)));
-    winner.stage(insert_row(
-        TableKind::SnapshotChanges,
-        snapshot_changes_row(2, "altered_table:1"),
-    ));
-    winner.commit().await.unwrap();
-
-    loser.stage(insert_row(TableKind::Snapshot, snapshot_row(2, 1, 3)));
-    loser.stage(insert_row(
-        TableKind::SnapshotChanges,
-        snapshot_changes_row(2, "altered_table:2"),
-    ));
-    let message = loser.commit().await.unwrap_err().to_string();
-
-    assert!(message.to_lowercase().contains("conflict"), "{message}");
-    assert!(
-        !message.contains("none of them touching"),
-        "a gap holding an unwalkable batch must not be called benign: {message}"
-    );
-
-    catalog.close().await.unwrap();
-}
-
-/// DuckLake mints the snapshot id from the head it read, so an id that does
-/// not advance the head means a commit landed in between. Landing it would
-/// overwrite a snapshot record and move the head backwards, so it is
-/// refused — as the lost race it is, carrying the text DuckLake re-drives
-/// on, never as corruption it would abandon the transaction over.
-#[tokio::test]
-async fn a_snapshot_id_that_does_not_advance_the_head_is_refused() {
-    for authored in [0, 1] {
-        let catalog = open().await;
-        // Head stands at 1 after this commit.
-        let db_tx = catalog.begin_write_tx().unwrap();
-        let mut tx = StagedTransaction::begin_detached(&catalog, db_tx);
-        tx.stage(insert_row(TableKind::Table, table_row(1, 0, "t", 1, None)));
-        tx.stage(insert_row(TableKind::Snapshot, snapshot_row(1, 1, 2)));
-        tx.stage(insert_row(
-            TableKind::SnapshotChanges,
-            snapshot_changes_row(1, r#"created_table:"main"."t""#),
-        ));
-        tx.commit().await.unwrap();
-
-        let db_tx = catalog.begin_write_tx().unwrap();
-        let mut tx = StagedTransaction::begin_detached(&catalog, db_tx);
-        tx.stage(insert_row(
-            TableKind::Table,
-            table_row(2, 0, "u", authored, None),
-        ));
-        tx.stage(insert_row(
-            TableKind::Snapshot,
-            snapshot_row(authored, 2, 3),
-        ));
-        tx.stage(insert_row(
-            TableKind::SnapshotChanges,
-            snapshot_changes_row(authored, r#"created_table:"main"."u""#),
-        ));
-        let err = tx.commit().await.unwrap_err();
-        assert!(
-            matches!(&err, Error::CommitConflict(_)),
-            "{authored}: {err:?}"
-        );
-        assert!(
-            err.to_string().to_lowercase().contains("conflict"),
-            "the loser must carry the text DuckLake's commit loop retries on: {err}"
-        );
-
-        let snapshot = catalog.materialized().await.unwrap();
-        assert_eq!(snapshot.current_snapshot().id.get(), 1);
-        assert!(
-            snapshot
-                .table_by_name(crate::catalog::SchemaId::new(0), "u")
-                .is_none()
-        );
-    }
-}
-
-/// A `VARIANT` column lands through the staged path like any other: the
-/// type is storable, and its per-path statistics fold into the record of
-/// the column they describe rather than becoming entities of their own.
+/// A `VARIANT` column's per-path statistics fold into the record of the
+/// column they describe rather than becoming entities of their own, and
+/// read back verbatim.
 #[tokio::test]
 async fn a_variant_column_lands_with_its_field_statistics() {
-    let catalog = open().await;
-    let db_tx = catalog.begin_write_tx().unwrap();
-    let mut tx = StagedTransaction::begin_detached_on(&catalog, db_tx);
+    use crate::catalog::{ColumnId, FileColumnStats, FileVariantStats};
 
-    tx.stage(insert_row(TableKind::Table, table_row(1, 0, "t", 1, None)));
-    let mut column = column_row(1, 1, "v", 0);
-    column[6] = Cell::Str("variant".to_string());
-    tx.stage(insert_row(TableKind::Column, column));
-    tx.stage(insert_row(TableKind::DataFile, data_file_row(1, 1, 1)));
-    tx.stage(insert_row(
-        TableKind::FileColumnStats,
-        vec![
-            Cell::U64(1),
-            Cell::U64(1),
-            Cell::U64(1),
-            Cell::U64(64),
-            Cell::U64(2),
-            Cell::U64(0),
-            Cell::Null,
-            Cell::Null,
-            Cell::Null,
-            Cell::Null,
-        ],
-    ));
-    for path in ["$.b", "$.a"] {
-        tx.stage(insert_row(
-            TableKind::FileVariantStats,
-            vec![
-                Cell::U64(1),
-                Cell::U64(1),
-                Cell::U64(1),
-                Cell::Str(path.to_owned()),
-                Cell::Str("BIGINT".to_owned()),
-                Cell::U64(16),
-                Cell::U64(2),
-                Cell::U64(0),
-                Cell::Str("1".to_owned()),
-                Cell::Str("9".to_owned()),
-                Cell::Bool(false),
-                Cell::Null,
-            ],
-        ));
-    }
-    tx.stage(insert_row(TableKind::Snapshot, snapshot_row(1, 1, 2)));
-    tx.stage(insert_row(
-        TableKind::SnapshotChanges,
-        snapshot_changes_row(1, r#"created_table:"main"."t""#),
-    ));
-    tx.commit().await.unwrap();
+    let catalog = open().await;
+    let created = Mutex::new(None);
+    catalog
+        .commit(async |tx| {
+            let table = tx
+                .create_table(
+                    SchemaId::new(0),
+                    "t",
+                    &[ColumnDef {
+                        name: "v".to_string(),
+                        column_type: "VARIANT".to_string(),
+                        nulls_allowed: true,
+                        ..Default::default()
+                    }],
+                )
+                .await?;
+            *created.lock().unwrap() = Some(table);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let table = created.into_inner().unwrap().unwrap();
+    let source = register_file(&catalog, table, "data.parquet").await;
+
+    // Registered through a rewrite: the typed verb that carries a file's
+    // variant statistics.
+    let mut file = parquet_file("rewritten.parquet", 10, ParquetSize::recorded(1024, 64));
+    file.column_stats = vec![FileColumnStats {
+        column_id: ColumnId::new(1),
+        column_size_bytes: 64,
+        value_count: Some(2),
+        null_count: Some(0),
+        min_value: None,
+        max_value: None,
+        contains_nan: None,
+        extra_stats: None,
+        variant_stats: ["$.b", "$.a"]
+            .map(|path| FileVariantStats {
+                variant_path: path.to_string(),
+                shredded_type: "BIGINT".to_string(),
+                column_size_bytes: 16,
+                value_count: Some(2),
+                null_count: Some(0),
+                min_value: Some("1".to_string()),
+                max_value: Some("9".to_string()),
+                contains_nan: Some(false),
+                extra_stats: None,
+            })
+            .to_vec(),
+    }];
+    let rewritten = Mutex::new(None);
+    catalog
+        .commit(async |tx| {
+            let ids = tx
+                .rewrite_data_files(
+                    table,
+                    &[source],
+                    &[RewrittenFile {
+                        file: file.clone(),
+                        row_id_start: None,
+                    }],
+                )
+                .await?;
+            *rewritten.lock().unwrap() = Some(ids[0]);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let rewritten = rewritten.into_inner().unwrap().unwrap();
 
     let rows = crate::ffi_support::dump_file_variant_stats_rows(&catalog)
         .await
         .unwrap();
     let paths: Vec<&str> = rows.iter().map(|row| row.variant_path.as_str()).collect();
-    assert_eq!(paths, ["$.a", "$.b"], "entries are ordered by path");
-    assert!(rows.iter().all(|row| row.data_file_id == 1
-        && row.table_id == 1
+    assert_eq!(
+        paths,
+        ["$.b", "$.a"],
+        "entries keep the order they were registered in"
+    );
+    assert!(rows.iter().all(|row| row.data_file_id == rewritten.get()
+        && row.table_id == table.get()
         && row.column_id == 1
         && row.shredded_type == "BIGINT"
         && row.min_value.as_deref() == Some("1")));
@@ -5117,195 +3952,20 @@ async fn staged_option_rows_set_scoped_options_without_minting_a_snapshot() {
     catalog.close().await.unwrap();
 }
 
-/// Stages `rows` plus the snapshot pair minting `snapshot_id`, and commits.
-async fn stage_batch(
-    catalog: &Catalog,
-    snapshot_id: u64,
-    rows: Vec<(TableKind, Vec<Cell>)>,
-) -> Result<()> {
-    let db_tx = catalog.begin_write_tx()?;
-    let mut tx = StagedTransaction::begin_detached(catalog, db_tx);
-    for (table, cells) in rows {
-        tx.stage(insert_row(table, cells));
-    }
-    tx.stage(insert_row(
-        TableKind::Snapshot,
-        snapshot_row(snapshot_id, snapshot_id, 100),
-    ));
-    tx.stage(insert_row(
-        TableKind::SnapshotChanges,
-        snapshot_changes_row(snapshot_id, "none"),
-    ));
-    tx.commit().await.map(|_| ())
-}
-
-/// The id-collision backstop, one case per primary-keyed kind DuckLake's
-/// own schema declares: `ducklake_schema`, `ducklake_data_file`, and
-/// `ducklake_delete_file`. Inserting an id whose row is already live
-/// would displace that row and mint a history version DuckLake never
-/// authored, so it is refused with a typed `Constraint` — the same
-/// refusal a SQL catalog's primary key gives DuckLake.
-#[tokio::test]
-async fn duplicate_live_ids_are_refused_on_every_primary_keyed_kind() {
-    // Seed: schema 7, table 1, data file 3, delete file 4 — all live.
-    let catalog = open().await;
-    stage_batch(
-        &catalog,
-        1,
-        vec![
-            (TableKind::Schema, schema_row(7, "s", 1)),
-            (TableKind::Table, table_row(1, 7, "t", 1, None)),
-            (TableKind::DataFile, data_file_row(3, 1, 1)),
-            (TableKind::DeleteFile, delete_file_row(4, 1, 3, 1)),
-        ],
-    )
-    .await
-    .unwrap();
-
-    let collisions = [
-        (TableKind::Schema, schema_row(7, "other", 2), "schema_id 7"),
-        (
-            TableKind::DataFile,
-            data_file_row(3, 1, 2),
-            "data_file_id 3",
-        ),
-        (
-            TableKind::DeleteFile,
-            delete_file_row(4, 1, 3, 2),
-            "delete_file_id 4",
-        ),
-    ];
-    for (table, cells, named) in collisions {
-        let err = stage_batch(&catalog, 2, vec![(table, cells)])
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(&err, Error::Constraint(detail)
-                if detail.contains(named) && detail.contains("already live")),
-            "{table:?}: {err:?}"
-        );
-    }
-
-    // Nothing landed: head still stands where the seed left it.
-    let snapshot = catalog.materialized().await.unwrap();
-    assert_eq!(snapshot.current_snapshot().id.get(), 1);
-    assert_eq!(
-        snapshot
-            .schema_by_id(crate::catalog::SchemaId::new(7))
-            .expect("schema 7 survives")
-            .name,
-        "s"
-    );
-    catalog.close().await.unwrap();
-}
-
-/// The two snapshot kinds are primary-keyed too, and their backstop is
-/// the head-advance check rather than a lookup: a snapshot record exists
-/// only for an id at or below head, so an id that advances the head
-/// cannot collide, and one that does not is already refused
-/// (`a_snapshot_id_that_does_not_advance_the_head_is_refused`). This
-/// pins the reasoning as a property — re-inserting *any* already-minted
-/// snapshot id fails.
-///
-/// It fails as a lost race rather than as corruption, which is the right
-/// reading: DuckLake mints the id from the head it read, so an id at or
-/// below head means a commit landed in between, and DuckLake re-drives on
-/// the text of that error.
-#[tokio::test]
-async fn re_minting_an_existing_snapshot_id_is_refused() {
-    let catalog = open().await;
-    stage_batch(
-        &catalog,
-        1,
-        vec![(TableKind::Schema, schema_row(7, "s", 1))],
-    )
-    .await
-    .unwrap();
-    stage_batch(
-        &catalog,
-        2,
-        vec![(TableKind::Schema, schema_row(8, "u", 2))],
-    )
-    .await
-    .unwrap();
-
-    for existing in [0, 1, 2] {
-        let err = stage_batch(&catalog, existing, vec![]).await.unwrap_err();
-        assert!(
-            matches!(&err, Error::CommitConflict(_)),
-            "snapshot {existing}: {err:?}"
-        );
-    }
-    catalog.close().await.unwrap();
-}
-
-/// No name uniqueness is enforced anywhere on the staged path. DuckLake's
-/// own catalog schema declares no `UNIQUE` constraint on any name column
-/// — it polices naming in its binder, above the catalog — so moraine
-/// must accept two live rows sharing a name rather than inventing a
-/// constraint DuckLake's other backends do not have. (The verb path is a
-/// different surface: it authors ids itself and does refuse a duplicate
-/// name.)
-#[tokio::test]
-async fn staged_rows_enforce_no_name_uniqueness() {
-    let catalog = open().await;
-    stage_batch(
-        &catalog,
-        1,
-        vec![
-            (TableKind::Schema, schema_row(7, "dup", 1)),
-            (TableKind::Schema, schema_row(8, "dup", 1)),
-            (TableKind::Table, table_row(1, 7, "dup", 1, None)),
-            (TableKind::Table, table_row(2, 7, "dup", 1, None)),
-            (TableKind::Column, column_row(1, 1, "dup", 0)),
-            (TableKind::Column, column_row(1, 2, "dup", 1)),
-        ],
-    )
-    .await
-    .unwrap();
-
-    let snapshot = catalog.materialized().await.unwrap();
-    let schemas: Vec<_> = snapshot
-        .schemas()
-        .into_iter()
-        .filter(|s| s.name == "dup")
-        .collect();
-    assert_eq!(schemas.len(), 2, "two live schemas may share a name");
-    let tables = snapshot.tables_in(crate::catalog::SchemaId::new(7));
-    assert_eq!(tables.len(), 2, "two live tables may share a name");
-    let columns = snapshot.columns_of(crate::catalog::TableId::new(1));
-    assert_eq!(
-        columns.iter().filter(|c| c.name == "dup").count(),
-        2,
-        "two live columns may share a name"
-    );
-    catalog.close().await.unwrap();
-}
 /// Read-your-writes for the data-file projection: a transaction that
-/// stages an insert and hard-deletes a committed row must see both in its
-/// own scan. Without the overlay a cascade SELECT reads committed state and
-/// re-plans work it has already staged.
+/// hard-deletes a committed row no longer sees it in its own scan, and
+/// still sees every other. Without the overlay the planner's cascade
+/// reads committed state and re-plans work it has already staged.
 #[tokio::test]
-async fn visible_data_files_overlay_staged_inserts_and_deletes() {
+async fn visible_data_files_overlay_staged_deletes() {
     let catalog = open().await;
 
     // Commit two files so the overlay has committed rows to move.
-    let db_tx = catalog.begin_write_tx().unwrap();
-    let mut setup = StagedTransaction::begin_detached(&catalog, db_tx);
-    setup.stage(insert_row(TableKind::Table, table_row(1, 0, "t", 1, None)));
-    setup.stage(insert_row(TableKind::Column, column_row(1, 1, "a", 1)));
-    for id in [10, 11] {
-        setup.stage(insert_row(TableKind::DataFile, data_file_row(id, 1, 1)));
-    }
-    setup.stage(insert_row(TableKind::Snapshot, snapshot_row(1, 1, 2)));
-    setup.stage(insert_row(
-        TableKind::SnapshotChanges,
-        snapshot_changes_row(1, r#"created_table:"main"."t""#),
-    ));
-    setup.commit().await.unwrap();
+    let table = seed_bigint_table(&catalog).await;
+    let first = register_file(&catalog, table, "first.parquet").await;
+    let second = register_file(&catalog, table, "second.parquet").await;
 
-    let db_tx = catalog.begin_write_tx().unwrap();
-    let mut tx = StagedTransaction::begin_detached(&catalog, db_tx);
+    let mut tx = StagedTransaction::begin_at_head(&catalog).await.unwrap();
 
     // Committed state, before anything is staged.
     let mut ids: Vec<u64> = tx
@@ -5316,27 +3976,20 @@ async fn visible_data_files_overlay_staged_inserts_and_deletes() {
         .map(|f| f.data_file_id)
         .collect();
     ids.sort_unstable();
-    assert_eq!(ids, vec![10, 11]);
-
-    tx.stage(insert_row(TableKind::DataFile, data_file_row(12, 1, 2)));
-    let visible = tx.visible_data_files().await.unwrap();
-    assert!(
-        visible.iter().any(|f| f.data_file_id == 12),
-        "the staged insert is visible before commit"
-    );
+    assert_eq!(ids, vec![first.get(), second.get()]);
 
     // The hard delete a cascade issues against a live row.
     tx.stage(RowOperation::Delete {
         table: TableKind::DataFile,
-        cells: vec![Cell::U64(1), Cell::U64(10), Cell::Null],
+        cells: vec![Cell::U64(table.get()), Cell::U64(first.get()), Cell::Null],
     });
     let visible = tx.visible_data_files().await.unwrap();
     assert!(
-        !visible.iter().any(|f| f.data_file_id == 10),
+        !visible.iter().any(|f| f.data_file_id == first.get()),
         "the staged delete removes exactly the version it names"
     );
     assert!(
-        visible.iter().any(|f| f.data_file_id == 11),
+        visible.iter().any(|f| f.data_file_id == second.get()),
         "and leaves every other row alone"
     );
 
@@ -5393,46 +4046,58 @@ async fn visible_table_column_stats_overlay_by_key() {
 }
 
 /// The overlay covers the kinds a cascade walks, not only files: a table
-/// hard-deleted in this transaction, and a column inserted by it, are both
-/// visible to its own next read.
+/// and a column hard-deleted in this transaction are gone from its own
+/// next read, and the column it left alone stays.
 #[tokio::test]
-async fn visible_tables_and_columns_follow_the_staged_rows() {
+async fn visible_tables_and_columns_overlay_staged_deletes() {
     let catalog = open().await;
 
-    let db_tx = catalog.begin_write_tx().unwrap();
-    let mut setup = StagedTransaction::begin_detached(&catalog, db_tx);
-    setup.stage(insert_row(TableKind::Table, table_row(1, 0, "t", 1, None)));
-    setup.stage(insert_row(TableKind::Column, column_row(1, 1, "a", 1)));
-    setup.stage(insert_row(TableKind::Snapshot, snapshot_row(1, 1, 2)));
-    setup.stage(insert_row(
-        TableKind::SnapshotChanges,
-        snapshot_changes_row(1, r#"created_table:"main"."t""#),
-    ));
-    setup.commit().await.unwrap();
+    let created = Mutex::new(None);
+    catalog
+        .commit(async |tx| {
+            let table = tx
+                .create_table(
+                    SchemaId::new(0),
+                    "t",
+                    &[bigint_column("a"), bigint_column("b")],
+                )
+                .await?;
+            let columns = tx.columns_of(table).await?;
+            *created.lock().unwrap() = Some((table, columns[0].id, columns[1].id));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (table, kept, deleted) = created.into_inner().unwrap().unwrap();
 
-    let db_tx = catalog.begin_write_tx().unwrap();
-    let mut tx = StagedTransaction::begin_detached(&catalog, db_tx);
+    let mut tx = StagedTransaction::begin_at_head(&catalog).await.unwrap();
     tx.stage(RowOperation::Delete {
         table: TableKind::Table,
-        cells: vec![Cell::U64(1), Cell::Null],
+        cells: vec![Cell::U64(table.get()), Cell::Null],
     });
-    tx.stage(insert_row(TableKind::Column, column_row(1, 2, "b", 2)));
+    tx.stage(RowOperation::Delete {
+        table: TableKind::Column,
+        cells: vec![Cell::U64(table.get()), Cell::U64(deleted.get()), Cell::Null],
+    });
 
     let tables = tx.visible_tables().await.unwrap();
     assert!(
-        !tables.iter().any(|t| t.table_id == 1),
+        !tables.iter().any(|t| t.table_id == table.get()),
         "the staged delete removes the table's live version"
     );
 
-    let mut columns: Vec<u64> = tx
+    let columns: Vec<u64> = tx
         .visible_columns()
         .await
         .unwrap()
         .into_iter()
         .map(|c| c.column_id)
         .collect();
-    columns.sort_unstable();
-    assert_eq!(columns, vec![1, 2]);
+    assert_eq!(
+        columns,
+        vec![kept.get()],
+        "only the deleted column is hidden"
+    );
 
     tx.rollback();
     catalog.close().await.unwrap();
@@ -5597,43 +4262,24 @@ async fn visible_schema_version_records_follow_the_staged_rows() {
 #[tokio::test]
 async fn column_mapping_delete_reclaims_the_record_and_its_embedded_rows() {
     let catalog = open().await;
-    stage_mapping_batch(
-        &catalog,
-        1,
-        vec![
-            (TableKind::ColumnMapping, column_mapping_row(21, 1)),
-            (
-                TableKind::NameMapping,
-                name_mapping_row(21, 0, "payload", 1, None, false),
-            ),
-            (
-                TableKind::NameMapping,
-                name_mapping_row(21, 1, "id", 2, Some(0), false),
-            ),
-        ],
-    )
-    .await
-    .unwrap();
+    let (table, mapping, _) = seed_mapped_table(&catalog).await;
     assert_eq!(
-        catalog.materialized().await.unwrap().mappings[&1][&21]
+        catalog.materialized().await.unwrap().mappings[&table.get()][&mapping.get()]
             .name_mappings
             .len(),
-        2
+        3
     );
 
     let db_tx = catalog.begin_write_tx().unwrap();
     let mut tx = StagedTransaction::begin_detached_on(&catalog, db_tx);
-    tx.stage(RowOperation::Delete {
-        table: TableKind::ColumnMapping,
-        cells: vec![Cell::U64(21), Cell::U64(1)],
-    });
+    tx.stage(delete_column_mapping(table, mapping));
     tx.commit().await.unwrap();
 
     let head = catalog.materialized().await.unwrap();
     assert!(
         head.mappings
-            .get(&1)
-            .is_none_or(|per| !per.contains_key(&21)),
+            .get(&table.get())
+            .is_none_or(|per| !per.contains_key(&mapping.get())),
         "the mapping record must be gone"
     );
     // Embedded rows have no keys of their own, so the parent's deletion is
@@ -5648,24 +4294,14 @@ async fn column_mapping_delete_reclaims_the_record_and_its_embedded_rows() {
     catalog.close().await.unwrap();
 }
 
-/// A view held from before a mapping delete replays it from the
-/// changelog like any other record removal.
+/// A view held from before a mapping delete cannot replay it: the
+/// head-preserving commit moves the batch count but not the snapshot, so
+/// `refresh` declines and a fresh materialization is what drops the
+/// mapping.
 #[tokio::test]
-async fn a_held_view_refreshes_across_a_column_mapping_delete() {
+async fn a_held_view_rematerializes_across_a_column_mapping_delete() {
     let catalog = open().await;
-    stage_mapping_batch(
-        &catalog,
-        1,
-        vec![
-            (TableKind::ColumnMapping, column_mapping_row(21, 1)),
-            (
-                TableKind::NameMapping,
-                name_mapping_row(21, 0, "payload", 1, None, false),
-            ),
-        ],
-    )
-    .await
-    .unwrap();
+    let (table, mapping, _) = seed_mapped_table(&catalog).await;
 
     let tx = catalog.begin_write_tx().unwrap();
     let behind = commit::materialize(ReadHandle::Tx(&tx), None)
@@ -5675,35 +4311,28 @@ async fn a_held_view_refreshes_across_a_column_mapping_delete() {
 
     let db_tx = catalog.begin_write_tx().unwrap();
     let mut tx = StagedTransaction::begin_detached_on(&catalog, db_tx);
-    tx.stage(RowOperation::Delete {
-        table: TableKind::ColumnMapping,
-        cells: vec![Cell::U64(21), Cell::U64(1)],
-    });
-    tx.stage(insert_row(TableKind::Snapshot, snapshot_row(2, 1, 11)));
-    tx.stage(insert_row(
-        TableKind::SnapshotChanges,
-        snapshot_changes_row(2, "inserted_into_table:1"),
-    ));
+    tx.stage(delete_column_mapping(table, mapping));
     tx.commit().await.unwrap();
 
     let tx = catalog.begin_write_tx().unwrap();
     let handle = ReadHandle::Tx(&tx);
-    let refreshed = commit::refresh(handle, &behind)
-        .await
-        .unwrap()
-        .expect("a one-commit gap replays");
+    let refreshed = commit::refresh(handle, &behind).await.unwrap();
     let full = commit::materialize(handle, None).await.unwrap();
     tx.rollback();
 
     assert!(
-        refreshed
-            .mappings
-            .get(&1)
-            .is_none_or(|per_table| !per_table.contains_key(&21)),
-        "the replayed view must drop the mapping"
+        refreshed.is_none(),
+        "a gap that minted no snapshot has no changelog to replay"
     );
-    assert_eq!(refreshed.snapshot, full.snapshot);
-    assert_eq!(refreshed.live_entity_count(), full.live_entity_count());
+    assert_eq!(full.snapshot, behind.snapshot);
+    assert_eq!(full.batch_seq, behind.batch_seq + 1);
+    assert!(
+        full.mappings
+            .get(&table.get())
+            .is_none_or(|per_table| !per_table.contains_key(&mapping.get())),
+        "the fresh view must drop the mapping"
+    );
+    assert_eq!(full.live_entity_count() + 1, behind.live_entity_count());
     catalog.close().await.unwrap();
 }
 
@@ -5714,30 +4343,15 @@ async fn a_held_view_refreshes_across_a_column_mapping_delete() {
 #[tokio::test]
 async fn the_name_mapping_orphan_sweep_rides_its_parents_deletion() {
     let catalog = open().await;
-    stage_mapping_batch(
-        &catalog,
-        1,
-        vec![
-            (TableKind::ColumnMapping, column_mapping_row(21, 1)),
-            (
-                TableKind::NameMapping,
-                name_mapping_row(21, 0, "payload", 1, None, false),
-            ),
-        ],
-    )
-    .await
-    .unwrap();
+    let (table, mapping, _) = seed_mapped_table(&catalog).await;
 
     // Both DELETEs in one transaction, in DuckLake's order.
     let db_tx = catalog.begin_write_tx().unwrap();
     let mut tx = StagedTransaction::begin_detached(&catalog, db_tx);
-    tx.stage(RowOperation::Delete {
-        table: TableKind::ColumnMapping,
-        cells: vec![Cell::U64(21), Cell::U64(1)],
-    });
+    tx.stage(delete_column_mapping(table, mapping));
     tx.stage(RowOperation::Delete {
         table: TableKind::NameMapping,
-        cells: vec![Cell::U64(21)],
+        cells: vec![Cell::U64(mapping.get())],
     });
     tx.commit().await.unwrap();
 
@@ -5755,33 +4369,18 @@ async fn the_name_mapping_orphan_sweep_rides_its_parents_deletion() {
 #[tokio::test]
 async fn a_name_mapping_sweep_after_its_parent_is_gone_is_accepted() {
     let catalog = open().await;
-    stage_mapping_batch(
-        &catalog,
-        1,
-        vec![
-            (TableKind::ColumnMapping, column_mapping_row(21, 1)),
-            (
-                TableKind::NameMapping,
-                name_mapping_row(21, 0, "payload", 1, None, false),
-            ),
-        ],
-    )
-    .await
-    .unwrap();
+    let (table, mapping, _) = seed_mapped_table(&catalog).await;
 
     let db_tx = catalog.begin_write_tx().unwrap();
     let mut tx = StagedTransaction::begin_detached(&catalog, db_tx);
-    tx.stage(RowOperation::Delete {
-        table: TableKind::ColumnMapping,
-        cells: vec![Cell::U64(21), Cell::U64(1)],
-    });
+    tx.stage(delete_column_mapping(table, mapping));
     tx.commit().await.unwrap();
 
     let db_tx = catalog.begin_write_tx().unwrap();
     let mut tx = StagedTransaction::begin_detached(&catalog, db_tx);
     tx.stage(RowOperation::Delete {
         table: TableKind::NameMapping,
-        cells: vec![Cell::U64(21)],
+        cells: vec![Cell::U64(mapping.get())],
     });
     tx.commit().await.unwrap();
 
@@ -5800,26 +4399,11 @@ async fn a_name_mapping_sweep_after_its_parent_is_gone_is_accepted() {
 #[tokio::test]
 async fn a_staged_mapping_delete_is_invisible_to_its_own_transaction() {
     let catalog = open().await;
-    stage_mapping_batch(
-        &catalog,
-        1,
-        vec![
-            (TableKind::ColumnMapping, column_mapping_row(21, 1)),
-            (
-                TableKind::NameMapping,
-                name_mapping_row(21, 0, "payload", 1, None, false),
-            ),
-        ],
-    )
-    .await
-    .unwrap();
+    let (table, mapping, _) = seed_mapped_table(&catalog).await;
 
     let db_tx = catalog.begin_write_tx().unwrap();
     let mut tx = StagedTransaction::begin_detached(&catalog, db_tx);
-    tx.stage(RowOperation::Delete {
-        table: TableKind::ColumnMapping,
-        cells: vec![Cell::U64(21), Cell::U64(1)],
-    });
+    tx.stage(delete_column_mapping(table, mapping));
     assert!(
         tx.visible_mappings().await.unwrap().is_empty(),
         "the staging transaction must not serve a mapping it deleted"
@@ -6024,52 +4608,27 @@ async fn dropping_the_inlined_deletion_table_takes_its_records_and_marker() {
     catalog.close().await.unwrap();
 }
 
-/// A staged delete file naming a retired data file is a lost race for
-/// DuckLake to re-drive, not a silent orphan.
-#[tokio::test]
-async fn staged_deletes_refuse_retired_data_files() {
-    let catalog = open().await;
-    seed_expired_file(&catalog).await;
-    let mut tx = StagedTransaction::begin_detached(&catalog, catalog.begin_write_tx().unwrap());
-    tx.stage(insert_row(
-        TableKind::DeleteFile,
-        delete_file_row(20, 1, 9, 3),
-    ));
-    tx.stage(insert_row(TableKind::Snapshot, snapshot_row(3, 1, 21)));
-    tx.stage(insert_row(
-        TableKind::SnapshotChanges,
-        snapshot_changes_row(3, "deleted_from_table:1"),
-    ));
-    let error = tx.commit().await.unwrap_err();
-    assert!(matches!(error, Error::CommitConflict(_)), "{error:?}");
-    catalog.close().await.unwrap();
-}
-
 /// Planned expiry stages the cascade DuckLake's cleanup issues: the dead
 /// snapshot's record, the history row it alone saw, and the file's
 /// schedule, landing head-preserving.
 #[tokio::test]
 async fn planned_expiry_prunes_history_and_schedules_files_without_advancing_head() {
     let catalog = open().await;
-    seed_expired_file(&catalog).await;
+    let seed = seed_expired_file(&catalog).await;
 
-    let db_tx = catalog.begin_write_tx().unwrap();
-    let mut tx = StagedTransaction::begin_detached(&catalog, db_tx);
-    let report = tx.expire_snapshots(&[1]).await.unwrap();
+    let mut tx = StagedTransaction::begin_at_head(&catalog).await.unwrap();
+    let report = tx.expire_snapshots(&[seed.created.get()]).await.unwrap();
     assert!(report.removed_mappings.is_empty());
     let id = tx.commit().await.unwrap();
-    assert_eq!(id.get(), 2, "maintenance must not advance head");
+    assert_eq!(id, seed.dropped, "maintenance must not advance head");
 
     let head = catalog.materialized().await.unwrap();
-    assert_eq!(head.current_snapshot().id.get(), 2);
+    assert_eq!(head.current_snapshot().id, seed.dropped);
     let schedule = head.scheduled_deletions();
     assert_eq!(schedule.len(), 1);
-    assert_eq!(schedule[0].data_file_id, 9);
+    assert_eq!(schedule[0].data_file_id, seed.file.get());
     assert_eq!(schedule[0].path, "main/t/data.parquet");
-    let expired = catalog
-        .materialized_at(crate::catalog::SnapshotId::new(1))
-        .await
-        .unwrap_err();
+    let expired = catalog.materialized_at(seed.created).await.unwrap_err();
     assert!(matches!(expired, Error::SnapshotExpired(_)), "{expired}");
     let files = crate::ffi_support::dump_data_files(&catalog).await.unwrap();
     assert!(files.is_empty(), "history row must be pruned: {files:?}");
@@ -6089,17 +4648,15 @@ async fn planned_expiry_prunes_history_and_schedules_files_without_advancing_hea
 #[tokio::test]
 async fn removing_scheduled_files_clears_their_rows() {
     let catalog = open().await;
-    seed_expired_file(&catalog).await;
-    let db_tx = catalog.begin_write_tx().unwrap();
-    let mut tx = StagedTransaction::begin_detached(&catalog, db_tx);
-    tx.expire_snapshots(&[1]).await.unwrap();
+    let seed = seed_expired_file(&catalog).await;
+    let mut tx = StagedTransaction::begin_at_head(&catalog).await.unwrap();
+    tx.expire_snapshots(&[seed.created.get()]).await.unwrap();
     tx.commit().await.unwrap();
 
-    let db_tx = catalog.begin_write_tx().unwrap();
-    let mut tx = StagedTransaction::begin_detached(&catalog, db_tx);
-    tx.remove_scheduled_files(&[9]).unwrap();
+    let mut tx = StagedTransaction::begin_at_head(&catalog).await.unwrap();
+    tx.remove_scheduled_files(&[seed.file.get()]).unwrap();
     let id = tx.commit().await.unwrap();
-    assert_eq!(id.get(), 2, "maintenance must not advance head");
+    assert_eq!(id, seed.dropped, "maintenance must not advance head");
 
     let head = catalog.materialized().await.unwrap();
     assert!(head.scheduled_deletions().is_empty());
@@ -6111,17 +4668,18 @@ async fn removing_scheduled_files_clears_their_rows() {
 #[tokio::test]
 async fn planned_expiry_reclaims_a_dead_table() {
     let catalog = open().await;
-    seed_expired_file(&catalog).await;
-    catalog
-        .commit(async |tx| tx.drop_table(TableId::new(1)).await)
+    let seed = seed_expired_file(&catalog).await;
+    let dropping = catalog
+        .commit(async |tx| tx.drop_table(seed.table).await)
         .await
         .unwrap();
 
-    let db_tx = catalog.begin_write_tx().unwrap();
-    let mut tx = StagedTransaction::begin_detached(&catalog, db_tx);
-    tx.expire_snapshots(&[1, 2]).await.unwrap();
+    let mut tx = StagedTransaction::begin_at_head(&catalog).await.unwrap();
+    tx.expire_snapshots(&[seed.created.get(), seed.dropped.get()])
+        .await
+        .unwrap();
     let id = tx.commit().await.unwrap();
-    assert_eq!(id.get(), 3);
+    assert_eq!(id, dropping);
 
     assert!(
         crate::ffi_support::dump_tables(&catalog)
@@ -6151,7 +4709,7 @@ async fn planned_expiry_reclaims_a_dead_table() {
         .collect();
     assert_eq!(
         remaining,
-        vec![0, 3],
+        vec![0, dropping.get()],
         "the genesis and the dropping snapshot survive"
     );
     catalog.close().await.unwrap();
