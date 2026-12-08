@@ -37,7 +37,7 @@ pub(super) struct Cursor {
     phase: Phase,
     missing_legacy: bool,
     current_version: Option<u64>,
-    complete: bool,
+    schema_versions_complete: bool,
 }
 
 impl Cursor {
@@ -46,7 +46,7 @@ impl Cursor {
             Some(table) => SchemaVersionCursor::open_table(handle.clone(), table).await?,
             None => SchemaVersionCursor::open(handle.clone()).await?,
         };
-        let complete = crate::store::read::read_format(handle.borrow())
+        let schema_versions_complete = crate::store::read::read_format(handle.borrow())
             .await?
             .is_some_and(|format| format.format_version >= FORMAT_WITH_COMPLETE_SCHEMA_VERSIONS);
         Ok(Self {
@@ -58,7 +58,7 @@ impl Cursor {
             files: None,
             phase: Phase::Stored,
             missing_legacy: false,
-            complete,
+            schema_versions_complete,
             current_version: None,
         })
     }
@@ -79,7 +79,7 @@ impl Cursor {
                             memory,
                         )));
                     }
-                    if self.complete {
+                    if self.schema_versions_complete {
                         self.files = Some(FileFloors::open(self.handle.clone(), self.table).await?);
                         self.phase = Phase::Floors;
                         continue;
@@ -183,7 +183,7 @@ impl Cursor {
         if first.is_some_and(|(begin, _)| begin <= begin_snapshot) {
             return Ok(None);
         }
-        if first.is_none() && self.complete && self.current_version.is_none() {
+        if first.is_none() && self.schema_versions_complete && self.current_version.is_none() {
             // A file without any surviving schema row needs the current version.
             let mut snapshots = OwnedSnapshotCursor::open(self.handle.clone(), None).await?;
             let mut current_version = 0;
