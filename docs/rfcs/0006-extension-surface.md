@@ -259,8 +259,8 @@ table created in the same transaction is a placeholder its files and rows
 reference, and the receipt points DuckLake's local entries at the allocated
 ids. The request is submitted
 with the lake's data store, so a write to an indexed table has its index
-entries derived from the files and rows it publishes, as the staged route's
-maintenance derives them. Snapshot expiry and file cleanup, which DuckLake
+entries derived from the files and rows it publishes. Snapshot expiry and
+file cleanup, which DuckLake
 runs as direct metadata statements rather than through this hook, are the
 request operations `ExpireSnapshots` and `RemoveScheduledFiles`. The shim
 collects them on the metadata catalog's transaction and submits them as one

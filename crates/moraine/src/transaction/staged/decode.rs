@@ -1,7 +1,7 @@
 //! Row decoding: `Cursor` over a staged row's cells, and the per-kind
 //! decoders turning DuckLake's rows into wire values and keys.
 
-use super::{CatalogSnapshot, Cell, EntityKey, Error, Result, TableKind, corrupt_row, proto};
+use super::{Cell, EntityKey, Error, Result, TableKind, corrupt_row, proto};
 
 /// A positional reader over one staged row's cells, typed cell-by-cell
 /// against the column each `ducklake_*` table declares.
@@ -167,17 +167,6 @@ pub(super) fn decode_table(cells: &[Cell]) -> Result<proto::TableValue> {
     Ok(value)
 }
 
-/// Preserves the field-id counter from the table's prior committed version.
-pub(super) fn table_value(
-    base: &CatalogSnapshot,
-    mut value: proto::TableValue,
-) -> proto::TableValue {
-    if let Some(prior) = base.tables.get(&value.table_id) {
-        value.next_column_id = prior.next_column_id;
-    }
-    value
-}
-
 pub(super) fn decode_view(cells: &[Cell]) -> Result<proto::ViewValue> {
     let mut c = Cursor::new(TableKind::View, cells);
     let value = proto::ViewValue {
@@ -317,30 +306,6 @@ pub(super) fn decode_file_column_stats(cells: &[Cell]) -> Result<proto::FileColu
     Ok(value)
 }
 
-/// Decodes one `ducklake_file_variant_stats` row into the column it
-/// describes and the entry folded into that column's record.
-pub(super) fn decode_file_variant_stats(
-    cells: &[Cell],
-) -> Result<((u64, u64, u64), proto::FileVariantStats)> {
-    let mut c = Cursor::new(TableKind::FileVariantStats, cells);
-    let data_file_id = c.u64()?;
-    let table_id = c.u64()?;
-    let column_id = c.u64()?;
-    let value = proto::FileVariantStats {
-        variant_path: c.string()?,
-        shredded_type: c.string()?,
-        column_size_bytes: c.u64()?,
-        value_count: c.opt_u64()?,
-        null_count: c.opt_u64()?,
-        min_value: c.opt_string()?,
-        max_value: c.opt_string()?,
-        contains_nan: c.opt_bool()?,
-        extra_stats: c.opt_string()?,
-    };
-    c.finish()?;
-    Ok(((table_id, data_file_id, column_id), value))
-}
-
 pub(super) fn decode_partition_info(cells: &[Cell]) -> Result<proto::PartitionValue> {
     let mut c = Cursor::new(TableKind::PartitionInfo, cells);
     let value = proto::PartitionValue {
@@ -352,33 +317,6 @@ pub(super) fn decode_partition_info(cells: &[Cell]) -> Result<proto::PartitionVa
     };
     c.finish()?;
     Ok(value)
-}
-
-pub(super) fn decode_partition_column(cells: &[Cell]) -> Result<(u64, proto::PartitionColumn)> {
-    let mut c = Cursor::new(TableKind::PartitionColumn, cells);
-    let partition_id = c.u64()?;
-    let _table_id = c.u64()?;
-    let column = proto::PartitionColumn {
-        partition_key_index: c.u64()?,
-        column_id: c.u64()?,
-        transform: c.string()?,
-    };
-    c.finish()?;
-    Ok((partition_id, column))
-}
-
-pub(super) fn decode_file_partition_value(
-    cells: &[Cell],
-) -> Result<((u64, u64), proto::FilePartitionValue)> {
-    let mut c = Cursor::new(TableKind::FilePartitionValue, cells);
-    let data_file_id = c.u64()?;
-    let table_id = c.u64()?;
-    let value = proto::FilePartitionValue {
-        partition_key_index: c.u64()?,
-        partition_value: c.string()?,
-    };
-    c.finish()?;
-    Ok(((table_id, data_file_id), value))
 }
 
 pub(super) fn decode_sort_info(cells: &[Cell]) -> Result<proto::SortValue> {
@@ -451,21 +389,6 @@ pub(super) fn decode_gc_file_row(cells: &[Cell]) -> Result<proto::GcFileValue> {
     Ok(value)
 }
 
-pub(super) fn decode_sort_expression(cells: &[Cell]) -> Result<(u64, proto::SortExpression)> {
-    let mut c = Cursor::new(TableKind::SortExpression, cells);
-    let sort_id = c.u64()?;
-    let _table_id = c.u64()?;
-    let expression = proto::SortExpression {
-        sort_key_index: c.u64()?,
-        expression: c.string()?,
-        dialect: c.string()?,
-        sort_direction: c.string()?,
-        null_order: c.string()?,
-    };
-    c.finish()?;
-    Ok((sort_id, expression))
-}
-
 pub(super) fn decode_macro(cells: &[Cell]) -> Result<proto::MacroValue> {
     let mut c = Cursor::new(TableKind::Macro, cells);
     let schema_id = c.u64()?;
@@ -485,39 +408,6 @@ pub(super) fn decode_macro(cells: &[Cell]) -> Result<proto::MacroValue> {
     })
 }
 
-pub(super) fn decode_macro_impl(cells: &[Cell]) -> Result<(u64, proto::MacroImplementation)> {
-    let mut c = Cursor::new(TableKind::MacroImpl, cells);
-    let macro_id = c.u64()?;
-    let implementation = proto::MacroImplementation {
-        impl_id: c.u64()?,
-        dialect: c.string()?,
-        sql: c.string()?,
-        macro_type: c.string()?,
-        parameters: Vec::new(),
-    };
-    c.finish()?;
-
-    Ok((macro_id, implementation))
-}
-
-pub(super) fn decode_macro_parameter(
-    cells: &[Cell],
-) -> Result<((u64, u64), proto::MacroParameter)> {
-    let mut c = Cursor::new(TableKind::MacroParameters, cells);
-    let macro_id = c.u64()?;
-    let impl_id = c.u64()?;
-    let parameter = proto::MacroParameter {
-        column_id: c.u64()?,
-        parameter_name: c.string()?,
-        parameter_type: c.string()?,
-        default_value: c.opt_string()?,
-        default_value_type: c.string()?,
-    };
-    c.finish()?;
-
-    Ok(((macro_id, impl_id), parameter))
-}
-
 pub(super) fn decode_column_mapping(cells: &[Cell]) -> Result<proto::MappingValue> {
     let mut c = Cursor::new(TableKind::ColumnMapping, cells);
     let mapping_id = c.u64()?;
@@ -531,21 +421,6 @@ pub(super) fn decode_column_mapping(cells: &[Cell]) -> Result<proto::MappingValu
         map_type,
         name_mappings: Vec::new(),
     })
-}
-
-pub(super) fn decode_name_mapping(cells: &[Cell]) -> Result<(u64, proto::NameMapping)> {
-    let mut c = Cursor::new(TableKind::NameMapping, cells);
-    let mapping_id = c.u64()?;
-    let row = proto::NameMapping {
-        column_id: c.u64()?,
-        source_name: c.string()?,
-        target_field_id: c.u64()?,
-        parent_column: c.opt_u64()?,
-        is_partition: c.bool()?,
-    };
-    c.finish()?;
-
-    Ok((mapping_id, row))
 }
 
 /// The key of one unversioned statistics row.
