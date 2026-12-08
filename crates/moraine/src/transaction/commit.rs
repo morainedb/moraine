@@ -440,6 +440,7 @@ fn stage_bootstrap(
             schema_changed_table_ids: Vec::new(),
             deleted_data_file_ids: Vec::new(),
             deletes_untargeted_files: false,
+            commit_batch_seq: None,
         }),
     );
     stage(
@@ -1331,6 +1332,7 @@ fn snapshot_record(
     schema_changed_table_ids: Vec<u64>,
     ours: &ChangeSet,
     commit_info: super::verbs::CommitInfo,
+    commit_batch_seq: u64,
 ) -> proto::SnapshotValue {
     proto::SnapshotValue {
         snapshot_id,
@@ -1345,6 +1347,7 @@ fn snapshot_record(
         schema_changed_table_ids,
         deleted_data_file_ids: ours.deleted_data_file_ids.iter().copied().collect(),
         deletes_untargeted_files: ours.deletes_untargeted_files,
+        commit_batch_seq: Some(commit_batch_seq),
     }
 }
 
@@ -1529,6 +1532,7 @@ fn seal_snapshot(
         schema_changed_table_ids,
         &ours,
         commit_info,
+        base.batch_seq.saturating_add(1),
     );
     writes.extend(changelog);
     writes.push((
@@ -2085,7 +2089,7 @@ where
         if attempt > 0 {
             tokio::time::sleep(retry_backoff(attempt)).await;
         }
-        match attempt_group(db, members, coalescer).await? {
+        match Box::pin(attempt_group(db, members, coalescer)).await? {
             CommitOutcome::Abandoned => {
                 tracing::debug!(attempt, "commit's batch wrote nothing; retrying");
             }

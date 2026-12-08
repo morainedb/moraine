@@ -6,6 +6,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map::Entry};
 
 use tracing::debug;
 
+mod planner;
+pub(crate) use planner::Planner;
+
 use crate::{
     MemoryReservation,
     catalog::projection::ProjectionCache,
@@ -88,8 +91,14 @@ pub(crate) async fn plan_expiry(
             .filter(|id| !expired.contains(id))
             .collect(),
     );
-    for snapshot_id in expired {
-        expiry.delete(&Key::Snapshot { snapshot_id });
+    // Only records still present: a plan landing in several commits plans
+    // again after the first removed them.
+    for snapshot in &committed {
+        if expired.contains(&snapshot.snapshot_id) {
+            expiry.delete(&Key::Snapshot {
+                snapshot_id: snapshot.snapshot_id,
+            });
+        }
     }
 
     let tables: Vec<proto::TableValue> = expiry
@@ -121,29 +130,16 @@ pub(crate) async fn plan_expiry(
     Ok((expiry.writes, expiry.report))
 }
 
-/// The most writes one maintenance commit may stage. A batch is held whole
-/// in memory and leaves as one object-store PUT, so an oversized plan is
-/// refused up front rather than discovered as a slow commit; the caller
-/// splits its snapshot batch on the refusal.
-pub(crate) const MAX_WRITES_PER_MAINTENANCE_COMMIT: usize = 100_000;
+/// The most bytes one maintenance commit stages. A
+/// batch is held whole in memory and leaves as one object-store PUT; a plan
+/// above it lands in several commits.
+pub(crate) const MAX_BYTES_PER_MAINTENANCE_COMMIT: u64 = 64 * 1024 * 1024;
 
-/// Refuses a plan over [`MAX_WRITES_PER_MAINTENANCE_COMMIT`]. The text must
-/// avoid DuckLake's retry substrings (`conflict`, `concurrent`, `unique`,
-/// `primary key`), which would re-drive a commit that can only fail the
-/// same way, and ends as the extension's batch splitter expects.
-///
-/// # Errors
-///
-/// [`Error::Constraint`] for an oversized plan.
-pub(crate) fn admit_plan(writes: &[StagedWrite]) -> Result<()> {
-    let staged = writes.len();
-    if staged > MAX_WRITES_PER_MAINTENANCE_COMMIT {
-        return Err(Error::Constraint(format!(
-            "commit stages {staged} writes, above the {MAX_WRITES_PER_MAINTENANCE_COMMIT} a \
-             single commit allows. Split the work into several smaller commits."
-        )));
-    }
-    Ok(())
+/// What `write` adds to a staged batch: its key, its value, and a record's
+/// overhead.
+pub(crate) fn staged_bytes(write: &StagedWrite) -> u64 {
+    let (key, value) = write;
+    (key.len() + value.as_ref().map_or(0, Vec::len) + 128) as u64
 }
 
 /// The writes taking `file_ids` off the deletion schedule. A file not on

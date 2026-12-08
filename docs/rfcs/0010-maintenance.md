@@ -240,11 +240,12 @@ checked against the core's vocabulary through `moraine_subspace_is_known`.
   attempts, waiting 100 ms then 200 ms. Cleanup and orphan deletion have
   external effects and are never retried. An unknown commit outcome is never
   retried.
-- **Expiry in batches.** The step first calls `ducklake_expire_snapshots`
-  with `dry_run => true` to fix the eligible ids, then expires at most 64
-  per call, oldest first. A commit refused for exceeding
-  `MAX_WRITES_PER_MAINTENANCE_COMMIT` halves the batch and retries. A single
-  snapshot above the cap fails the step and leaves `work_pending`.
+- **Expiry in one call.** The step calls `ducklake_expire_snapshots` once
+  with its age filter and reports how many snapshots the call expired. The
+  core plans the selection once and lands it in commits of at most
+  `MAX_BYTES_PER_MAINTENANCE_COMMIT`, 64 MiB of staged writes, the expired
+  snapshot records first; no selection is too large. A failed call leaves
+  `work_pending`.
 - **Table-scoped deferral.** Flush always runs one call per table, and
   merge and rewrite do when `MAINTENANCE_TABLE_BATCHES` is set or an earlier
   step deferred a table. A table that exhausts its retries is deferred and

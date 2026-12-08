@@ -233,7 +233,46 @@ A maintenance commit is head-preserving: it mints no snapshot, and `sys/head`
 keeps its snapshot id while its batch count advances. Expiring the head
 itself is refused with `Error::Constraint`. Losing the head race is moraine's
 to re-drive, up to `MAX_HEAD_PRESERVING_ATTEMPTS` of 10 with the commit
-backoff, the cascade re-planned against the head it finds.
+backoff. The retry driver always invokes the planner against the new fixed
+read view; it does not cache or rebase writes itself.
+
+The expiry planner plans a request once and lands it in commits of at most
+`MAX_BYTES_PER_MAINTENANCE_COMMIT` (64 MiB of staged writes), ordered
+snapshot records, then rewrites, then deletes. Once a snapshot record is
+gone, every later write touches a record no snapshot sees, so the plan may
+be cut anywhere. The held plan is charged to the working memory budget. A
+plan touching inline keys is never held, because inline pruning depends on
+chunks and tombstones outside its writes; each of its commits plans afresh,
+skipping schedule rows that already exist.
+
+Between attempts and between commits a held plan is kept while at most 64
+snapshots intervened, all data-only (inserts and deletes, including an
+update's pair) under the same schema version, and every key still to
+rewrite holds its planned value. Deletes are not value-checked: no data
+commit can name a record no snapshot sees. The planner's own commits advance
+the base; anything else plans the remainder again from the new head.
+
+Every newly minted snapshot records its durable `commit_batch_seq`. Members
+of a group share the same sequence. The planner requires the intervening
+snapshots to cover every batch sequence from the original head through the
+new head, in order. A skipped sequence or a trailing batch without a snapshot
+means a head-preserving write intervened, so the plan is discarded. Comparing
+snapshot and batch counts is insufficient: a group can mint two snapshots in
+one batch and conceal a maintenance batch in equal aggregate counts. Older
+snapshots without the optional sequence never authorize reuse.
+
+For the reusable subset, every version the plan removes ended at or before
+the head it was planned against, and no snapshot a later commit mints falls
+inside that version's visibility range, so it stays dead. An insert adds live
+records. A delete adds delete-file or tombstone records, ends live versions at
+the new head, and removes or schedules only a live delete file. None of those
+is a record the plan removes, and a dead table or file is invisible to the
+commit that would have to name it. Schema changes alter the table and schema
+paths that deletion scheduling reads, and compactions, delete rewrites, and
+inline flushes rewrite file records wholesale, so each forces a re-plan.
+Existing keys the cascade rewrites are checked explicitly. This permission is
+specific to expiry and schedule removal, not a general write-set validation
+contract.
 
 A member whose own race is lost while staging declines: a `CommitConflict`
 raised during staging leaves the forming batch as it found it, and only that

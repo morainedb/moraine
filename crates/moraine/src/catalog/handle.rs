@@ -2365,38 +2365,18 @@ impl Catalog {
             }
         }
 
-        let reclaimed_mappings = std::sync::Mutex::new(Vec::new());
-        commit::commit_head_preserving(
-            &self.store,
-            self.projections(),
-            &self.cache_counters(),
-            async |attempt| {
-                let mut writes = Vec::new();
-                if !snapshots.is_empty() {
-                    let (planned, report) =
-                        expiry::plan_expiry(attempt, self.projections(), &snapshots).await?;
-                    writes = planned;
-                    // The last attempt's plan is the one that landed.
-                    *reclaimed_mappings
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                        report.removed_mappings;
-                }
-                writes.extend(expiry::schedule_removal(&files));
-                expiry::admit_plan(&writes)?;
-                Ok(writes)
-            },
-        )
-        .await?;
+        let mut planner = expiry::Planner::new(snapshots, files);
+        let report = planner
+            .land(&self.store, self.projections(), &self.cache_counters())
+            .await?;
 
         Ok(crate::transaction::CommitReceipt {
             snapshot: None,
             created: Vec::new(),
             deferred_indexes: Vec::new(),
             registered_files: Vec::new(),
-            reclaimed_mappings: reclaimed_mappings
-                .into_inner()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+            reclaimed_mappings: report
+                .removed_mappings
                 .into_iter()
                 .map(crate::catalog::MappingId::new)
                 .collect(),

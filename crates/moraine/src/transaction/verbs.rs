@@ -3260,6 +3260,7 @@ mod tests {
             schema_changed_table_ids: Vec::new(),
             deleted_data_file_ids: Vec::new(),
             deletes_untargeted_files: false,
+            commit_batch_seq: None,
         };
         Transaction::new(CatalogSnapshot::build_from(snapshot, &[], &[], None), 5)
     }
@@ -3792,6 +3793,7 @@ mod tests {
             schema_changed_table_ids: Vec::new(),
             deleted_data_file_ids: Vec::new(),
             deletes_untargeted_files: false,
+            commit_batch_seq: None,
         };
         let table = TableValue {
             table_id: 1,
@@ -4160,6 +4162,7 @@ mod tests {
             schema_changed_table_ids: Vec::new(),
             deleted_data_file_ids: Vec::new(),
             deletes_untargeted_files: false,
+            commit_batch_seq: None,
         };
         let main = SchemaValue {
             schema_id: 0,
