@@ -1343,12 +1343,22 @@ impl Transaction {
         resulting_state
     }
 
+    /// The table's statistics, an absent record reading as zero: releases
+    /// before the typed route wrote the record with a table's first data,
+    /// so a table they created and never wrote has none.
     fn live_table_stats(&self, table: TableId) -> Result<TableStatsValue> {
-        self.state
-            .table_stats
-            .get(&table.get())
-            .map(|stats| **stats)
-            .ok_or_else(|| Error::Corruption(format!("table {table} has no statistics record")))
+        if !self.state.tables.contains_key(&table.get()) {
+            return Err(Error::NotFound(format!("table {table}")));
+        }
+        Ok(self.state.table_stats.get(&table.get()).map_or(
+            TableStatsValue {
+                table_id: table.get(),
+                record_count: 0,
+                next_row_id: 0,
+                file_size_bytes: 0,
+            },
+            |stats| **stats,
+        ))
     }
 
     /// The first row id `table` has left to mint, recording the counter's
@@ -1835,8 +1845,6 @@ impl Transaction {
     /// # Errors
     ///
     /// Returns [`Error::NotFound`] if the table does not exist.
-    /// Returns [`Error::Corruption`] if the table has no statistics
-    /// record.
     pub fn update_table_stats(
         &mut self,
         table: TableId,
