@@ -46,6 +46,7 @@ pub fn e2e() -> anyhow::Result<()> {
     run_credential_bridge_tests()?;
     run_maintenance_retry_tests(&extension)?;
     run_maintenance_schedule_tests(&extension)?;
+    run_maintenance_teardown_tests(&extension)?;
 
     let cli = duckdb::ensure_duckdb_cli()?;
     println!("ok: duckdb CLI at {}", cli.display());
@@ -146,6 +147,28 @@ fn run_maintenance_schedule_tests(extension: &Path) -> anyhow::Result<()> {
             .args(["-std=c++17", "-I"])
             .arg(root.join("duckdb/src/include"))
             .arg(root.join("crates/moraine-duckdb/tests/cpp/maintenance_schedule.cpp"))
+            .arg("-L")
+            .arg(&library)
+            .args(["-lduckdb", "-pthread"])
+            .arg(format!("-Wl,-rpath,{}", library.display()))
+            .arg("-o")
+            .arg(&binary),
+    )?;
+    duckdb::run(Command::new(binary).arg(extension))
+}
+
+/// Exercises a database torn down on the maintenance thread, under a pass
+/// that outlived every host reference to it.
+fn run_maintenance_teardown_tests(extension: &Path) -> anyhow::Result<()> {
+    let root = duckdb::workspace_root();
+    let library = root.join("build/release/src");
+    let binary = root.join("target/maintenance-teardown-test");
+    let compiler = duckdb::cpp_compilers()?.map_or("c++", |compilers| compilers.cxx);
+    duckdb::run(
+        Command::new(compiler)
+            .args(["-std=c++17", "-I"])
+            .arg(root.join("duckdb/src/include"))
+            .arg(root.join("crates/moraine-duckdb/tests/cpp/maintenance_teardown.cpp"))
             .arg("-L")
             .arg(&library)
             .args(["-lduckdb", "-pthread"])

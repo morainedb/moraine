@@ -16,7 +16,8 @@ static unique_ptr<QueryResult> Query(Connection &connection, const std::string &
 	return result;
 }
 
-// The timer certifies its configured kind and revisits a quiet lake.
+// The timer certifies its configured kind and revisits a quiet lake, and
+// survives the host leaving while a pass runs.
 int main(int argc, char **argv) {
 	const auto directory =
 	    std::filesystem::temp_directory_path() /
@@ -58,6 +59,29 @@ int main(int argc, char **argv) {
 				throw std::runtime_error("the classified timer did not revisit a quiet lake");
 			}
 			Query(connection, "DETACH lake");
+		}
+		{
+			// The host closes its last connection while its context lives
+			// on. A pass's DuckLake transaction then closes its internal
+			// connection on the timer thread, where a stop must not join.
+			DBConfig config;
+			config.SetOptionByName("allow_unsigned_extensions", Value(true));
+			auto database = make_uniq<DuckDB>(nullptr, &config);
+			auto host = make_uniq<Connection>(*database);
+			Query(*host, "SET threads=4; LOAD " + SQLString::ToString(argv[1]) + "; ATTACH " +
+			                 SQLString::ToString("ducklake:moraine:" + (directory / "lingering").string()) +
+			                 " AS lake (DATA_PATH " + SQLString::ToString((directory / "lingering-data").string()) +
+			                 ", META_MAINTENANCE_INTERVAL 1, "
+			                 "META_MAINTENANCE_EXPIRE_SNAPSHOTS_OLDER_THAN INTERVAL '1 millisecond')");
+			Query(*host, "CREATE TABLE lake.t(a INTEGER)");
+			for (int i = 0; i < 200; i++) {
+				Query(*host, "INSERT INTO lake.t VALUES (" + std::to_string(i) + ")");
+			}
+			auto lingering = host->context;
+			host.reset();
+			std::this_thread::sleep_for(std::chrono::seconds(5));
+			lingering.reset();
+			database.reset();
 		}
 		std::filesystem::remove_all(directory);
 		std::cout << "Shared maintenance timer checks passed\n";

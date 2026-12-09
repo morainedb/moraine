@@ -226,8 +226,19 @@ checked against the core's vocabulary through `moraine_subspace_is_known`.
   before the handle is released. Without `DETACH`, the close of the last
   host `ClientContext` records a context state whose destructor stops and
   joins after DuckDB's connection-manager lock is released. Connections a
-  pass opens are tagged and excluded from the host count. Once every host
-  context has closed, scheduled passes stay stopped until a new attach.
+  pass opens are tagged and excluded from the host count, as are the ones
+  DuckLake opens per transaction and the ones DuckDB opens for itself:
+  counting one masks the host's last close and then stands in for it.
+  Once every host context has closed, scheduled passes stay stopped until
+  a new attach.
+- **Never joins its own thread.** A pass opens a connection that holds the
+  database open, so the last host reference can go while a pass runs, and
+  releasing that connection then destroys the database, the catalog and
+  the scheduler on the timer thread. A stop arriving there only raises the
+  flag — joining would throw `resource_deadlock_would_occur` out of a
+  destructor and abort — and the loop exits once the pass returns. It
+  holds a reference to the scheduler until it does, and touches neither
+  the database nor the handle after such a stop.
 - **Status window.** `moraine_maintenance_status` serves the last 16 passes
   (`RETAINED_PASSES`), newest first, from one unversioned
   `sys/maintenance_status` value. The write after a pass is head-preserving

@@ -8,6 +8,7 @@
 #include "duckdb/planner/extension_callback.hpp"
 
 #include "catalog.hpp"
+#include "storage/ducklake_transaction.hpp"
 #include "moraine_abi.h"
 #include "owned_array.hpp"
 
@@ -324,6 +325,24 @@ private:
 
 thread_local bool opening_maintenance_connection = false;
 
+// The scheduler whose timer loop runs on this thread, if any: that loop
+// cannot join itself.
+thread_local const MaintenanceScheduler *running_scheduler = nullptr;
+
+// Whether a closing connection is the host's. A pass's own is not, nor
+// DuckLake's per-transaction one — which closes on the timer thread, where
+// counting it masks the host's last close and then stands in for it — nor
+// one DuckDB opened for itself.
+bool IsHostConnection(duckdb::ClientContext &context) {
+	if (context.GetConnectionType() == duckdb::ConnectionType::INTERNAL) {
+		return false;
+	}
+
+	auto &state = *context.registered_state;
+	return !state.Get<MaintenanceConnectionState>(MAINTENANCE_CONNECTION_STATE) &&
+	       !state.Get<duckdb::ClientContextState>(duckdb::DuckLakeInternalConnectionState::KEY);
+}
+
 class MaintenanceConnectionScope {
 public:
 	MaintenanceConnectionScope() : previous_(opening_maintenance_connection) {
@@ -356,7 +375,7 @@ public:
 	}
 
 	void OnConnectionClosed(duckdb::ClientContext &context) override {
-		if (context.registered_state->Get<MaintenanceConnectionState>(MAINTENANCE_CONNECTION_STATE)) {
+		if (!IsHostConnection(context)) {
 			return;
 		}
 
@@ -366,7 +385,7 @@ public:
 			if (&other == &context || entry.second.expired()) {
 				continue;
 			}
-			if (!other.registered_state->Get<MaintenanceConnectionState>(MAINTENANCE_CONNECTION_STATE)) {
+			if (IsHostConnection(other)) {
 				return;
 			}
 		}
@@ -452,6 +471,13 @@ std::string MaintenanceScheduler::ResolveLakeName(duckdb::Connection &connection
 }
 
 MaintenanceScheduler::~MaintenanceScheduler() {
+	// On the timer thread this is the loop's own reference going away as
+	// the thread finishes: nothing left to wait for, and joining would be
+	// joining itself.
+	if (thread_.joinable() && thread_.get_id() == std::this_thread::get_id()) {
+		thread_.detach();
+		return;
+	}
 	Stop();
 }
 
@@ -464,10 +490,20 @@ void MaintenanceScheduler::Start() {
 		std::lock_guard<std::mutex> guard(wake_lock_);
 		stopping_ = false;
 	}
-	thread_ = std::thread([this]() { Loop(); });
+	thread_ = std::thread([self = shared_from_this()]() { self->Loop(); });
 }
 
 void MaintenanceScheduler::Stop() {
+	if (running_scheduler == this) {
+		// Called from inside a pass: raising the flag is all this can do,
+		// and `stop_lock_` may be held by a thread already joining this one.
+		{
+			std::lock_guard<std::mutex> guard(wake_lock_);
+			stopping_ = true;
+		}
+		wake_.notify_all();
+		return;
+	}
 	std::lock_guard<std::mutex> stop_guard(stop_lock_);
 	{
 		std::lock_guard<std::mutex> guard(wake_lock_);
@@ -491,7 +527,13 @@ void BindMaintenanceScheduler(duckdb::ClientContext &context,
 	throw duckdb::InternalException("moraine: maintenance lifecycle callback is not registered");
 }
 
+bool MaintenanceScheduler::Stopping() {
+	std::lock_guard<std::mutex> guard(wake_lock_);
+	return stopping_;
+}
+
 void MaintenanceScheduler::Loop() {
+	running_scheduler = this;
 	// Classified timers poll often enough for snapshot thresholds to precede the time trigger.
 	auto poll_ms = config_.schedule.kind == 0 ? config_.interval_ms : std::min<uint64_t>(config_.interval_ms, 30000);
 	auto interval = std::chrono::milliseconds(poll_ms);
@@ -511,6 +553,11 @@ void MaintenanceScheduler::Loop() {
 		try {
 			RunPass(true, "scheduled", config_.schedule);
 		} catch (const std::exception &error) {
+			// A stop raised during the pass may mean the database was torn
+			// down on this thread as the pass unwound: `db_` is gone.
+			if (Stopping()) {
+				return;
+			}
 			WriteMoraineLog(db_, duckdb::LogLevel::LOG_WARNING,
 			                std::string("maintenance decision failed; retrying next tick: ") + error.what());
 		}

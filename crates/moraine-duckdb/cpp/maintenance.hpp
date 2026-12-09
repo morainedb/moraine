@@ -87,7 +87,11 @@ MaintenanceConfig ParseMaintenanceOptions(const std::vector<std::pair<std::strin
 // Drives maintenance for one attached lake: a timer thread when the
 // attach configured an interval, plus the on-demand trigger. Both run the
 // same pass, and never two at once.
-class MaintenanceScheduler {
+//
+// Always owned through a `shared_ptr`: the timer thread holds a reference
+// while it runs, because a pass holding the last reference to the database
+// tears the catalog that owns this scheduler down on that thread.
+class MaintenanceScheduler : public duckdb::enable_shared_from_this<MaintenanceScheduler> {
 public:
 	MaintenanceScheduler(duckdb::DatabaseInstance &db, std::string attached_name, std::string store_path,
 	                     MoraineCatalogHandle *handle, MaintenanceConfig config);
@@ -101,7 +105,8 @@ public:
 	void Start();
 
 	// Signals the thread to stop and joins it. Idempotent, and safe to
-	// call from the detach hook and again from the destructor.
+	// call from the detach hook and again from the destructor. On the timer
+	// thread it only signals, and the thread exits when the pass returns.
 	void Stop();
 
 	// Runs one pass now, blocking until it finishes, and returns its
@@ -110,6 +115,7 @@ public:
 
 private:
 	void Loop();
+	bool Stopping();
 	// Runs the configured steps in order. `skip_if_busy` makes a tick
 	// yield to a pass already in flight rather than queueing behind it.
 	std::vector<MaintenanceStep> RunPass(bool skip_if_busy, const char *trigger, MaintenanceSchedule schedule = {});
