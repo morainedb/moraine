@@ -408,12 +408,18 @@ impl Batch {
         self.staged_bytes.0 = self.staged_bytes.0.saturating_add(staged_bytes.0);
     }
 
-    /// Counts a member against the batch's ceiling.
+    /// What the members staged so far changed. A later member's baseline
+    /// precedes all of them, so any overlap with one is a conflict.
+    pub(crate) fn change_sets(&self) -> &[ChangeSet] {
+        &self.change_sets
+    }
+
     /// The head snapshot id the batch's premise was read at.
     pub(crate) fn head_before(&self) -> u64 {
         self.head_before
     }
 
+    /// Counts a member against the batch's ceiling.
     pub(crate) fn count_member(&mut self) {
         self.members += 1;
     }
@@ -1014,6 +1020,78 @@ mod tests {
             .await
             .expect("the waiter must observe the flight ending")
             .unwrap();
+        catalog.close().await.unwrap();
+    }
+
+    /// Two requests that read one inlined row at the same baseline and both
+    /// replace it. Staged onto one batch, the first commits ahead of the
+    /// second without being in the store yet, so the second must decline
+    /// against the batch itself; otherwise it lands on a value it never read.
+    #[tokio::test]
+    async fn a_request_declines_against_an_earlier_member_of_its_batch() {
+        use crate::transaction::{
+            CommitRequest, ObjectRef, RequestOperation, fixtures, request::RequestMember,
+        };
+
+        let catalog = fixtures::open().await;
+        let table = fixtures::seed_bigint_table(&catalog).await;
+        let insert = |value: i64| RequestOperation::InlineInsert {
+            table: ObjectRef::Existing(table),
+            chunk: fixtures::bigint_chunk(&[value]),
+            row_id_start: None,
+        };
+        let baseline = fixtures::inline_insert(&catalog, 0, &[0]).await;
+
+        // An UPDATE of the only row, as DuckLake sends it: delete, then
+        // insert. An inlined delete names no file, so the matrix classifies
+        // the pair at table grain rather than by the row id.
+        let update = |value: i64| CommitRequest {
+            baseline,
+            operations: vec![
+                RequestOperation::InlineDelete {
+                    table: ObjectRef::Existing(table),
+                    row_id: 0,
+                },
+                insert(value),
+            ],
+        };
+        let store = catalog.store();
+        let member =
+            |request| RequestMember::new(request, catalog.cache_counters(), catalog.data_reads());
+        let (first, second) = (update(1), update(2));
+        let mut batch = Batch::open(&store, catalog.projections()).await.unwrap();
+        let staged = member(&first)
+            .stage_onto(&mut batch, &store, catalog.projections())
+            .await
+            .unwrap();
+        assert!(matches!(staged, Staging::Staged { .. }));
+        let declined = member(&second)
+            .stage_onto(&mut batch, &store, catalog.projections())
+            .await
+            .unwrap();
+        let Staging::Declined(Error::CommitConflict(reason)) = declined else {
+            panic!("the second update of one row in a batch must conflict");
+        };
+        assert!(
+            reason.contains("in the same batch"),
+            "the conflict must say it came from the batch: {reason}"
+        );
+        super::super::rollback(batch.db_tx);
+
+        // Two appends stay benign within a batch, as they do across commits.
+        let append = CommitRequest {
+            baseline,
+            operations: vec![insert(3)],
+        };
+        let mut batch = Batch::open(&store, catalog.projections()).await.unwrap();
+        for _ in 0..2 {
+            let appended = member(&append)
+                .stage_onto(&mut batch, &store, catalog.projections())
+                .await
+                .unwrap();
+            assert!(matches!(appended, Staging::Staged { .. }));
+        }
+        super::super::rollback(batch.db_tx);
         catalog.close().await.unwrap();
     }
 }
