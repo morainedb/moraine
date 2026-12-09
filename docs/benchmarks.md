@@ -527,11 +527,18 @@ three repeats, medians:
   over eight files is 4 ms against 6, 11 and 17; pruned to one file it is
   4 against 10, 17 and 25. The data read is the same in every column.
 - **A cold scan with the log on Express came in at 116 ms** against 73
-  on the standard store, from the same bucket of Parquet. A second run
-  in the other order with five repeats gave 113 ms (67…159) against 76
-  (67…125): the same floor, so the read path is the same, and a median
-  that lands in S3's tail more often with the log on Express. Nothing a
-  scan reads lives on the log's store; the cause is unexplained.
+  on the standard store, from the same bucket of Parquet. The cause is a
+  read-write attach, not the log's store: a read-only attach scans in
+  72 ms on both, and moraine issues no request during it. A read-write
+  attach starts the row-summary backfill, which during the first
+  statement walks the file records with a reuse-only cursor (6 to 13
+  main-store GETs, 50 to 120 ms of them) and reads every data file in
+  full, 805 KB here, because the summaries never reach the lake
+  (`moraine_sidecar_tally()` reports none published). The catalog with
+  its log on Express carries twice the L0 SSTs after the same seed, so
+  its cursor fetches more blocks inside the scan window. A cache
+  directory removes the data reads on later attaches but not the cursor's
+  GETs, and the scan stays slow.
 <!-- /site:omit -->
 
 ## Reads
