@@ -56,6 +56,8 @@ struct Step {
     program: Option<&'static str>,
     arguments: Vec<String>,
     local_only: bool,
+    /// Skipped, not failed, when `MORAINE_S3_BUCKET` names no bucket.
+    needs_store: bool,
     timeout: Duration,
     /// What this harness needs in its environment and nothing else does.
     environment: Vec<(&'static str, String)>,
@@ -71,6 +73,7 @@ impl Step {
                 .map(|argument| (*argument).to_owned())
                 .collect(),
             local_only: false,
+            needs_store: false,
             timeout: STEP_TIMEOUT,
             environment: Vec::new(),
         }
@@ -85,6 +88,11 @@ impl Step {
 
     fn local(mut self) -> Self {
         self.local_only = true;
+        self
+    }
+
+    fn needs_store(mut self) -> Self {
+        self.needs_store = true;
         self
     }
 
@@ -169,6 +177,22 @@ fn networked_steps(output: &Path, backends: &str) -> Vec<Step> {
                 &cache,
             ],
         ),
+        // The read workloads with every backend's Parquet on the bucket:
+        // what the catalog's share of a remote read is.
+        Step::xtask(
+            "catalogs-s3-data",
+            &[
+                "bench",
+                "--backends",
+                backends,
+                "--workloads",
+                "data_reads,scan",
+                "--data-on-s3",
+                "--repeat",
+                "3",
+            ],
+        )
+        .needs_store(),
         Step::xtask(
             "moraine-latency",
             &[
@@ -476,6 +500,13 @@ pub fn run(arguments: &[String]) -> anyhow::Result<()> {
 
     let mut failed: Vec<&str> = Vec::new();
     for step in &steps {
+        if step.needs_store && std::env::var_os("MORAINE_S3_BUCKET").is_none() {
+            println!(
+                "notice: {} skipped — MORAINE_S3_BUCKET names no bucket",
+                step.name
+            );
+            continue;
+        }
         if run_step(step, &xtask, &output)? {
             println!("ok: {}", step.name);
         } else {
@@ -645,6 +676,21 @@ mod tests {
             .map(|step| step.name)
             .collect();
         assert_eq!(local, ["local-latency", "local-concurrency"]);
+    }
+
+    #[test]
+    fn only_the_remote_data_table_needs_a_bucket() {
+        let steps = steps(Path::new("/tmp/out"), None, ALL_BACKENDS);
+        let remote: Vec<&Step> = steps.iter().filter(|step| step.needs_store).collect();
+        assert_eq!(remote.len(), 1);
+        assert_eq!(remote[0].name, "catalogs-s3-data");
+        assert!(
+            remote[0]
+                .arguments
+                .iter()
+                .any(|argument| argument == "--data-on-s3")
+        );
+        assert!(!remote[0].local_only);
     }
 
     #[test]

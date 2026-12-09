@@ -102,7 +102,9 @@ pub struct SessionPaths {
     /// Where moraine keeps what it read, when a run asked for one. Shared
     /// across a sweep, so only the first attach pays for a cold store.
     pub cache_dir: Option<PathBuf>,
-    pub data_dir: PathBuf,
+    /// The Parquet `DATA_PATH`: a local directory, or an S3 URI when the
+    /// run puts every backend's data on the bucket.
+    pub data_path: String,
 }
 
 /// The backend's `ATTACH` statement. `remote` must be the matching
@@ -120,7 +122,7 @@ pub fn attach_sql(
     remote: Option<&RemoteCatalog>,
     flush_interval_ms: u64,
 ) -> anyhow::Result<String> {
-    let data = paths.data_dir.display();
+    let data = &paths.data_path;
     Ok(match kind {
         BackendKind::Moraine | BackendKind::MoraineExpress | BackendKind::MoraineWalExpress => {
             format!(
@@ -549,7 +551,7 @@ mod tests {
             moraine_catalog: "/tmp/cat".to_owned(),
             wal_path: None,
             cache_dir: None,
-            data_dir: PathBuf::from("/tmp/data"),
+            data_path: "/tmp/data".to_owned(),
         }
     }
 
@@ -582,7 +584,7 @@ mod tests {
             moraine_catalog: "s3://standard/run".to_owned(),
             wal_path: Some("s3://express--use1-az4--x-s3/run-wal".to_owned()),
             cache_dir: None,
-            data_dir: PathBuf::from("/tmp/data"),
+            data_path: "/tmp/data".to_owned(),
         };
         let wal_express = attach_sql(BackendKind::MoraineWalExpress, &paths, None, 1).unwrap();
         assert!(
@@ -610,7 +612,7 @@ mod tests {
             moraine_catalog: "/tmp/cat".to_owned(),
             wal_path: None,
             cache_dir: Some(PathBuf::from("/tmp/cache")),
-            data_dir: PathBuf::from("/tmp/data"),
+            data_path: "/tmp/data".to_owned(),
         };
         let moraine = attach_sql(BackendKind::Moraine, &paths, None, 1).unwrap();
         assert!(moraine.contains("META_CACHE_DIR '/tmp/cache'"), "{moraine}");

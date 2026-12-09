@@ -70,6 +70,12 @@ cargo xtask bench --backends moraine,moraine_express,postgres,quack,duckdb \
   --seconds 5 --concurrency 1,2,4,8,16
 ```
 
+`cargo xtask benchmarks` runs every stamped harness in sequence, the
+read workloads with every backend's Parquet on the standard bucket among
+them; by hand that step is `cargo xtask bench --workloads data_reads,scan
+--data-on-s3`. The runner's instance profile already carries the object
+grants it needs.
+
 First boot clones the repository into `~ec2-user/moraine` with its
 submodules, which the extension build needs: without `duckdb` and
 `extension-ci-tools` it stops at a missing makefile rather than at

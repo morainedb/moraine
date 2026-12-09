@@ -34,7 +34,7 @@ runs in CI.
 | commit timing | `cargo xtask commit-bench` | an S3 endpoint in `MORAINE_S3_BUCKET` |
 | core against a real endpoint | `cargo xtask s3` | nothing; it starts a pinned RustFS |
 | allocations on the commit path | `cargo test -p moraine --lib --release -- --exact --ignored --test-threads=1 --nocapture transaction::commit::tests::allocation::<name>` | nothing |
-| moraine against other DuckLake catalogs | `cargo xtask bench` | Postgres on `PATH` or `MORAINE_BENCH_POSTGRES`, else that backend is skipped; `MORAINE_S3_BUCKET` puts moraine's catalog on S3; `MORAINE_BENCH_QUACK` names a Quack server |
+| moraine against other DuckLake catalogs | `cargo xtask bench` | Postgres on `PATH` or `MORAINE_BENCH_POSTGRES`, else that backend is skipped; `MORAINE_S3_BUCKET` puts moraine's catalog on S3, and with `--data-on-s3` every backend's Parquet; `MORAINE_BENCH_QUACK` names a Quack server |
 | read path on a published scale | `cargo xtask clickbench run --clickbench <checkout> --machine <type>` | a ClickBench checkout, 40 GB of disk, passwordless `sudo` |
 | cold reader timing | `cargo xtask reader-bench` | an S3 endpoint for round-trip counts |
 | conflict check against retained snapshots | `cargo test -p moraine-duckdb --test ducklake_load -- --include-ignored --nocapture measure_conflict_check_by_retained_snapshots` | `MORAINE_DUCKDB_EXT` and `MORAINE_DUCKDB_CLI` naming a built extension and CLI |
@@ -266,14 +266,15 @@ floor each batch waited a full flush and the 256 case took 20 s.
 <!-- site:omit -->
 `cargo xtask bench` runs identical workloads against moraine, a DuckDB
 file catalog, Postgres, and a DuckDB served over the Quack protocol,
-through the same pinned DuckDB CLI. Data is local Parquet everywhere; only
-the catalog differs.
+through the same pinned DuckDB CLI. Data is Parquet under one `DATA_PATH`
+for every backend, local unless `--data-on-s3`; only the catalog differs.
 
 ```text
 cargo xtask bench [--backends moraine,moraine_express,moraine_wal_express,duckdb,postgres,quack]
                   [--workloads <name>,...] [--scale small|medium|large] [--repeat N]
                   [--concurrency 1,2,4,8] [--commits N | --seconds N]
                   [--indexed] [--shared] [--flush-interval-ms N] [--cache-dir <dir>]
+                  [--data-on-s3]
 ```
 
 Defaults: all backends, all workloads, `small`, three repeats. Postgres
@@ -286,7 +287,10 @@ server on another machine, whose TLS certificate the client must trust;
 each run gets its own metadata schema.
 Moraine's catalog is a local directory unless `MORAINE_S3_BUCKET` (with
 `MORAINE_S3_PREFIX`, `MORAINE_S3_ENDPOINT`, and AWS credentials) names a
-bucket; Parquet stays local either way. `MORAINE_S3_EXPRESS_BUCKET` adds
+bucket. Parquet stays local either way unless `--data-on-s3`, which puts
+every backend's `DATA_PATH` under that bucket, so the catalogs are
+compared over the same remote data; the report's `data` field records
+which. `MORAINE_S3_EXPRESS_BUCKET` adds
 two backends: `moraine_express`, the same catalog on a directory bucket,
 and `moraine_wal_express`, the catalog on the standard bucket with only
 its write-ahead log on the directory one — the durable step of a commit
@@ -332,6 +336,7 @@ what served it, so a stamp here carries those round trips.
 | `first_inline_write` | T × create a table with 1,000 inline rows; explicitly raises the inline limit |
 | `many_tables` | T × `CREATE TABLE` |
 | `scan` | full and filtered scans, time travel, snapshot listing |
+| `data_reads` | over eight data files: a cold scan, the same scan from DuckDB's file cache, a point filter pruned to one file, and a `count(*)` the catalog answers alone |
 | `maintenance` | `merge_adjacent_files`, `expire_snapshots`, `cleanup_old_files` |
 | `deletes_repeated` | D single-key deletes, one commit each |
 | `warm_attach` | attach, detach, attach again: what a second attach costs |
@@ -472,6 +477,30 @@ without one. Commits do not improve either — 207 ms against 217 with the
 log on Express, 722 against 671 on the standard store, both inside the
 run-to-run spread — because they pay round trips, which no cache serves.
 The fast store under the log earns its keep on commits alone.
+
+<!-- site:omit -->
+Every table above reads local Parquet, so a scan there is mostly catalog
+work. The same run's `catalogs-s3-data` step puts every backend's
+Parquet on the standard bucket and asks how much of a remote read the
+catalog still is:
+
+```sh
+cargo xtask bench --backends moraine,moraine_wal_express,duckdb,postgres,quack \
+  --workloads data_reads,scan --data-on-s3 --repeat 3
+```
+
+Each catalog stays where it always is and only the `DATA_PATH` moves, so
+the five columns read the same remote files. `data_reads` seeds eight
+data files and times a cold full scan, the same scan again from DuckDB's
+external file cache, a point filter the statistics prune to one file
+(read against the warm scan: the files are cached by then), and a
+`count(*)` the catalog answers without a fetch. The `cold_scan` cell
+beside `count` is the Parquet's share of a remote read; the gap between
+catalogs on `count` is what the catalog adds to every statement. DuckDB's
+own caches are global to the process and the harness sets none, so each
+catalog's scan pays the same fetches; a cross-process disk cache such as
+`cache_httpfs` is not measured. No result is recorded yet.
+<!-- /site:omit -->
 
 ## Reads
 

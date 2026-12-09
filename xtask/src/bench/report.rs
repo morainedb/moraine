@@ -24,6 +24,7 @@ pub struct Row {
 pub struct Report {
     pub scale: String,
     pub repeat: usize,
+    pub data: String,
     pub endpoints: Vec<Endpoint>,
     pub rows: Vec<Row>,
 }
@@ -257,10 +258,11 @@ pub fn render_json(report: &Report) -> String {
     }
 
     format!(
-        "{{\n  \"scale\": \"{}\",\n  \"repeat\": {},\n  \"endpoints\": [\n{}\n  ],\n  \
-         \"results\": [\n{}\n  ]\n}}\n",
+        "{{\n  \"scale\": \"{}\",\n  \"repeat\": {},\n  \"data\": \"{}\",\n  \
+         \"endpoints\": [\n{}\n  ],\n  \"results\": [\n{}\n  ]\n}}\n",
         json_escape(&report.scale),
         report.repeat,
+        json_escape(&report.data),
         endpoints,
         results
     )
@@ -281,6 +283,7 @@ mod tests {
         Report {
             scale: "small".to_owned(),
             repeat: 2,
+            data: "local".to_owned(),
             endpoints: vec![Endpoint {
                 name: "s3".to_owned(),
                 target: "s3.us-east-1.amazonaws.com:443".to_owned(),
@@ -336,6 +339,7 @@ mod tests {
         let report = Report {
             scale: "small".to_owned(),
             repeat: 1,
+            data: "local".to_owned(),
             endpoints: Vec::new(),
             rows: vec![
                 Row {

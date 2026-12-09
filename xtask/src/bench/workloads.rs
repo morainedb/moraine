@@ -128,6 +128,48 @@ fn wide_small_commits(scale: &Scale) -> Workload {
     }
 }
 
+/// Files a `data_reads` table is split into: one insert each, over a
+/// disjoint id range, so a point filter prunes to one file by statistics.
+const DATA_READ_FILES: u64 = 8;
+
+/// What reading the data costs beside the catalog: a scan with nothing
+/// cached, the same scan again from DuckDB's file cache, a point filter
+/// after it, and a count the catalog answers alone. Run with the Parquet
+/// on S3 to see the catalog's share of a remote read.
+fn data_reads(scale: &Scale) -> Workload {
+    let rows_each = scale.bulk_rows / DATA_READ_FILES;
+    let seed =
+        std::iter::once("CREATE TABLE lake.main.items (id BIGINT, amount DOUBLE);".to_owned())
+            .chain((0..DATA_READ_FILES).map(|file| {
+                let base = file * rows_each;
+                format!(
+                    "INSERT INTO lake.main.items \
+                 SELECT {base} + i, (({base} + i) * 1.5)::DOUBLE FROM range({rows_each}) t(i);"
+                )
+            }))
+            .collect();
+
+    Workload {
+        name: "data_reads",
+        seed,
+        measured: vec![
+            Statement::measured("cold_scan", "SELECT sum(amount) FROM lake.main.items;"),
+            Statement::measured("warm_scan", "SELECT sum(amount) FROM lake.main.items;"),
+            // The files are cached by now, so against `warm_scan` this is
+            // what pruning to one file saves.
+            Statement::measured(
+                "pruned_scan",
+                format!(
+                    "SELECT count(*) FROM lake.main.items WHERE id = {};",
+                    scale.bulk_rows / 2
+                ),
+            ),
+            Statement::measured("count", "SELECT count(*) FROM lake.main.items;"),
+        ],
+        moraine_only: false,
+    }
+}
+
 fn first_inline_write(scale: &Scale) -> Workload {
     let rows = 1_000;
     Workload {
@@ -263,6 +305,7 @@ pub fn workloads(scale: &Scale) -> Vec<Workload> {
         first_inline_write(scale),
         many_tables,
         scan,
+        data_reads(scale),
         maintenance,
     ];
     all.extend(delete_workloads(scale));
@@ -428,6 +471,7 @@ mod tests {
                 "first_inline_write",
                 "many_tables",
                 "scan",
+                "data_reads",
                 "maintenance",
                 "deletes_repeated",
                 "deletes_bulk",
@@ -463,6 +507,11 @@ mod tests {
         assert_eq!(
             phases("scan"),
             ["full_scan", "filtered_scan", "time_travel", "snapshots"]
+        );
+        assert_eq!(
+            phases("data_reads"),
+            ["cold_scan", "warm_scan", "pruned_scan", "count"],
+            "the cold scan has to come first, or nothing in the session is cold"
         );
         assert_eq!(phases("maintenance"), ["merge", "expire", "cleanup"]);
         for name in DELETE_WORKLOADS {
@@ -609,6 +658,48 @@ mod tests {
             .filter(|statement| statement.phase == Some("inserts"))
             .count();
         assert_eq!(inserts as u64, small().small_commits);
+    }
+
+    /// Each seed insert lands its own data file over its own id range, so
+    /// the point filter prunes to one file and the full scan reads all of
+    /// them.
+    #[test]
+    fn data_reads_seeds_one_file_per_disjoint_id_range() {
+        let scale = small();
+        let workload = workloads(&scale)
+            .into_iter()
+            .find(|workload| workload.name == "data_reads")
+            .unwrap();
+        assert!(workload.seed[0].contains("CREATE TABLE lake.main.items"));
+        assert_eq!(workload.seed.len() as u64, 1 + DATA_READ_FILES);
+
+        let rows_each = scale.bulk_rows / DATA_READ_FILES;
+        assert!(rows_each > INLINE_ROW_LIMIT);
+        for (file, insert) in workload.seed[1..].iter().enumerate() {
+            let base = file as u64 * rows_each;
+            assert!(insert.contains(&format!("SELECT {base} + i")), "{insert}");
+            assert!(insert.contains(&format!("range({rows_each})")), "{insert}");
+        }
+
+        let pruned = workload
+            .measured
+            .iter()
+            .find(|statement| statement.phase == Some("pruned_scan"))
+            .unwrap();
+        assert!(
+            pruned
+                .sql
+                .contains(&format!("id = {}", scale.bulk_rows / 2)),
+            "{}",
+            pruned.sql
+        );
+        for statement in &workload.measured {
+            assert!(
+                statement.sql.contains("FROM lake.main.items"),
+                "{}",
+                statement.sql
+            );
+        }
     }
 
     #[test]
