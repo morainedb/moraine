@@ -138,7 +138,7 @@ attach after it. The `1.1` shape adds `ducklake_view_column_tag`,
 | Kind and key | `partition`, `(table_id, partition_id)` | `sort`, `(table_id, sort_id)` |
 | Value | `PartitionValue` with embedded `PartitionColumn { partition_key_index, column_id, transform }` | `SortValue` with embedded `SortExpression { sort_key_index, expression, dialect, sort_direction, null_order }` |
 | Versioned | Yes | Yes |
-| Bumps `schema_version` | Yes (`AlterTable`) | No (`AlterTableSorting`) |
+| Bumps `schema_version` | Yes (`AlterTable`), with a `ducklake_schema_versions` row | Yes (`AlterTableSorting`), without one |
 | Verbs | `set_partitioning`, `clear_partitioning` | `set_sorting`, `clear_sorting` |
 | Per-file record | `FilePartitionValue { partition_key_index, partition_value }` embedded in `DataFileValue.partition_values`, with `partition_id` naming the spec | None |
 

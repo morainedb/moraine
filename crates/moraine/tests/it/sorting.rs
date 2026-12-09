@@ -225,11 +225,11 @@ async fn dropping_the_table_drops_its_spec() {
     );
 }
 
-/// Unlike partitioning, a sort change is not schema-changing: DuckLake
-/// marks the table altered without bumping the version, because a sort
-/// spec never invalidates a cross-file compaction.
+/// A sort change advances the schema version, as DuckLake's does, so a
+/// session that set the order plans its next insert from a table entry
+/// that carries it.
 #[tokio::test]
-async fn setting_a_spec_leaves_the_schema_version_alone() {
+async fn setting_a_spec_advances_the_schema_version() {
     let (catalog, _, table, _) = seeded().await;
     let before = catalog
         .read_scope()
@@ -247,11 +247,8 @@ async fn setting_a_spec_leaves_the_schema_version_alone() {
         .unwrap();
 
     let after = catalog.read_scope().await.unwrap();
-    assert_eq!(after.current_snapshot().schema_version, before);
-    assert!(
-        after.sorting_of(table).await.unwrap().is_some(),
-        "the spec landed all the same"
-    );
+    assert_eq!(after.current_snapshot().schema_version, before + 1);
+    assert!(after.sorting_of(table).await.unwrap().is_some());
 }
 
 /// The spec a verb writes is the spec DuckLake reads: it appears in the
