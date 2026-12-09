@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use super::{InlineDirectory, Intervals};
 use crate::{
-    cache::budget::Shared,
+    cache::shared::Shared,
     catalog::{
         ReadOnlyCatalog, RecentRow, TableId, handle::inline_scan::InlineRowSource,
         inline::InlineRow, projection,
@@ -30,8 +30,9 @@ impl ReadOnlyCatalog {
         table: TableId,
         head: HeadValue,
     ) -> Result<(Shared<InlineDirectory>, Option<ScannedChunks>)> {
-        let cached =
-            super::lookup(&self.row_lookups.inline, table).filter(|held| held.head == head);
+        let cached = self
+            .inline_directory(table)
+            .filter(|held| held.head == head);
         if let Some(directory) = cached {
             return Ok((directory, None));
         }
@@ -49,7 +50,7 @@ impl ReadOnlyCatalog {
                         .map(|locator| (locator.row_id_start(), locator.row_id_end(), *locator)),
                 ),
             });
-            super::install(&self.row_lookups.inline, table, directory.clone());
+            self.install_inline_directory(table, directory.clone());
             return Ok((directory, None));
         }
         self.row_lookups.note_inline_directory_built();
@@ -200,7 +201,7 @@ impl ReadOnlyCatalog {
                 .await?
             }
         };
-        super::install(&self.row_lookups.inline, table, directory);
+        self.install_inline_directory(table, directory);
         Ok(result)
     }
 

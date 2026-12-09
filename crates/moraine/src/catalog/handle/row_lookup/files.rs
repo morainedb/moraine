@@ -15,7 +15,7 @@ use tracing::{debug, warn};
 
 use super::{FileDirectory, Intervals};
 use crate::{
-    cache::budget::Shared,
+    cache::shared::Shared,
     catalog::{
         CatalogSnapshot, DataFileId, DataFileInfo, ReadOnlyCatalog, TableId,
         snapshot::data_file_info,
@@ -422,7 +422,7 @@ impl ReadOnlyCatalog {
             table,
             stats: None,
         };
-        super::lookup(&self.row_lookups.files, table)?.retained_summary(&scope, file)
+        self.file_directory(table)?.retained_summary(&scope, file)
     }
 
     pub(in crate::catalog::handle) async fn locate_files(
@@ -445,7 +445,8 @@ impl ReadOnlyCatalog {
             stats: snapshot.file_column_stats.get(&table.get()),
         };
 
-        let held = super::lookup(&self.row_lookups.files, table)
+        let held = self
+            .file_directory(table)
             .filter(|directory| directory.built_under(&scope));
         if let Some(directory) = &held {
             directory.note_lookup();
@@ -462,7 +463,7 @@ impl ReadOnlyCatalog {
                         .await,
                 );
                 drop(previous);
-                super::install(&self.row_lookups.files, table, directory.clone());
+                self.install_file_directory(table, directory.clone());
                 directory
             }
         };

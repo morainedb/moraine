@@ -153,11 +153,11 @@ async fn warm_table() -> WarmTable {
 async fn file_lookups_remain_correct_without_directory_retention() {
     let warm = warm_table().await;
     let expected = warm.locate(vec![4, 10, 50]).await;
-    let held = super::super::lookup(&warm.catalog.row_lookups.files, warm.table).unwrap();
-    *warm.catalog.row_lookups.files.write().unwrap() = super::super::Directories::new(0);
+    let held = warm.catalog.file_directory(warm.table).unwrap();
+    warm.catalog.stop_retaining_directories();
 
     assert_eq!(warm.locate(vec![4, 10, 50]).await, expected);
-    assert!(super::super::lookup(&warm.catalog.row_lookups.files, warm.table).is_none());
+    assert!(warm.catalog.file_directory(warm.table).is_none());
     assert_eq!(held.place(&[4]).0[&4], vec![warm.ids[1]]);
     warm.catalog.close().await.unwrap();
 }
@@ -167,7 +167,7 @@ async fn file_lookups_remain_correct_without_directory_retention() {
 #[tokio::test]
 async fn retained_summaries_preserve_positions_and_validate_the_source() {
     let warm = warm_table().await;
-    let directory = super::super::lookup(&warm.catalog.row_lookups.files, warm.table).unwrap();
+    let directory = warm.catalog.file_directory(warm.table).unwrap();
     let file = warm
         .catalog
         .materialized()
@@ -244,7 +244,7 @@ async fn retained_permuted_summaries_survive_parquet_eviction() {
         .locate_row_ids(Some(store.clone()), "", table, vec![0, 198])
         .await
         .unwrap();
-    let directory = super::super::lookup(&catalog.row_lookups.files, table).unwrap();
+    let directory = catalog.file_directory(table).unwrap();
     let file = catalog
         .materialized()
         .await
@@ -897,7 +897,7 @@ async fn row_candidates_page_the_file_inventory() {
         found.iter().map(|row| row.data_file_id).collect::<Vec<_>>(),
         vec![Some(ids[0]), Some(ids[150]), Some(ids[299])]
     );
-    let retained = super::super::lookup(&catalog.row_lookups.files, table).unwrap();
+    let retained = catalog.file_directory(table).unwrap();
     assert!(
         retained.files.len() <= 128,
         "retained {} file descriptors",

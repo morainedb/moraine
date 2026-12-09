@@ -5,6 +5,8 @@
 
 mod census;
 mod handle;
+
+pub(crate) use handle::cache::{occupancy as lookup_occupancy, settle as settle_lookup_capacity};
 pub(crate) mod index_policy;
 pub(crate) mod inline;
 pub(crate) mod projection;

@@ -1,12 +1,8 @@
-//! Bounded probe results shared by read scopes at the same store revision.
+//! Probe results shared by read scopes at the same store revision.
 
 use std::ops::Bound;
 
-use super::revision_memo::RevisionMemo;
-use crate::{IndexId, TableId, cache::budget::Shared, store::index_encoding::CanonicalKey};
-
-const CAPACITY: usize = 8 * 1024 * 1024;
-const MAX_ENTRIES: usize = 4096;
+use crate::{IndexId, TableId, cache::shared::Shared, store::index_encoding::CanonicalKey};
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) enum Probe {
@@ -34,80 +30,6 @@ impl Probe {
     }
 }
 
-pub(super) struct IndexProbeCache(RevisionMemo<(IndexId, Probe), Vec<u64>>);
-
-#[cfg(test)]
-impl Default for IndexProbeCache {
-    fn default() -> Self {
-        Self(RevisionMemo::new(CAPACITY, MAX_ENTRIES))
-    }
-}
-
-impl IndexProbeCache {
-    pub(super) fn shared() -> Self {
-        Self(RevisionMemo::shared(CAPACITY, MAX_ENTRIES))
-    }
-
-    pub(super) fn estimated_bytes(&self) -> u64 {
-        self.0.estimated_bytes()
-    }
-
-    pub(super) fn get(
-        &self,
-        revision: u64,
-        table: TableId,
-        index: IndexId,
-        probe: &Probe,
-    ) -> Option<Shared<Vec<u64>>> {
-        let rows = self.0.get_matching(
-            revision,
-            table,
-            &(index, probe),
-            |(candidate_index, candidate)| *candidate_index == index && candidate == probe,
-        )?;
-        tracing::debug!(
-            table_id = table.get(),
-            index_id = index.get(),
-            reused_rows = rows.len(),
-            reused_row_bytes = rows.len().saturating_mul(size_of::<u64>()),
-            "index probe reused"
-        );
-        Some(rows)
-    }
-
-    #[cfg(test)]
-    pub(super) fn put(
-        &self,
-        revision: u64,
-        table: TableId,
-        index: IndexId,
-        probe: Probe,
-        rows: &[u64],
-    ) {
-        let probe_bytes = probe.bytes();
-        let bytes = probe_bytes
-            .saturating_add(size_of::<Vec<u64>>())
-            .saturating_add(size_of_val(rows));
-        if !self.0.can_hold(bytes) {
-            return;
-        }
-        self.0.put_cloned(
-            revision,
-            table,
-            (index, probe),
-            rows,
-            probe_bytes,
-            size_of_val(rows),
-        );
-        tracing::debug!(
-            table_id = table.get(),
-            index_id = index.get(),
-            retained_bytes = self.estimated_bytes(),
-            "index probe cached"
-        );
-    }
-}
-
 impl super::ReadOnlyCatalog {
     pub(super) async fn scoped_probe(
         &self,
@@ -118,10 +40,17 @@ impl super::ReadOnlyCatalog {
     ) -> crate::Result<Shared<Vec<u64>>> {
         let revision = self.pinned_revision();
         if let Some(revision) = revision
-            && let Some(rows) = self.index_probes.get(revision, table, index, &probe)
+            && let Some(rows) = self.retained.index_probe(revision, table, index, &probe)
         {
+            tracing::debug!(
+                table_id = table.get(),
+                index_id = index.get(),
+                reused_rows = rows.len(),
+                "index probe reused"
+            );
             return Ok(rows);
         }
+
         let rows = Shared::new(read().await?);
         tracing::debug!(
             table_id = table.get(),
@@ -129,16 +58,13 @@ impl super::ReadOnlyCatalog {
             "index probe resolved"
         );
         if let Some(revision) = revision {
-            let bytes = rows.capacity().saturating_mul(size_of::<u64>());
-            let probe_bytes = probe.bytes();
-            self.index_probes.0.put(
-                revision,
-                table,
-                (index, probe),
-                rows.clone(),
-                probe_bytes,
-                bytes,
-            );
+            let bytes = probe
+                .bytes()
+                .saturating_add(size_of::<Vec<u64>>())
+                .saturating_add(Shared::<Vec<u64>>::overhead())
+                .saturating_add(rows.capacity().saturating_mul(size_of::<u64>()));
+            self.retained
+                .put_index_probe(revision, table, index, probe, rows.clone(), bytes);
         }
         Ok(rows)
     }
@@ -146,25 +72,44 @@ impl super::ReadOnlyCatalog {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::ops::Bound;
 
+    use super::{CanonicalKey, Probe};
+    use crate::{IndexId, TableId, cache::shared::Shared, catalog::handle::cache::CatalogCache};
+
+    const ROWS: usize = 8 * 1024 * 1024;
+
+    fn put(cache: &CatalogCache, revision: u64, probe: &Probe, rows: Vec<u64>) {
+        let bytes = probe.bytes() + size_of_val(rows.as_slice());
+        cache.put_index_probe(
+            revision,
+            TableId::new(1),
+            IndexId::new(1),
+            probe.clone(),
+            Shared::new(rows),
+            bytes,
+        );
+    }
+
+    /// Two hits on one probe read the same allocation.
     #[test]
     fn cache_hits_share_the_row_allocation() {
-        let cache = IndexProbeCache::default();
+        let cache = CatalogCache::default();
         let probe = Probe::Many(vec![]);
-        cache.put(1, TableId::new(1), IndexId::new(1), probe.clone(), &[1, 2]);
+        put(&cache, 1, &probe, vec![1, 2]);
         let first = cache
-            .get(1, TableId::new(1), IndexId::new(1), &probe)
+            .index_probe(1, TableId::new(1), IndexId::new(1), &probe)
             .unwrap();
         let second = cache
-            .get(1, TableId::new(1), IndexId::new(1), &probe)
+            .index_probe(1, TableId::new(1), IndexId::new(1), &probe)
             .unwrap();
         assert_eq!(first.as_ptr(), second.as_ptr());
     }
 
+    /// Every probe mode is found again by an equal probe.
     #[test]
-    fn borrowed_probes_find_every_owned_mode() {
-        let cache = IndexProbeCache::default();
+    fn every_probe_mode_is_found_again() {
+        let cache = CatalogCache::default();
         let key = CanonicalKey::empty();
         let probes = [
             Probe::Many(vec![key.clone()]),
@@ -177,50 +122,69 @@ mod tests {
             Probe::Limited(Box::new(Probe::Many(vec![])), 2),
         ];
         for (position, probe) in probes.iter().enumerate() {
-            cache.put(
-                1,
-                TableId::new(1),
-                IndexId::new(1),
-                probe.clone(),
-                &[position as u64],
-            );
+            put(&cache, 1, probe, vec![position as u64]);
         }
         for (position, probe) in probes.iter().enumerate() {
-            assert_eq!(
-                cache.get(1, TableId::new(1), IndexId::new(1), probe),
-                Some(Shared::new(vec![position as u64]))
-            );
+            let rows = cache
+                .index_probe(1, TableId::new(1), IndexId::new(1), probe)
+                .unwrap();
+            assert_eq!(*rows, vec![position as u64]);
         }
     }
 
+    /// A revision, table, index, or mode that differs is a different entry,
+    /// and two catalogs over one cache do not read each other's.
     #[test]
-    fn identities_modes_and_eviction_do_not_alias() {
-        let cache = IndexProbeCache::default();
+    fn revisions_tables_modes_and_catalogs_do_not_alias() {
+        let cache = CatalogCache::default();
         let table = TableId::new(1);
         let index = IndexId::new(1);
         let probe = Probe::Many(vec![]);
-        cache.put(1, table, index, probe.clone(), &[7]);
+        put(&cache, 1, &probe, vec![7]);
         assert_eq!(
-            cache.get(1, table, index, &probe),
-            Some(Shared::new(vec![7]))
+            *cache.index_probe(1, table, index, &probe).unwrap(),
+            vec![7]
         );
-        assert_eq!(cache.get(2, table, index, &probe), None);
-        assert_eq!(cache.get(1, TableId::new(2), index, &probe), None);
-        assert_eq!(cache.get(1, table, IndexId::new(2), &probe), None);
-        assert_eq!(
-            cache.get(
-                1,
-                table,
-                index,
-                &Probe::Range(Bound::Unbounded, Bound::Unbounded, false)
-            ),
-            None
+        assert!(cache.index_probe(2, table, index, &probe).is_none());
+        assert!(
+            cache
+                .index_probe(1, TableId::new(2), index, &probe)
+                .is_none()
         );
-        let rows = vec![0; CAPACITY / 16];
-        cache.put(2, table, index, probe.clone(), &rows);
-        cache.put(3, table, index, probe.clone(), &rows);
-        assert_eq!(cache.get(1, table, index, &probe), None);
-        assert!(cache.estimated_bytes() <= CAPACITY as u64);
-        assert_eq!(cache.get(3, table, index, &probe), Some(Shared::new(rows)));
+        assert!(
+            cache
+                .index_probe(1, table, IndexId::new(2), &probe)
+                .is_none()
+        );
+        assert!(
+            cache
+                .index_probe(
+                    1,
+                    table,
+                    index,
+                    &Probe::Range(Bound::Unbounded, Bound::Unbounded, false)
+                )
+                .is_none()
+        );
+        assert!(
+            CatalogCache::default()
+                .index_probe(1, table, index, &probe)
+                .is_none()
+        );
+    }
+
+    /// The oldest entry leaves when a later one does not fit.
+    #[test]
+    fn a_full_cache_evicts_its_oldest_entry() {
+        let cache = CatalogCache::with_capacity(ROWS / 4);
+        let table = TableId::new(1);
+        let index = IndexId::new(1);
+        let probe = Probe::Many(vec![]);
+        put(&cache, 1, &probe, vec![0; ROWS / 64]);
+        put(&cache, 2, &probe, vec![0; ROWS / 64]);
+        put(&cache, 3, &probe, vec![0; ROWS / 64]);
+        assert!(cache.index_probe(1, table, index, &probe).is_none());
+        assert!(cache.index_probe(3, table, index, &probe).is_some());
+        assert!(cache.retained_bytes() <= (ROWS / 4) as u64);
     }
 }

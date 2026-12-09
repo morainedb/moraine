@@ -2,6 +2,7 @@
 //! through.
 
 mod backfill;
+pub(crate) mod cache;
 mod index_build;
 mod index_lookup;
 mod index_predicate;
@@ -17,7 +18,6 @@ mod maintenance;
 mod memory_fixture;
 mod migration_store;
 mod mutations;
-mod revision_memo;
 mod row_location;
 mod row_lookup;
 use crate::transaction::table_read;
@@ -748,16 +748,6 @@ pub type CommitMember<'a> = &'a (
 > + Sync
     );
 
-/// Ceilings for the per-revision memos beside the probe cache: located
-/// candidates are a few tens of bytes per row; a deletion ledger can run to
-/// hundreds of thousands of positions.
-const LOCATED_MEMO_BYTES: usize = 8 * 1024 * 1024;
-/// Positions are eight bytes a row, held for both halves of one located
-/// change rather than for a table's history.
-const POSITIONED_MEMO_BYTES: usize = 8 * 1024 * 1024;
-const LEDGER_MEMO_BYTES: usize = 32 * 1024 * 1024;
-const MEMO_ENTRIES: usize = 4096;
-
 /// The read surface of a moraine catalog: cheap to clone, drives every
 /// read. This is what a read-only attach hands back, and what a
 /// read-write [`Catalog`] derefs to.
@@ -802,27 +792,8 @@ pub struct ReadOnlyCatalog {
     reads: Arc<ReadTally>,
     cache: Arc<CacheCounters>,
     data_reads: Arc<data_file::DataStoreCounters>,
-    row_lookups: Arc<row_lookup::RowLookupCache>,
-    index_probes: Arc<index_probe_cache::IndexProbeCache>,
-    /// The exact positions a request's rows sit at, keyed by the rows asked
-    /// for; the scan and the deletion of one located change position once.
-    positioned_files: Arc<
-        revision_memo::RevisionMemo<
-            row_location::PositioningKey,
-            Vec<row_location::PositionedFile>,
-        >,
-    >,
-    /// The file candidates a resolved probe's row ids located, keyed by
-    /// those ids; a rebind at the same revision locates nothing twice.
-    located_rows: Arc<revision_memo::RevisionMemo<Vec<u64>, Vec<crate::catalog::FileRowCandidate>>>,
-    /// A table's committed inlined deletions by data file, read once per
-    /// revision however many scans a statement opens.
-    inlined_file_deletes: Arc<
-        revision_memo::RevisionMemo<
-            u64,
-            std::collections::HashMap<u64, std::collections::HashSet<u64>>,
-        >,
-    >,
+    row_lookups: Arc<row_lookup::RowLookupCounters>,
+    retained: Arc<cache::CatalogCache>,
     location: Arc<StoreLocation>,
     projections: Arc<std::sync::RwLock<ProjectionCache>>,
     commits: Arc<commit::Coalescer>,
@@ -904,17 +875,13 @@ impl ReadOnlyCatalog {
         self.cache.tally()
     }
 
-    /// Estimated bytes in bounded row directories and scoped probe results,
-    /// outside the process-shared block-cache allowance. Catalog descriptors
-    /// are operation-owned. Shared allocations can be counted twice.
+    /// Bytes this catalog's entries hold in the shared lookup cache: its row
+    /// and inline directories, index probes, located rows, positioned files,
+    /// and inlined deletions. A value a reader still holds after its entry
+    /// was evicted is not counted. Catalog descriptors are operation-owned.
     #[must_use]
     pub fn projection_bytes(&self) -> u64 {
-        self.row_lookups
-            .estimated_bytes()
-            .saturating_add(self.index_probes.estimated_bytes())
-            .saturating_add(self.located_rows.estimated_bytes())
-            .saturating_add(self.positioned_files.estimated_bytes())
-            .saturating_add(self.inlined_file_deletes.estimated_bytes())
+        self.retained.retained_bytes()
     }
 
     /// Logical memory attributed to this catalog and the process-shared caches.
@@ -1512,20 +1479,8 @@ impl Catalog {
                 reads: Arc::new(ReadTally::default()),
                 cache,
                 data_reads: Arc::default(),
-                row_lookups: Arc::new(row_lookup::RowLookupCache::shared()),
-                index_probes: Arc::new(index_probe_cache::IndexProbeCache::shared()),
-                located_rows: Arc::new(revision_memo::RevisionMemo::shared(
-                    LOCATED_MEMO_BYTES,
-                    MEMO_ENTRIES,
-                )),
-                positioned_files: Arc::new(revision_memo::RevisionMemo::shared(
-                    POSITIONED_MEMO_BYTES,
-                    MEMO_ENTRIES,
-                )),
-                inlined_file_deletes: Arc::new(revision_memo::RevisionMemo::shared(
-                    LEDGER_MEMO_BYTES,
-                    MEMO_ENTRIES,
-                )),
+                row_lookups: Arc::default(),
+                retained: Arc::default(),
                 commits: Arc::new(commit::Coalescer::new(
                     Arc::clone(&projections),
                     durability,
@@ -1854,20 +1809,8 @@ impl Catalog {
             reads: Arc::new(ReadTally::default()),
             cache,
             data_reads: Arc::default(),
-            row_lookups: Arc::new(row_lookup::RowLookupCache::shared()),
-            index_probes: Arc::new(index_probe_cache::IndexProbeCache::shared()),
-            located_rows: Arc::new(revision_memo::RevisionMemo::shared(
-                LOCATED_MEMO_BYTES,
-                MEMO_ENTRIES,
-            )),
-            positioned_files: Arc::new(revision_memo::RevisionMemo::shared(
-                POSITIONED_MEMO_BYTES,
-                MEMO_ENTRIES,
-            )),
-            inlined_file_deletes: Arc::new(revision_memo::RevisionMemo::shared(
-                LEDGER_MEMO_BYTES,
-                MEMO_ENTRIES,
-            )),
+            row_lookups: Arc::default(),
+            retained: Arc::default(),
             commits: Arc::new(commit::Coalescer::new(
                 Arc::clone(&projections),
                 commit::CommitDurability::OnFlushInterval,

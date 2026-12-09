@@ -1,7 +1,7 @@
 //! Snapshot-scoped directories for selective row lookups.
 
 use std::sync::{
-    Arc, RwLock,
+    Arc,
     atomic::{AtomicU32, AtomicU64, Ordering},
 };
 
@@ -14,18 +14,14 @@ use crate::{
     store::{inline::InlineChunkLocator, proto::HeadValue},
 };
 
-mod directories;
 pub(super) mod files;
 pub(super) mod inline;
 
-use directories::{Directories, Directory};
+use crate::cache::shared::Shared;
 
-use crate::cache::budget::Shared;
-
-#[cfg_attr(test, derive(Default))]
-pub(super) struct RowLookupCache {
-    files: RwLock<Directories<FileDirectory>>,
-    inline: RwLock<Directories<InlineDirectory>>,
+/// What the row lookup paths did, for a test to assert they did it once.
+#[derive(Default)]
+pub(super) struct RowLookupCounters {
     /// Files sent for a summary read while building or refreshing a file
     /// directory.
     summarized_files: AtomicU64,
@@ -37,18 +33,7 @@ pub(super) struct RowLookupCache {
     summary_probes: AtomicU64,
 }
 
-impl RowLookupCache {
-    pub(super) fn shared() -> Self {
-        Self {
-            files: RwLock::new(Directories::shared()),
-            inline: RwLock::new(Directories::shared()),
-            summarized_files: AtomicU64::new(0),
-            inline_directory_builds: AtomicU64::new(0),
-            inline_tombstone_scans: AtomicU64::new(0),
-            summary_probes: AtomicU64::new(0),
-        }
-    }
-
+impl RowLookupCounters {
     fn note_summarized(&self, files: usize) {
         self.summarized_files
             .fetch_add(u64::try_from(files).unwrap_or(u64::MAX), Ordering::Relaxed);
@@ -86,51 +71,60 @@ impl RowLookupCache {
     pub(super) fn inline_tombstone_scans(&self) -> u64 {
         self.inline_tombstone_scans.load(Ordering::Relaxed)
     }
-
-    pub(super) fn estimated_bytes(&self) -> u64 {
-        let files = self
-            .files
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let inline = self
-            .inline
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        files
-            .estimated_bytes()
-            .saturating_add(inline.estimated_bytes())
-    }
 }
 
-impl Directory for FileDirectory {
+impl FileDirectory {
     fn retained_bytes(&self) -> u64 {
         self.bytes
     }
 }
 
-impl Directory for InlineDirectory {
+impl InlineDirectory {
     fn retained_bytes(&self) -> u64 {
         (size_of::<Self>() as u64).saturating_add(self.ranges.estimated_bytes())
     }
 }
 
-fn lookup<T: Directory>(cache: &RwLock<Directories<T>>, table: TableId) -> Option<Shared<T>> {
-    cache
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(table)
+/// A directory's weight in the cache: what it retains, plus the sharing it
+/// is held behind.
+fn weight<T>(retained: u64) -> usize {
+    usize::try_from(retained).unwrap_or(usize::MAX) + Shared::<T>::overhead()
 }
 
-/// Active readers keep their directory even when it exceeds the retention
-/// limit.
-fn install<T: Directory>(cache: &RwLock<Directories<T>>, table: TableId, directory: Shared<T>) {
-    cache
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(table, directory);
+impl super::ReadOnlyCatalog {
+    pub(super) fn file_directory(&self, table: TableId) -> Option<Shared<FileDirectory>> {
+        self.retained.file_directory(table)
+    }
+
+    /// Active readers keep their directory even when a later one displaces
+    /// it.
+    pub(super) fn install_file_directory(&self, table: TableId, directory: Shared<FileDirectory>) {
+        let bytes = weight::<FileDirectory>(directory.retained_bytes());
+        self.retained.put_file_directory(table, directory, bytes);
+    }
+
+    pub(super) fn inline_directory(&self, table: TableId) -> Option<Shared<InlineDirectory>> {
+        self.retained.inline_directory(table)
+    }
+
+    pub(super) fn install_inline_directory(
+        &self,
+        table: TableId,
+        directory: Shared<InlineDirectory>,
+    ) {
+        let bytes = weight::<InlineDirectory>(directory.retained_bytes());
+        self.retained.put_inline_directory(table, directory, bytes);
+    }
+
+    /// Retains no directory from here on, so a test can prove a lookup
+    /// correct without one.
+    #[cfg(test)]
+    pub(super) fn stop_retaining_directories(&self) {
+        self.retained.stop_retaining();
+    }
 }
 
-struct FileDirectory {
+pub(super) struct FileDirectory {
     identity: CacheIdentity,
     data_prefix: String,
     table_prefix: String,
@@ -157,7 +151,7 @@ struct FileDirectory {
     bytes: u64,
 }
 
-struct InlineDirectory {
+pub(super) struct InlineDirectory {
     head: HeadValue,
     ranges: Intervals<InlineChunkLocator>,
 }

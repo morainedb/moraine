@@ -4,8 +4,8 @@
 //! Three caches draw on it. The block cache in `store::block_cache` holds
 //! SlateDB blocks and SST metadata per store. The Parquet cache in
 //! `data_file::parquet_cache` holds parsed Parquet footers and row
-//! summaries. Lookup retention in `catalog::handle` holds decoded results
-//! at one store revision under [`budget::Budget`].
+//! summaries. The catalog cache in `catalog::handle::cache` holds the
+//! decoded results a statement looks up again.
 
 use std::{
     path::{Path, PathBuf},
@@ -21,9 +21,13 @@ use foyer::{
 };
 use tracing::{info, warn};
 
-use crate::{data_file, store::block_cache};
+use crate::{
+    catalog::{lookup_occupancy, settle_lookup_capacity},
+    data_file,
+    store::block_cache,
+};
 
-pub(crate) mod budget;
+pub(crate) mod shared;
 pub(crate) mod tally;
 
 pub(crate) use tally::{
@@ -32,14 +36,6 @@ pub(crate) use tally::{
 pub use tally::{
     CacheStatus, CacheTally, MemoryTally, ObjectStoreTally, RowSummaryOccupancy, cache_tally,
 };
-
-static LOOKUP_BUDGET: std::sync::OnceLock<Arc<budget::Budget>> = std::sync::OnceLock::new();
-
-pub(crate) fn lookup_budget() -> Arc<budget::Budget> {
-    Arc::clone(
-        LOOKUP_BUDGET.get_or_init(|| budget::Budget::new(CacheConfig::default().lookup_share())),
-    )
-}
 
 /// Memory the cache takes when no budget is configured: SlateDB's
 /// single-store default (512 MiB of blocks, 128 MiB of metadata).
@@ -75,7 +71,7 @@ pub(crate) fn disk_cache_block_size(capacity: u64) -> u64 {
 /// later stores share what it built, whatever they ask for.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct CacheConfig {
-    /// Memory budget across block, Parquet, and lookup retention.
+    /// Memory budget across the block, Parquet, and catalog caches.
     pub(crate) memory: Option<u64>,
     /// The block slot's disk device, when one is configured.
     pub(crate) dir: Option<PathBuf>,
@@ -111,7 +107,7 @@ impl CacheConfig {
 
     /// The Parquet slot's bytes out of `budget`: the share asked for, or
     /// the standing one an eightieth wide. Both come out of the budget, so
-    /// lookup retention and the two slots always sum to it.
+    /// the catalog cache and the two slots always sum to it.
     fn parquet_share(&self, budget: u64) -> u64 {
         match self.parquet_percent {
             Some(percent) => {
@@ -201,7 +197,7 @@ pub(crate) fn eviction_config() -> LruConfig {
 /// Applies the first attach's sizing to the process: the Parquet
 /// allowance, and where the Parquet cache keeps its disk tier.
 pub(crate) async fn settle(config: &CacheConfig) {
-    LOOKUP_BUDGET.get_or_init(|| budget::Budget::new(config.lookup_share()));
+    settle_lookup_capacity(config);
     let (parquet_metadata_bytes, shared_bytes) = config.slots();
     PARQUET_METADATA_MEMORY.store(parquet_metadata_bytes, Ordering::Relaxed);
     let (parquet_disk, _) = config.disk_slots();
@@ -312,6 +308,7 @@ pub fn cache_status() -> CacheStatus {
     };
     let (_, shared_bytes) = blocks.settled.slots();
     let (parquet_capacity, parquet_usage) = data_file::parquet_occupancy();
+    let (lookup_capacity, lookup_bytes) = lookup_occupancy();
 
     CacheStatus {
         attached_stores: blocks.attached_stores,
@@ -329,8 +326,8 @@ pub fn cache_status() -> CacheStatus {
         parquet_metadata_capacity_bytes: parquet_capacity,
         parquet_metadata_occupancy_bytes: parquet_usage,
         parquet_metadata_evictions: PARQUET_METADATA_EVICTIONS.load(Ordering::Relaxed),
-        lookup_capacity_bytes: blocks.settled.lookup_share(),
-        lookup_occupancy_bytes: lookup_budget().used(),
+        lookup_capacity_bytes: lookup_capacity,
+        lookup_occupancy_bytes: lookup_bytes,
         row_summaries: data_file::row_summary_occupancy(),
     }
 }
@@ -438,7 +435,7 @@ mod tests {
         assert_eq!(metadata_shortfall(625_189_215, 625_189_215), None);
         assert_eq!(metadata_shortfall(625_189_215, 850_604_851), None);
 
-        // Metadata protection covers 90% of the block share after lookup retention.
+        // Metadata protection covers 90% of the block share after the catalog cache.
         let (_, shared) = CacheConfig::default().slots();
         assert_eq!(
             metadata_shortfall(625_189_215, metadata_ceiling(shared)),

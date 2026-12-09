@@ -7,10 +7,10 @@ use std::{
 
 use bytes::Bytes;
 
-use crate::{
-    Error, Result,
-    cache::budget::{Budget, Charge},
-};
+use crate::{Error, Result};
+
+pub(crate) mod budget;
+use budget::{Budget, Charge};
 
 /// The process's memory budgets, in bytes. A budget left `None` comes from
 /// its `MORAINE_*_BYTES` environment variable, then its default.
@@ -256,8 +256,7 @@ pub(crate) fn read_bytes(reader: &mut impl std::io::Read) -> std::io::Result<Byt
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::cache::budget::Budget;
+    use super::{budget::Budget, *};
 
     #[test]
     fn byte_slices_retain_admission_until_the_last_owner_drops() {

@@ -78,12 +78,12 @@ async fn inline_lookups_preserve_tombstones_without_directory_retention() {
     let catalog = Catalog::open(store, CatalogOptions::default())
         .await
         .unwrap();
-    *catalog.row_lookups.inline.write().unwrap() = super::super::Directories::new(0);
+    catalog.stop_retaining_directories();
     for _ in 0..2 {
         assert!(catalog.recent_row(table, 1).await.unwrap().is_some());
         assert!(catalog.recent_row(table, 2).await.unwrap().is_none());
         assert!(catalog.recent_row(table, 4).await.unwrap().is_some());
-        assert!(super::super::lookup(&catalog.row_lookups.inline, table).is_none());
+        assert!(catalog.inline_directory(table).is_none());
     }
     catalog.close().await.unwrap();
 }
@@ -210,7 +210,7 @@ async fn manifest_reader_caches_only_a_stable_inline_directory() {
         assert!(reader.recent_row(table, 2).await.unwrap().is_none());
         assert!(reader.recent_row(table, 999).await.unwrap().is_none());
     }
-    assert!(super::super::lookup(&reader.row_lookups.inline, table).is_some());
+    assert!(reader.inline_directory(table).is_some());
     reader.close().await.unwrap();
 }
 async fn remove_middle_chunk(
