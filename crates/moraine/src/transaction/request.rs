@@ -1315,38 +1315,37 @@ impl StageOnto for RequestMember<'_> {
         };
         let mut resolved = Resolved::default();
         let result = replay(self.request, &mut transaction, &mut resolved).await;
-        if result.is_ok() && baseline < head_before {
+        if result.is_ok() {
             let ours = ChangeSet::from_operations(transaction.inner.operations());
-            if !ours.is_empty()
-                && let Some(winner) = commit::conflicting_change_between(
+            if !ours.is_empty() {
+                // Members staged earlier onto this batch commit ahead of the
+                // request but are not in the store yet, so the scan below
+                // cannot see them. The baseline precedes every one of them:
+                // any overlap is a conflict.
+                if batch
+                    .change_sets()
+                    .iter()
+                    .any(|theirs| inputs.conflicts(&ours, theirs))
+                {
+                    return Ok(Staging::Declined(Error::CommitConflict(
+                        "commit conflict: a commit ahead of this request in the same batch \
+                         changed state this request read or wrote"
+                            .into(),
+                    )));
+                }
+                if let Some(winner) = commit::conflicting_change_between(
                     batch.db_tx.handle(),
                     baseline,
                     head_before,
                     |theirs| inputs.conflicts(&ours, theirs),
                 )
                 .await?
-            {
-                return Ok(Staging::Declined(Error::CommitConflict(format!(
-                    "commit conflict: snapshot {winner} changed state this request read or wrote"
-                ))));
-            }
-        }
-        // Members staged earlier onto this batch commit ahead of this request
-        // but are not in the store yet, so the scan above cannot see them.
-        // The baseline precedes every one of them: any overlap is a conflict.
-        if result.is_ok() && !batch.change_sets().is_empty() {
-            let ours = ChangeSet::from_operations(transaction.inner.operations());
-            if !ours.is_empty()
-                && batch
-                    .change_sets()
-                    .iter()
-                    .any(|theirs| inputs.conflicts(&ours, theirs))
-            {
-                return Ok(Staging::Declined(Error::CommitConflict(
-                    "commit conflict: a commit ahead of this request in the same batch changed \
-                     state this request read or wrote"
-                        .into(),
-                )));
+                {
+                    return Ok(Staging::Declined(Error::CommitConflict(format!(
+                        "commit conflict: snapshot {winner} changed state this request read or \
+                         wrote"
+                    ))));
+                }
             }
         }
 

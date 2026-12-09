@@ -291,7 +291,7 @@ falls to zero.
 Members stage in order against a premise folded forward from the member before
 them, so member `i` allocates ids and detects name collisions against
 everything members `1..i` did. A verb closure reads that premise, so it cannot
-conflict with an earlier member. A `CommitRequest` read at its baseline
+conflict with an earlier member. A `CommitRequest` reads at its baseline
 instead, which precedes every member staged before it, and the scan of landed
 commits cannot see members that have not landed. A request therefore also
 classifies itself against the change sets of the members before it
