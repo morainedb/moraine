@@ -277,3 +277,34 @@ fn measure_conflict_check_by_retained_snapshots() {
         println!("{retained:>9} {per_check_ms:>12.2} {gets:>8}");
     }
 }
+
+/// A second scan of one table replays the decoded file list the first
+/// left behind, and reads the same rows from it.
+#[test]
+#[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
+fn a_repeated_table_scan_replays_its_decoded_file_list() {
+    let directory = TempDir::new("replayed-file-list");
+    let data = TempDir::new("replayed-file-list-data");
+    let output = run_ducklake_sql(
+        directory.path(),
+        data.path(),
+        "CREATE TABLE lake.main.t (i BIGINT);
+         INSERT INTO lake.main.t SELECT * FROM range(4096);
+         SELECT 'rows', count(*) FROM lake.main.t WHERE i = 7;
+         SELECT 'rows', count(*) FROM lake.main.t WHERE i = 7;
+         SELECT 'replayed', file_list_hits > 0 FROM moraine_cache_tally('lake');",
+    );
+
+    assert_eq!(
+        output
+            .lines()
+            .filter(|line| line.contains("rows,1"))
+            .count(),
+        2,
+        "both scans read the one matching row:\n{output}"
+    );
+    assert!(
+        has_line(&output, "replayed,true"),
+        "the second scan replayed no file list:\n{output}"
+    );
+}

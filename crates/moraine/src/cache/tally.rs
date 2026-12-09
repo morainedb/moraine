@@ -33,6 +33,12 @@ pub struct CacheTally {
     pub metadata_disk_hits: u64,
     /// As [`metadata_disk_hits`](Self::metadata_disk_hits), for data blocks.
     pub block_disk_hits: u64,
+    /// Table-scoped metadata scans replayed from a decoded file list the
+    /// catalog cache held.
+    pub file_list_hits: u64,
+    /// Table-scoped metadata scans that walked the store because no
+    /// decoded file list stood for them.
+    pub file_list_misses: u64,
     /// Lookups the cache itself failed, which read through rather than
     /// failing the caller.
     pub errors: u64,
@@ -181,6 +187,10 @@ impl CacheTally {
                 .metadata_disk_hits
                 .saturating_sub(before.metadata_disk_hits),
             block_disk_hits: self.block_disk_hits.saturating_sub(before.block_disk_hits),
+            file_list_hits: self.file_list_hits.saturating_sub(before.file_list_hits),
+            file_list_misses: self
+                .file_list_misses
+                .saturating_sub(before.file_list_misses),
             errors: self.errors.saturating_sub(before.errors),
         }
     }
@@ -265,6 +275,8 @@ pub(crate) struct CacheCounters {
     block_misses: AtomicU64,
     metadata_disk_hits: AtomicU64,
     block_disk_hits: AtomicU64,
+    file_list_hits: AtomicU64,
+    file_list_misses: AtomicU64,
     errors: AtomicU64,
     main_gets: AtomicU64,
     main_get_nanoseconds: AtomicU64,
@@ -316,6 +328,20 @@ impl CacheCounters {
         .fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Counts one table-scoped metadata scan against the decoded file
+    /// list it either replayed or had to rebuild, for this store and the
+    /// process.
+    pub(crate) fn record_file_list(&self, hit: bool) {
+        for counters in [self, COUNTERS.as_ref()] {
+            if hit {
+                &counters.file_list_hits
+            } else {
+                &counters.file_list_misses
+            }
+            .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     pub(crate) fn tally(&self) -> CacheTally {
         CacheTally {
             metadata_hits: self.metadata_hits.load(Ordering::Relaxed),
@@ -324,6 +350,8 @@ impl CacheCounters {
             block_misses: self.block_misses.load(Ordering::Relaxed),
             metadata_disk_hits: self.metadata_disk_hits.load(Ordering::Relaxed),
             block_disk_hits: self.block_disk_hits.load(Ordering::Relaxed),
+            file_list_hits: self.file_list_hits.load(Ordering::Relaxed),
+            file_list_misses: self.file_list_misses.load(Ordering::Relaxed),
             errors: self.errors.load(Ordering::Relaxed),
         }
     }

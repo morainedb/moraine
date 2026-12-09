@@ -773,6 +773,36 @@ fn delete_delete_conflicts(ours: &ChangeSet, theirs: &ChangeSet) -> bool {
             .is_disjoint(&theirs.deleted_data_file_ids)
 }
 
+/// Whether the commit `changes` describes could have moved `table_id`'s
+/// file list.
+pub(crate) fn may_move_file_list(changes: &str, table_id: u64) -> bool {
+    let parsed = ChangeSet::parse(changes);
+    let table_grain_data = ChangeSet {
+        inserted_tables: parsed.inserted_tables.clone(),
+        inlined_insert_tables: parsed.inlined_insert_tables.clone(),
+        file_insert_tables: parsed.file_insert_tables.clone(),
+        deleted_from_tables: parsed.deleted_from_tables.clone(),
+        inlined_delete_tables: parsed.inlined_delete_tables.clone(),
+        file_delete_tables: parsed.file_delete_tables.clone(),
+        deletes_untargeted_files: parsed.deletes_untargeted_files,
+        ..Default::default()
+    };
+    if parsed != table_grain_data {
+        return true;
+    }
+
+    [
+        &parsed.inserted_tables,
+        &parsed.inlined_insert_tables,
+        &parsed.file_insert_tables,
+        &parsed.deleted_from_tables,
+        &parsed.inlined_delete_tables,
+        &parsed.file_delete_tables,
+    ]
+    .into_iter()
+    .any(|tables| tables.contains(&table_id))
+}
+
 /// Whether two concurrent commits are a true conflict. Symmetric. Benign
 /// unless: either side has unknown changes; both touch the schema list; a
 /// common table has incompatible kinds, or deletes on both sides that meet
@@ -1441,5 +1471,38 @@ mod tests {
         ] {
             assert!(conflicts(&finished, &racing));
         }
+    }
+
+    /// A data commit naming another table leaves this table's file list
+    /// standing; one naming this table, or anything but data movement,
+    /// does not.
+    #[test]
+    fn only_data_movement_elsewhere_leaves_a_file_list_standing() {
+        let standing = |changes: &str| !may_move_file_list(changes, 7);
+
+        assert!(standing("inserted_into_table:3"));
+        assert!(standing("inlined_insert:3,deleted_from_table:4"));
+
+        assert!(!standing("inserted_into_table:7"));
+        assert!(!standing("inlined_insert:7"));
+        assert!(!standing("deleted_from_table:7"));
+        assert!(!standing("inlined_delete:7"));
+        assert!(!standing("inserted_into_table:3,deleted_from_table:7"));
+
+        // A schema change is not data movement, whichever table it names.
+        assert!(!standing("altered_table:3"));
+        assert!(!standing("dropped_table:3"));
+        assert!(!standing("created_schema:\"s1\""));
+
+        // Maintenance rewrites the files a list names, so it counts for
+        // every table and not just the one it names.
+        assert!(!standing("merge_adjacent:3"));
+        assert!(!standing("rewrite_delete:3"));
+        assert!(!standing("compacted_table:3"));
+        assert!(!standing("flushed_inlined:3"));
+
+        // A description this binary cannot account for stands for nothing.
+        assert!(!standing("something_new:3"));
+        assert!(!standing("malformed"));
     }
 }

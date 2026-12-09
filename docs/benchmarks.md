@@ -528,8 +528,13 @@ five cold processes per size sharing a cache directory:
 - Attach does not move with the file count, and nearly all of it is the
   store open. Ten times the files cost 5 ms more.
 - The plan is what grows, 36 ms to 316 ms, and the warm repeat tracks it
-  at 251 ms while issuing no object-store request at all. That cost is
-  DuckDB planning over the file list, not the catalog reading it.
+  at 251 ms while issuing no object-store request at all. Most of that is
+  the catalog handing the file list over, not DuckDB planning over it: a
+  profile of the warm repeat put about four fifths of it in the store
+  walk, the protobuf decode, the paging hops, and the records' crossing
+  of the ABI, and the rest in DuckLake's own construction and visit
+  callbacks. A replayed file list removes the first part; this row
+  predates that and has not been measured since.
 - A cold attach issues twenty catalog-store requests at either size,
   listings, head probes, and the log reader's own requests included.
 

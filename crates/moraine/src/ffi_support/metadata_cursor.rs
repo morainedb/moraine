@@ -8,8 +8,13 @@ use super::{
     TableKind, TableRecord, TableStatsRecord, ViewRecord,
 };
 use crate::{
-    Error, MemoryReservation, ReadOnlyCatalog, Result,
-    store::read::{self, EntityRecord, EntityRecordKind, OwnedEntityCursor, OwnedSnapshotCursor},
+    Error, MemoryReservation, ReadOnlyCatalog, Result, TableId,
+    cache::shared::Shared,
+    catalog::{FileRecords, ReadPoint, holds_decoded_list},
+    store::{
+        handle::OwnedReadHandle,
+        read::{self, EntityRecord, EntityRecordKind, OwnedEntityCursor, OwnedSnapshotCursor},
+    },
 };
 
 mod file_changes;
@@ -48,12 +53,30 @@ pub struct MetadataCursor {
     base_finished: bool,
     source: MetadataSource,
     pending: Option<Box<dyn Any + Send>>,
+    filling: Option<Fill>,
 }
 
 enum MetadataSource {
     Entities(OwnedEntityCursor),
     Snapshots(OwnedSnapshotCursor),
     SchemaVersions(Box<schema_versions::Cursor>),
+    /// A list the catalog held, replayed from `next` without a store read.
+    Replayed {
+        records: Shared<FileRecords>,
+        next: usize,
+    },
+}
+
+/// Records a scan is reading toward a list it holds once it reaches the
+/// end, and the working memory they occupy until then.
+struct Fill {
+    table: TableId,
+    kind: EntityRecordKind,
+    built_at: ReadPoint,
+    allowance: u64,
+    bytes: u64,
+    memory: MemoryReservation,
+    records: Vec<EntityRecord>,
 }
 
 impl MetadataSource {
@@ -78,33 +101,7 @@ impl MetadataSource {
                 OwnedSnapshotCursor::open(handle, live_bound).await?,
             ));
         }
-        let kind = match table {
-            TableKind::Schema => EntityRecordKind::Schema,
-            TableKind::Table => EntityRecordKind::Table,
-            TableKind::View | TableKind::ViewColumnTag => EntityRecordKind::View,
-            TableKind::Column | TableKind::ColumnTag => EntityRecordKind::Column,
-            TableKind::DataFile | TableKind::FilePartitionValue => EntityRecordKind::File,
-            TableKind::DeleteFile => EntityRecordKind::DeleteFile,
-            TableKind::FileColumnStats | TableKind::FileVariantStats => {
-                EntityRecordKind::FileColumnStats
-            }
-            TableKind::TableStats => EntityRecordKind::TableStats,
-            TableKind::TableColumnStats => EntityRecordKind::TableColumnStats,
-            TableKind::PartitionInfo | TableKind::PartitionColumn => EntityRecordKind::Partition,
-            TableKind::SortInfo | TableKind::SortExpression => EntityRecordKind::Sort,
-            TableKind::Macro | TableKind::MacroImpl | TableKind::MacroParameters => {
-                EntityRecordKind::Macro
-            }
-            TableKind::ColumnMapping | TableKind::NameMapping => EntityRecordKind::Mapping,
-            TableKind::FilesScheduledForDeletion => EntityRecordKind::GcFile,
-            TableKind::Tag => EntityRecordKind::Tag,
-            TableKind::Metadata => EntityRecordKind::Option,
-            _ => {
-                return Err(Error::Constraint(format!(
-                    "{table:?} does not have an entity cursor"
-                )));
-            }
-        };
+        let kind = entity_kind(table)?;
         if matches!(table, TableKind::ColumnTag | TableKind::ViewColumnTag) {
             if table_id.is_some() {
                 return Err(Error::Constraint(
@@ -140,6 +137,98 @@ impl MetadataSource {
     }
 }
 
+/// The record kind a metadata scan of `table` reads.
+fn entity_kind(table: TableKind) -> Result<EntityRecordKind> {
+    Ok(match table {
+        TableKind::Schema => EntityRecordKind::Schema,
+        TableKind::Table => EntityRecordKind::Table,
+        TableKind::View | TableKind::ViewColumnTag => EntityRecordKind::View,
+        TableKind::Column | TableKind::ColumnTag => EntityRecordKind::Column,
+        TableKind::DataFile | TableKind::FilePartitionValue => EntityRecordKind::File,
+        TableKind::DeleteFile => EntityRecordKind::DeleteFile,
+        TableKind::FileColumnStats | TableKind::FileVariantStats => {
+            EntityRecordKind::FileColumnStats
+        }
+        TableKind::TableStats => EntityRecordKind::TableStats,
+        TableKind::TableColumnStats => EntityRecordKind::TableColumnStats,
+        TableKind::PartitionInfo | TableKind::PartitionColumn => EntityRecordKind::Partition,
+        TableKind::SortInfo | TableKind::SortExpression => EntityRecordKind::Sort,
+        TableKind::Macro | TableKind::MacroImpl | TableKind::MacroParameters => {
+            EntityRecordKind::Macro
+        }
+        TableKind::ColumnMapping | TableKind::NameMapping => EntityRecordKind::Mapping,
+        TableKind::FilesScheduledForDeletion => EntityRecordKind::GcFile,
+        TableKind::Tag => EntityRecordKind::Tag,
+        TableKind::Metadata => EntityRecordKind::Option,
+        _ => {
+            return Err(Error::Constraint(format!(
+                "{table:?} does not have an entity cursor"
+            )));
+        }
+    })
+}
+
+/// The source a scan reads from, and the state to fill a list with when
+/// it reads the store.
+async fn open_source(
+    scope: &ReadOnlyCatalog,
+    handle: OwnedReadHandle,
+    table: TableKind,
+    table_id: Option<u64>,
+    live_bound: Option<u64>,
+) -> Result<(MetadataSource, Option<Fill>)> {
+    let Some((held_table, kind)) = held_list_scope(table, table_id, live_bound) else {
+        return Ok((
+            MetadataSource::open(handle, table, table_id, live_bound).await?,
+            None,
+        ));
+    };
+
+    let head =
+        ReadPoint::from(&crate::transaction::commit::read_head_value(handle.borrow()).await?);
+    if let Some(records) = scope
+        .file_records(handle.borrow(), held_table, kind, head)
+        .await?
+    {
+        if records.records().is_some() {
+            return Ok((MetadataSource::Replayed { records, next: 0 }, None));
+        }
+        // Known to outgrow the allowance, so read the store out and
+        // collect nothing.
+        return Ok((
+            MetadataSource::open(handle, table, table_id, live_bound).await?,
+            None,
+        ));
+    }
+
+    let source = MetadataSource::open(handle, table, table_id, live_bound).await?;
+    let fill = MemoryReservation::reserve(0).ok().map(|memory| Fill {
+        table: held_table,
+        kind,
+        built_at: head,
+        allowance: scope.file_records_allowance(),
+        bytes: 0,
+        memory,
+        records: Vec::new(),
+    });
+    Ok((source, fill))
+}
+
+/// The table and record kind a scan would hold a list for. A bounded
+/// scan holds none, stopping before it has every record.
+fn held_list_scope(
+    table: TableKind,
+    table_id: Option<u64>,
+    live_bound: Option<u64>,
+) -> Option<(TableId, EntityRecordKind)> {
+    let table_id = table_id?;
+    if live_bound.is_some() {
+        return None;
+    }
+    let kind = entity_kind(table).ok()?;
+    holds_decoded_list(kind).then(|| (TableId::new(table_id), kind))
+}
+
 fn visible_at(snapshot: Option<u64>, begin: u64, end: Option<u64>) -> bool {
     snapshot.is_none_or(|snapshot| begin <= snapshot && end.is_none_or(|end| snapshot < end))
 }
@@ -163,8 +252,14 @@ impl MetadataCursor {
         live_bound: Option<u64>,
     ) -> Result<Self> {
         let scope = catalog.index_read_scope().await?.reads().clone();
-        let source =
-            MetadataSource::open(scope.owned_read_handle(), table, table_id, live_bound).await?;
+        let (source, filling) = open_source(
+            &scope,
+            scope.owned_read_handle(),
+            table,
+            table_id,
+            live_bound,
+        )
+        .await?;
         Ok(Self {
             table,
             scope,
@@ -174,6 +269,7 @@ impl MetadataCursor {
             base_finished: false,
             source,
             pending: None,
+            filling,
         })
     }
 
@@ -242,7 +338,10 @@ impl MetadataCursor {
     }
 
     async fn select_entity_snapshot(self, snapshot: u64) -> Result<Self> {
-        if !matches!(self.source, MetadataSource::Entities(_)) {
+        if !matches!(
+            self.source,
+            MetadataSource::Entities(_) | MetadataSource::Replayed { .. }
+        ) {
             return Err(Error::Constraint(
                 "snapshot selection requires an entity cursor".into(),
             ));
@@ -269,22 +368,89 @@ impl MetadataCursor {
     async fn next_unfiltered_entity(
         &mut self,
     ) -> Result<Option<(EntityRecord, MemoryReservation)>> {
-        let MetadataSource::Entities(cursor) = &mut self.source else {
-            return Err(Error::Constraint(
-                "entity page requested from a different cursor".into(),
-            ));
-        };
+        let next = self.next_source_entity().await?;
+        if let Some((record, memory)) = &next {
+            self.collect(record, memory.bytes());
+        } else {
+            self.publish();
+        }
+        Ok(next)
+    }
+
+    /// The next record a held list or the store yields, before the fill
+    /// and visibility filtering above it.
+    async fn next_source_entity(&mut self) -> Result<Option<(EntityRecord, MemoryReservation)>> {
         if self.base_finished {
             return Ok(None);
         }
-        let next = cursor
-            .next()
-            .await?
-            .map(crate::memory::Reserved::into_parts);
+
+        let next = match &mut self.source {
+            MetadataSource::Replayed { records, next } => {
+                match records.records().and_then(|held| held.get(*next)) {
+                    Some(record) => {
+                        // A page shares a replayed record rather than
+                        // copying it, but eviction can leave the page its
+                        // only owner, so it charges as a store read does.
+                        let memory = MemoryReservation::reserve(record.estimated_bytes())?;
+                        *next += 1;
+                        Some((record.clone(), memory))
+                    }
+                    None => None,
+                }
+            }
+            MetadataSource::Entities(cursor) => cursor
+                .next()
+                .await?
+                .map(crate::memory::Reserved::into_parts),
+            _ => {
+                return Err(Error::Constraint(
+                    "entity page requested from a different cursor".into(),
+                ));
+            }
+        };
         if next.is_none() {
             self.base_finished = true;
         }
         Ok(next)
+    }
+
+    /// Keeps `record`, which its reader measured at `bytes`, toward the
+    /// list being filled. Outgrowing the allowance is remembered, so a
+    /// later scan does not collect the table again; working memory
+    /// running short is not, saying nothing about the table.
+    fn collect(&mut self, record: &EntityRecord, bytes: u64) {
+        let Some(fill) = &mut self.filling else {
+            return;
+        };
+        fill.bytes = fill.bytes.saturating_add(bytes);
+        if fill.bytes > fill.allowance {
+            let (table, kind, built_at) = (fill.table, fill.kind, fill.built_at);
+            self.filling = None;
+            self.scope.install_file_records(
+                table,
+                kind,
+                FileRecords::outgrew_the_allowance(built_at),
+            );
+            return;
+        }
+        if fill.memory.resize(fill.bytes).is_err() {
+            self.filling = None;
+            return;
+        }
+        fill.records.push(record.clone());
+    }
+
+    /// Holds what the scan read as its table's list, the scan having now
+    /// read every record of the kind.
+    fn publish(&mut self) {
+        let Some(fill) = self.filling.take() else {
+            return;
+        };
+        self.scope.install_file_records(
+            fill.table,
+            fill.kind,
+            FileRecords::new(fill.built_at, fill.bytes, fill.records),
+        );
     }
 
     /// Reads a bounded page for snapshot headers or their change descriptions.
@@ -390,11 +556,14 @@ macro_rules! pages {
             $(
                 #[doc = concat!("Reads the next bounded page of `", stringify!($table), "` records.")]
                 ///
+                /// Records are shared, not copied: a page hands out what the
+                /// store decoded, which the catalog cache may also be holding.
+                ///
                 /// # Errors
                 /// Returns an error if the store read or record decoding fails.
-                pub async fn $method(&mut self) -> Result<MetadataPage<$record>> {
+                pub async fn $method(&mut self) -> Result<MetadataPage<Arc<$record>>> {
                     self.page(TableKind::$table, |record| match record {
-                        EntityRecord::$variant(value) => Ok(vec![Arc::unwrap_or_clone(value)]),
+                        EntityRecord::$variant(value) => Ok(vec![value]),
                         _ => Err(Error::Corruption("metadata cursor returned an unexpected record".into())),
                     }).await
                 }
@@ -1350,6 +1519,447 @@ mod tests {
         assert_eq!(cursor.data_files().await.unwrap().records.len(), 64);
         assert_eq!(cursor.data_files().await.unwrap().records.len(), 2);
         assert!(cursor.data_files().await.unwrap().records.is_empty());
+        catalog.close().await.unwrap();
+    }
+
+    /// A nullable column, enough to create a table with.
+    fn column(name: &str) -> crate::ColumnDef {
+        crate::ColumnDef {
+            name: name.into(),
+            column_type: "BIGINT".into(),
+            nulls_allowed: true,
+            ..Default::default()
+        }
+    }
+
+    async fn register(catalog: &Catalog, table: crate::TableId, rows: u64) {
+        catalog
+            .commit(async move |tx| {
+                tx.register_data_file(
+                    table,
+                    crate::DataFile {
+                        path: format!("{}-{rows}.parquet", table.get()),
+                        path_is_relative: true,
+                        file_format: "parquet".into(),
+                        record_count: rows,
+                        file_size_bytes: rows * 10,
+                        footer_size: 4,
+                        embedded_row_ids: None,
+                        encryption_key: None,
+                        partition_values: Vec::new(),
+                        column_stats: Vec::new(),
+                    },
+                )
+                .await
+                .map(|_| ())
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn file_paths(catalog: &Catalog, table: crate::TableId) -> Vec<String> {
+        let mut cursor =
+            MetadataCursor::open(catalog, TableKind::DataFile, Some(table.get()), None)
+                .await
+                .unwrap();
+        let mut paths = Vec::new();
+        loop {
+            let page = cursor.data_files().await.unwrap();
+            if page.records.is_empty() {
+                return paths;
+            }
+            paths.extend(page.records.iter().map(|row| row.path.clone()));
+        }
+    }
+
+    /// A catalog holding tables `a` and `b` in schema `s`.
+    async fn seeded() -> (Catalog, crate::TableId, crate::TableId) {
+        let catalog = Catalog::open(
+            Arc::new(object_store::memory::InMemory::new()),
+            CatalogOptions::default(),
+        )
+        .await
+        .unwrap();
+        catalog
+            .commit(async |tx| {
+                let schema = tx.create_schema("s").await?;
+                tx.create_table(schema, "a", &[column("x")]).await?;
+                tx.create_table(schema, "b", &[column("x")]).await?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let (first, second) = {
+            let scope = catalog.read_scope().await.unwrap();
+            let schema = scope.schema_by_name("s").await.unwrap().unwrap().id;
+            (
+                scope.table_by_name(schema, "a").await.unwrap().unwrap().id,
+                scope.table_by_name(schema, "b").await.unwrap().unwrap().id,
+            )
+        };
+        (catalog, first, second)
+    }
+
+    /// A table-scoped scan read to the end is replayed by the next scan
+    /// over the same table, stands through a commit to another table, and
+    /// is rebuilt by one to its own.
+    #[tokio::test]
+    async fn a_finished_table_scan_is_replayed_until_its_own_table_commits() {
+        let (catalog, first, second) = seeded().await;
+        register(&catalog, first, 10).await;
+        register(&catalog, first, 20).await;
+
+        let before = catalog.cache_tally();
+        let cold = file_paths(&catalog, first).await;
+        assert_eq!(cold.len(), 2);
+        assert_eq!(catalog.cache_tally().since(before).file_list_misses, 1);
+
+        let before = catalog.cache_tally();
+        assert_eq!(file_paths(&catalog, first).await, cold);
+        assert_eq!(catalog.cache_tally().since(before).file_list_hits, 1);
+
+        register(&catalog, second, 30).await;
+        let before = catalog.cache_tally();
+        assert_eq!(file_paths(&catalog, first).await, cold);
+        assert_eq!(catalog.cache_tally().since(before).file_list_hits, 1);
+
+        register(&catalog, first, 40).await;
+        let before = catalog.cache_tally();
+        let warm = file_paths(&catalog, first).await;
+        assert_eq!(catalog.cache_tally().since(before).file_list_misses, 1);
+        assert_eq!(warm.len(), 3);
+        assert!(warm.starts_with(&cold));
+        catalog.close().await.unwrap();
+    }
+
+    /// Maintenance mints no snapshot, so the snapshots a reader walks
+    /// cannot show it; the batch count it moves can, and the list whose
+    /// ended records it may have taken goes.
+    #[tokio::test]
+    async fn a_maintenance_batch_retires_a_held_list() {
+        use crate::{
+            SnapshotId,
+            transaction::{CommitRequest, RequestOperation},
+        };
+
+        let (catalog, first, _second) = seeded().await;
+        register(&catalog, first, 10).await;
+        let listed = file_paths(&catalog, first).await;
+        assert_eq!(listed.len(), 1);
+
+        let head = catalog.read_scope().await.unwrap().current_snapshot().id;
+        catalog
+            .commit_request(&CommitRequest {
+                baseline: head,
+                operations: vec![RequestOperation::ExpireSnapshots {
+                    snapshots: vec![SnapshotId::new(1)],
+                }],
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            catalog.read_scope().await.unwrap().current_snapshot().id,
+            head,
+            "maintenance mints no snapshot"
+        );
+
+        let before = catalog.cache_tally();
+        assert_eq!(file_paths(&catalog, first).await, listed);
+        assert_eq!(catalog.cache_tally().since(before).file_list_misses, 1);
+        catalog.close().await.unwrap();
+    }
+
+    /// Every page of one kind a table-scoped cursor yields, replaying a
+    /// held list when one stands.
+    async fn scanned<T: Send + 'static>(
+        catalog: &Catalog,
+        table: TableKind,
+        table_id: u64,
+        mut page: impl AsyncFnMut(&mut MetadataCursor) -> Result<MetadataPage<T>>,
+    ) -> Vec<T> {
+        let mut cursor = MetadataCursor::open(catalog, table, Some(table_id), None)
+            .await
+            .unwrap();
+        let mut records = Vec::new();
+        loop {
+            let next = page(&mut cursor).await.unwrap().records;
+            if next.is_empty() {
+                return records;
+            }
+            records.extend(next);
+        }
+    }
+
+    fn owned<T: Clone>(records: &[Arc<T>]) -> Vec<T> {
+        records.iter().map(|record| (**record).clone()).collect()
+    }
+
+    /// Each held kind, as the cursor yields it and as a read off the store
+    /// finds it, for both tables.
+    async fn agrees_with_the_store(catalog: &Catalog, tables: [crate::TableId; 2]) {
+        for table in tables {
+            let id = table.get();
+            assert_eq!(
+                owned(
+                    &scanned(
+                        catalog,
+                        TableKind::DataFile,
+                        id,
+                        async |cursor: &mut MetadataCursor| { cursor.data_files().await }
+                    )
+                    .await
+                ),
+                super::super::dump_data_files_of(catalog, id).await.unwrap(),
+                "data files of table {id}"
+            );
+            assert_eq!(
+                owned(
+                    &scanned(
+                        catalog,
+                        TableKind::DeleteFile,
+                        id,
+                        async |cursor: &mut MetadataCursor| { cursor.delete_files().await }
+                    )
+                    .await
+                ),
+                super::super::dump_delete_files_of(catalog, id)
+                    .await
+                    .unwrap(),
+                "delete files of table {id}"
+            );
+            assert_eq!(
+                owned(
+                    &scanned(
+                        catalog,
+                        TableKind::FileColumnStats,
+                        id,
+                        async |cursor: &mut MetadataCursor| { cursor.file_column_stats().await }
+                    )
+                    .await
+                ),
+                super::super::dump_file_column_stats_of(catalog, id)
+                    .await
+                    .unwrap(),
+                "file column stats of table {id}"
+            );
+        }
+    }
+
+    /// A scan replaying a held list yields exactly the records the store
+    /// holds, through a history of inserts, deletes, expiries, schema
+    /// changes, and maintenance.
+    #[tokio::test]
+    async fn a_replayed_scan_yields_what_the_store_holds() {
+        use crate::{
+            DeleteFile, SnapshotId,
+            transaction::{CommitRequest, RequestOperation},
+        };
+
+        let (catalog, first, second) = seeded().await;
+        let tables = [first, second];
+        agrees_with_the_store(&catalog, tables).await;
+
+        for rows in [10, 20, 30] {
+            register(&catalog, first, rows).await;
+            register(&catalog, second, rows).await;
+            agrees_with_the_store(&catalog, tables).await;
+        }
+
+        // A delete file ends nothing but adds a kind of its own.
+        let file = catalog
+            .read_scope()
+            .await
+            .unwrap()
+            .data_files_of(first)
+            .await
+            .unwrap()[0]
+            .id;
+        catalog
+            .commit(async move |tx| {
+                tx.register_delete_file(
+                    first,
+                    DeleteFile {
+                        data_file_id: file,
+                        path: "d.parquet".into(),
+                        path_is_relative: true,
+                        format: "parquet".into(),
+                        delete_count: 1,
+                        file_size_bytes: 10,
+                        footer_size: 4,
+                        encryption_key: None,
+                    },
+                )
+                .await
+                .map(|_| ())
+            })
+            .await
+            .unwrap();
+        agrees_with_the_store(&catalog, tables).await;
+
+        // Expiring a file ends its record, so the list gains history.
+        catalog
+            .commit(async move |tx| tx.expire_data_file(first, file).await)
+            .await
+            .unwrap();
+        agrees_with_the_store(&catalog, tables).await;
+
+        // A schema change moves no file, and takes the list regardless.
+        catalog
+            .commit(async move |tx| tx.add_column(first, &column("y")).await.map(|_| ()))
+            .await
+            .unwrap();
+        agrees_with_the_store(&catalog, tables).await;
+
+        // Maintenance lands without minting a snapshot.
+        let head = catalog.read_scope().await.unwrap().current_snapshot().id;
+        catalog
+            .commit_request(&CommitRequest {
+                baseline: head,
+                operations: vec![RequestOperation::ExpireSnapshots {
+                    snapshots: vec![SnapshotId::new(1), SnapshotId::new(2)],
+                }],
+            })
+            .await
+            .unwrap();
+        agrees_with_the_store(&catalog, tables).await;
+        catalog.close().await.unwrap();
+    }
+
+    /// A list the cache could not hold is not held; the refusal is, so a
+    /// later scan reads the store out without collecting it again, and is
+    /// never served the refusal as an empty list.
+    #[tokio::test]
+    async fn a_list_too_heavy_to_hold_is_scanned_every_time() {
+        let (catalog, first, _second) = seeded().await;
+        for rows in [10, 20, 30] {
+            register(&catalog, first, rows).await;
+        }
+        let stored = super::super::dump_data_files_of(&catalog, first.get())
+            .await
+            .unwrap();
+        assert_eq!(stored.len(), 3);
+
+        catalog.hold_lookups_within(64);
+        for _ in 0..2 {
+            let before = catalog.cache_tally();
+            assert_eq!(
+                owned(
+                    &scanned(
+                        &catalog,
+                        TableKind::DataFile,
+                        first.get(),
+                        async |cursor: &mut MetadataCursor| { cursor.data_files().await }
+                    )
+                    .await
+                ),
+                stored
+            );
+            let reads = catalog.cache_tally().since(before);
+            assert_eq!((reads.file_list_hits, reads.file_list_misses), (0, 1));
+        }
+        assert!(
+            catalog.projection_bytes() > 0,
+            "the refusal is remembered, so the next scan collects nothing"
+        );
+
+        // A commit to the table retires the refusal with the rest, so a
+        // table that has shrunk is measured again rather than refused
+        // forever.
+        register(&catalog, first, 40).await;
+        let before = catalog.cache_tally();
+        assert_eq!(
+            scanned(
+                &catalog,
+                TableKind::DataFile,
+                first.get(),
+                async |cursor: &mut MetadataCursor| { cursor.data_files().await }
+            )
+            .await
+            .len(),
+            4
+        );
+        assert_eq!(catalog.cache_tally().since(before).file_list_misses, 1);
+        catalog.close().await.unwrap();
+    }
+
+    /// Time travel over a table whose list is held reads the snapshot it
+    /// asked for, the held list standing for the head alone.
+    #[tokio::test]
+    async fn time_travel_past_a_held_list_reads_its_own_snapshot() {
+        let (catalog, first, _second) = seeded().await;
+        register(&catalog, first, 10).await;
+        let one_file = catalog.read_scope().await.unwrap().current_snapshot().id;
+        register(&catalog, first, 20).await;
+
+        // Hold the head's list, so the time-travelling cursor opens over one.
+        assert_eq!(file_paths(&catalog, first).await.len(), 2);
+
+        let mut past = MetadataCursor::open(&catalog, TableKind::DataFile, Some(first.get()), None)
+            .await
+            .unwrap()
+            .at_snapshot(one_file.get())
+            .await
+            .unwrap();
+        let mut records = Vec::new();
+        loop {
+            let page = past.data_files().await.unwrap();
+            if page.records.is_empty() {
+                break;
+            }
+            records.extend(page.records);
+        }
+        assert_eq!(
+            records
+                .iter()
+                .map(|row| row.data_file_id)
+                .collect::<Vec<_>>(),
+            vec![0],
+            "only the file registered by that snapshot"
+        );
+        assert_eq!(file_paths(&catalog, first).await.len(), 2);
+        catalog.close().await.unwrap();
+    }
+
+    /// A replayed page charges working memory for the records it hands
+    /// over, as a page read off the store does, so a caller accumulating
+    /// pages stays bounded whether or not the cache outlives them.
+    #[tokio::test]
+    async fn a_replayed_page_charges_for_what_it_hands_over() {
+        let (catalog, first, _second) = seeded().await;
+        for rows in [10, 20, 30] {
+            register(&catalog, first, rows).await;
+        }
+
+        let page = async || {
+            let mut cursor =
+                MetadataCursor::open(&catalog, TableKind::DataFile, Some(first.get()), None)
+                    .await
+                    .unwrap();
+            let page = cursor.data_files().await.unwrap();
+            assert_eq!(page.records.len(), 3);
+            page.retained_memory()
+                .iter()
+                .map(|reservation| reservation.bytes())
+                .sum::<u64>()
+        };
+
+        let before = catalog.cache_tally();
+        let walked = page().await;
+        assert_eq!(catalog.cache_tally().since(before).file_list_misses, 1);
+
+        let before = catalog.cache_tally();
+        let replayed = page().await;
+        assert_eq!(catalog.cache_tally().since(before).file_list_hits, 1);
+
+        assert!(walked > 0, "a walked page charges for its records");
+        // The two estimators differ by design: a store read charges twice
+        // the key and value it read, a replay the decoded estimate the
+        // cache weighed the record at. Both charge per record, which is
+        // what bounds a caller accumulating pages.
+        assert!(
+            replayed * 4 >= walked * 3,
+            "a replayed page charged {replayed} where a walked one charged {walked}"
+        );
         catalog.close().await.unwrap();
     }
 }

@@ -186,14 +186,14 @@ pub unsafe extern "C" fn moraine_metadata_cursor_free(cursor: *mut MoraineMetada
 /// # Safety
 /// The cursor must be live, outputs writable, and the probe and error pointers
 /// must satisfy the cursor-open contract.
-unsafe fn next_page<Row: DumpRow>(
+unsafe fn next_page<Row: DumpRow, Held: std::borrow::Borrow<Row::Record>>(
     cursor: *mut MoraineMetadataCursor,
     out_items: *mut *mut Row,
     out_len: *mut usize,
     probe: MoraineInterruptProbe,
     probe_ctx: *mut c_void,
     err: *mut MoraineError,
-    fetch: impl AsyncFnOnce(&mut MetadataCursor) -> moraine::Result<MetadataPage<Row::Record>>,
+    fetch: impl AsyncFnOnce(&mut MetadataCursor) -> moraine::Result<MetadataPage<Held>>,
 ) -> i32 {
     let attempt = || {
         if cursor.is_null() || out_items.is_null() || out_len.is_null() {
@@ -214,7 +214,7 @@ unsafe fn next_page<Row: DumpRow>(
                 .handle
                 .block_on_cancellable(probe, probe_ctx, fetch(&mut cursor))
         }?;
-        let rows = convert_rows::<Row>(page.records)?;
+        let rows = convert_rows::<Row, _>(page.records)?;
         *held = Some(cursor);
         Ok(rows)
     };

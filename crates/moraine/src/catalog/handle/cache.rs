@@ -1,6 +1,6 @@
 //! One cache for the decoded results a statement looks up more than once:
 //! row and inline directories, index probes, located rows, positioned files,
-//! and a table's inlined deletions.
+//! a table's inlined deletions, and a table's file list.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -11,6 +11,7 @@ use std::{
 };
 
 use super::{
+    file_records::FileRecords,
     index_probe::Probe,
     row_location::{PositionedFile, PositioningKey},
     row_lookup::{FileDirectory, InlineDirectory},
@@ -19,6 +20,7 @@ use crate::{
     IndexId, TableId,
     cache::{CacheConfig, eviction_config, shared::Shared},
     catalog::FileRowCandidate,
+    store::read::EntityRecordKind,
 };
 
 /// A catalog's entries, told apart from every other open catalog's so two
@@ -49,12 +51,15 @@ pub(super) enum Key {
     PositionedFiles(Tenant, u64, TableId, PositioningKey),
     LocatedRows(Tenant, u64, TableId, Vec<u64>),
     InlinedDeletes(Tenant, u64, TableId, u64),
+    FileRecords(Tenant, TableId, EntityRecordKind),
 }
 
 impl Key {
     fn ceiling(&self) -> usize {
         match self {
-            Self::FileDirectory(..) | Self::InlineDirectory(..) => DIRECTORY_CEILING,
+            Self::FileDirectory(..) | Self::InlineDirectory(..) | Self::FileRecords(..) => {
+                DIRECTORY_CEILING
+            }
             Self::InlinedDeletes(..) => LEDGER_CEILING,
             Self::IndexProbe(..) | Self::PositionedFiles(..) | Self::LocatedRows(..) => {
                 RESULT_CEILING
@@ -73,6 +78,7 @@ enum Held {
     PositionedFiles(Shared<Vec<PositionedFile>>),
     LocatedRows(Shared<Vec<FileRowCandidate>>),
     InlinedDeletes(Shared<HashMap<u64, HashSet<u64>>>),
+    FileRecords(Shared<FileRecords>),
 }
 
 /// A value, what it weighs, and the tally its bytes count against until it
@@ -234,6 +240,13 @@ impl CatalogCache {
     #[cfg(test)]
     fn view(&self) -> Self {
         Self::over(self.entries.clone())
+    }
+
+    /// Resizes the entries this catalog retains into, so a test can set
+    /// what they refuse.
+    #[cfg(test)]
+    pub(super) fn hold_within(&self, capacity: usize) {
+        self.entries.resize(capacity);
     }
 
     /// Retains nothing from here on, and drops what it holds.
@@ -431,6 +444,40 @@ impl CatalogCache {
         self.put(
             Key::InlinedDeletes(self.tenant, revision, table, visible_at),
             Held::InlinedDeletes(by_file),
+            bytes,
+        );
+    }
+
+    pub(super) fn file_records(
+        &self,
+        table: TableId,
+        kind: EntityRecordKind,
+    ) -> Option<Shared<FileRecords>> {
+        match self
+            .entries
+            .get(&Key::FileRecords(self.tenant, table, kind))?
+        {
+            Held::FileRecords(records) => Some(records),
+            _ => None,
+        }
+    }
+
+    /// What a value of the file-records kind may weigh and still be
+    /// admitted: its ceiling, or the whole capacity when that is lower.
+    pub(super) fn file_records_allowance(&self) -> u64 {
+        u64::try_from(DIRECTORY_CEILING.min(self.entries.capacity())).unwrap_or(u64::MAX)
+    }
+
+    pub(super) fn put_file_records(
+        &self,
+        table: TableId,
+        kind: EntityRecordKind,
+        records: Shared<FileRecords>,
+        bytes: usize,
+    ) {
+        self.put(
+            Key::FileRecords(self.tenant, table, kind),
+            Held::FileRecords(records),
             bytes,
         );
     }

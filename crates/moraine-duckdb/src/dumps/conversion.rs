@@ -1,5 +1,7 @@
 //! Conversion and ownership of metadata rows crossing the C ABI.
 
+use std::borrow::Borrow;
+
 use crate::error::AbiError;
 
 /// A C row with a matching record converter and resource release operation.
@@ -13,7 +15,9 @@ pub(crate) unsafe trait DumpRow: Sized {
 
     fn memory_bytes(record: &Self::Record) -> u64;
 
-    fn convert(record: Self::Record) -> Result<Self, AbiError>;
+    /// Builds the C row from a record the caller may share, so the
+    /// strings that cross are copied rather than moved out.
+    fn convert(record: &Self::Record) -> Result<Self, AbiError>;
 
     /// Releases this row's resources.
     ///
@@ -23,16 +27,18 @@ pub(crate) unsafe trait DumpRow: Sized {
     unsafe fn release(&mut self);
 }
 
-pub(crate) fn convert_rows<Row: DumpRow>(
-    records: Vec<Row::Record>,
+/// Converts `records`, held either outright or behind the sharing a
+/// metadata page hands out.
+pub(crate) fn convert_rows<Row: DumpRow, Held: Borrow<Row::Record>>(
+    records: Vec<Held>,
 ) -> Result<(Vec<Row>, moraine::MemoryReservation), AbiError> {
     let bytes = records.iter().fold(0_u64, |bytes, record| {
-        bytes.saturating_add(Row::memory_bytes(record))
+        bytes.saturating_add(Row::memory_bytes(record.borrow()))
     });
     let memory = moraine::MemoryReservation::reserve(bytes)?;
     let mut pending = PendingRows(Vec::with_capacity(records.len()));
     for record in records {
-        pending.0.push(Row::convert(record)?);
+        pending.0.push(Row::convert(record.borrow())?);
     }
     Ok((std::mem::take(&mut pending.0), memory))
 }
@@ -72,9 +78,9 @@ macro_rules! dump_row {
                 bytes.saturating_add(64)
             }
 
-            fn convert(record: Self::Record) -> Result<Self, $crate::error::AbiError> {
-                $(let $string = $crate::abi::to_c_string(record.$string)?;)*
-                $(let $optional_string = record.$optional_string
+            fn convert(record: &Self::Record) -> Result<Self, $crate::error::AbiError> {
+                $(let $string = $crate::abi::to_c_string(record.$string.as_str())?;)*
+                $(let $optional_string = record.$optional_string.as_deref()
                     .map($crate::abi::to_c_string).transpose()?;)*
                 Ok(Self {
                     $($value: record.$value,)*

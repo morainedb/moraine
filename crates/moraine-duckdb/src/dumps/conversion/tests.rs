@@ -19,9 +19,9 @@ unsafe impl DumpRow for Row {
         64
     }
 
-    fn convert(record: Input) -> Result<Self, AbiError> {
+    fn convert(record: &Input) -> Result<Self, AbiError> {
         match record {
-            Input::Row(counter) => Ok(Self(counter)),
+            Input::Row(counter) => Ok(Self(counter.clone())),
             Input::Error => Err(AbiError::invalid_argument("invalid row")),
             Input::Panic => panic!("conversion panicked"),
         }
@@ -41,7 +41,7 @@ fn conversion_failure_releases_every_completed_row() {
             .collect();
         records.push(Input::Error);
         records.push(Input::Row(releases.clone()));
-        assert!(convert_rows::<Row>(records).is_err());
+        assert!(convert_rows::<Row, _>(records).is_err());
         assert_eq!(releases.get(), completed);
     }
 }
@@ -50,7 +50,7 @@ fn conversion_failure_releases_every_completed_row() {
 fn conversion_panic_releases_every_completed_row() {
     let releases = Rc::new(Cell::new(0));
     let records = vec![Input::Row(releases.clone()), Input::Panic];
-    let result = std::panic::catch_unwind(AssertUnwindSafe(|| convert_rows::<Row>(records)));
+    let result = std::panic::catch_unwind(AssertUnwindSafe(|| convert_rows::<Row, _>(records)));
     assert!(result.is_err());
     assert_eq!(releases.get(), 1);
 }
@@ -59,7 +59,7 @@ fn conversion_panic_releases_every_completed_row() {
 fn successful_conversion_transfers_ownership_to_the_caller() {
     let releases = Rc::new(Cell::new(0));
     let records = vec![Input::Row(releases.clone()), Input::Row(releases.clone())];
-    let (mut rows, _memory) = convert_rows::<Row>(records).unwrap();
+    let (mut rows, _memory) = convert_rows::<Row, _>(records).unwrap();
     assert_eq!(rows.len(), 2);
     assert_eq!(releases.get(), 0);
     for row in &mut rows {
@@ -67,5 +67,5 @@ fn successful_conversion_transfers_ownership_to_the_caller() {
         unsafe { row.release() };
     }
     assert_eq!(releases.get(), 2);
-    assert!(convert_rows::<Row>(Vec::new()).unwrap().0.is_empty());
+    assert!(convert_rows::<Row, Input>(Vec::new()).unwrap().0.is_empty());
 }

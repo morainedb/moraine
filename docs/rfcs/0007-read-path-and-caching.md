@@ -18,9 +18,10 @@ an opened store retries without bound.
 
 A transaction reads one consistent store revision across every call it makes.
 The revision is fixed when the read scope opens and never changes while the
-scope lives. No decoded catalog is retained between operations: each lookup
-reads its requested records, decodes them, and releases them with its result.
-Reuse of fetched bytes is the block cache's job, described below.
+scope lives. One decoded set is retained between operations, a table's file
+list, described under the catalog cache below; every other lookup reads its
+requested records, decodes them, and releases them with its result. Reuse of
+fetched bytes is otherwise the block cache's job, described below.
 
 **Writer scopes.** A read-write handle reads through a SlateDB `DbSnapshot`
 taken at scope open. The snapshot pins the writer's view without loading any
@@ -396,19 +397,52 @@ wrote.
 
 **The catalog cache.** One foyer cache holds every decoded result a statement
 looks up again: a table's row and inline directories, index probes, located
-rows, positioned files, and a table's inlined deletions. It takes the lookup
-allowance as its capacity and evicts by least recent use across all six kinds,
-so an idle kind's bytes are available to a busy one. Every entry but a
-directory is keyed by the store revision it was read at, so a commit retires
-it, and every entry is keyed by the catalog that put it, so two handles on one
-store never read each other's results.
+rows, positioned files, a table's inlined deletions, and a table's file list.
+It takes the lookup allowance as its capacity and evicts by least recent use
+across all seven kinds, so an idle kind's bytes are available to a busy one.
+Every entry but a directory and a file list is keyed by the store revision it
+was read at, so a commit retires it, and every entry is keyed by the catalog
+that put it, so two handles on one store never read each other's results.
+
+**A table's file list.** One entry per table and record kind — data files,
+delete files, file column stats — holding every record of that kind the table
+had, live and ended, in cursor order. Only a table-scoped scan that reads to
+the end at the head fills one; a bounded or time-travelling scan reads the
+store. Visibility is applied on replay exactly as it is applied to a store
+read, so what a scan yields does not depend on where it read from.
+
+A page hands out each record shared rather than copied, so replaying one costs
+no copy and the records crossing the ABI are copied once, at the boundary that
+needs them owned. A page still charges working memory for what it hands over,
+the entry behind it being free to leave while the page lives.
+
+A list is not keyed by revision, because the commits a long session sees are
+mostly other tables' and a list costs orders more to rebuild than a probe
+does. It carries the read point it was built at — the head snapshot and the
+count of batches that had landed — and a reader at a later point reuses it
+only when every snapshot between names other tables alone in a commit that
+moved nothing but data. Anything else takes the list: a schema change, a
+maintenance rewrite, a description this binary cannot account for, or a batch
+count that outran the snapshots it minted, which is maintenance landing
+without minting one and possibly taking ended records with it. Past 64
+snapshots the walk costs more reads than replaying saves, so the list goes
+unread. Replacement is last-writer-wins: two scans rebuilding one table store
+equal values, and neither sees a wrong one.
 
 A value heavier than its kind allows is served to its query and not retained:
-64 MiB for a directory, 32 MiB for a deletion ledger, 8 MiB for a probe,
-located rows, or positioned files, and in every case no more than the whole
-allowance, which a small budget puts below all three. Weights are estimates
-covering retained summaries, file metadata, path strings, keys, and container
-capacity, and shared allocations are weighed conservatively. A refused value
+64 MiB for a directory or a file list, 32 MiB for a deletion ledger, 8 MiB for
+a probe, located rows, or positioned files, and in every case no more than the
+whole allowance, which a small budget puts below all three. A scan filling a
+list stops collecting once it passes that bound and reads the store out as it
+would have anyway, and what it holds instead is the finding that the table has
+more records than fit: a later scan reads the store out without paying to
+collect them again, and the finding is retired by the same walk as a list, so
+a table that has shrunk is measured afresh. Working memory running short ends
+a fill without that finding, since it says nothing about the table.
+
+Weights are estimates covering retained summaries, file metadata, path
+strings, keys, and container capacity, and shared allocations are weighed
+conservatively. A refused value
 displaces whatever its key already held, that being the older read of the
 same result.
 
@@ -935,8 +969,15 @@ settable is a question for after this contract has run in production.
 - **A fixed metadata slot.** Rejected: a fixed fifth of the budget was both
   floor and ceiling, so holding a large store's filters meant inflating the
   whole budget. Eviction priority lets idle metadata space go to blocks.
-- **Retained decoded catalog maps.** Rejected: memory proportional to catalog
-  size, duplicating the block cache's reuse layer.
+- **Retained decoded catalog maps.** Rejected as a whole-catalog map: memory
+  proportional to catalog size, duplicating the block cache's reuse layer.
+  Kept for one shape, a table's file list, where the measurement carried the
+  bar: a warm pruned point query over a 20,000-file table spent 285 ms of its
+  290 ms walking, decoding, and handing over 80,000 records whose bytes the
+  block cache was already serving, and replaying them from memory takes the
+  query to 55 ms. The entry is one table and kind rather than the catalog, so
+  its memory is proportional to what a statement reads rather than to what the
+  store holds.
 - **Cap SlateDB's retries for every store.** Rejected: a long outage would close
   a running writer and force a reopen, which is the failure upstream designed
   the unbounded default to avoid.
@@ -1037,11 +1078,13 @@ existing process budget shares. They serve different storage representations.
 The block cache cannot replace domain-level snapshot checks, and the Parquet
 cache does not become a catalog-record repository.
 
-There is no general decoded catalog cache added by this refactor. Existing
-revision-aware results remain shared, and bounded operation-local reuse
-removes known duplicate work. A new cross-operation cache must demonstrate
-that avoided lookup, decoding, and allocation costs exceed cache lookup,
-retention, and memory-pressure costs.
+There is no general decoded catalog cache. Existing revision-aware results
+remain shared, and bounded operation-local reuse removes known duplicate work.
+A new cross-operation cache must demonstrate that avoided lookup, decoding,
+and allocation costs exceed cache lookup, retention, and memory-pressure
+costs. A table's file list is the one shape that has: the measurement is under
+the catalog cache above, and the cost it pays is a bounded snapshot walk per
+scan against a walk of the whole table.
 
 ### Telemetry follows the operation and storage boundary
 
