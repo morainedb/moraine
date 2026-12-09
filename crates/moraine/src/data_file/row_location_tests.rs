@@ -74,6 +74,7 @@ async fn an_oversized_sidecar_length_falls_back_without_allocating_it() {
             1,
             1,
             None,
+            None,
             3,
             want,
         )
@@ -97,6 +98,7 @@ async fn non_ascending_embedded_ids_position_by_file_order() {
         ParquetFile::new(DataStore::new(store), path, file_size, 0),
         1,
         1,
+        None,
         None,
         6,
         Want::Positions,
@@ -131,6 +133,7 @@ async fn a_derived_summary_is_published_and_answers_without_its_file() {
         1,
         1,
         None,
+        None,
         6,
         Want::Positions,
     )
@@ -143,6 +146,7 @@ async fn a_derived_summary_is_published_and_answers_without_its_file() {
             ParquetFile::new(DataStore::new(store.clone()), path.clone(), file_size, 0),
             1,
             1,
+            None,
             None,
         )
         .await
@@ -159,6 +163,7 @@ async fn a_derived_summary_is_published_and_answers_without_its_file() {
         ParquetFile::new(DataStore::new(store), path, file_size, 0),
         1,
         1,
+        None,
         None,
         6,
         Want::Positions,
@@ -187,6 +192,7 @@ async fn a_membership_want_reads_no_order() {
         1,
         1,
         None,
+        None,
     )
     .await
     .unwrap();
@@ -197,6 +203,7 @@ async fn a_membership_want_reads_no_order() {
         ParquetFile::new(DataStore::new(store), path, file_size, 0),
         1,
         1,
+        None,
         None,
         6,
         Want::Membership,
@@ -232,6 +239,7 @@ async fn a_sidecar_from_another_file_does_not_answer() {
         1,
         1,
         None,
+        None,
     )
     .await
     .unwrap();
@@ -242,6 +250,7 @@ async fn a_sidecar_from_another_file_does_not_answer() {
         ParquetFile::new(DataStore::new(store), path, file_size, 0),
         1,
         2,
+        None,
         None,
         6,
         Want::Positions,
@@ -268,6 +277,7 @@ async fn ascending_embedded_ids_position_by_rank() {
         ParquetFile::new(DataStore::new(store), path, file_size, 0),
         1,
         1,
+        None,
         None,
         4,
         Want::Positions,
@@ -305,6 +315,7 @@ async fn a_dense_file_is_remembered_without_its_footer() {
             1,
             1,
             Some(100),
+            None,
             4,
             Want::Positions,
         )
@@ -341,11 +352,11 @@ async fn publishing_skips_a_file_that_already_has_a_summary() {
     let file_size = write_fixture(&store, &path, &batch).await;
     let file = || ParquetFile::new(DataStore::new(store.clone()), path.clone(), file_size, 0);
 
-    assert!(publish_if_missing(file(), 1, 1, None).await.unwrap());
+    assert!(publish_if_missing(file(), 1, 1, None, None).await.unwrap());
     published_sidecar(&store, &path).await;
 
     assert!(
-        !publish_if_missing(file(), 1, 1, None).await.unwrap(),
+        !publish_if_missing(file(), 1, 1, None, None).await.unwrap(),
         "a published summary must not be derived again"
     );
 }
@@ -367,6 +378,7 @@ async fn publishing_skips_a_file_whose_ids_are_derivable() {
             1,
             1,
             Some(100),
+            None,
         )
         .await
         .unwrap()
@@ -378,6 +390,61 @@ async fn publishing_skips_a_file_whose_ids_are_derivable() {
             .is_err(),
         "a dense file must not get a summary it does not need"
     );
+}
+
+/// A file whose record states it is dense is skipped without a read: the
+/// footer probe is for records that do not say.
+#[tokio::test]
+async fn a_recorded_dense_verdict_skips_the_footer() {
+    let store = Arc::new(InMemory::new());
+    let path = Path::from("recorded-dense.parquet");
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let batch =
+        RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![0, 1, 2]))]).unwrap();
+    let file_size = write_fixture(&store, &path, &batch).await;
+    let metrics = Arc::new(ScopedReadMetrics::default());
+    let file = ParquetFile::new(DataStore::new(store.clone()), path.clone(), file_size, 0)
+        .with_metrics(Arc::clone(&metrics));
+
+    assert!(
+        !publish_if_missing(file.clone(), 1, 1, Some(100), Some(false))
+            .await
+            .unwrap()
+    );
+    let summary = file_summary(file, 1, 1, Some(100), Some(false), 3, Want::Positions)
+        .await
+        .unwrap();
+    assert_eq!(summary.matching(&[100, 102, 103]), vec![100, 102]);
+
+    let tally = metrics.tally();
+    assert_eq!(
+        (tally.metadata_misses, tally.range_fetches),
+        (0, 0),
+        "a recorded verdict needs no footer"
+    );
+}
+
+/// A record stating the file carries embedded ids goes straight to the
+/// column, so a dense start recorded beside it is not trusted.
+#[tokio::test]
+async fn a_recorded_embedded_verdict_reads_the_column() {
+    let store = Arc::new(InMemory::new());
+    let path = Path::from("recorded-embedded.parquet");
+    let batch = batch_with_embedded_row_ids(&[10, 11, 12, 3, 4, 5]);
+    let file_size = write_fixture(&store, &path, &batch).await;
+    let file = ParquetFile::new(DataStore::new(store.clone()), path.clone(), file_size, 0);
+
+    let summary = file_summary(file.clone(), 1, 1, Some(10), Some(true), 6, Want::Positions)
+        .await
+        .unwrap();
+    assert!(summary.built);
+    assert_eq!(summary.matching(&[3, 12, 15]), vec![3, 12]);
+    assert!(
+        publish_if_missing(file, 1, 1, Some(10), Some(true))
+            .await
+            .unwrap()
+    );
+    published_sidecar(&store, &path).await;
 }
 
 /// A failed sidecar write is reported and a later pass can finish it.
@@ -404,10 +471,10 @@ async fn publishing_reports_write_failures_and_recovers() {
         .await
         .unwrap();
     let file = || ParquetFile::new(DataStore::new(local.clone()), path.clone(), size, 0);
-    let failed = publish_if_missing(file(), 1, 1, None).await;
+    let failed = publish_if_missing(file(), 1, 1, None, None).await;
     std::fs::remove_dir(root.join("retry.parquet.rowsum")).unwrap();
-    let retried = publish_if_missing(file(), 1, 1, None).await;
-    let checkpoint = publish_if_missing(file(), 1, 1, None).await;
+    let retried = publish_if_missing(file(), 1, 1, None, None).await;
+    let checkpoint = publish_if_missing(file(), 1, 1, None, None).await;
     std::fs::remove_dir_all(root).unwrap();
     assert!(
         failed.is_err(),
@@ -429,8 +496,8 @@ async fn concurrent_publishing_shares_one_file_build() {
     let store = DataStore::new(store);
     let file = || ParquetFile::new(store.clone(), path.clone(), size, 0);
     let (first, second) = tokio::join!(
-        publish_if_missing(file(), 1, 1, None),
-        publish_if_missing(file(), 1, 1, None),
+        publish_if_missing(file(), 1, 1, None, None),
+        publish_if_missing(file(), 1, 1, None, None),
     );
     assert_eq!(
         usize::from(first.unwrap()) + usize::from(second.unwrap()),

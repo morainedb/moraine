@@ -150,6 +150,7 @@ fn seed(dir: &Path) {
                         record_count: ROW_COUNT,
                         file_size_bytes: 0,
                         footer_size: 0,
+                        embedded_row_ids: None,
                         encryption_key: None,
                         partition_values: vec![],
                         column_stats: vec![],

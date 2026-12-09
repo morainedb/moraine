@@ -744,6 +744,7 @@ async fn seed_lookup_sources(
                             record_count: ROWS as u64,
                             file_size_bytes: encoded.len() as u64,
                             footer_size: u64::from(footer),
+                            embedded_row_ids: None,
                             encryption_key: None,
                             partition_values: Vec::new(),
                             column_stats: Vec::new(),

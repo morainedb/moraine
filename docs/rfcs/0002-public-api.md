@@ -216,6 +216,12 @@ Column and name mappings, snapshot expiry, and file cleanup have no verb.
 `register_data_file` leaves `mapping_id` unset, and the `expire_*` verbs write
 no scheduled deletion.
 
+`DataFile::embedded_row_ids` states whether the file carries the reserved
+embedded row-id column, as its writer knows from the columns it wrote; `None`
+when the writer does not. Every registering verb records it on the file, and
+`DataFileInfo::embedded_row_ids` serves it back. A reader trusts a recorded
+value and settles an absent one by reading the footer.
+
 ## Catalog-level operations
 
 These operations mint no snapshot through the closure path, or need the writer

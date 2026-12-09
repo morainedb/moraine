@@ -1104,6 +1104,7 @@ async fn publication_resumes_after_completed_files() {
         files.push(DataFile {
             file_size_bytes,
             footer_size,
+            embedded_row_ids: None,
             record_count: 1,
             ..datafile(u64::try_from(id).unwrap())
         });
@@ -1139,6 +1140,7 @@ async fn publication_retries_failed_files_without_revisiting_successes() {
         files.push(DataFile {
             file_size_bytes,
             footer_size,
+            embedded_row_ids: None,
             record_count: 1,
             ..datafile(id)
         });

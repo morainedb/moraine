@@ -872,6 +872,7 @@ mod tests {
             partial_max: None,
             partition_values: vec![],
             row_group_count: None,
+            embedded_row_ids: None,
         };
         tx.put(
             Key::current(EntityKey::File {

@@ -299,6 +299,7 @@ impl ReadOnlyCatalog {
                     table.get(),
                     file.id.get(),
                     file.row_id_start,
+                    file.embedded_row_ids,
                     file.record_count,
                     want,
                 )
@@ -934,6 +935,7 @@ impl ReadOnlyCatalog {
             table.get(),
             file.id.get(),
             file.row_id_start,
+            file.embedded_row_ids,
         )
         .await
     }

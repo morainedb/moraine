@@ -655,6 +655,7 @@ void AddFlushedFile(RequestHandle &request, const duckdb::DuckLakeDataFile &file
 	record.U64(info.file_size_bytes);
 	record.U64(info.footer_size.IsValid() ? info.footer_size.GetIndex() : 0);
 	record.OptStr(!info.encryption_key.empty(), Base64Key(info.encryption_key));
+	record.Bool(file.embedded_row_ids);
 	record.U64(placeholder);
 	request.AddDetail(kFlushedFileDetail, record);
 }
@@ -919,6 +920,7 @@ void MoraineMetadataManager::AddMerges(duckdb::DuckLakeTransaction &flush_transa
 				output.U64(info.file_size_bytes);
 				output.U64(info.footer_size.IsValid() ? info.footer_size.GetIndex() : 0);
 				output.OptStr(!info.encryption_key.empty(), Base64Key(info.encryption_key));
+				output.Bool(written.embedded_row_ids);
 				request.AddDetail(kFlushedFileDetail, output);
 				AddFileColumnStats(request, info);
 			}
@@ -968,6 +970,7 @@ void MoraineMetadataManager::AddRewrites(duckdb::DuckLakeTransaction &flush_tran
 				output.U64(info.file_size_bytes);
 				output.U64(info.footer_size.IsValid() ? info.footer_size.GetIndex() : 0);
 				output.OptStr(!info.encryption_key.empty(), Base64Key(info.encryption_key));
+				output.Bool(written.embedded_row_ids);
 				request.AddDetail(kRewrittenFileDetail, output);
 				AddFileColumnStats(request, info);
 			}
@@ -1423,6 +1426,7 @@ void MoraineMetadataManager::FlushChangesTyped(duckdb::DuckLakeTransaction &flus
 			record.U64(info.file_size_bytes);
 			record.U64(info.footer_size.IsValid() ? info.footer_size.GetIndex() : 0);
 			record.OptStr(!info.encryption_key.empty(), Base64Key(info.encryption_key));
+			record.Bool(file.embedded_row_ids);
 			if (file.mapping_id.IsValid()) {
 				ObjectRef(record, file.mapping_id.index);
 			}

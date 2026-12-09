@@ -1480,6 +1480,7 @@ impl Transaction {
             partial_max: None,
             partition_values: file_partition_values(&file.partition_values),
             row_group_count: None,
+            embedded_row_ids: file.embedded_row_ids,
         });
         self.put_file_column_stats_of(table, data_file_id, &file.column_stats);
         self.ops.push(Operation::RegisterDataFile {
@@ -2885,6 +2886,7 @@ impl Transaction {
             partial_max: None,
             partition_values: file_partition_values(&output.file.partition_values),
             row_group_count: None,
+            embedded_row_ids: output.file.embedded_row_ids,
         });
         self.put_file_column_stats_of(table, data_file_id, &output.file.column_stats);
         Ok(DataFileId::new(data_file_id))
@@ -3073,6 +3075,7 @@ impl Transaction {
             partial_max: flush.partial_max.map(SnapshotId::get),
             partition_values: file_partition_values(&flush.file.partition_values),
             row_group_count: None,
+            embedded_row_ids: flush.file.embedded_row_ids,
         });
         self.put_file_column_stats_of(table, data_file_id, &flush.file.column_stats);
 
@@ -3840,6 +3843,7 @@ mod tests {
             record_count: rows,
             file_size_bytes: rows * 10,
             footer_size: 4,
+            embedded_row_ids: None,
             encryption_key: None,
             partition_values: vec![],
             column_stats: stats,

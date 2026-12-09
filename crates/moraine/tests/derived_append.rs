@@ -293,6 +293,7 @@ async fn parquet_appends_and_file_deletes_derive_every_index_from_the_data_store
         record_count: 2,
         file_size_bytes: size,
         footer_size,
+        embedded_row_ids: None,
         encryption_key: None,
         partition_values: vec![],
         column_stats: vec![],

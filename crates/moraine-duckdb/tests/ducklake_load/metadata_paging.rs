@@ -85,6 +85,7 @@ fn statistics_file(id: u64, column: Option<moraine::ColumnId>, payload: &str) ->
         record_count: 1,
         file_size_bytes: 1024,
         footer_size: 128,
+        embedded_row_ids: None,
         encryption_key: None,
         partition_values: Vec::new(),
         column_stats: column

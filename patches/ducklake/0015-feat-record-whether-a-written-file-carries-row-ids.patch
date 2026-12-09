@@ -1,0 +1,25 @@
+diff --git a/src/include/common/ducklake_data_file.hpp b/src/include/common/ducklake_data_file.hpp
+index a1bd698b..6ba53632 100644
+--- a/src/include/common/ducklake_data_file.hpp
++++ b/src/include/common/ducklake_data_file.hpp
+@@ -78,6 +78,8 @@ struct DuckLakeDataFile {
+ 	optional_idx max_partial_file_snapshot;
+ 	//! The row_id_start extracted from the file (for flushed files that have embedded row_ids)
+ 	optional_idx flush_row_id_start;
++	//! Whether the file carries the _ducklake_internal_row_id column
++	bool embedded_row_ids = false;
+ 	//! If the file was created by ducklake
+ 	bool created_by_ducklake = true;
+ };
+diff --git a/src/storage/ducklake_insert.cpp b/src/storage/ducklake_insert.cpp
+index 7d6e9e98..ddbccbe1 100644
+--- a/src/storage/ducklake_insert.cpp
++++ b/src/storage/ducklake_insert.cpp
+@@ -213,6 +213,7 @@ void DuckLakeInsert::AddWrittenFiles(DuckLakeInsertGlobalState &global_state, Da
+ 				continue;
+ 			}
+ 			if (column_names.size() == 1 && column_names[0] == row_id_name) {
++				data_file.embedded_row_ids = true;
+ 				if (set_snapshot_id) {
+ 					// extract the min row_id so flushed files preserve the original row_id_start
+ 					auto row_id_stats = ParseColumnStats(LogicalType::BIGINT, col_stats);

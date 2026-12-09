@@ -181,6 +181,7 @@ fn row_scan_fixture() -> (MoraineCatalogHandle, moraine::TableId, moraine::DataF
                             record_count: 64,
                             file_size_bytes: size,
                             footer_size: u64::from(footer),
+                            embedded_row_ids: None,
                             encryption_key: None,
                             partition_values: vec![],
                             column_stats: vec![],

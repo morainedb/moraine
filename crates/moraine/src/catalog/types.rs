@@ -174,6 +174,10 @@ pub struct DataFile {
     pub file_size_bytes: u64,
     /// Footer size in bytes.
     pub footer_size: u64,
+    /// Whether the file carries the reserved embedded row-id column.
+    /// `None` when the writer does not know; a reader then settles it
+    /// from the footer.
+    pub embedded_row_ids: Option<bool>,
     /// Encryption key material, verbatim — an opaque string moraine
     /// stores and returns but never interprets.
     pub encryption_key: Option<String>,
@@ -365,6 +369,9 @@ pub struct DataFileInfo {
     /// when the file's rows carry explicit per-row ids instead
     /// (compaction outputs).
     pub row_id_start: Option<u64>,
+    /// Whether the file carries the reserved embedded row-id column, as
+    /// its writer recorded; `None` for a record written without it.
+    pub embedded_row_ids: Option<bool>,
     /// Encryption key material, verbatim.
     pub encryption_key: Option<String>,
     /// The partition spec the file was written under, if any. Files

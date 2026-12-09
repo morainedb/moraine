@@ -344,6 +344,7 @@ pub(crate) fn parquet_file(path: &str, record_count: u64, size: ParquetSize) -> 
         record_count,
         file_size_bytes: size.file,
         footer_size: size.footer,
+        embedded_row_ids: None,
         encryption_key: None,
         partition_values: Vec::new(),
         column_stats: Vec::new(),

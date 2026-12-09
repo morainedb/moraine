@@ -13,6 +13,7 @@ fn file(path: &str) -> DataFile {
         record_count: 1,
         file_size_bytes: 10,
         footer_size: 4,
+        embedded_row_ids: None,
         encryption_key: None,
         partition_values: vec![],
         column_stats: vec![],

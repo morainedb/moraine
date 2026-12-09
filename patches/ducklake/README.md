@@ -1,4 +1,4 @@
-# Patched DuckLake scoped reads, cleanup, and ordered copies
+# Patched DuckLake scoped reads, cleanup, ordered copies, and row-id shapes
 
 This directory carries the downstream DuckLake patches bundled with Moraine.
 `source-pins` pairs each supported DuckDB release with an exact DuckLake commit.
@@ -28,6 +28,13 @@ revision. The build and wire-contract tests validate the resulting pair.
    assuming the physical plan is a `PhysicalCopyToFile`; DuckDB can select its
    batch writer. The sorting and compaction integration tests cover the
    resulting plan.
+
+4. `0015-feat-record-whether-a-written-file-carries-row-ids.patch` has the
+   writer note on each written data file whether it carries the
+   `_ducklake_internal_row_id` column, which it already sees in the file's
+   column statistics. Moraine records that in the file's catalog entry, so
+   a reader never opens a dense file's footer to learn its ids follow from
+   `row_id_start`.
 
 The series is applied in one `git apply` invocation rather than one per file.
 

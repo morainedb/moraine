@@ -1388,6 +1388,7 @@ pub(crate) fn data_file_info(value: &DataFileValue) -> DataFileInfo {
         file_size_bytes: value.file_size_bytes,
         footer_size: value.footer_size,
         row_id_start: value.row_id_start,
+        embedded_row_ids: value.embedded_row_ids,
         encryption_key: value.encryption_key.clone(),
         partition_id: value.partition_id.map(PartitionId::new),
         partition_values: partition_values(value),
@@ -1760,6 +1761,7 @@ mod tests {
             partial_max: None,
             partition_values: vec![],
             row_group_count: None,
+            embedded_row_ids: None,
         }
     }
 

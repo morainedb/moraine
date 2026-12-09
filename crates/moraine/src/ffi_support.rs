@@ -1364,6 +1364,7 @@ mod tests {
                         record_count: 10,
                         file_size_bytes: 1024,
                         footer_size: 64,
+                        embedded_row_ids: None,
                         encryption_key: None,
                         partition_values: vec![],
                         column_stats: vec![FileColumnStats {
@@ -2114,6 +2115,7 @@ mod tests {
                             record_count: 4,
                             file_size_bytes: 64,
                             footer_size: 8,
+                            embedded_row_ids: None,
                             encryption_key: None,
                             partition_values: vec![],
                             column_stats: vec![FileColumnStats {
@@ -2195,6 +2197,7 @@ mod tests {
                             record_count: 4,
                             file_size_bytes: 64,
                             footer_size: 8,
+                            embedded_row_ids: None,
                             encryption_key: None,
                             partition_values: vec![],
                             column_stats: vec![],
@@ -2274,6 +2277,7 @@ mod tests {
                             record_count: 4,
                             file_size_bytes: 64,
                             footer_size: 8,
+                            embedded_row_ids: None,
                             encryption_key: None,
                             partition_values: vec![],
                             column_stats: vec![],

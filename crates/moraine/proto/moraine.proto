@@ -244,6 +244,9 @@ message DataFileValue {
   // Written from catalog version 1.1 on; absent for a file an older
   // writer registered.
   optional uint64 row_group_count = 18;
+  // Whether the file carries the reserved embedded row-id column. Absent
+  // when the writer did not say, which a reader settles from the footer.
+  optional bool embedded_row_ids = 19;
 }
 
 // ducklake_delete_file.
