@@ -1,5 +1,5 @@
-//! A commit that mints no snapshot: maintenance planned against the head it
-//! lands on, stamping the batch count and nothing else. A lost head race is
+//! A commit that mints no snapshot: writes planned against the head it lands
+//! on, stamping the batch count and nothing else. A lost head race is
 //! re-planned against the new head rather than surfaced.
 
 use std::{sync::Arc, time::Instant};
@@ -13,7 +13,7 @@ use super::{
 };
 use crate::{
     catalog::{
-        CatalogSnapshot, SnapshotId, Store,
+        CatalogSnapshot, Store,
         projection::{ProjectionCache, invalidate_head_view},
     },
     error::{Error, Result},
@@ -36,15 +36,6 @@ pub(crate) struct SnapshotPreservingAttempt<'a> {
     pub(crate) head: &'a CatalogSnapshot,
     /// Joins the attempt's diagnostics to the landed commit's.
     pub(crate) transaction_id: u64,
-}
-
-/// What a landed snapshot-preserving commit produced.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct SnapshotPreservingReport {
-    /// The head the commit landed on, unchanged.
-    pub(crate) snapshot_id: SnapshotId,
-    /// Encoded key and value bytes in the committed store batch.
-    pub(crate) staged_bytes: u64,
 }
 
 /// How a snapshot-preserving commit reaches durability.
@@ -81,7 +72,7 @@ pub(crate) async fn commit_snapshot_preserving<F>(
     memory: &CacheCounters,
     commits: &Arc<Coalescer>,
     mut plan: F,
-) -> Result<SnapshotPreservingReport>
+) -> Result<()>
 where
     F: AsyncFnMut(&SnapshotPreservingAttempt<'_>) -> Result<Vec<StagedWrite>>,
 {
@@ -94,12 +85,7 @@ where
         async |attempt| Ok(Some(plan(attempt).await?)),
     )
     .await
-    // The closure above always stages writes (`Ok(Some(..))`), so the
-    // submission never declines and the landing is always present.
-    .map(|landed| {
-        #[allow(clippy::expect_used)]
-        landed.expect("a plan that always stages writes always lands")
-    })
+    .map(|_committed| ())
 }
 
 /// The single driver for every commit that moves only the batch count.
@@ -110,9 +96,9 @@ where
 /// durability is awaited, so a writer stalls for the submission alone.
 ///
 /// `plan` returns `None` to decline: nothing is staged, no head stamp is
-/// written, and the call returns `Ok(None)`. `plan` reads and must not
-/// itself commit, which from inside the slot would deadlock on the slot it
-/// holds.
+/// written, and the call returns `Ok(false)`. A committed batch returns
+/// `Ok(true)`. `plan` reads and must not itself commit, which from inside
+/// the slot would deadlock on the slot it holds.
 ///
 /// In writer mode the single process serializes through the slot, so an
 /// attempt cannot lose; the retry budget covers a commit-log peer, whose
@@ -128,7 +114,7 @@ pub(crate) async fn submit_snapshot_preserving<F>(
     commits: &Arc<Coalescer>,
     options: SnapshotPreservingOptions,
     mut plan: F,
-) -> Result<Option<SnapshotPreservingReport>>
+) -> Result<bool>
 where
     F: AsyncFnMut(&SnapshotPreservingAttempt<'_>) -> Result<Option<Vec<StagedWrite>>>,
 {
@@ -169,7 +155,7 @@ where
             Ok(None) => {
                 super::rollback(session);
                 drop(hold);
-                return Ok(None);
+                return Ok(false);
             }
             Err(error) => {
                 super::rollback(session);
@@ -217,10 +203,7 @@ where
                     elapsed_ms = milliseconds(started.elapsed()),
                     "snapshot-preserving commit landed"
                 );
-                return Ok(Some(SnapshotPreservingReport {
-                    snapshot_id: SnapshotId::new(head),
-                    staged_bytes: staged_bytes.0,
-                }));
+                return Ok(true);
             }
             Landed::LostRace => debug!(
                 transaction_id,

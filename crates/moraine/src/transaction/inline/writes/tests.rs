@@ -28,7 +28,6 @@ where
         plan,
     )
     .await
-    .map(|_| ())
 }
 
 /// Deregisters `schema_version` of `table`'s inlined data table.

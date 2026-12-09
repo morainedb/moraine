@@ -1637,9 +1637,8 @@ impl Catalog {
     ///
     /// # Errors
     ///
-    /// [`Error::RetryBudgetExhausted`] after
-    /// [`MAX_COMMIT_ATTEMPTS`](commit::MAX_COMMIT_ATTEMPTS) lost races, or
-    /// the store's error.
+    /// [`Error::CommitConflict`] once a snapshot-preserving commit has lost
+    /// its head race on every attempt, or the store's error.
     pub(crate) async fn commit_own_rows(&self, writes: Vec<commit::StagedWrite>) -> Result<()> {
         self.commit_own_rows_with(writes, false).await
     }

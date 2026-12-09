@@ -30,7 +30,8 @@ async fn expire(catalog: &Catalog, snapshots: &[SnapshotId]) -> Result<ExpiryRep
     Ok(report.into_inner().unwrap())
 }
 
-/// Lands `writes` as one snapshot-preserving commit.
+/// Lands `writes` as one snapshot-preserving commit, returning the head it
+/// left unchanged.
 async fn land(catalog: &Catalog, writes: Vec<StagedWrite>) -> SnapshotId {
     commit::commit_snapshot_preserving(
         &catalog.store(),
@@ -40,8 +41,8 @@ async fn land(catalog: &Catalog, writes: Vec<StagedWrite>) -> SnapshotId {
         async |_| Ok(writes.clone()),
     )
     .await
-    .unwrap()
-    .snapshot_id
+    .unwrap();
+    catalog.materialized().await.unwrap().current_snapshot().id
 }
 
 /// Expiring the snapshot that registered a file the next one dropped takes

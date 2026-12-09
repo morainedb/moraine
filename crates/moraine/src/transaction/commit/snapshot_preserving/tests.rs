@@ -38,8 +38,8 @@ fn scheduled(data_file_id: u64) -> StagedWrite {
 }
 
 /// A writer committing concurrently cannot overtake a snapshot-preserving
-/// commit. The commit holds the submission slot for its whole attempt, so
-/// the writer waits and lands behind it rather than moving the head out
+/// commit. The commit holds the submission slot until its write is visible,
+/// so the writer waits and lands behind it rather than moving the head out
 /// from under the plan, and the commit lands on its first attempt.
 #[tokio::test]
 async fn a_writer_cannot_overtake_a_snapshot_preserving_commit() {
@@ -81,8 +81,9 @@ async fn a_writer_cannot_overtake_a_snapshot_preserving_commit() {
         writer_landed.store(true, Ordering::SeqCst);
         file
     };
+    let preserved = catalog.materialized().await.unwrap().current_snapshot().id;
     let (landed, file) = tokio::join!(expiry, writer);
-    let landed = landed.unwrap();
+    landed.unwrap();
 
     assert_eq!(
         attempts.load(Ordering::SeqCst),
@@ -93,7 +94,7 @@ async fn a_writer_cannot_overtake_a_snapshot_preserving_commit() {
     let head = catalog.materialized().await.unwrap();
     assert_eq!(
         head.current_snapshot().id.get(),
-        landed.snapshot_id.get() + 1,
+        preserved.get() + 1,
         "the writer landed one snapshot above the head the commit preserved"
     );
     let schedule = head.scheduled_deletions();

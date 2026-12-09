@@ -96,7 +96,6 @@ pub async fn deregister_inline_table_version(
         },
     )
     .await
-    .map(|_| ())
 }
 
 // Re-exported so the ABI crate can name the record types its dumps convert
