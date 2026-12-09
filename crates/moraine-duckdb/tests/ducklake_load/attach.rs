@@ -785,6 +785,26 @@ fn ducklake_sizes_the_parquet_share_from_either_attach_option() {
             "`META_{option}` did not size the Parquet metadata share"
         );
     }
+
+    // Given both, the current name wins whichever order they arrive in.
+    for options in [
+        ", META_CACHE_PARQUET_PERCENT 25, META_CACHE_AUXILIARY_PERCENT 50",
+        ", META_CACHE_AUXILIARY_PERCENT 50, META_CACHE_PARQUET_PERCENT 25",
+    ] {
+        let dir = TempDir::new("parquet-both-store");
+        let data_dir = TempDir::new("parquet-both-data");
+        let rows = csv_rows(&run_ducklake_sql_with_options(
+            dir.path(),
+            data_dir.path(),
+            &format!(", META_CACHE_MEMORY 16777216{options}"),
+            "SELECT parquet_metadata_capacity_bytes = 4194304 FROM moraine_cache_status();",
+        ));
+        assert_eq!(
+            rows.last(),
+            Some(&vec!["true".to_string()]),
+            "the former name won over `META_CACHE_PARQUET_PERCENT` given `{options}`"
+        );
+    }
 }
 
 /// The status and tally functions name the Parquet metadata share

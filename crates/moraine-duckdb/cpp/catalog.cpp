@@ -875,10 +875,15 @@ duckdb::unique_ptr<duckdb::Catalog> MoraineCatalog::Attach(duckdb::optional_ptr<
 			cache_size_bytes = option.second.GetValue<uint64_t>();
 		} else if (name == "cache_memory") {
 			cache_memory_bytes = option.second.GetValue<uint64_t>();
-		} else if (name == "cache_parquet_percent" || name == "cache_auxiliary_percent") {
-			// `CACHE_AUXILIARY_PERCENT` is the share's former name, kept
-			// working for an attach written against it.
+		} else if (name == "cache_parquet_percent") {
 			cache_parquet_percent = option.second.GetValue<uint64_t>();
+		} else if (name == "cache_auxiliary_percent") {
+			// The share's former name, kept working for an attach written
+			// against it. The current name wins when both are given, in
+			// whichever order the options arrive.
+			if (cache_parquet_percent == 0) {
+				cache_parquet_percent = option.second.GetValue<uint64_t>();
+			}
 		} else if (name == "cache_puts") {
 			cache_puts = option.second.GetValue<bool>();
 		} else if (name == "cache_compaction_puts") {
