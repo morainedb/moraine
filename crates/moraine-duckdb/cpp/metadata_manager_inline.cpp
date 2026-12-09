@@ -40,6 +40,23 @@ void CollectColumnRefs(const duckdb::ParsedExpression &expression, duckdb::vecto
 	    expression, [&](const duckdb::ParsedExpression &child) { CollectColumnRefs(child, names); });
 }
 
+// The unqualified column a projection reads through at most one cast; null when the projection is
+// an expression that has to be evaluated.
+duckdb::optional_ptr<const duckdb::ColumnRefExpression> DirectColumn(const duckdb::ParsedExpression &projection) {
+	const auto *expression = &projection;
+	if (expression->GetExpressionClass() == duckdb::ExpressionClass::CAST) {
+		expression = &expression->Cast<duckdb::CastExpression>().Child();
+	}
+	if (expression->GetExpressionClass() != duckdb::ExpressionClass::COLUMN_REF) {
+		return nullptr;
+	}
+	auto &ref = expression->Cast<duckdb::ColumnRefExpression>();
+	if (ref.IsQualified()) {
+		return nullptr;
+	}
+	return &ref;
+}
+
 } // namespace
 
 duckdb::unique_ptr<duckdb::QueryResult>
@@ -65,6 +82,7 @@ MoraineMetadataManager::ReadInlineRows(int32_t scan_kind, uint64_t start, uint64
 		duckdb::vector<duckdb::LogicalType> types;
 		duckdb::vector<duckdb::Identifier> names;
 		duckdb::vector<duckdb::unique_ptr<duckdb::ParsedExpression>> parsed;
+		duckdb::vector<duckdb::optional_ptr<const duckdb::ColumnRefExpression>> direct;
 		bool projections_only = true;
 		for (const auto &column : columns) {
 			auto expressions = duckdb::Parser::GetBuiltinParser().ParseExpressionList(column);
@@ -72,14 +90,8 @@ MoraineMetadataManager::ReadInlineRows(int32_t scan_kind, uint64_t start, uint64
 				throw duckdb::InvalidInputException("moraine: invalid inline projection %s", column);
 			}
 			parsed.push_back(std::move(expressions[0]));
-			const auto *expression = parsed.back().get();
-			if (expression->GetExpressionClass() == duckdb::ExpressionClass::CAST) {
-				expression = &expression->Cast<duckdb::CastExpression>().Child();
-			}
-			if (expression->GetExpressionClass() != duckdb::ExpressionClass::COLUMN_REF ||
-			    expression->Cast<duckdb::ColumnRefExpression>().IsQualified()) {
-				projections_only = false;
-			}
+			direct.push_back(DirectColumn(*parsed.back()));
+			projections_only = projections_only && direct.back();
 		}
 		if (!projections_only) {
 			// The DuckLake REST service evolves the rows of an older schema version in the projection:
@@ -90,20 +102,13 @@ MoraineMetadataManager::ReadInlineRows(int32_t scan_kind, uint64_t start, uint64
 			                                   std::move(parsed));
 			return;
 		}
-		for (idx_t i = 0; i < columns.size(); i++) {
-			const auto &column = columns[i];
-			const auto *expression = parsed[i].get();
+		for (idx_t i = 0; i < parsed.size(); i++) {
 			duckdb::optional<duckdb::LogicalType> cast_type;
-			if (expression->GetExpressionClass() == duckdb::ExpressionClass::CAST) {
-				auto &cast = expression->Cast<duckdb::CastExpression>();
+			if (parsed[i]->GetExpressionClass() == duckdb::ExpressionClass::CAST) {
+				auto &cast = parsed[i]->Cast<duckdb::CastExpression>();
 				cast_type = duckdb::TransformStringToLogicalType(cast.TargetType().ToString(), context);
-				expression = &cast.Child();
 			}
-			if (expression->GetExpressionClass() != duckdb::ExpressionClass::COLUMN_REF ||
-			    expression->Cast<duckdb::ColumnRefExpression>().IsQualified()) {
-				throw duckdb::InvalidInputException("moraine: invalid inline column %s", column);
-			}
-			auto name = expression->Cast<duckdb::ColumnRefExpression>().GetColumnName();
+			auto name = direct[i]->GetColumnName();
 			auto index = inline_table->GetColumns().GetColumnIndex(name);
 			column_ids.push_back(index.index);
 			types.push_back(cast_type ? *cast_type : inline_table->GetColumns().GetColumn(index).Type());
@@ -173,17 +178,9 @@ duckdb::unique_ptr<duckdb::QueryResult> MoraineMetadataManager::EvaluateInlineEx
 	}
 	auto evaluated = connection.Query(std::move(statement));
 	evaluated->ThrowIfError("moraine: failed to evaluate the inline projection: ");
-	auto collection =
-	    duckdb::make_uniq<duckdb::ColumnDataCollection>(duckdb::Allocator::DefaultAllocator(), evaluated->GetTypes());
-	while (auto chunk = evaluated->FetchRaw()) {
-		if (chunk->size() == 0) {
-			break;
-		}
-		collection->Append(*chunk);
-	}
 	return duckdb::make_uniq<duckdb::QueryResult>(duckdb::StatementType::SELECT_STATEMENT,
 	                                              duckdb::StatementProperties(), std::move(names),
-	                                              std::move(collection), context.GetClientProperties());
+	                                              evaluated->TakeCollection(), context.GetClientProperties());
 }
 
 duckdb::unique_ptr<duckdb::QueryResult>

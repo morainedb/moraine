@@ -7,7 +7,9 @@
 # The REST service evolves those rows in the projection it hands to the
 # metadata manager: CAST(NULL AS t) or the initial default for a column added
 # since, a nested cast for a changed type, CASE / struct_extract for a struct
-# that gained a field. The local scan only ever asks for stored columns.
+# that gained a field, and list_transform / map_from_entries under a lambda
+# for a list or map element that did. The local scan only ever asks for
+# stored columns.
 #
 # Needs the built extension, which `cargo xtask e2e` supplies.
 
@@ -28,10 +30,10 @@ statement ok
 ATTACH 'ducklake:moraine:{TEST_DIR}/rest-evolve-store' AS lake (DATA_PATH '{TEST_DIR}/rest-evolve-data/', DATA_INLINING_ROW_LIMIT 100);
 
 statement ok
-CREATE TABLE lake.t(id INTEGER, name VARCHAR, s STRUCT(a INTEGER));
+CREATE TABLE lake.t(id INTEGER, name VARCHAR, s STRUCT(a INTEGER), l STRUCT(a INTEGER)[], m MAP(VARCHAR, STRUCT(a INTEGER)));
 
 statement ok
-INSERT INTO lake.t VALUES (1, 'one', {'a': 1}), (2, 'two', NULL);
+INSERT INTO lake.t VALUES (1, 'one', {'a': 1}, [{'a': 1}, {'a': 2}], MAP {'k': {'a': 1}}), (2, 'two', NULL, NULL, NULL);
 
 statement ok
 ALTER TABLE lake.t ADD COLUMN extra DOUBLE;
@@ -45,14 +47,23 @@ ALTER TABLE lake.t ALTER COLUMN id TYPE BIGINT;
 statement ok
 ALTER TABLE lake.t ADD COLUMN s.b VARCHAR;
 
+# A list and a map element that gained a field: the service evolves these with
+# a lambda, whose parameter parses as a column reference the table never stored.
 statement ok
-INSERT INTO lake.t VALUES (3, 'three', {'a': 3, 'b': 'x'}, 3.5, 9);
+ALTER TABLE lake.t ADD COLUMN l.element.b VARCHAR;
 
 statement ok
-SELECT * FROM ducklake_rest_serve('lake', host := '127.0.0.1', port := 18977);
+ALTER TABLE lake.t ADD COLUMN m.value.b VARCHAR;
 
 statement ok
-ATTACH 'ducklake:rest:http://127.0.0.1:18977/lake' AS remote;
+INSERT INTO lake.t VALUES (3, 'three', {'a': 3, 'b': 'x'}, [{'a': 3, 'b': 'y'}], MAP {'k': {'a': 3, 'b': 'z'}}, 3.5, 9);
+
+# An ephemeral port, so a run never collides with whatever else holds one.
+statement ok
+SET VARIABLE rest_uri = (SELECT listen_uri FROM ducklake_rest_serve('lake', host := '127.0.0.1'));
+
+statement ok
+ATTACH 'ducklake:rest:' || getvariable('rest_uri') AS remote;
 
 query ITTRI
 SELECT id, name, s, extra, d FROM remote.t ORDER BY id;
@@ -60,6 +71,13 @@ SELECT id, name, s, extra, d FROM remote.t ORDER BY id;
 1	one	{'a': 1, 'b': NULL}	NULL	7
 2	two	NULL	NULL	7
 3	three	{'a': 3, 'b': x}	3.5	9
+
+query ITT
+SELECT id, l, m FROM remote.t ORDER BY id;
+----
+1	[{'a': 1, 'b': NULL}, {'a': 2, 'b': NULL}]	{k={'a': 1, 'b': NULL}}
+2	NULL	NULL
+3	[{'a': 3, 'b': y}]	{k={'a': 3, 'b': z}}
 
 query II
 SELECT count(*), sum(id) FROM remote.t WHERE extra IS NULL;
@@ -88,4 +106,4 @@ statement ok
 DETACH remote;
 
 statement ok
-SELECT * FROM ducklake_rest_stop('http://127.0.0.1:18977');
+SELECT * FROM ducklake_rest_stop(getvariable('rest_uri'));
