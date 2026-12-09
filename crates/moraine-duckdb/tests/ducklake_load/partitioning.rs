@@ -298,6 +298,71 @@ fn ducklake_sort_specs_round_trip_and_reset() {
     run_ducklake_sql(store, data, "DROP TABLE lake.main.items;");
 }
 
+/// A sort order set and inserted under in one session sorts the insert.
+/// The alteration advances the schema version, so DuckLake plans the
+/// insert from a table entry that carries the order rather than from the
+/// one it cached before the `ALTER`.
+#[test]
+#[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
+fn ducklake_sort_order_applies_to_an_insert_in_the_same_session() {
+    let dir = TempDir::new("sort-session-store");
+    let data_dir = TempDir::new("sort-session-data");
+    let (store, data) = (dir.path(), data_dir.path());
+
+    // Three row groups' worth of rows whose sort column is scattered, so
+    // an unsorted file's every row group spans the whole range.
+    run_ducklake_sql(
+        store,
+        data,
+        "CREATE TABLE lake.main.items(k INTEGER, v INTEGER); \
+         ALTER TABLE lake.main.items SET SORTED BY (k); \
+         INSERT INTO lake.main.items \
+         SELECT (hash(i) % 1000)::INTEGER, i FROM range(300000) t(i);",
+    );
+
+    let versions = run_standalone_sql(
+        store,
+        "SELECT schema_version FROM m.ducklake_snapshot ORDER BY snapshot_id;",
+    );
+    let versions: Vec<u64> = csv_rows(&versions)
+        .iter()
+        .map(|row| row[0].parse().expect("schema version"))
+        .collect();
+    assert_eq!(
+        versions,
+        vec![0, 1, 2, 2],
+        "the sort change advances the schema version and the insert keeps it"
+    );
+
+    for file in parquet_files_under(data) {
+        let bounds = run_unattached(&format!(
+            "SELECT stats_min, stats_max FROM parquet_metadata('{}') \
+             WHERE path_in_schema = 'k' ORDER BY row_group_id;",
+            file.display()
+        ));
+        let bounds = assert_session_ok(bounds, "parquet_metadata", "row group bounds");
+        let bounds: Vec<(i64, i64)> = csv_rows(&bounds)
+            .iter()
+            .map(|row| {
+                (
+                    row[0].parse().expect("stats_min"),
+                    row[1].parse().expect("stats_max"),
+                )
+            })
+            .collect();
+        assert!(
+            bounds.len() >= 2,
+            "expected several row groups, got {bounds:?}"
+        );
+        for pair in bounds.windows(2) {
+            assert!(
+                pair[0].1 <= pair[1].0,
+                "row groups overlap on the sort column: {bounds:?}"
+            );
+        }
+    }
+}
+
 /// Bucket equality pruning survives the typed file-list path.
 #[test]
 #[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]

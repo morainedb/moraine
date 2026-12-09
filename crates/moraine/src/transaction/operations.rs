@@ -42,7 +42,8 @@ pub(crate) enum Operation {
         table_id: u64,
     },
     /// A table's sort spec was set, changed, or cleared. Classifies as an
-    /// alter but is not schema-changing.
+    /// alter and bumps the schema version, as DuckLake does, but records
+    /// no `ducklake_schema_versions` row.
     AlterTableSorting {
         /// The re-sorted table's id.
         table_id: u64,
@@ -195,9 +196,9 @@ impl Operation {
             | Operation::DropView { .. }
             | Operation::CreateMacro { .. }
             | Operation::DropMacro { .. }
+            | Operation::AlterTableSorting { .. }
             | Operation::RegisterInlineTable { .. } => true,
-            Operation::AlterTableSorting { .. }
-            | Operation::AdvanceIndexBuild { .. }
+            Operation::AdvanceIndexBuild { .. }
             | Operation::FinishIndexMaintenance { .. }
             | Operation::RegisterDataFile { .. }
             | Operation::RegisterDeleteFile { .. }
@@ -1367,12 +1368,12 @@ mod tests {
         assert!(!Operation::UpdateStats { table_id: 0 }.is_schema_changing());
     }
 
-    /// A sort change is the one table alter that is not schema-changing,
-    /// and it still conflicts with everything an alter conflicts with.
+    /// A sort change bumps the schema version without a schema-versions
+    /// row, and conflicts with everything an alter conflicts with.
     #[test]
-    fn a_sort_change_alters_the_table_without_changing_its_schema() {
+    fn a_sort_change_bumps_the_schema_version_without_a_versions_row() {
         let sorting = Operation::AlterTableSorting { table_id: 1 };
-        assert!(!sorting.is_schema_changing());
+        assert!(sorting.is_schema_changing());
         assert_eq!(sorting.schema_changed_table_id(), None);
 
         let sorted = ChangeSet::from_operations(&[sorting]);
