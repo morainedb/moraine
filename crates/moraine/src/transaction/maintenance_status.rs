@@ -71,71 +71,73 @@ pub(crate) async fn record(catalog: &Catalog, mut pass: MaintenanceStatusPass) -
     let store = catalog.store();
     let counters = catalog.cache_counters();
 
+    let plan = async |attempt: &commit::SnapshotPreservingAttempt<'_>| {
+        let base_snapshot_id = attempt.head.snapshot.snapshot_id;
+        let base_batch_seq = attempt.head.batch_seq;
+        let status = read::read_maintenance_status(attempt.session.handle()).await?;
+        pass.head_snapshot_id = base_snapshot_id;
+        pass.head_batch_seq = base_batch_seq;
+        let mut status = status.unwrap_or_default();
+        if let Some(coverage) = pass.coverage {
+            if coverage.boundary.snapshot_id > base_snapshot_id
+                || coverage.boundary.batch_seq > base_batch_seq
+            {
+                return Err(Error::Constraint(
+                    "maintenance coverage is ahead of the catalog head".into(),
+                ));
+            }
+            if pass
+                .steps
+                .iter()
+                .all(|step| matches!(step.status.as_str(), "ran" | "skipped"))
+            {
+                let encoded = encode_coverage(coverage);
+                let previous = status.progress.iter().position(|progress| {
+                    progress
+                        .coverage
+                        .as_ref()
+                        .is_some_and(|value| value.kind == encoded.kind)
+                });
+                let newer = previous.is_none_or(|index| {
+                    status.progress[index]
+                        .coverage
+                        .as_ref()
+                        .is_none_or(|value| encoded.batch_seq > value.batch_seq)
+                });
+                if newer {
+                    let progress = MaintenanceProgressValue {
+                        definition: pass.definition.clone(),
+                        coverage: Some(encoded),
+                        completed_at_micros: completed_at.as_micros(),
+                        work_pending: pass.work_pending,
+                    };
+                    if let Some(index) = previous {
+                        status.progress[index] = progress;
+                    } else {
+                        status.progress.push(progress);
+                    }
+                }
+            }
+        }
+        status.passes.push(encode_pass(pass.clone()));
+        if status.passes.len() > RETAINED_PASSES {
+            let remove = status.passes.len() - RETAINED_PASSES;
+            status.passes.drain(..remove);
+        }
+
+        Ok(Some(vec![(
+            Key::Sys(SysKey::MaintenanceStatus).encode(),
+            Some(value::encode_value(&status)),
+        )]))
+    };
+
     commit::submit_snapshot_preserving(
         &store,
         catalog.projections(),
         &counters,
         catalog.commits(),
         commit::SnapshotPreservingOptions::default(),
-        async |attempt| {
-            let base_snapshot_id = attempt.head.snapshot.snapshot_id;
-            let base_batch_seq = attempt.head.batch_seq;
-            let status = read::read_maintenance_status(attempt.session.handle()).await?;
-            pass.head_snapshot_id = base_snapshot_id;
-            pass.head_batch_seq = base_batch_seq;
-            let mut status = status.unwrap_or_default();
-            if let Some(coverage) = pass.coverage {
-                if coverage.boundary.snapshot_id > base_snapshot_id
-                    || coverage.boundary.batch_seq > base_batch_seq
-                {
-                    return Err(Error::Constraint(
-                        "maintenance coverage is ahead of the catalog head".into(),
-                    ));
-                }
-                if pass
-                    .steps
-                    .iter()
-                    .all(|step| matches!(step.status.as_str(), "ran" | "skipped"))
-                {
-                    let encoded = encode_coverage(coverage);
-                    let previous = status.progress.iter().position(|progress| {
-                        progress
-                            .coverage
-                            .as_ref()
-                            .is_some_and(|value| value.kind == encoded.kind)
-                    });
-                    let newer = previous.is_none_or(|index| {
-                        status.progress[index]
-                            .coverage
-                            .as_ref()
-                            .is_none_or(|value| encoded.batch_seq > value.batch_seq)
-                    });
-                    if newer {
-                        let progress = MaintenanceProgressValue {
-                            definition: pass.definition.clone(),
-                            coverage: Some(encoded),
-                            completed_at_micros: completed_at.as_micros(),
-                            work_pending: pass.work_pending,
-                        };
-                        if let Some(index) = previous {
-                            status.progress[index] = progress;
-                        } else {
-                            status.progress.push(progress);
-                        }
-                    }
-                }
-            }
-            status.passes.push(encode_pass(pass.clone()));
-            if status.passes.len() > RETAINED_PASSES {
-                let remove = status.passes.len() - RETAINED_PASSES;
-                status.passes.drain(..remove);
-            }
-
-            Ok(Some(vec![(
-                Key::Sys(SysKey::MaintenanceStatus).encode(),
-                Some(value::encode_value(&status)),
-            )]))
-        },
+        plan,
     )
     .await
     .map(|_| ())

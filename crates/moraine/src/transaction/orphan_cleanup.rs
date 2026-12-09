@@ -67,45 +67,47 @@ impl Catalog {
         let counters = self.cache_counters();
         // The committing attempt's approved paths, read back after it lands.
         let approved = std::sync::Mutex::new(Vec::new());
+        let plan = async |attempt: &commit::SnapshotPreservingAttempt<'_>| {
+            if read::read_format(attempt.session.handle())
+                .await?
+                .is_none_or(|format| format.format_version < commit::FORMAT_WITH_ORPHAN_DELETION)
+            {
+                return Err(Error::Migration("safe orphan deletion requires format 13; quiesce writers and migrate the catalog first".into()));
+            }
+            let retained =
+                references::retained(attempt.session.handle(), &[], Some(&canonical.values))
+                    .await?;
+            let unreferenced: Vec<&(String, Vec<String>)> = originals
+                .iter()
+                .filter(|(_, paths)| !paths.iter().any(|path| retained.values.contains(path)))
+                .collect();
+            let mut guard = approved
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if unreferenced.is_empty() {
+                guard.clear();
+                return Ok(None);
+            }
+            let mut writes: Vec<StagedWrite> = unreferenced
+                .iter()
+                .flat_map(|(_, paths)| {
+                    paths
+                        .iter()
+                        .map(|path| (paths::key(path), Some(Vec::new())))
+                })
+                .collect();
+            writes.push((paths::key(""), Some(Vec::new())));
+            *guard = unreferenced.iter().map(|(path, _)| path.clone()).collect();
+            Ok(Some(writes))
+        };
+
         commit::submit_snapshot_preserving(
             &store,
             self.projections(),
             &counters,
             self.commits(),
             commit::SnapshotPreservingOptions::default(),
-            async |attempt| {
-                if read::read_format(attempt.session.handle())
-                    .await?
-                    .is_none_or(|format| {
-                        format.format_version < commit::FORMAT_WITH_ORPHAN_DELETION
-                    })
-                {
-                    return Err(Error::Migration("safe orphan deletion requires format 13; quiesce writers and migrate the catalog first".into()));
-                }
-                let retained =
-                    references::retained(attempt.session.handle(), &[], Some(&canonical.values))
-                        .await?;
-                let unreferenced: Vec<&(String, Vec<String>)> = originals
-                    .iter()
-                    .filter(|(_, paths)| !paths.iter().any(|path| retained.values.contains(path)))
-                    .collect();
-                let mut guard = approved
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if unreferenced.is_empty() {
-                    guard.clear();
-                    return Ok(None);
-                }
-                let mut writes: Vec<StagedWrite> = unreferenced
-                    .iter()
-                    .flat_map(|(_, paths)| {
-                        paths.iter().map(|path| (paths::key(path), Some(Vec::new())))
-                    })
-                    .collect();
-                writes.push((paths::key(""), Some(Vec::new())));
-                *guard = unreferenced.iter().map(|(path, _)| path.clone()).collect();
-                Ok(Some(writes))
-            },
+            plan,
         )
         .await?;
         Ok(approved
