@@ -6,7 +6,7 @@ pub(crate) mod cache;
 mod index_build;
 mod index_lookup;
 mod index_predicate;
-mod index_probe_cache;
+mod index_probe;
 pub use index_predicate::{IndexComparison, IndexPredicate, IndexPredicateRows};
 mod index_read_scope;
 mod index_verify;
@@ -18,6 +18,7 @@ mod maintenance;
 mod memory_fixture;
 mod migration_store;
 mod mutations;
+mod read_tally;
 mod row_location;
 mod row_lookup;
 use crate::transaction::table_read;
@@ -26,10 +27,7 @@ mod table_warm;
 mod tests;
 
 use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -86,45 +84,6 @@ pub struct MigrationRequest {
     /// once the last finish batch is durable, leaving a manual recovery point
     /// if the migration fails partway. Off by default.
     pub checkpoint: bool,
-}
-
-/// How a handle has served its reads, for the diagnostics a slow attach
-/// needs.
-#[derive(Debug, Default)]
-struct ReadTally {
-    #[cfg(test)]
-    materializations: AtomicU64,
-    #[cfg(test)]
-    refreshes: AtomicU64,
-    #[cfg(test)]
-    cache_hits: AtomicU64,
-    head_reads: AtomicU64,
-    /// Read transactions opened on the writer.
-    read_transactions: AtomicU64,
-    #[cfg(test)]
-    materialize_micros: AtomicU64,
-    #[cfg(test)]
-    current_scans: AtomicU64,
-}
-
-#[cfg(test)]
-impl ReadTally {
-    /// Records a full rebuild and reports it, with the running totals that
-    /// make one attach's behaviour legible in a log.
-    fn materialized(&self, elapsed: Duration) {
-        let count = self.materializations.fetch_add(1, Ordering::Relaxed) + 1;
-        let micros = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
-        let total = self.materialize_micros.fetch_add(micros, Ordering::Relaxed) + micros;
-        info!(
-            elapsed_ms = crate::telemetry::milliseconds(elapsed),
-            materializations = count,
-            total_ms = crate::telemetry::milliseconds(Duration::from_micros(total)),
-            cache_hits = self.cache_hits.load(Ordering::Relaxed),
-            refreshes = self.refreshes.load(Ordering::Relaxed),
-            head_reads = self.head_reads.load(Ordering::Relaxed),
-            "materialized the catalog from `current`"
-        );
-    }
 }
 
 /// Where a store lives, for the admin-surface verbs that address it by
@@ -789,7 +748,7 @@ pub struct ReadOnlyCatalog {
     pinned: Option<Arc<index_read_scope::PinnedRead>>,
     reader_scopes: Option<Arc<reader_scopes::ReaderScopes>>,
     store: Arc<Store>,
-    reads: Arc<ReadTally>,
+    reads: Arc<read_tally::ReadTally>,
     cache: Arc<CacheCounters>,
     data_reads: Arc<data_file::DataStoreCounters>,
     row_lookups: Arc<row_lookup::RowLookupCounters>,
@@ -935,24 +894,24 @@ impl ReadOnlyCatalog {
     /// scanned from the store.
     #[cfg(test)]
     pub(crate) fn tally_current_scan(&self) {
-        self.reads.current_scans.fetch_add(1, Ordering::Relaxed);
+        self.reads.note_current_scan();
     }
 
     /// The number of full current-subspace materializations.
     #[cfg(test)]
     pub(crate) fn full_entity_scans(&self) -> u64 {
-        self.reads.current_scans.load(Ordering::Relaxed)
+        self.reads.current_scans()
     }
 
     /// Records that a read resolved the head from the store.
     pub(crate) fn note_head_read(&self) {
-        self.reads.head_reads.fetch_add(1, Ordering::Relaxed);
+        self.reads.note_head_read();
     }
 
     /// How many read transactions this handle has opened on the writer.
     #[cfg(test)]
     pub(crate) fn read_transactions(&self) -> u64 {
-        self.reads.read_transactions.load(Ordering::Relaxed)
+        self.reads.read_transactions()
     }
 
     /// Refuses if this handle has lost the writer epoch, or its `Db` has
@@ -1204,7 +1163,7 @@ impl ReadOnlyCatalog {
         }
         let session = match self.store.as_ref() {
             Store::Writer { db, .. } => {
-                self.reads.read_transactions.fetch_add(1, Ordering::Relaxed);
+                self.reads.note_read_transaction();
                 ReadSession::Tx(db.begin(IsolationLevel::Snapshot).map_err(Error::from)?)
             }
             Store::Reader(reader) | Store::Committer { reader, .. } => {
@@ -1476,7 +1435,7 @@ impl Catalog {
                     object_store: located,
                     wal_object_store,
                 }),
-                reads: Arc::new(ReadTally::default()),
+                reads: Arc::default(),
                 cache,
                 data_reads: Arc::default(),
                 row_lookups: Arc::default(),
@@ -1806,7 +1765,7 @@ impl Catalog {
                 object_store: located,
                 wal_object_store,
             }),
-            reads: Arc::new(ReadTally::default()),
+            reads: Arc::default(),
             cache,
             data_reads: Arc::default(),
             row_lookups: Arc::default(),

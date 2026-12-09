@@ -13,7 +13,7 @@ use std::{
 };
 
 use super::{
-    index_probe_cache::Probe,
+    index_probe::Probe,
     row_location::{PositionedFile, PositioningKey},
     row_lookup::{FileDirectory, InlineDirectory},
 };
