@@ -74,6 +74,11 @@ byte-for-byte, and passes the checkout in. Either way DuckLake's `roaring`
 dependency resolves through vcpkg (`vcpkg.json` at the repository root
 declares it).
 
+That checkout records the series it carries, so one left by an earlier
+series — every cached checkout after this series changes — is restored to
+the pin and patched again. Any other difference in it still stops the
+build, since nothing there is the cache's to discard.
+
 The build workflows run a row-ID statistics and positional-delete smoke
 against what they build, in the container that built it
 (`cargo xtask validate-release-artifact`).
