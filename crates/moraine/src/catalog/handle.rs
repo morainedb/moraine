@@ -1629,11 +1629,6 @@ impl Catalog {
     /// Commits `writes` as one snapshot-preserving batch: the head keeps its
     /// snapshot and its batch counter moves by one, so a reader learns state
     /// moved and, on a commit log, the batch lands as a slot of its own.
-    /// Retries a lost race against a fresh head. Returns once the store has
-    /// the batch, not once it is durable: on a log the slot already is, and
-    /// on a store of its own the batch sits in the memtable until the next
-    /// flush. For rows idempotent to rewrite, the sweeps, where a batch
-    /// lost to a crash is rediscovered.
     ///
     /// # Errors
     ///
