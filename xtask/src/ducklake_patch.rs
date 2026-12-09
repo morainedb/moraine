@@ -186,15 +186,31 @@ fn ensure_directory_is_empty(path: &Path, name: &str) -> anyhow::Result<()> {
 }
 
 fn apply_patches(workspace: &Path, source: &Path) -> anyhow::Result<()> {
-    let upstream = Vec::new();
     let patches: Vec<PathBuf> = PATCH_PATHS
         .iter()
         .map(|patch| workspace.join(patch))
         .collect();
-    if checkout_matches_patches(source, &upstream, &patches)? {
+    apply_series(source, &patches)
+}
+
+fn apply_series(source: &Path, patches: &[PathBuf]) -> anyhow::Result<()> {
+    let upstream = Vec::new();
+    let trees = checkout_trees(source, &upstream, patches)?;
+    if trees.expected == trees.actual {
+        record_applied_series(source, &trees.expected)?;
         return Ok(());
     }
 
+    // A checkout prepared for another series is this cache's own doing, so
+    // the series it now has is restored away. Any other difference is not
+    // ours to discard, and still stops the build.
+    if applied_series(source).is_some_and(|applied| applied != trees.expected) {
+        println!(
+            "refreshing the cached DuckLake checkout at {}: it carries another patch series",
+            source.display()
+        );
+        restore_checkout(source)?;
+    }
     ensure_clean_checkout(source, "cached DuckLake checkout")?;
 
     // One invocation for the whole series: git threads each patch's result
@@ -204,14 +220,48 @@ fn apply_patches(workspace: &Path, source: &Path) -> anyhow::Result<()> {
     duckdb::run(
         Command::new("git")
             .args(["apply"])
-            .args(&patches)
+            .args(patches)
             .current_dir(source),
     )?;
     ensure!(
-        checkout_matches_patches(source, &upstream, &patches)?,
+        checkout_matches_patches(source, &upstream, patches)?,
         "applying the DuckLake patch series did not produce its exact tracked diff"
     );
+    record_applied_series(source, &trees.expected)?;
     Ok(())
+}
+
+/// The series a cached checkout carries, named by the tree applying it
+/// leaves. Kept inside `.git`, which no checkout difference can reach.
+fn series_stamp(source: &Path) -> PathBuf {
+    source.join(".git/moraine-applied-series")
+}
+
+fn applied_series(source: &Path) -> Option<String> {
+    fs::read_to_string(series_stamp(source))
+        .ok()
+        .map(|tree| tree.trim().to_owned())
+}
+
+fn record_applied_series(source: &Path, tree: &str) -> anyhow::Result<()> {
+    let stamp = series_stamp(source);
+    if applied_series(source).is_some_and(|applied| applied == tree) {
+        return Ok(());
+    }
+    fs::write(&stamp, format!("{tree}\n")).with_context(|| format!("writing {}", stamp.display()))
+}
+
+fn restore_checkout(source: &Path) -> anyhow::Result<()> {
+    duckdb::run(
+        Command::new("git")
+            .args(["reset", "--quiet", "--hard", "HEAD"])
+            .current_dir(source),
+    )?;
+    duckdb::run(
+        Command::new("git")
+            .args(["clean", "--quiet", "-fd"])
+            .current_dir(source),
+    )
 }
 
 fn checkout_matches_patches(
@@ -219,6 +269,21 @@ fn checkout_matches_patches(
     upstream: &[PathBuf],
     patches: &[PathBuf],
 ) -> anyhow::Result<bool> {
+    let trees = checkout_trees(source, upstream, patches)?;
+    Ok(trees.expected == trees.actual)
+}
+
+/// The tree the series produces and the tree the checkout holds.
+struct CheckoutTrees {
+    expected: String,
+    actual: String,
+}
+
+fn checkout_trees(
+    source: &Path,
+    upstream: &[PathBuf],
+    patches: &[PathBuf],
+) -> anyhow::Result<CheckoutTrees> {
     let parent = source
         .parent()
         .context("the DuckLake source checkout has no parent")?;
@@ -239,7 +304,10 @@ fn checkout_matches_patches(
     )?;
     let actual_tree = write_temporary_tree(source, &actual_index)?;
 
-    Ok(expected_tree == actual_tree)
+    Ok(CheckoutTrees {
+        expected: expected_tree,
+        actual: actual_tree,
+    })
 }
 
 /// Applies DuckDB's patches and then the series to `index`, composing them
@@ -681,6 +749,73 @@ mod tests {
         assert!(
             !checkout_matches_patches(&source, &upstream, &patches).expect("extra untracked file")
         );
+    }
+
+    /// A cached checkout carrying another series is restored and patched
+    /// again; one a person edited under the series it already has is not.
+    #[test]
+    fn cached_checkout_prepared_for_another_series_is_refreshed() {
+        let root = TemporaryDirectory::create(&std::env::temp_dir(), "series-refresh-test")
+            .expect("temporary root");
+        let source = root.path().join("source");
+        fs::create_dir(&source).expect("source directory");
+        command_output(Command::new("git").arg("init").current_dir(&source))
+            .expect("initialize repository");
+        fs::write(source.join("source.cpp"), "old\n").expect("source file");
+        commit_fixture(&source, "sibling.cpp", "unchanged\n");
+
+        let earlier = root.path().join("0001-earlier.patch");
+        fs::write(
+            &earlier,
+            "diff --git a/source.cpp b/source.cpp\n\
+             --- a/source.cpp\n\
+             +++ b/source.cpp\n\
+             @@ -1 +1 @@\n\
+             -old\n\
+             +earlier\n\
+             diff --git a/added.cpp b/added.cpp\n\
+             new file mode 100644\n\
+             --- /dev/null\n\
+             +++ b/added.cpp\n\
+             @@ -0,0 +1 @@\n\
+             +added\n",
+        )
+        .expect("earlier patch file");
+        let later = root.path().join("0002-later.patch");
+        fs::write(
+            &later,
+            "diff --git a/source.cpp b/source.cpp\n\
+             --- a/source.cpp\n\
+             +++ b/source.cpp\n\
+             @@ -1 +1 @@\n\
+             -old\n\
+             +later\n",
+        )
+        .expect("later patch file");
+
+        apply_series(&source, &[earlier]).expect("apply the earlier series");
+        assert_eq!(
+            fs::read_to_string(source.join("source.cpp")).expect("patched file"),
+            "earlier\n"
+        );
+
+        apply_series(&source, std::slice::from_ref(&later)).expect("refresh onto the later series");
+        assert_eq!(
+            fs::read_to_string(source.join("source.cpp")).expect("repatched file"),
+            "later\n"
+        );
+        assert!(
+            !source.join("added.cpp").exists(),
+            "the earlier series' added file survived the refresh"
+        );
+
+        // Reapplying the series the checkout already has is a no-op, and an
+        // edit under it is not this cache's to discard.
+        apply_series(&source, std::slice::from_ref(&later)).expect("reapply the same series");
+        fs::write(source.join("source.cpp"), "hand edit\n").expect("hand edit");
+        let error = apply_series(&source, std::slice::from_ref(&later))
+            .expect_err("an edit under the applied series must fail");
+        assert!(error.to_string().contains("is dirty"));
     }
 
     #[test]
