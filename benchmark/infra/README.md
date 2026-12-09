@@ -125,7 +125,10 @@ be issued before the instance exists; the runner's hosts entry resolves
 that name to the server's private address. The harness turns
 `MORAINE_BENCH_QUACK_CA_CERT` into a global `ca_cert_file` — a
 session-local one is not enough, because DuckLake's metadata connection
-does not see it.
+does not see it. That setting replaces DuckDB's trust store, so the file
+the harness names is the host's roots with the Quack issuer appended;
+otherwise `httpfs` stops trusting S3, which it talks to once the Parquet
+is on the bucket.
 
 DuckDB's own advice is to put a reverse proxy in front of the RPC. This
 does not, deliberately: a proxy adds a hop to the very latency being

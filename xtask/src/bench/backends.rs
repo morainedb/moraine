@@ -201,12 +201,50 @@ const QUACK_READY_TIMEOUT: Duration = Duration::from_secs(30);
 /// `quack_serve` speaks TLS to anything but the loopback, so a server on
 /// another host needs its issuer named here. It must be global: DuckLake's
 /// metadata connection does not see a session-local value, and the attach
-/// fails verification.
+/// fails verification. The file replaces DuckDB's trust store, so it must
+/// be a [`trust_bundle`], or `httpfs` stops trusting S3.
 fn ca_cert_setting(ca_cert: Option<&str>) -> String {
     match ca_cert {
         Some(path) => format!("SET GLOBAL ca_cert_file='{path}';\n"),
         None => String::new(),
     }
+}
+
+/// Where a host keeps its root certificates, by distribution.
+const SYSTEM_CA_BUNDLES: [&str; 3] = [
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/ssl/cert.pem",
+];
+
+/// Writes the host's roots followed by `ca_cert` into `work_dir`, so a
+/// global `ca_cert_file` naming the result trusts the Quack server and
+/// S3 both. Without a system bundle the certificate stands alone.
+fn trust_bundle(ca_cert: &Path, work_dir: &Path) -> anyhow::Result<PathBuf> {
+    let system = SYSTEM_CA_BUNDLES
+        .iter()
+        .map(Path::new)
+        .find(|path| path.exists());
+    trust_bundle_from(system, ca_cert, work_dir)
+}
+
+fn trust_bundle_from(
+    system: Option<&Path>,
+    ca_cert: &Path,
+    work_dir: &Path,
+) -> anyhow::Result<PathBuf> {
+    let mut bundle = Vec::new();
+    if let Some(system) = system {
+        bundle = fs::read(system).with_context(|| format!("reading {}", system.display()))?;
+        if !bundle.ends_with(b"\n") {
+            bundle.push(b'\n');
+        }
+    }
+    bundle.extend(fs::read(ca_cert).with_context(|| format!("reading {}", ca_cert.display()))?);
+
+    let path = work_dir.join("quack-trust-bundle.pem");
+    fs::write(&path, bundle).with_context(|| format!("writing {}", path.display()))?;
+    Ok(path)
 }
 
 impl QuackHandle {
@@ -218,7 +256,11 @@ impl QuackHandle {
                 cli: cli.to_owned(),
                 server,
                 token,
-                ca_cert: env::var("MORAINE_BENCH_QUACK_CA_CERT").ok(),
+                ca_cert: env::var("MORAINE_BENCH_QUACK_CA_CERT")
+                    .ok()
+                    .map(|cert| trust_bundle(Path::new(&cert), work_dir))
+                    .transpose()?
+                    .map(|bundle| bundle.display().to_string()),
                 owned: None,
             });
         }
@@ -651,6 +693,30 @@ mod tests {
             "SET GLOBAL ca_cert_file='/tmp/quack-ca.pem';\n"
         );
         assert_eq!(ca_cert_setting(None), "");
+    }
+
+    /// The global setting replaces the trust store, so the file it names
+    /// carries the host's roots ahead of the server's issuer.
+    #[test]
+    fn the_trust_bundle_keeps_the_hosts_roots_ahead_of_the_quack_issuer() {
+        let work = std::env::temp_dir().join(format!("quack-bundle-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&work);
+        fs::create_dir_all(&work).unwrap();
+        let system = work.join("system.crt");
+        let issuer = work.join("quack-ca.pem");
+        fs::write(&system, "ROOT-A\nROOT-B").unwrap();
+        fs::write(&issuer, "QUACK\n").unwrap();
+
+        let bundle = trust_bundle_from(Some(&system), &issuer, &work).unwrap();
+        assert_eq!(
+            fs::read_to_string(&bundle).unwrap(),
+            "ROOT-A\nROOT-B\nQUACK\n"
+        );
+
+        let alone = trust_bundle_from(None, &issuer, &work).unwrap();
+        assert_eq!(fs::read_to_string(&alone).unwrap(), "QUACK\n");
+
+        fs::remove_dir_all(&work).unwrap();
     }
 
     #[test]
