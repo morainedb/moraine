@@ -84,6 +84,9 @@ pub struct MoraineCatalogHandle {
     /// Stopped before closing the catalog it reads. The flag records
     /// whether the worker was started with a data store.
     warming: Mutex<Option<(Worker, bool)>>,
+    /// The open transactions the backfill lane yields to; one per live
+    /// snapshot handle.
+    pub(crate) foreground: Arc<moraine::Foreground>,
 }
 
 /// The `DATA_PATH` store and the bucket-relative key prefix under it
@@ -173,6 +176,7 @@ impl MoraineCatalogHandle {
             data: Arc::new(DataSlot::empty()),
             storage: None,
             warming: Mutex::new(None),
+            foreground: Arc::default(),
         }
     }
 
@@ -219,11 +223,13 @@ impl MoraineCatalogHandle {
             data: Arc::clone(&self.data),
             storage: self.storage.clone(),
             warming: Mutex::new(None),
+            foreground: Arc::clone(&self.foreground),
         }
     }
 
-    /// Publishes missing row summaries after the attach has returned, for a
-    /// writer with a data store; existing summaries cost one header read.
+    /// Publishes missing row summaries once the catalog has been quiet for
+    /// a second after the attach, for a writer with a data store; the pass
+    /// pauses while a transaction is open.
     pub(crate) fn spawn_backfill_at_attach(&self) {
         self.enqueue_pass(Pass::attach());
     }
@@ -268,6 +274,7 @@ impl MoraineCatalogHandle {
                     self.catalog.reads().clone(),
                     store,
                     files.prefix,
+                    Arc::clone(&self.foreground),
                 ),
                 has_store,
             )
@@ -534,6 +541,8 @@ pub struct MoraineSnapshotHandle {
     pub(crate) stamp: (u64, u64),
     pub(crate) read_alias: Box<MoraineCatalogHandle>,
     pub(crate) read_identity: moraine::IndexReadIdentity,
+    /// Counts this transaction as open until the handle is freed.
+    pub(crate) _open: moraine::ForegroundGuard,
 }
 
 impl MoraineSnapshotHandle {

@@ -7,12 +7,16 @@ use std::{
     time::Duration,
 };
 
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{Notify, Semaphore, watch};
 use tracing::{info, warn};
 
 use crate::{DataStore, ReadOnlyCatalog, RowSummaryProgress, SnapshotId, TableId};
 
 const MAX_PENDING_JOBS: usize = 128;
+
+/// How long the catalog stays without an open transaction before the
+/// backfill lane runs or resumes.
+const BACKFILL_SETTLE: Duration = Duration::from_secs(1);
 
 // Separate pools reserve progress for commits while backfills are saturated.
 static COMMIT_SLOTS: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(4));
@@ -46,6 +50,64 @@ impl Warming {
         Self {
             tables: tables.iter().copied().collect(),
         }
+    }
+}
+
+/// The open transactions on an attached catalog. The backfill lane runs
+/// only while there are none and pauses at its next step when one opens.
+#[derive(Debug)]
+pub struct Foreground {
+    open: watch::Sender<usize>,
+}
+
+impl Default for Foreground {
+    fn default() -> Self {
+        Self {
+            open: watch::Sender::new(0),
+        }
+    }
+}
+
+impl Foreground {
+    /// Counts one open transaction until the guard drops.
+    #[must_use]
+    pub fn enter(&self) -> ForegroundGuard {
+        self.open.send_modify(|open| *open += 1);
+        ForegroundGuard {
+            open: self.open.clone(),
+        }
+    }
+
+    /// Whether a transaction is open.
+    #[must_use]
+    pub fn is_busy(&self) -> bool {
+        *self.open.borrow() > 0
+    }
+
+    /// Resolves once no transaction has been open for `settle`.
+    async fn quiet(&self, settle: Duration) {
+        let mut open = self.open.subscribe();
+        loop {
+            if open.wait_for(|open| *open == 0).await.is_err() {
+                return;
+            }
+            match tokio::time::timeout(settle, open.wait_for(|open| *open > 0)).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(_)) | Err(_) => return,
+            }
+        }
+    }
+}
+
+/// One open transaction, closed when dropped.
+#[derive(Debug)]
+pub struct ForegroundGuard {
+    open: watch::Sender<usize>,
+}
+
+impl Drop for ForegroundGuard {
+    fn drop(&mut self) {
+        self.open.send_modify(|open| *open = open.saturating_sub(1));
     }
 }
 
@@ -114,6 +176,15 @@ enum Job {
     Backfill(BackfillJob),
 }
 
+/// How one attempt at a job ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Outcome {
+    Completed,
+    /// Paused for an open transaction; resumed without a retry delay.
+    Yielded,
+    Failed,
+}
+
 impl Job {
     fn kind(&self) -> &'static str {
         match self {
@@ -123,7 +194,13 @@ impl Job {
         }
     }
 
-    async fn run(self, catalog: &ReadOnlyCatalog, store: Option<&DataStore>, prefix: &str) -> bool {
+    async fn run(
+        self,
+        catalog: &ReadOnlyCatalog,
+        store: Option<&DataStore>,
+        prefix: &str,
+        foreground: &Foreground,
+    ) -> Outcome {
         match self {
             Self::Warm(job) => job.run(catalog).await,
             Self::Publish(job) => {
@@ -135,19 +212,19 @@ impl Job {
                 let mut progress = job.progress.lock().await;
                 let progress = progress
                     .get_or_insert_with(|| RowSummaryProgress::for_files((*job.files).clone()));
-                publish(progress, catalog, store, prefix).await
+                publish(progress, catalog, store, prefix, None).await
             }
             Self::Backfill(job) => {
                 let mut progress = job.progress.lock().await;
                 let progress = progress.get_or_insert_with(|| RowSummaryProgress::new(None, None));
-                publish(progress, catalog, store, prefix).await
+                publish(progress, catalog, store, prefix, Some(foreground)).await
             }
         }
     }
 }
 
 impl WarmJob {
-    async fn run(self, catalog: &ReadOnlyCatalog) -> bool {
+    async fn run(self, catalog: &ReadOnlyCatalog) -> Outcome {
         let mut progress = self.progress.lock().await;
         let started = std::time::Instant::now();
         let warming = progress.get_or_insert_with(|| Warming::new(&self.tables));
@@ -157,11 +234,11 @@ impl WarmJob {
                     elapsed_seconds = started.elapsed().as_secs_f64(),
                     "background warming completed"
                 );
-                return true;
+                return Outcome::Completed;
             };
             if let Err(error) = catalog.warm_tables(&[table]).await {
                 warn!(%error, "table warming will retry");
-                return false;
+                return Outcome::Failed;
             }
             warming.tables.pop_front();
             tokio::task::yield_now().await;
@@ -169,16 +246,19 @@ impl WarmJob {
     }
 }
 
+/// Publishes until done, or until a transaction opens when `yields_to` is
+/// given.
 async fn publish(
     progress: &mut RowSummaryProgress,
     catalog: &ReadOnlyCatalog,
     store: Option<&DataStore>,
     prefix: &str,
-) -> bool {
+    yields_to: Option<&Foreground>,
+) -> Outcome {
     let started = std::time::Instant::now();
     let Some(store) = store else {
         info!("background publication completed; no data store to publish to");
-        return true;
+        return Outcome::Completed;
     };
     loop {
         match progress.advance(catalog, store, prefix).await {
@@ -187,12 +267,13 @@ async fn publish(
                     elapsed_seconds = started.elapsed().as_secs_f64(),
                     "background publication completed"
                 );
-                return true;
+                return Outcome::Completed;
             }
+            Ok(false) if yields_to.is_some_and(Foreground::is_busy) => return Outcome::Yielded,
             Ok(false) => tokio::task::yield_now().await,
             Err(error) => {
                 warn!(%error, "row summary publishing will retry");
-                return false;
+                return Outcome::Failed;
             }
         }
     }
@@ -236,27 +317,36 @@ impl Pending {
         true
     }
 
-    async fn run_with<F: Future<Output = bool>>(
+    /// Drives this lane's jobs. With `yields_to`, an attempt starts only
+    /// once the catalog has been quiet for [`BACKFILL_SETTLE`], and one
+    /// that yields resumes the same way without counting as a failure.
+    async fn run_with<F: Future<Output = Outcome>>(
         &self,
         run: &impl Fn(Job) -> F,
         slots: &Semaphore,
         policy: Policy,
+        yields_to: Option<&Foreground>,
     ) {
         loop {
             let mut pass = self.next().await;
             let mut delay = policy.retry_initial;
             loop {
+                if let Some(foreground) = yields_to {
+                    foreground.quiet(BACKFILL_SETTLE).await;
+                }
                 let Ok(permit) = slots.acquire().await else {
                     return;
                 };
-                let completed = tokio::time::timeout(policy.deadline, run(pass.clone())).await;
+                let outcome = tokio::time::timeout(policy.deadline, run(pass.clone())).await;
                 drop(permit);
-                if matches!(completed, Ok(true)) {
-                    break;
+                match outcome {
+                    Ok(Outcome::Completed) => break,
+                    Ok(Outcome::Yielded) => continue,
+                    Ok(Outcome::Failed) | Err(_) => {}
                 }
                 warn!(
                     stage = pass.kind(),
-                    timed_out = completed.is_err(),
+                    timed_out = outcome.is_err(),
                     ?delay,
                     "background pass will retry"
                 );
@@ -298,9 +388,20 @@ pub struct BackgroundWork {
     commits: Pending,
     backfill: Pending,
     warming: Pending,
+    foreground: Arc<Foreground>,
 }
 
 impl BackgroundWork {
+    /// Queues whose backfill lane yields to the transactions `foreground`
+    /// counts.
+    #[must_use]
+    pub fn yielding_to(foreground: Arc<Foreground>) -> Self {
+        Self {
+            foreground,
+            ..Self::default()
+        }
+    }
+
     /// Enqueues best-effort work. Full queues are reported; explicit backfill
     /// can recover publication work that could not be admitted.
     pub fn push(&self, request: BackgroundRequest) {
@@ -350,19 +451,24 @@ impl BackgroundWork {
         use tracing::Instrument as _;
         self.run_with(|job| {
             let span = tracing::info_span!("background_job", kind = job.kind());
-            job.run(catalog, store, prefix).instrument(span)
+            job.run(catalog, store, prefix, &self.foreground)
+                .instrument(span)
         })
         .await;
     }
 
-    async fn run_with<F: Future<Output = bool>>(&self, run: impl Fn(Job) -> F) {
+    async fn run_with<F: Future<Output = Outcome>>(&self, run: impl Fn(Job) -> F) {
         tokio::join!(
             self.warming
-                .run_with(&run, &WARMING_SLOTS, Policy::default()),
+                .run_with(&run, &WARMING_SLOTS, Policy::default(), None),
             self.commits
-                .run_with(&run, &COMMIT_SLOTS, Policy::default()),
-            self.backfill
-                .run_with(&run, &BACKFILL_SLOTS, Policy::default()),
+                .run_with(&run, &COMMIT_SLOTS, Policy::default(), None),
+            self.backfill.run_with(
+                &run,
+                &BACKFILL_SLOTS,
+                Policy::default(),
+                Some(&self.foreground)
+            ),
         );
     }
 }

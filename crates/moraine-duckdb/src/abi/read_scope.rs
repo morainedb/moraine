@@ -40,6 +40,7 @@ pub unsafe extern "C" fn moraine_snapshot_scoped(
                     stamp: (head.snapshot_id, head.batch_seq),
                     read_identity: scope.identity().clone(),
                     read_alias: Box::new(handle.read_alias(scope.reads().clone())),
+                    _open: handle.foreground.enter(),
                 }
             };
             // The boxed alias address stays stable for the snapshot's lifetime.

@@ -470,8 +470,12 @@ misses, refusals, and publications.
 the extension's background worker in
 `crates/moraine-duckdb/src/runtime/background.rs`.
 
-1. A backfill over the whole catalog at attach, which costs one 4 KiB header
-   read per file already published.
+1. A backfill over the whole catalog, queued at attach, which costs one 4 KiB
+   header read per file already published. It runs only while the catalog
+   has no open transaction: a pass starts once the catalog has been quiet
+   for a second, and pauses at its next step when a transaction opens, so it
+   never shares a statement's window. The extension counts a transaction as
+   open from `moraine_snapshot_scoped` to `moraine_snapshot_free`.
 2. A pass over the files a commit registered, queued from
    `CommitReport::registered_files` after the commit returns.
 
