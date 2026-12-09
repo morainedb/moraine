@@ -485,7 +485,12 @@ pub(crate) struct Coalescer {
     /// Whether a batch holds the store's one flight slot. Claimed under
     /// `shared`, released by dropping the [`Flight`] that claimed it.
     in_flight: AtomicBool,
-    /// Bumped whenever a batch leaves flight.
+    /// How many snapshot-preserving commits hold the slot or wait to take
+    /// it. A writer batch is not admitted while any stands, so a commit
+    /// that must land against an unchanged head is not overtaken on its
+    /// way in.
+    holds: AtomicUsize,
+    /// Bumped whenever a batch leaves flight or a hold is released.
     flights: watch::Sender<u64>,
     projections: Arc<std::sync::RwLock<ProjectionCache>>,
     /// How a sealed batch reaches object storage.
@@ -504,6 +509,7 @@ impl Coalescer {
             shared: Mutex::new(Shared { forming: None }),
             arriving: AtomicUsize::new(0),
             in_flight: AtomicBool::new(false),
+            holds: AtomicUsize::new(0),
             flights: watch::Sender::new(0),
             projections,
             durability,
@@ -520,21 +526,72 @@ impl Coalescer {
         }
     }
 
-    /// Waits until no batch is in flight and returns the lock on the
-    /// forming one. Callers are admitted one at a time.
+    /// Waits until no batch is in flight and no snapshot-preserving commit
+    /// holds the slot, and returns the lock on the forming batch. Callers
+    /// are admitted one at a time.
     async fn admit(&self) -> MutexGuard<'_, Shared> {
+        self.admit_once_idle(true).await
+    }
+
+    /// As [`admit`](Self::admit), optionally ignoring the holds: the commit
+    /// taking a hold waits out a batch in flight without waiting on its own
+    /// hold.
+    async fn admit_once_idle(&self, yield_to_holds: bool) -> MutexGuard<'_, Shared> {
         loop {
             // Subscribed before the slot is read: a flight that ends in
             // between still bumps the generation, and `changed` reports
             // that bump rather than waiting for the one after it.
             let mut flights = self.flights.subscribe();
             let shared = self.shared.lock().await;
-            if !self.in_flight.load(Ordering::Acquire) {
+            let held = yield_to_holds && self.holds.load(Ordering::Acquire) > 0;
+            if !self.in_flight.load(Ordering::Acquire) && !held {
                 return shared;
             }
             drop(shared);
             let _ = flights.changed().await;
         }
+    }
+
+    /// Holds the slot against writer batches until the returned guard
+    /// drops. One snapshot-preserving commit holds it at a time, and its
+    /// own commit is the only one that can move the head while it does.
+    ///
+    /// Any batch already forming is sealed and landed first, so a writer's
+    /// staged commit lands ahead of the hold rather than losing its race
+    /// to the head stamp the hold writes.
+    ///
+    /// A commit log puts the head beyond the hold, since a peer process
+    /// offers slots of its own.
+    pub(crate) async fn hold_submissions(self: &Arc<Self>) -> SubmissionHold {
+        // Counted into a guard before the wait, so a cancelled acquisition
+        // still releases the count rather than blocking writers forever.
+        // Arriving writers stop at admission rather than racing for the slot
+        // this hold waits on.
+        let mut hold = SubmissionHold {
+            coalescer: Arc::clone(self),
+            flight: None,
+        };
+        self.holds.fetch_add(1, Ordering::AcqRel);
+        let flight = loop {
+            let mut shared = self.admit_once_idle(false).await;
+            match shared.forming.take() {
+                Some(batch) if !batch.writes.is_empty() => {
+                    let flight = self.enter_flight();
+                    drop(shared);
+                    // Drives the forming batch to completion on this task;
+                    // its members learn their outcome over the watch channel
+                    // as they would from the sealing task.
+                    Arc::clone(self).land(batch, flight).await;
+                }
+                Some(batch) => {
+                    super::rollback(batch.db_tx);
+                    break self.enter_flight();
+                }
+                None => break self.enter_flight(),
+            }
+        };
+        hold.flight = Some(flight);
+        hold
     }
 
     /// Claims the store's flight slot. The caller must hold `shared`, so
@@ -734,6 +791,31 @@ impl Drop for Flight {
         self.0
             .flights
             .send_modify(|flight| *flight = flight.wrapping_add(1));
+    }
+}
+
+/// Holds the slot for one snapshot-preserving commit. Dropping it admits
+/// writer batches again, including after cancellation or panic. The hold
+/// count clears before the [`Flight`] does, so the generation the flight
+/// bumps wakes admission to a slot that is free and unheld. `flight` is
+/// `None` only between registering the hold and acquiring the slot, so a
+/// cancelled acquisition still releases the count.
+pub(crate) struct SubmissionHold {
+    coalescer: Arc<Coalescer>,
+    flight: Option<Flight>,
+}
+
+impl Drop for SubmissionHold {
+    fn drop(&mut self) {
+        self.coalescer.holds.fetch_sub(1, Ordering::AcqRel);
+        // A held flight bumps the generation as it drops; without one, no
+        // flight was taken, so wake any writer that stopped at admission on
+        // this hold to re-check now that it is gone.
+        if self.flight.is_none() {
+            self.coalescer
+                .flights
+                .send_modify(|flight| *flight = flight.wrapping_add(1));
+        }
     }
 }
 

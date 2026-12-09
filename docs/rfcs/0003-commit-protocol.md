@@ -231,9 +231,13 @@ and the keyed layout.
 
 A maintenance commit is snapshot-preserving: it mints no snapshot, and
 `sys/head` keeps its snapshot id while its batch count advances. Expiring the
-head itself is refused with `Error::Constraint`. Losing the head race is
-moraine's to re-drive, up to `MAX_SNAPSHOT_PRESERVING_ATTEMPTS` of 10 with the
-commit backoff. The retry driver always invokes the planner against the new
+head itself is refused with `Error::Constraint`. Each attempt holds the
+coalescer's submission slot (below) for its whole length, so no writer batch
+lands between the head it plans against and the stamp that preserves it: in
+writer mode the single writing process serializes through that slot, so the
+attempt cannot lose. The retry budget of `MAX_SNAPSHOT_PRESERVING_ATTEMPTS`,
+10, with the commit backoff, covers a commit-log peer, whose slots the hold
+does not reach. The retry driver always invokes the planner against the new
 fixed read view; it does not cache or rebase writes itself.
 
 The expiry planner plans a request once and lands it in commits of at most
@@ -310,6 +314,16 @@ dropped, so a submission that panics or is dropped still admits the next
 batch. Submission ends when the batch's write is visible and folded into the
 projections, before it is durable. The next batch forms and submits while the
 first awaits its flush, and the two share that flush.
+
+A snapshot-preserving commit takes the slot through a hold rather than by
+staging onto a batch, since it mints no snapshot to fold forward and advances
+only the batch count. The hold is counted before it waits, so arriving writers
+stop at admission rather than racing for the slot it waits on; any batch still
+forming is sealed and landed first, so a writer's staged commit lands ahead of
+the hold rather than losing its race to the stamp the hold writes. One
+snapshot-preserving commit holds the slot at a time, and its own commit is the
+only one that can move the head while it does. Dropping the hold admits writer
+batches again, including after cancellation or panic.
 
 The write that holds the slot is bounded by `FLIGHT_WRITE_DEADLINE` of five
 minutes. A write still pending at the deadline is reported as

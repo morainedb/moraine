@@ -19,6 +19,7 @@ async fn expire(catalog: &Catalog, snapshots: &[SnapshotId]) -> Result<ExpiryRep
         &catalog.store(),
         catalog.projections(),
         &catalog.cache_counters(),
+        catalog.commits(),
         async |attempt| {
             let (writes, planned) = plan_expiry(attempt, catalog.projections(), &ids).await?;
             *report.lock().unwrap() = planned;
@@ -35,6 +36,7 @@ async fn land(catalog: &Catalog, writes: Vec<StagedWrite>) -> SnapshotId {
         &catalog.store(),
         catalog.projections(),
         &catalog.cache_counters(),
+        catalog.commits(),
         async |_| Ok(writes.clone()),
     )
     .await

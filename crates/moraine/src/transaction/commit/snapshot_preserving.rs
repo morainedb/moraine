@@ -7,7 +7,8 @@ use std::{sync::Arc, time::Instant};
 use tracing::debug;
 
 use super::{
-    HeadTransition, Landed, OwnedLanding, StagedWrite, header, next_transaction_id, retry_backoff,
+    Coalescer, HeadTransition, Landed, OwnedLanding, StagedWrite, header, next_transaction_id,
+    retry_backoff,
 };
 use crate::{
     catalog::{CatalogSnapshot, SnapshotId, Store, projection::ProjectionCache},
@@ -45,6 +46,16 @@ pub(crate) struct SnapshotPreservingReport {
 /// Lands the writes `plan` produces against the head, re-planning against
 /// the new head on a lost race up to [`MAX_SNAPSHOT_PRESERVING_ATTEMPTS`].
 ///
+/// Every attempt holds the store's submission slot against writer batches
+/// for its whole length, so no writer lands between the head this attempt
+/// plans against and the stamp that preserves it. In writer mode nothing
+/// else moves the head while the hold stands, so the attempt cannot lose;
+/// the retry budget covers a commit-log peer, which races through its own
+/// slots beyond the hold's reach.
+///
+/// `plan` reads and must not itself commit: from inside the hold a commit
+/// would wait for the slot this attempt holds.
+///
 /// # Errors
 ///
 /// `plan`'s error, with nothing written. [`Error::CommitConflict`] when
@@ -55,6 +66,7 @@ pub(crate) async fn commit_snapshot_preserving<F>(
     store: &Store,
     projections: &Arc<std::sync::RwLock<ProjectionCache>>,
     memory: &CacheCounters,
+    commits: &Arc<Coalescer>,
     mut plan: F,
 ) -> Result<SnapshotPreservingReport>
 where
@@ -69,6 +81,10 @@ where
         if attempt > 0 {
             tokio::time::sleep(retry_backoff(attempt)).await;
         }
+        // Held from before the session opens until the attempt ends, so no
+        // writer batch lands between the view it plans against and the
+        // stamp that preserves it.
+        let _hold = reporting_phase("hold", commits.hold_submissions()).await;
         let session = Arc::new(store.begin_commit_session().await?);
 
         let phase_started = Instant::now();

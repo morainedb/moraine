@@ -24,6 +24,7 @@ where
         &catalog.store(),
         catalog.projections(),
         &catalog.cache_counters(),
+        catalog.commits(),
         plan,
     )
     .await

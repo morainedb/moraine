@@ -2367,7 +2367,12 @@ impl Catalog {
 
         let mut planner = expiry::Planner::new(snapshots, files);
         let report = planner
-            .land(&self.store, self.projections(), &self.cache_counters())
+            .land(
+                &self.store,
+                self.projections(),
+                &self.cache_counters(),
+                self.commits(),
+            )
             .await?;
 
         Ok(crate::transaction::CommitReceipt {

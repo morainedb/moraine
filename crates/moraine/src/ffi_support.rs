@@ -87,6 +87,7 @@ pub async fn deregister_inline_table_version(
         &catalog.store(),
         catalog.projections(),
         &catalog.cache_counters(),
+        catalog.commits(),
         async |attempt| {
             let mut writes = Vec::new();
             translate_inline_schema_drop(attempt.session, table_id, schema_version, &mut writes)
@@ -1763,6 +1764,7 @@ mod tests {
                 &catalog.store(),
                 catalog.projections(),
                 &catalog.cache_counters(),
+                catalog.commits(),
                 async |_| {
                     Ok(rows
                         .iter()

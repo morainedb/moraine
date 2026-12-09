@@ -96,8 +96,9 @@ impl Planner {
         store: &Store,
         projections: &Arc<std::sync::RwLock<ProjectionCache>>,
         memory: &CacheCounters,
+        commits: &Arc<commit::Coalescer>,
     ) -> Result<ExpiryReport> {
-        while !self.land_next(store, projections, memory).await? {}
+        while !self.land_next(store, projections, memory, commits).await? {}
         Ok(self.report.clone())
     }
 
@@ -107,8 +108,9 @@ impl Planner {
         store: &Store,
         projections: &Arc<std::sync::RwLock<ProjectionCache>>,
         memory: &CacheCounters,
+        commits: &Arc<commit::Coalescer>,
     ) -> Result<bool> {
-        commit::commit_snapshot_preserving(store, projections, memory, async |attempt| {
+        commit::commit_snapshot_preserving(store, projections, memory, commits, async |attempt| {
             self.slice(attempt, projections).await
         })
         .await?;
