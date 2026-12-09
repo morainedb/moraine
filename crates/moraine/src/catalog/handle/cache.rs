@@ -106,26 +106,68 @@ impl foyer::EventListener for Attribution {
     }
 }
 
-/// The decoded lookups one catalog holds, over entries every catalog shares.
-///
-/// The capacity is held alongside the entries because foyer only reports its
-/// builder's: a resize moves what the cache evicts against without moving
-/// what it reports.
-pub(super) struct CatalogCache {
-    tenant: Tenant,
-    retained: Arc<AtomicU64>,
-    entries: foyer::Cache<Key, Entry>,
+/// The entries every catalog in the process shares, and the capacity set on
+/// them.
+#[derive(Clone)]
+struct Entries {
+    cache: foyer::Cache<Key, Entry>,
     capacity: Arc<AtomicUsize>,
-    /// Cleared by a test that proves a lookup is correct without retention.
-    #[cfg(test)]
-    retaining: AtomicBool,
 }
 
-/// The entries every catalog in the process shares. Its own key space and
-/// tally go unused: a catalog takes a [`view`](CatalogCache::view) of it
-/// rather than using it directly.
-static SHARED: LazyLock<CatalogCache> =
-    LazyLock::new(|| CatalogCache::new(share_bytes(&CacheConfig::default())));
+impl Entries {
+    /// Admission refuses a value heavier than its kind allows, or than the
+    /// whole capacity: foyer would otherwise evict everything else and admit
+    /// it anyway, holding more than the share.
+    fn new(capacity: usize) -> Self {
+        let capacity = Arc::new(AtomicUsize::new(capacity));
+        let admit = Arc::clone(&capacity);
+        Self {
+            // One shard: the share is small enough that cutting it into
+            // foyer's default eight would leave no shard able to hold one
+            // directory.
+            cache: foyer::CacheBuilder::new(capacity.load(Ordering::Relaxed))
+                .with_shards(1)
+                .with_eviction_config(eviction_config())
+                .with_weighter(|_: &Key, value: &Entry| value.weight)
+                .with_filter(move |key: &Key, value: &Entry| {
+                    value.weight <= key.ceiling().min(admit.load(Ordering::Relaxed))
+                })
+                .with_event_listener(Arc::new(Attribution))
+                .build(),
+            capacity,
+        }
+    }
+
+    fn get(&self, key: &Key) -> Option<Held> {
+        self.cache.get(key).map(|entry| entry.held.clone())
+    }
+
+    fn insert(&self, key: Key, entry: Entry) {
+        self.cache.insert(key, entry);
+    }
+
+    #[cfg(test)]
+    fn clear(&self) {
+        self.cache.clear();
+    }
+
+    fn resize(&self, capacity: usize) {
+        if self.cache.resize(capacity).is_ok() {
+            self.capacity.store(capacity, Ordering::Relaxed);
+        }
+    }
+
+    fn capacity(&self) -> usize {
+        self.capacity.load(Ordering::Relaxed)
+    }
+
+    fn usage(&self) -> usize {
+        self.cache.usage()
+    }
+}
+
+static SHARED: LazyLock<Entries> =
+    LazyLock::new(|| Entries::new(share_bytes(&CacheConfig::default())));
 
 fn share_bytes(config: &CacheConfig) -> usize {
     usize::try_from(config.lookup_share()).unwrap_or(usize::MAX)
@@ -142,73 +184,56 @@ pub(crate) fn settle(config: &CacheConfig) {
 pub(crate) fn occupancy() -> (u64, u64) {
     (
         u64::try_from(SHARED.capacity()).unwrap_or(u64::MAX),
-        u64::try_from(SHARED.entries.usage()).unwrap_or(u64::MAX),
+        u64::try_from(SHARED.usage()).unwrap_or(u64::MAX),
     )
 }
 
+/// The decoded lookups one catalog holds: its own key space in the shared
+/// entries, and its own tally of what it put there.
+pub(super) struct CatalogCache {
+    tenant: Tenant,
+    retained: Arc<AtomicU64>,
+    entries: Entries,
+    /// Cleared by a test that proves a lookup is correct without retention.
+    #[cfg(test)]
+    retaining: AtomicBool,
+}
+
 impl Default for CatalogCache {
-    /// A view of the one process-wide cache. Tests get entries of their own
-    /// instead, so a catalog's entries cannot be evicted by a test running
+    /// Over the one process-wide set of entries. Tests get entries of their
+    /// own instead, so a catalog's cannot be evicted by a test running
     /// beside it; [`CatalogCache::view`] covers what sharing them does.
     fn default() -> Self {
         #[cfg(test)]
         return Self::new(share_bytes(&CacheConfig::default()));
         #[cfg(not(test))]
-        SHARED.view()
+        Self::over(SHARED.clone())
     }
 }
 
 impl CatalogCache {
-    /// Entries of its own, sized to `capacity`.
-    ///
-    /// Admission refuses a value heavier than its kind allows, or than the
-    /// whole capacity: foyer would otherwise evict everything else and admit
-    /// it anyway, holding more than the share.
-    pub(super) fn new(capacity: usize) -> Self {
-        let capacity = Arc::new(AtomicUsize::new(capacity));
-        let admit = Arc::clone(&capacity);
+    fn over(entries: Entries) -> Self {
         Self {
             tenant: Tenant::next(),
             retained: Arc::new(AtomicU64::new(0)),
-            // One shard: the share is small enough that cutting it into
-            // foyer's default eight would leave no shard able to hold one
-            // directory.
-            entries: foyer::CacheBuilder::new(capacity.load(Ordering::Relaxed))
-                .with_shards(1)
-                .with_eviction_config(eviction_config())
-                .with_weighter(|_: &Key, value: &Entry| value.weight)
-                .with_filter(move |key: &Key, value: &Entry| {
-                    value.weight <= key.ceiling().min(admit.load(Ordering::Relaxed))
-                })
-                .with_event_listener(Arc::new(Attribution))
-                .build(),
-            capacity,
+            entries,
             #[cfg(test)]
             retaining: AtomicBool::new(true),
         }
+    }
+
+    /// Entries of its own, sized to `capacity`, so a test can size what it
+    /// evicts from.
+    #[cfg(test)]
+    pub(super) fn new(capacity: usize) -> Self {
+        Self::over(Entries::new(capacity))
     }
 
     /// Another catalog over the same entries, with a key space and a tally
     /// of its own.
+    #[cfg(test)]
     fn view(&self) -> Self {
-        Self {
-            tenant: Tenant::next(),
-            retained: Arc::new(AtomicU64::new(0)),
-            entries: self.entries.clone(),
-            capacity: Arc::clone(&self.capacity),
-            #[cfg(test)]
-            retaining: AtomicBool::new(true),
-        }
-    }
-
-    fn resize(&self, capacity: usize) {
-        if self.entries.resize(capacity).is_ok() {
-            self.capacity.store(capacity, Ordering::Relaxed);
-        }
-    }
-
-    fn capacity(&self) -> usize {
-        self.capacity.load(Ordering::Relaxed)
+        Self::over(self.entries.clone())
     }
 
     /// Retains nothing from here on, and drops what it holds.
@@ -223,10 +248,6 @@ impl CatalogCache {
     /// Bytes this catalog's resident entries hold.
     pub(super) fn retained_bytes(&self) -> u64 {
         self.retained.load(Ordering::Relaxed)
-    }
-
-    fn get(&self, key: &Key) -> Option<Held> {
-        self.entries.get(key).map(|entry| entry.held.clone())
     }
 
     /// Offers `held` at `weight` bytes. The cache refuses a value one of its
@@ -254,7 +275,7 @@ impl CatalogCache {
 /// for its kind is dropped rather than admitted.
 impl CatalogCache {
     pub(super) fn file_directory(&self, table: TableId) -> Option<Shared<FileDirectory>> {
-        match self.get(&Key::FileDirectory(self.tenant, table))? {
+        match self.entries.get(&Key::FileDirectory(self.tenant, table))? {
             Held::FileDirectory(directory) => Some(directory),
             _ => None,
         }
@@ -274,7 +295,10 @@ impl CatalogCache {
     }
 
     pub(super) fn inline_directory(&self, table: TableId) -> Option<Shared<InlineDirectory>> {
-        match self.get(&Key::InlineDirectory(self.tenant, table))? {
+        match self
+            .entries
+            .get(&Key::InlineDirectory(self.tenant, table))?
+        {
             Held::InlineDirectory(directory) => Some(directory),
             _ => None,
         }
@@ -301,7 +325,7 @@ impl CatalogCache {
         probe: &Probe,
     ) -> Option<Shared<Vec<u64>>> {
         let key = Key::IndexProbe(self.tenant, revision, table, index, probe.clone());
-        match self.get(&key)? {
+        match self.entries.get(&key)? {
             Held::Rows(rows) => Some(rows),
             _ => None,
         }
@@ -330,7 +354,7 @@ impl CatalogCache {
         key: &PositioningKey,
     ) -> Option<Shared<Vec<PositionedFile>>> {
         let key = Key::PositionedFiles(self.tenant, revision, table, key.clone());
-        match self.get(&key)? {
+        match self.entries.get(&key)? {
             Held::PositionedFiles(files) => Some(files),
             _ => None,
         }
@@ -358,7 +382,7 @@ impl CatalogCache {
         rows: &[u64],
     ) -> Option<Shared<Vec<FileRowCandidate>>> {
         let key = Key::LocatedRows(self.tenant, revision, table, rows.to_vec());
-        match self.get(&key)? {
+        match self.entries.get(&key)? {
             Held::LocatedRows(located) => Some(located),
             _ => None,
         }
@@ -385,7 +409,7 @@ impl CatalogCache {
         table: TableId,
         visible_at: u64,
     ) -> Option<Shared<HashMap<u64, HashSet<u64>>>> {
-        match self.get(&Key::InlinedDeletes(
+        match self.entries.get(&Key::InlinedDeletes(
             self.tenant,
             revision,
             table,
@@ -414,7 +438,7 @@ impl CatalogCache {
 
 #[cfg(test)]
 mod tests {
-    use super::{CatalogCache, Probe, RESULT_CEILING, Shared};
+    use super::{CatalogCache, Entries, Probe, RESULT_CEILING, Shared};
     use crate::{IndexId, TableId};
 
     fn probe() -> Probe {
@@ -508,10 +532,10 @@ mod tests {
     /// the cache was built with.
     #[test]
     fn resizing_moves_the_reported_capacity() {
-        let cache = CatalogCache::new(8 * 1024 * 1024);
-        cache.resize(2 * 1024 * 1024);
+        let entries = Entries::new(8 * 1024 * 1024);
+        entries.resize(2 * 1024 * 1024);
 
-        assert_eq!(cache.capacity(), 2 * 1024 * 1024);
+        assert_eq!(entries.capacity(), 2 * 1024 * 1024);
     }
 
     /// A refused value displaces the entry already under its key, which is
