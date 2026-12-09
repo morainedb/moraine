@@ -88,7 +88,9 @@ impl InlineDirectory {
 /// A directory's weight in the cache: what it retains, plus the sharing it
 /// is held behind.
 fn weight<T>(retained: u64) -> usize {
-    usize::try_from(retained).unwrap_or(usize::MAX) + Shared::<T>::overhead()
+    usize::try_from(retained)
+        .unwrap_or(usize::MAX)
+        .saturating_add(Shared::<T>::overhead())
 }
 
 impl super::ReadOnlyCatalog {

@@ -2,13 +2,11 @@
 //! row and inline directories, index probes, located rows, positioned files,
 //! and a table's inlined deletions.
 
-#[cfg(test)]
-use std::sync::atomic::AtomicBool;
 use std::{
     collections::{HashMap, HashSet},
     sync::{
         Arc, LazyLock,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -79,11 +77,11 @@ enum Held {
 
 /// A value, what it weighs, and the tally its bytes count against until it
 /// leaves the cache.
-#[derive(Clone)]
 struct Entry {
     held: Held,
     weight: usize,
     retained: Arc<AtomicU64>,
+    counted: AtomicBool,
 }
 
 /// Returns an entry's bytes to its catalog's tally as the entry leaves,
@@ -95,6 +93,10 @@ impl foyer::EventListener for Attribution {
     type Value = Entry;
 
     fn on_leave(&self, _: foyer::Event, _: &Key, value: &Entry) {
+        if !value.counted.swap(false, Ordering::Relaxed) {
+            return;
+        }
+
         let weight = u64::try_from(value.weight).unwrap_or(u64::MAX);
         let _ = value
             .retained
@@ -104,23 +106,26 @@ impl foyer::EventListener for Attribution {
     }
 }
 
-static SHARED: LazyLock<foyer::Cache<Key, Entry>> =
-    LazyLock::new(|| build(share_bytes(&CacheConfig::default())));
-
-/// The capacity in force. Held here because foyer reports the capacity its
-/// builder was given, not the one a resize put in force.
-static CAPACITY: AtomicUsize = AtomicUsize::new(0);
-
-/// One shard: the share is small enough that cutting it into foyer's default
-/// eight would leave no shard able to hold one directory.
-fn build(capacity: usize) -> foyer::Cache<Key, Entry> {
-    foyer::CacheBuilder::new(capacity)
-        .with_shards(1)
-        .with_eviction_config(eviction_config())
-        .with_weighter(|_: &Key, value: &Entry| value.weight)
-        .with_event_listener(Arc::new(Attribution))
-        .build()
+/// The decoded lookups one catalog holds, over entries every catalog shares.
+///
+/// The capacity is held alongside the entries because foyer only reports its
+/// builder's: a resize moves what the cache evicts against without moving
+/// what it reports.
+pub(super) struct CatalogCache {
+    tenant: Tenant,
+    retained: Arc<AtomicU64>,
+    entries: foyer::Cache<Key, Entry>,
+    capacity: Arc<AtomicUsize>,
+    /// Cleared by a test that proves a lookup is correct without retention.
+    #[cfg(test)]
+    retaining: AtomicBool,
 }
+
+/// The entries every catalog in the process shares. Its own key space and
+/// tally go unused: a catalog takes a [`view`](CatalogCache::view) of it
+/// rather than using it directly.
+static SHARED: LazyLock<CatalogCache> =
+    LazyLock::new(|| CatalogCache::new(share_bytes(&CacheConfig::default())));
 
 fn share_bytes(config: &CacheConfig) -> usize {
     usize::try_from(config.lookup_share()).unwrap_or(usize::MAX)
@@ -129,71 +134,81 @@ fn share_bytes(config: &CacheConfig) -> usize {
 /// Sizes the cache from the first attach's budget, as the block and Parquet
 /// slots are sized.
 pub(crate) fn settle(config: &CacheConfig) {
-    let capacity = share_bytes(config);
-    if SHARED.resize(capacity).is_ok() {
-        CAPACITY.store(capacity, Ordering::Relaxed);
-    }
+    SHARED.resize(share_bytes(config));
 }
 
 /// The capacity in force and what the cache holds against it, across every
 /// attached catalog.
 pub(crate) fn occupancy() -> (u64, u64) {
-    let capacity = match CAPACITY.load(Ordering::Relaxed) {
-        0 => SHARED.capacity(),
-        settled => settled,
-    };
     (
-        u64::try_from(capacity).unwrap_or(u64::MAX),
-        u64::try_from(SHARED.usage()).unwrap_or(u64::MAX),
+        u64::try_from(SHARED.capacity()).unwrap_or(u64::MAX),
+        u64::try_from(SHARED.entries.usage()).unwrap_or(u64::MAX),
     )
 }
 
-/// One catalog's view of the shared cache: its own key space and its own
-/// byte tally.
-pub(super) struct CatalogCache {
-    tenant: Tenant,
-    retained: Arc<AtomicU64>,
-    entries: foyer::Cache<Key, Entry>,
-    /// Cleared by a test that proves a lookup is correct without retention.
-    #[cfg(test)]
-    retaining: AtomicBool,
-}
-
 impl Default for CatalogCache {
-    /// Over the one process-wide cache. Tests get one each instead, so a
-    /// catalog's entries cannot be evicted by a test running beside it;
-    /// [`CatalogCache::over`] covers what sharing one does.
+    /// A view of the one process-wide cache. Tests get entries of their own
+    /// instead, so a catalog's entries cannot be evicted by a test running
+    /// beside it; [`CatalogCache::view`] covers what sharing them does.
     fn default() -> Self {
         #[cfg(test)]
-        return Self::with_capacity(share_bytes(&CacheConfig::default()));
+        return Self::new(share_bytes(&CacheConfig::default()));
         #[cfg(not(test))]
-        Self::over(SHARED.clone())
+        SHARED.view()
     }
 }
 
 impl CatalogCache {
-    fn over(entries: foyer::Cache<Key, Entry>) -> Self {
+    /// Entries of its own, sized to `capacity`.
+    ///
+    /// Admission refuses a value heavier than its kind allows, or than the
+    /// whole capacity: foyer would otherwise evict everything else and admit
+    /// it anyway, holding more than the share.
+    pub(super) fn new(capacity: usize) -> Self {
+        let capacity = Arc::new(AtomicUsize::new(capacity));
+        let admit = Arc::clone(&capacity);
         Self {
             tenant: Tenant::next(),
             retained: Arc::new(AtomicU64::new(0)),
-            entries,
+            // One shard: the share is small enough that cutting it into
+            // foyer's default eight would leave no shard able to hold one
+            // directory.
+            entries: foyer::CacheBuilder::new(capacity.load(Ordering::Relaxed))
+                .with_shards(1)
+                .with_eviction_config(eviction_config())
+                .with_weighter(|_: &Key, value: &Entry| value.weight)
+                .with_filter(move |key: &Key, value: &Entry| {
+                    value.weight <= key.ceiling().min(admit.load(Ordering::Relaxed))
+                })
+                .with_event_listener(Arc::new(Attribution))
+                .build(),
+            capacity,
             #[cfg(test)]
             retaining: AtomicBool::new(true),
         }
     }
 
-    /// A catalog over a cache of its own, so a test can size the pool it
-    /// evicts from.
-    #[cfg(test)]
-    pub(super) fn with_capacity(capacity: usize) -> Self {
-        Self::over(build(capacity))
+    /// Another catalog over the same entries, with a key space and a tally
+    /// of its own.
+    fn view(&self) -> Self {
+        Self {
+            tenant: Tenant::next(),
+            retained: Arc::new(AtomicU64::new(0)),
+            entries: self.entries.clone(),
+            capacity: Arc::clone(&self.capacity),
+            #[cfg(test)]
+            retaining: AtomicBool::new(true),
+        }
     }
 
-    /// The cache this catalog's entries live in, for a second catalog to
-    /// share.
-    #[cfg(test)]
-    fn entries(&self) -> foyer::Cache<Key, Entry> {
-        self.entries.clone()
+    fn resize(&self, capacity: usize) {
+        if self.entries.resize(capacity).is_ok() {
+            self.capacity.store(capacity, Ordering::Relaxed);
+        }
+    }
+
+    fn capacity(&self) -> usize {
+        self.capacity.load(Ordering::Relaxed)
     }
 
     /// Retains nothing from here on, and drops what it holds.
@@ -214,14 +229,11 @@ impl CatalogCache {
         self.entries.get(key).map(|entry| entry.held.clone())
     }
 
-    /// Retains `held` at `weight` bytes, unless one value of its kind may not
-    /// weigh that much.
+    /// Offers `held` at `weight` bytes. The cache refuses a value one of its
+    /// kind may not weigh, returning its bytes to the tally as it does.
     fn put(&self, key: Key, held: Held, weight: usize) {
         #[cfg(test)]
         if !self.retaining.load(Ordering::Relaxed) {
-            return;
-        }
-        if weight > key.ceiling() {
             return;
         }
         self.retained
@@ -232,6 +244,7 @@ impl CatalogCache {
                 held,
                 weight,
                 retained: Arc::clone(&self.retained),
+                counted: AtomicBool::new(true),
             },
         );
     }
@@ -401,7 +414,7 @@ impl CatalogCache {
 
 #[cfg(test)]
 mod tests {
-    use super::{CacheConfig, CatalogCache, Probe, RESULT_CEILING, Shared, occupancy, settle};
+    use super::{CatalogCache, Probe, RESULT_CEILING, Shared};
     use crate::{IndexId, TableId};
 
     fn probe() -> Probe {
@@ -422,7 +435,7 @@ mod tests {
     /// An evicted value stops counting even while a reader still reads it.
     #[test]
     fn an_evicted_value_a_reader_holds_stops_counting() {
-        let cache = CatalogCache::with_capacity(4 * 1024);
+        let cache = CatalogCache::new(4 * 1024);
         put(&cache, 1, 1024);
         let reader = cache
             .index_probe(1, TableId::new(1), IndexId::new(1), &probe())
@@ -463,12 +476,12 @@ mod tests {
         assert_eq!(cache.retained_bytes(), 0);
     }
 
-    /// Two catalogs over one cache evict from the same pool and never read
+    /// Two catalogs over one cache evict from the same entries and never read
     /// each other's entries.
     #[test]
     fn catalogs_sharing_one_cache_compete_without_aliasing() {
-        let first = CatalogCache::with_capacity(4 * 1024);
-        let second = CatalogCache::over(first.entries());
+        let first = CatalogCache::new(4 * 1024);
+        let second = first.view();
         put(&first, 1, 1024);
         assert!(
             second
@@ -491,17 +504,49 @@ mod tests {
         assert!(second.retained_bytes() <= 4 * 1024);
     }
 
-    /// The capacity reported is the one a settle put in force, not the one
+    /// The capacity reported is the one a resize put in force, not the one
     /// the cache was built with.
     #[test]
-    fn settling_moves_the_reported_capacity() {
-        let config = CacheConfig {
-            memory: Some(16 * 1024 * 1024),
-            ..CacheConfig::default()
-        };
-        settle(&config);
+    fn resizing_moves_the_reported_capacity() {
+        let cache = CatalogCache::new(8 * 1024 * 1024);
+        cache.resize(2 * 1024 * 1024);
 
-        let (capacity, _) = occupancy();
-        assert_eq!(capacity, config.lookup_share());
+        assert_eq!(cache.capacity(), 2 * 1024 * 1024);
+    }
+
+    /// A refused value displaces the entry already under its key, which is
+    /// the older read of the same result, and the tally keeps up.
+    #[test]
+    fn a_refused_value_displaces_what_its_key_held() {
+        let cache = CatalogCache::new(64 * 1024);
+        put(&cache, 1, 32 * 1024);
+        assert_eq!(cache.retained_bytes(), 32 * 1024);
+
+        put(&cache, 1, 128 * 1024);
+        assert_eq!(
+            cache.retained_bytes(),
+            0,
+            "the refused value is not retained and neither is what it displaced"
+        );
+    }
+
+    /// A value heavier than the whole capacity is refused, even where its
+    /// kind would allow the weight. foyer would admit it after evicting
+    /// everything else, leaving the cache holding more than its share.
+    #[test]
+    fn a_value_heavier_than_the_capacity_is_refused() {
+        let cache = CatalogCache::new(64 * 1024);
+        let under_the_kind_ceiling = 32 * 1024;
+
+        put(&cache, 1, under_the_kind_ceiling);
+        assert!(under_the_kind_ceiling < RESULT_CEILING);
+        assert_eq!(cache.retained_bytes(), under_the_kind_ceiling as u64);
+
+        put(&cache, 2, 128 * 1024);
+        assert_eq!(
+            cache.retained_bytes(),
+            under_the_kind_ceiling as u64,
+            "the oversized value was refused and the resident one survived"
+        );
     }
 }

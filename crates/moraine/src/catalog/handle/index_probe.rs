@@ -176,7 +176,7 @@ mod tests {
     /// The oldest entry leaves when a later one does not fit.
     #[test]
     fn a_full_cache_evicts_its_oldest_entry() {
-        let cache = CatalogCache::with_capacity(ROWS / 4);
+        let cache = CatalogCache::new(ROWS / 4);
         let table = TableId::new(1);
         let index = IndexId::new(1);
         let probe = Probe::Many(vec![]);

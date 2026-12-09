@@ -105,7 +105,6 @@ mod tests {
     }
 
     /// Concurrent holders never see the allowance overdrawn.
-    /// Concurrent holders never see the allowance overdrawn.
     #[test]
     fn simultaneous_holders_cannot_overdraw_the_budget() {
         let budget = Budget::new(100);

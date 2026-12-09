@@ -980,7 +980,7 @@ impl Tier {
             Self::Hybrid(cache) => match cache.get(key).await {
                 Ok(entry) => entry.map(|entry| entry.value().clone()),
                 Err(error) => {
-                    warn!(%error, "an parquet cache read failed; treating it as a miss");
+                    warn!(%error, "a Parquet cache read failed; treating it as a miss");
                     None
                 }
             },
