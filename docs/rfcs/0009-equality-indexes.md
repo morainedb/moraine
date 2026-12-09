@@ -343,7 +343,7 @@ checked casts.
 
 Every `ducklake_file_column_stats` insert, the reserved row-id column's
 included, requires a `ducklake_snapshot` insert in the same commit. A
-head-preserving maintenance batch may carry only raw deletes,
+snapshot-preserving maintenance batch may carry only raw deletes,
 deletion-schedule inserts, `ducklake_metadata` writes, and inline operations;
 `translate_maintenance` in `crates/moraine/src/transaction/staged.rs` refuses
 anything else with `Constraint`.
@@ -539,6 +539,6 @@ attaches over an indexed store are unaffected.
 `drop_index`, and `drop_table` ending a table's indexes, orphan the entry range
 and delete no entries. `Catalog::maintain` with `sweep_orphaned_index_entries`
 discovers dead index ids by seeking through the `index` subspace and reclaims
-each range in head-preserving batches; ids are never reused, so an id absent
+each range in snapshot-preserving batches; ids are never reused, so an id absent
 from the live catalog is dead forever. [Maintenance](0010-maintenance.md)
 specifies the sweep.

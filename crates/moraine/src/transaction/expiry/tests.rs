@@ -10,12 +10,12 @@ use crate::{
     transaction::fixtures::*,
 };
 
-/// Expires `snapshots` through the planner, landing head-preserving, and
+/// Expires `snapshots` through the planner, landing snapshot-preserving, and
 /// returns what the landed plan reported.
 async fn expire(catalog: &Catalog, snapshots: &[SnapshotId]) -> Result<ExpiryReport> {
     let ids: Vec<u64> = snapshots.iter().map(|snapshot| snapshot.get()).collect();
     let report = Mutex::new(ExpiryReport::default());
-    commit::commit_head_preserving(
+    commit::commit_snapshot_preserving(
         &catalog.store(),
         catalog.projections(),
         &catalog.cache_counters(),
@@ -29,9 +29,9 @@ async fn expire(catalog: &Catalog, snapshots: &[SnapshotId]) -> Result<ExpiryRep
     Ok(report.into_inner().unwrap())
 }
 
-/// Lands `writes` as one head-preserving commit.
+/// Lands `writes` as one snapshot-preserving commit.
 async fn land(catalog: &Catalog, writes: Vec<StagedWrite>) -> SnapshotId {
-    commit::commit_head_preserving(
+    commit::commit_snapshot_preserving(
         &catalog.store(),
         catalog.projections(),
         &catalog.cache_counters(),
@@ -385,7 +385,7 @@ async fn expiring_every_snapshot_that_saw_a_mapped_table_reclaims_its_mapping() 
 }
 
 /// A view held from before a mapping's expiry cannot replay it: the
-/// head-preserving commit moves the batch count but not the snapshot, so
+/// snapshot-preserving commit moves the batch count but not the snapshot, so
 /// `refresh` declines and a fresh materialization is what drops the mapping.
 #[tokio::test]
 async fn a_held_view_rematerializes_across_a_mapping_expiry() {

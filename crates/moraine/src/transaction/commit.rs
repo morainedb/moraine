@@ -1191,14 +1191,14 @@ pub(crate) type StagedWrite = (Vec<u8>, Option<Vec<u8>>);
 mod diff;
 mod fold;
 mod group;
-pub(crate) mod head_preserving;
+pub(crate) mod snapshot_preserving;
 use diff::diff_options;
 pub(crate) use diff::diff_writes;
 use group::Outcome;
 pub(crate) use group::{
     Batch, Coalescer, DemandGroup, DemandMember, ScopedMember, StageOnto, Staging,
 };
-pub(crate) use head_preserving::{HeadPreservingAttempt, commit_head_preserving};
+pub(crate) use snapshot_preserving::{SnapshotPreservingAttempt, commit_snapshot_preserving};
 
 /// What a batch's durable write did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1704,7 +1704,7 @@ fn staged_sys_value<M: prost::Message + Default>(writes: &[StagedWrite], key: Sy
 }
 
 /// The head pointer a batch moves: the id it commits against, and the id
-/// it leaves standing. A head-preserving commit repeats the same id.
+/// it leaves standing. A snapshot-preserving commit repeats the same id.
 #[derive(Clone, Copy)]
 pub(crate) struct HeadTransition {
     pub(crate) before: u64,
@@ -1795,7 +1795,7 @@ pub(crate) async fn submit_batch(
     };
 
     let head = heads.after;
-    // A head-preserving commit reuses the head id with new content, so the
+    // A snapshot-preserving commit reuses the head id with new content, so the
     // cache is dropped before the write is visible.
     let head_advanced = head > heads.before;
     if !head_advanced {

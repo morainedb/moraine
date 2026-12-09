@@ -17,7 +17,7 @@ use crate::{
         read,
     },
     transaction::{
-        commit::{self, HeadPreservingAttempt, StagedWrite},
+        commit::{self, SnapshotPreservingAttempt, StagedWrite},
         operations::ChangeSet,
     },
 };
@@ -108,7 +108,7 @@ impl Planner {
         projections: &Arc<std::sync::RwLock<ProjectionCache>>,
         memory: &CacheCounters,
     ) -> Result<bool> {
-        commit::commit_head_preserving(store, projections, memory, async |attempt| {
+        commit::commit_snapshot_preserving(store, projections, memory, async |attempt| {
             self.slice(attempt, projections).await
         })
         .await?;
@@ -128,7 +128,7 @@ impl Planner {
     /// is still valid, otherwise the first slice of a fresh one.
     pub(crate) fn slice<'a>(
         &'a mut self,
-        attempt: &'a HeadPreservingAttempt<'a>,
+        attempt: &'a SnapshotPreservingAttempt<'a>,
         projections: &'a std::sync::RwLock<ProjectionCache>,
     ) -> impl Future<Output = Result<Vec<StagedWrite>>> + 'a {
         Box::pin(async move {
@@ -201,7 +201,7 @@ impl Plan {
     /// Holds `writes` for landing in slices, snapshot records first, under a
     /// memory reservation for the writes and the values they rewrite.
     async fn hold(
-        attempt: &HeadPreservingAttempt<'_>,
+        attempt: &SnapshotPreservingAttempt<'_>,
         writes: Vec<StagedWrite>,
         hold: bool,
     ) -> Result<Held> {
@@ -265,7 +265,7 @@ impl Plan {
         }))
     }
 
-    async fn valid(&self, attempt: &HeadPreservingAttempt<'_>) -> Result<bool> {
+    async fn valid(&self, attempt: &SnapshotPreservingAttempt<'_>) -> Result<bool> {
         let head = attempt.head;
         if self.batch_seq == u64::MAX || head.batch_seq == u64::MAX {
             return Ok(false);

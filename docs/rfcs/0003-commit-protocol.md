@@ -229,12 +229,12 @@ snapshot can see, rewritten container records where an embedded entry dies
 alone, and a schedule record per file. No row form exists between the plan
 and the keyed layout.
 
-A maintenance commit is head-preserving: it mints no snapshot, and `sys/head`
-keeps its snapshot id while its batch count advances. Expiring the head
-itself is refused with `Error::Constraint`. Losing the head race is moraine's
-to re-drive, up to `MAX_HEAD_PRESERVING_ATTEMPTS` of 10 with the commit
-backoff. The retry driver always invokes the planner against the new fixed
-read view; it does not cache or rebase writes itself.
+A maintenance commit is snapshot-preserving: it mints no snapshot, and
+`sys/head` keeps its snapshot id while its batch count advances. Expiring the
+head itself is refused with `Error::Constraint`. Losing the head race is
+moraine's to re-drive, up to `MAX_SNAPSHOT_PRESERVING_ATTEMPTS` of 10 with the
+commit backoff. The retry driver always invokes the planner against the new
+fixed read view; it does not cache or rebase writes itself.
 
 The expiry planner plans a request once and lands it in commits of at most
 `MAX_BYTES_PER_MAINTENANCE_COMMIT` (64 MiB of staged writes), ordered
@@ -256,10 +256,10 @@ Every newly minted snapshot records its durable `commit_batch_seq`. Members
 of a group share the same sequence. The planner requires the intervening
 snapshots to cover every batch sequence from the original head through the
 new head, in order. A skipped sequence or a trailing batch without a snapshot
-means a head-preserving write intervened, so the plan is discarded. Comparing
-snapshot and batch counts is insufficient: a group can mint two snapshots in
-one batch and conceal a maintenance batch in equal aggregate counts. Older
-snapshots without the optional sequence never authorize reuse.
+means a snapshot-preserving write intervened, so the plan is discarded.
+Comparing snapshot and batch counts is insufficient: a group can mint two
+snapshots in one batch and conceal a maintenance batch in equal aggregate
+counts. Older snapshots without the optional sequence never authorize reuse.
 
 For the reusable subset, every version the plan removes ended at or before
 the head it was planned against, and no snapshot a later commit mints falls

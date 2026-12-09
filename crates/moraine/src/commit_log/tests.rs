@@ -568,10 +568,10 @@ async fn the_hooks_open_a_writer_that_folds_and_truncates() {
 }
 
 /// Rows a handle writes for itself, the sweeps and the status record,
-/// land as head-preserving slots: one slot each, carrying the rows and
+/// land as snapshot-preserving slots: one slot each, carrying the rows and
 /// exactly one head stamp at the standing snapshot.
 #[tokio::test]
-async fn a_handles_own_rows_land_as_head_preserving_slots() {
+async fn a_handles_own_rows_land_as_snapshot_preserving_slots() {
     let object_store = Arc::new(InMemory::new());
     bootstrapped(object_store.clone(), "lake").await;
     let provider = Arc::new(TestProvider::default());
@@ -611,7 +611,11 @@ async fn a_handles_own_rows_land_as_head_preserving_slots() {
         .map(|write| value::decode_value(write.value.as_ref().unwrap()).unwrap())
         .collect();
     assert_eq!(stamps.len(), 1);
-    assert_eq!(stamps[0].snapshot_id, head_before.get(), "head-preserving");
+    assert_eq!(
+        stamps[0].snapshot_id,
+        head_before.get(),
+        "snapshot-preserving"
+    );
     assert!(
         envelope.writes().any(|write| write.key == b"\xffown"),
         "the slot carries the rows"

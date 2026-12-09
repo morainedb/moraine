@@ -61,7 +61,7 @@ pub(crate) fn fold_batch(view: &mut CatalogSnapshot, writes: &[StagedWrite]) -> 
         }
     }
 
-    // A head-preserving batch keeps the current snapshot metadata.
+    // A snapshot-preserving batch keeps the current snapshot metadata.
     if let (Some(head), Some(snapshot)) = (new_head, minted)
         && snapshot.snapshot_id == head
     {

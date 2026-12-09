@@ -1626,7 +1626,7 @@ impl Catalog {
         catalog_hooks(object_store, options)
     }
 
-    /// Commits `writes` as one head-preserving batch: the head keeps its
+    /// Commits `writes` as one snapshot-preserving batch: the head keeps its
     /// snapshot and its batch counter moves by one, so a reader learns state
     /// moved and, on a commit log, the batch lands as a slot of its own.
     /// Retries a lost race against a fresh head. Returns once the store has
@@ -1697,7 +1697,7 @@ impl Catalog {
         }
 
         Err(Error::RetryBudgetExhausted(
-            "a head-preserving batch lost every race it ran".to_string(),
+            "a snapshot-preserving batch lost every race it ran".to_string(),
         ))
     }
 

@@ -1,4 +1,4 @@
-//! Head-preserving commits against a moving head, and the diagnostics one
+//! Snapshot-preserving commits against a moving head, and the diagnostics one
 //! leaves behind.
 
 use std::{
@@ -40,14 +40,14 @@ fn scheduled(data_file_id: u64) -> StagedWrite {
 /// A lost head race is re-planned against the winner's head and lands
 /// behind it, rather than surfacing a conflict.
 #[tokio::test]
-async fn a_head_preserving_commit_re_drives_its_own_lost_race() {
+async fn a_snapshot_preserving_commit_re_drives_its_own_lost_race() {
     let catalog = open().await;
     let table = seed_bigint_table(&catalog).await;
     let attempts = AtomicUsize::new(0);
     let heads = Mutex::new(Vec::new());
     let winner = Mutex::new(None);
 
-    let landed = commit_head_preserving(
+    let landed = commit_snapshot_preserving(
         &catalog.store(),
         catalog.projections(),
         &catalog.cache_counters(),
@@ -114,7 +114,7 @@ where
         if fields.0.get("message").is_some_and(|message| {
             message == "scanned committed entities for expiry"
                 || message == "scanned committed snapshots for expiry"
-                || message == "head-preserving commit landed"
+                || message == "snapshot-preserving commit landed"
         }) {
             self.0
                 .lock()
@@ -171,7 +171,7 @@ async fn a_planners_scan_events_and_its_landed_commit_share_one_transaction_id()
     let seed = seed_expired_file(&catalog).await;
 
     let transaction_id = Mutex::new(None);
-    commit_head_preserving(
+    commit_snapshot_preserving(
         &catalog.store(),
         catalog.projections(),
         &catalog.cache_counters(),
@@ -196,7 +196,7 @@ async fn a_planners_scan_events_and_its_landed_commit_share_one_transaction_id()
     assert!(tables[0].contains_key("extracted"));
     events.one("scanned committed snapshots for expiry", &transaction_id);
 
-    let commit = events.one("head-preserving commit landed", &transaction_id);
+    let commit = events.one("snapshot-preserving commit landed", &transaction_id);
     assert_eq!(
         commit.get("snapshot"),
         Some(&seed.dropped.get().to_string())
@@ -232,7 +232,7 @@ async fn an_expiry_keeps_its_plan_while_a_writer_keeps_committing() {
     let transaction_id = Mutex::new(None);
     let files = Mutex::new(Vec::new());
 
-    commit_head_preserving(
+    commit_snapshot_preserving(
         &catalog.store(),
         catalog.projections(),
         &catalog.cache_counters(),
@@ -290,7 +290,7 @@ async fn a_grouped_commit_cannot_hide_intervening_maintenance() {
     let mut planner = crate::transaction::expiry::Planner::new(vec![seed.created.get()], vec![]);
     let transaction_id = Mutex::new(None);
     let plans = AtomicUsize::new(0);
-    Box::pin(commit_head_preserving(
+    Box::pin(commit_snapshot_preserving(
         &catalog.store(),
         catalog.projections(),
         &catalog.cache_counters(),
@@ -309,7 +309,7 @@ async fn a_grouped_commit_cannot_hide_intervening_maintenance() {
                     })
                 };
                 catalog.commit_group(&[append, append]).await.unwrap();
-                commit_head_preserving(
+                commit_snapshot_preserving(
                     &catalog.store(),
                     catalog.projections(),
                     &catalog.cache_counters(),
@@ -349,7 +349,7 @@ async fn an_expiry_keeps_its_plan_while_a_writer_deletes() {
     let plans = AtomicUsize::new(0);
     let transaction_id = Mutex::new(None);
 
-    commit_head_preserving(
+    commit_snapshot_preserving(
         &catalog.store(),
         catalog.projections(),
         &catalog.cache_counters(),

@@ -17,14 +17,14 @@ use crate::{
     transaction::session::CommitSession,
 };
 
-/// How many times a head-preserving commit re-drives a lost head race
+/// How many times a snapshot-preserving commit re-drives a lost head race
 /// before giving up: a session committing without pause moves the head
 /// every few milliseconds, and the commit must land between two of them.
-const MAX_HEAD_PRESERVING_ATTEMPTS: usize = 10;
+const MAX_SNAPSHOT_PRESERVING_ATTEMPTS: usize = 10;
 
 /// What one attempt plans against: the session its reads and writes go
 /// through and the head record it will land on.
-pub(crate) struct HeadPreservingAttempt<'a> {
+pub(crate) struct SnapshotPreservingAttempt<'a> {
     /// The session the batch stages onto; its reads see the head below.
     pub(crate) session: &'a CommitSession,
     /// The head's snapshot record and batch count, with no entity decoded.
@@ -33,9 +33,9 @@ pub(crate) struct HeadPreservingAttempt<'a> {
     pub(crate) transaction_id: u64,
 }
 
-/// What a landed head-preserving commit produced.
+/// What a landed snapshot-preserving commit produced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct HeadPreservingReport {
+pub(crate) struct SnapshotPreservingReport {
     /// The head the commit landed on, unchanged.
     pub(crate) snapshot_id: SnapshotId,
     /// Encoded key and value bytes in the committed store batch.
@@ -43,7 +43,7 @@ pub(crate) struct HeadPreservingReport {
 }
 
 /// Lands the writes `plan` produces against the head, re-planning against
-/// the new head on a lost race up to [`MAX_HEAD_PRESERVING_ATTEMPTS`].
+/// the new head on a lost race up to [`MAX_SNAPSHOT_PRESERVING_ATTEMPTS`].
 ///
 /// # Errors
 ///
@@ -51,21 +51,21 @@ pub(crate) struct HeadPreservingReport {
 /// every attempt lost the head race; its text contains `conflict`, which
 /// DuckLake's retry loop scans for. An unacknowledged submission returns
 /// [`Error::CommitOutcomeUnknown`].
-pub(crate) async fn commit_head_preserving<F>(
+pub(crate) async fn commit_snapshot_preserving<F>(
     store: &Store,
     projections: &Arc<std::sync::RwLock<ProjectionCache>>,
     memory: &CacheCounters,
     mut plan: F,
-) -> Result<HeadPreservingReport>
+) -> Result<SnapshotPreservingReport>
 where
-    F: AsyncFnMut(&HeadPreservingAttempt<'_>) -> Result<Vec<StagedWrite>>,
+    F: AsyncFnMut(&SnapshotPreservingAttempt<'_>) -> Result<Vec<StagedWrite>>,
 {
     let transaction_id = next_transaction_id();
     let started = Instant::now();
     let durability = store.commit_durability();
     let log = store.commit_log().cloned();
 
-    for attempt in 0..MAX_HEAD_PRESERVING_ATTEMPTS {
+    for attempt in 0..MAX_SNAPSHOT_PRESERVING_ATTEMPTS {
         if attempt > 0 {
             tokio::time::sleep(retry_backoff(attempt)).await;
         }
@@ -74,7 +74,7 @@ where
         let phase_started = Instant::now();
         let planned = async {
             let head = reporting_phase("head-view", header(session.handle())).await?;
-            let mut writes = plan(&HeadPreservingAttempt {
+            let mut writes = plan(&SnapshotPreservingAttempt {
                 session: &session,
                 head: &head,
                 transaction_id,
@@ -128,28 +128,28 @@ where
                     durable_ms = milliseconds(timings.durable),
                     projection_ms = milliseconds(timings.projection),
                     elapsed_ms = milliseconds(started.elapsed()),
-                    "head-preserving commit landed"
+                    "snapshot-preserving commit landed"
                 );
-                return Ok(HeadPreservingReport {
+                return Ok(SnapshotPreservingReport {
                     snapshot_id: SnapshotId::new(head),
                     staged_bytes: staged_bytes.0,
                 });
             }
             Landed::LostRace => debug!(
                 transaction_id,
-                attempt, head, "head-preserving commit lost the head race; re-planning"
+                attempt, head, "snapshot-preserving commit lost the head race; re-planning"
             ),
         }
     }
 
     debug!(
         transaction_id,
-        attempts = MAX_HEAD_PRESERVING_ATTEMPTS,
-        "head-preserving commit lost the head race on every attempt; DuckLake re-drives"
+        attempts = MAX_SNAPSHOT_PRESERVING_ATTEMPTS,
+        "snapshot-preserving commit lost the head race on every attempt; DuckLake re-drives"
     );
     Err(Error::CommitConflict(format!(
         "a concurrent commit moved the head on every attempt; the commit lost the head race \
-         {MAX_HEAD_PRESERVING_ATTEMPTS} times"
+         {MAX_SNAPSHOT_PRESERVING_ATTEMPTS} times"
     )))
 }
 

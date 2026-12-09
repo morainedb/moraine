@@ -30,8 +30,8 @@ DuckLake selects the snapshots and validates the retention parameters, and
 the shim carries the selection into the request operation `ExpireSnapshots`
 of [the extension surface](0006-extension-surface.md). The cleanup's
 schedule-row deletes are the operation `RemoveScheduledFiles`. A request
-carrying either carries nothing else and lands head-preserving. moraine plans
-the cascade itself at commit, against the head the request lands on: it
+carrying either carries nothing else and lands snapshot-preserving. moraine
+plans the cascade itself at commit, against the head the request lands on: it
 applies the dead-row rule and emits the store writes that remove what
 DuckLake's SQL would have deleted, so both catalogs hold the same rows
 afterwards. The dead-table cascade covers the table's versions, statistics,
@@ -53,7 +53,7 @@ writes.
 | A dead table's `ducklake_column_mapping` row | Delete the mapping's `current` key, the one unversioned kind on this path; the receipt reports the mapping id. |
 | A dead table's `ducklake_schema_versions` row | Delete the `schema_version` key for `(table_id, begin_snapshot)`. Only dead-table cleanup issues it, so schema-version rows outlive the snapshots that wrote them. |
 | A dead table's inline registrations | Mark each inline schema version dropped and remove the `inlined_delete` table's records and marker. |
-| The batch | Lands head-preserving: no new snapshot record, and `sys/head` keeps its snapshot id while its batch count advances. A lost head race re-plans against the new head. |
+| The batch | Lands snapshot-preserving: no new snapshot record, and `sys/head` keeps its snapshot id while its batch count advances. A lost head race re-plans against the new head. |
 
 A request that mixes `ExpireSnapshots` or `RemoveScheduledFiles` with any
 other operation is refused with `Error::Constraint`.
@@ -241,7 +241,7 @@ checked against the core's vocabulary through `moraine_subspace_is_known`.
   the database nor the handle after such a stop.
 - **Status window.** `moraine_maintenance_status` serves the last 16 passes
   (`RETAINED_PASSES`), newest first, from one unversioned
-  `sys/maintenance_status` value. The write after a pass is head-preserving
+  `sys/maintenance_status` value. The write after a pass is snapshot-preserving
   and appears in no time travel. A failed status write is logged and leaves
   the pass's effects standing. Classified passes also atomically update
   per-kind successful coverage outside the bounded window, as specified in
@@ -389,7 +389,7 @@ discriminant, so for each `IndexKind` (`Unique`, `Multi`) the sweep calls
 `first_index_id_from` to seek the lowest id at or after a cursor. A live id is
 skipped by seeking past its whole range. A dead id is reclaimed by
 `reclaim_dead_range`, which opens one bulk scan of the range and drains it into
-head-preserving commits of `batch_size` deletes<!-- site:omit -->, waiting
+snapshot-preserving commits of `batch_size` deletes<!-- site:omit -->, waiting
 `pace` between batches on a commit log<!-- /site:omit -->. Ids at or above the
 snapshot's `next_catalog_id` are left alone, since a later commit may have
 allocated them. Cost is one seek per distinct index id present.
@@ -404,7 +404,7 @@ reclaimed when its data file is absent from both `current` and `history`,
 because statistics carry no snapshot and a time-traveling read resolves through
 the one record. The `inline/*` records of a table id recorded in neither
 `current` nor `history` are reclaimed table by table. Each batch is a
-head-preserving commit on the writer<!-- site:omit -->, or a slot on
+snapshot-preserving commit on the writer<!-- site:omit -->, or a slot on
 [the commit log](0011-commit-log-seam.md), where `pace` bounds
 contention<!-- /site:omit -->.
 

@@ -64,7 +64,7 @@ pub(crate) async fn state(catalog: &ReadOnlyCatalog) -> Result<MaintenanceState>
 }
 
 /// Appends one pass and durably retains the newest bounded window, as a
-/// head-preserving commit stamped with the head it was recorded against.
+/// snapshot-preserving commit stamped with the head it was recorded against.
 pub(crate) async fn record(catalog: &Catalog, mut pass: MaintenanceStatusPass) -> Result<()> {
     let completed_at = Timestamp::now();
     let store = catalog.store();

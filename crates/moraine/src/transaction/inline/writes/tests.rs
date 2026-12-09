@@ -1,4 +1,4 @@
-//! Inline write translations landed head-preserving: schema drops and
+//! Inline write translations landed snapshot-preserving: schema drops and
 //! collapses, the inlined-deletion table's drop, exact version pruning,
 //! version lifetimes across updates, and updates over still-inlined rows.
 
@@ -9,7 +9,7 @@ use crate::{
     catalog::{Catalog, InlineChunk, SnapshotId, TableId, inline::InlineScanKind},
     store::handle::ReadHandle,
     transaction::{
-        commit::{HeadPreservingAttempt, commit_head_preserving},
+        commit::{SnapshotPreservingAttempt, commit_snapshot_preserving},
         fixtures::*,
     },
 };
@@ -18,9 +18,9 @@ use crate::{
 /// snapshot.
 async fn commit_writes<F>(catalog: &Catalog, plan: F) -> Result<()>
 where
-    F: AsyncFnMut(&HeadPreservingAttempt<'_>) -> Result<Vec<commit::StagedWrite>>,
+    F: AsyncFnMut(&SnapshotPreservingAttempt<'_>) -> Result<Vec<commit::StagedWrite>>,
 {
-    commit_head_preserving(
+    commit_snapshot_preserving(
         &catalog.store(),
         catalog.projections(),
         &catalog.cache_counters(),
