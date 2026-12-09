@@ -90,6 +90,20 @@ moraine-specific half of the contract upstream's driver calls:
 | `start`, `stop` | no-ops — an embedded engine has no daemon |
 | `benchmark.sh` | the driver's knobs for an embedded, single-process engine |
 
+Two layout and settings choices ClickBench asks an entry to state:
+
+- `hits` is declared `SORTED BY (CounterID, EventDate, UserID, EventTime,
+  WatchID)`, the ClickHouse entry's primary key, which is the one index the
+  rules allow. DuckLake sorts the single load insert, so the data files come
+  out in that order, and compaction keeps it. Seven of the 43 queries filter
+  on `CounterID`; the order lets them skip most row groups and files.
+- Every CLI process sets `parquet_metadata_cache = true` and
+  `validate_external_file_cache = 'NO_VALIDATION'`, the two DuckDB settings
+  the [configuration guide][caching] recommends for immutable data files.
+  Each query runs in a fresh process,
+  so the footer cache serves only that query's own re-opens; the settings
+  are here so the entry runs the way the documentation says to.
+
 Two choices worth stating, both matching what the other embedded entries do:
 
 - Loading the extension and attaching the lake happen before `.timer on`, so
@@ -103,3 +117,5 @@ The DuckDB pin is a development revision with no published CLI, and an
 extension only loads into the exact DuckDB version stamped in its footer, so
 `install` uses the CLI that the extension build produces rather than an
 installed `duckdb`.
+
+[caching]: https://morainedb.com/guide/configuration/#caching-data-files
