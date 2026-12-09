@@ -160,6 +160,7 @@ pub fn seed(dir: &Path, file_size_bytes: u64, footer_size: u64) {
                         record_count: ROW_COUNT,
                         file_size_bytes,
                         footer_size,
+                        embedded_row_ids: None,
                         encryption_key: None,
                         partition_values: vec![],
                         column_stats: vec![],

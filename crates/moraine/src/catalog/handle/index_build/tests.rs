@@ -569,6 +569,7 @@ async fn a_staged_build_records_the_row_id_bounds_of_the_files_it_reads() {
                     record_count: 3,
                     file_size_bytes,
                     footer_size,
+                    embedded_row_ids: None,
                     encryption_key: None,
                     partition_values: vec![],
                     column_stats: vec![],

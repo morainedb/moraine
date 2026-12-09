@@ -130,6 +130,7 @@ pub(crate) mod test_support {
                                 record_count: 10,
                                 file_size_bytes: 1024,
                                 footer_size: 64,
+                                embedded_row_ids: None,
                                 encryption_key: Some("a2V5LWRhdGE=".into()),
                                 partition_values: vec![],
                                 column_stats: vec![seeded_column_stats(column)],

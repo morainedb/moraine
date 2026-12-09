@@ -55,6 +55,7 @@ fn a_request_creates_a_table_with_a_file_and_reports_ids() {
         u64_cell(1_000),
         u64_cell(100),
         null_cell(),
+        bool_cell(false),
     ]);
     assert_eq!(add(request, 19, &cells), codes::OK);
     let mut cells = Vec::new();
@@ -197,6 +198,7 @@ fn a_conflict_above_the_baseline_is_reported_and_resubmittable() {
         u64_cell(1_000),
         u64_cell(100),
         null_cell(),
+        bool_cell(false),
     ]);
     assert_eq!(add(request, 19, &cells), codes::OK);
     let (code, _, err) = submit(handle, request, baseline);
@@ -456,6 +458,7 @@ fn commit_info_and_inline_file_deletes_cross_the_boundary() {
         u64_cell(1_000),
         u64_cell(100),
         null_cell(),
+        bool_cell(false),
     ]);
     assert_eq!(add(request, 19, &cells), codes::OK);
     let mut cells = Vec::new();
@@ -537,6 +540,7 @@ fn identity_initial_default_and_column_refs_cross_the_boundary() {
         u64_cell(1_000),
         u64_cell(100),
         null_cell(),
+        bool_cell(false),
     ]);
     assert_eq!(add(request, 19, &cells), codes::OK);
     let stats = [
@@ -685,6 +689,7 @@ fn register_file(
         u64_cell(1_000),
         u64_cell(100),
         null_cell(),
+        bool_cell(false),
     ]);
     if let Some(placeholder) = mapping {
         cells.extend(created(placeholder));

@@ -206,6 +206,7 @@ impl<'a> Cursor<'a> {
             file_size_bytes: self.u64()?,
             footer_size: self.u64()?,
             encryption_key: self.opt_str()?,
+            embedded_row_ids: self.opt_bool()?,
             partition_values: Vec::new(),
             column_stats: Vec::new(),
         })

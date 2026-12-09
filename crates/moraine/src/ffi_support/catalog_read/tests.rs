@@ -296,6 +296,7 @@ async fn positioning_sources_expose_each_named_file_by_id() {
                         record_count: 2,
                         file_size_bytes: 1024,
                         footer_size: 64,
+                        embedded_row_ids: None,
                         encryption_key: None,
                         partition_values: vec![],
                         column_stats: vec![],

@@ -409,6 +409,7 @@ mod tests {
             record_count: 10,
             file_size_bytes: 1_000,
             footer_size: 100,
+            embedded_row_ids: None,
             encryption_key: None,
             partition_values: Vec::new(),
             column_stats: Vec::new(),

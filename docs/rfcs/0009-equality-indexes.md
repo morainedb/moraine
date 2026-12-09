@@ -319,7 +319,10 @@ embedded id; a flushed inline file carries both, and its ids may hold gaps.
 `Corruption`. `RowIdSource::Ordinal` serves the extension's registration
 helper, whose positions are re-mapped onto a freshly allocated dense range, and
 refuses a file carrying the embedded column, since registering it under new ids
-would fork its identity.
+would fork its identity. Whether a file carries the column is recorded on its
+file entry as `embedded_row_ids` by the writer, which the shim takes from
+DuckLake's own account of the columns it wrote; a summary or publication reads
+the footer to find out only for a record that lacks it.
 
 Moraine records each data file's row-id bounds itself, as a
 `ducklake_file_column_stats` row under `ROW_ID_FIELD_ID`: at commit for an

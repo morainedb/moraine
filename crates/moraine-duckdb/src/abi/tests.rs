@@ -291,6 +291,7 @@ fn seed(dir: &Path) {
                         record_count: 10,
                         file_size_bytes: 1024,
                         footer_size: 64,
+                        embedded_row_ids: None,
                         encryption_key: None,
                         partition_values: vec![],
                         column_stats: vec![],

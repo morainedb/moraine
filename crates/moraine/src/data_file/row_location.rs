@@ -160,6 +160,15 @@ impl FileSummary {
     }
 }
 
+/// Whether `file` carries the embedded row-id column: the catalog's record
+/// when its writer stated it, else one footer read.
+async fn embeds_row_ids(file: &ParquetFile, recorded: Option<bool>) -> Result<bool> {
+    match recorded {
+        Some(embedded) => Ok(embedded),
+        None => carries_embedded_row_ids(file.clone()).await,
+    }
+}
+
 /// This file's row-id membership, from the cache when it is resident. A
 /// file whose ids are the recorded dense range answers from its footer and
 /// is remembered as that range; one carrying the reserved row-id column
@@ -169,6 +178,7 @@ pub(crate) async fn file_summary(
     table_id: u64,
     data_file_id: u64,
     row_id_start: Option<u64>,
+    embedded_row_ids: Option<bool>,
     record_count: u64,
     want: Want,
 ) -> Result<FileSummary> {
@@ -190,7 +200,7 @@ pub(crate) async fn file_summary(
     }
 
     if let Some(start) = row_id_start
-        && !carries_embedded_row_ids(file.clone()).await?
+        && !embeds_row_ids(&file, embedded_row_ids).await?
     {
         let rows = Arc::new(PositionedRowSet {
             rows: FileRowSet::range(start, record_count)?.into(),
@@ -286,6 +296,7 @@ pub(crate) async fn publish_if_missing(
     table_id: u64,
     data_file_id: u64,
     row_id_start: Option<u64>,
+    embedded_row_ids: Option<bool>,
 ) -> Result<bool> {
     let _permit = PUBLISH_SLOTS.acquire().await.map_err(|error| {
         crate::Error::Interrupted(format!("summary publishing admission: {error}"))
@@ -299,7 +310,7 @@ pub(crate) async fn publish_if_missing(
     // Settled before the store is asked anything: a dense file needs no
     // summary, so probing for one would be a guaranteed miss per file per
     // pass.
-    if row_id_start.is_some() && !carries_embedded_row_ids(file.clone()).await? {
+    if row_id_start.is_some() && !embeds_row_ids(&file, embedded_row_ids).await? {
         return Ok(false);
     }
 

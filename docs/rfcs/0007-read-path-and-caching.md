@@ -438,6 +438,12 @@ embedded row ids (flush outputs, update rewrites, compaction outputs that
 preserved ids), it is derived by reading the file's row-id column. A published
 summary makes that derivation happen once per deployment.
 
+Which kind a file is comes from its catalog record: the writer states
+`embedded_row_ids` when it registers the file, since it knows the columns it
+wrote. A record without the field, from an older writer, is settled by one
+footer read, cached per process. Nothing is published for a dense file, and
+with the record stating so, a backfill over a dense lake reads no data file.
+
 **Placement.** The sidecar is the data file's path with `.rowsum` appended,
 under the same prefix and credentials. It is never named `.parquet`, because
 DuckLake's orphan cleanup deletes any `.parquet` object its catalog does not
