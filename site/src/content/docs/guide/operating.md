@@ -53,6 +53,13 @@ prefix. In the order they run:
 After the DuckLake steps, the pass sweeps orphaned index entries, file
 statistics, inline tables, and row summaries.
 
+A table's sort order survives maintenance. `ALTER TABLE t SET SORTED BY
+(a, b)` makes every insert write its files in that order, and
+`MERGE_ADJACENT_FILES` and `REWRITE_DATA_FILES` sort the files they merge
+the same way. Queries that filter on the leading sort columns then skip
+whole row groups and files by their statistics. No table is sorted unless
+it declares an order.
+
 Outside of a scheduled run, `moraine_maintenance('lake')` can be used to run on
 demand. `moraine_maintenance_status('lake')` reports the recent passes with each
 step's outcome.

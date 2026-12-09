@@ -4,6 +4,10 @@
 #
 # The REPLACE list is the one every DuckDB-family entry uses: the
 # Athena-compatible Parquet stores the four time columns as integers.
+#
+# The sort order is the ClickHouse entry's primary key, the one index
+# ClickBench allows. DuckLake sorts the insert, so the files come out in
+# that order, and compaction keeps it.
 set -e
 . ./lake.sh
 
@@ -12,6 +16,7 @@ mkdir -p data
 
 "$DUCKDB_CLI" "${lake_flags[@]}" \
     -c ".read create.sql" \
+    -c "ALTER TABLE hits SET SORTED BY (CounterID, EventDate, UserID, EventTime, WatchID)" \
     -c "INSERT INTO hits
         SELECT * REPLACE (
             make_date(EventDate) AS EventDate,

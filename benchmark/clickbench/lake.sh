@@ -15,4 +15,9 @@ lake_flags=(
     -c "LOAD '$MORAINE_EXTENSION'"
     -c "ATTACH 'ducklake:moraine:catalog' AS lake (DATA_PATH 'data/', META_DATA_PATH 'data/')"
     -c "USE lake"
+    # Data files are immutable, so the footer a query parses is the footer
+    # the next one would parse; DuckDB keeps it only when told to, and
+    # skips the per-file modification check only when told to.
+    -c "SET parquet_metadata_cache = true"
+    -c "SET validate_external_file_cache = 'NO_VALIDATION'"
 )

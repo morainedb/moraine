@@ -491,8 +491,12 @@ cargo xtask clickbench report --clickbench ./ClickBench
 `benchmark/clickbench/results/<date>/<machine>.json`. `report` scores it
 against the newest published run of every system on the same machine.
 A scan touches the catalog once, so ClickBench measures the read path,
-not commits. The entry's [README](../benchmark/clickbench/README.md) has
-the methodology. No result is recorded yet.
+not commits. The table is sorted by the ClickHouse entry's primary key,
+and every process sets DuckDB's `parquet_metadata_cache` and
+`validate_external_file_cache = 'NO_VALIDATION'`, as the configuration
+guide recommends for immutable data files. The entry's
+[README](../benchmark/clickbench/README.md) has the methodology. No
+result is recorded yet.
 <!-- /site:omit -->
 
 ### Cold reader
