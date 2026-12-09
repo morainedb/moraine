@@ -931,7 +931,8 @@ impl ReadOnlyCatalog {
                 file.file_size_bytes,
                 file.footer_size,
             )
-            .with_metrics(self.data_read_metrics()),
+            .with_metrics(self.data_read_metrics())
+            .with_range_admission(crate::read_policy::CacheAdmission::ReuseOnly),
             table.get(),
             file.id.get(),
             file.row_id_start,
