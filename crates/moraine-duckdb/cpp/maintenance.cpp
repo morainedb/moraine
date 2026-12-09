@@ -325,19 +325,19 @@ private:
 
 thread_local bool opening_maintenance_connection = false;
 
-// The scheduler whose timer loop runs on this thread, if any. `Stop` and
-// the destructor use it to recognise being called from that loop, which
+// The scheduler whose timer loop runs on this thread, if any: that loop
 // cannot join itself.
 thread_local const MaintenanceScheduler *running_scheduler = nullptr;
 
-// Whether a closing connection is one the host opened. Neither a pass's own
-// connection nor one DuckLake opens internally is: DuckLake opens one per
-// transaction on whichever thread first needs it — for a pass, often a
-// DuckDB worker, where the maintenance mark above is not set — and closes it
-// when the transaction ends, which for a pass is on the timer thread.
-// Counting it would let it mask the host's own last close, then stand in
-// for it on the timer thread.
+// Whether a closing connection is the host's. A pass's own is not, nor
+// DuckLake's per-transaction one — which closes on the timer thread, where
+// counting it masks the host's last close and then stands in for it — nor
+// one DuckDB opened for itself.
 bool IsHostConnection(duckdb::ClientContext &context) {
+	if (context.GetConnectionType() == duckdb::ConnectionType::INTERNAL) {
+		return false;
+	}
+
 	auto &state = *context.registered_state;
 	return !state.Get<MaintenanceConnectionState>(MAINTENANCE_CONNECTION_STATE) &&
 	       !state.Get<duckdb::ClientContextState>(duckdb::DuckLakeInternalConnectionState::KEY);
