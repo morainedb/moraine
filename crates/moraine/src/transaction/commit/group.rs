@@ -486,9 +486,7 @@ pub(crate) struct Coalescer {
     /// `shared`, released by dropping the [`Flight`] that claimed it.
     in_flight: AtomicBool,
     /// How many snapshot-preserving commits hold the slot or wait to take
-    /// it. A writer batch is not admitted while any stands, so a commit
-    /// that must land against an unchanged head is not overtaken on its
-    /// way in.
+    /// it.
     holds: AtomicUsize,
     /// Bumped whenever a batch leaves flight or a hold is released.
     flights: watch::Sender<u64>,
