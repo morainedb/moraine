@@ -499,7 +499,37 @@ beside `count` is the Parquet's share of a remote read; the gap between
 catalogs on `count` is what the catalog adds to every statement. DuckDB's
 own caches are global to the process and the harness sets none, so each
 catalog's scan pays the same fetches; a cross-process disk cache such as
-`cache_httpfs` is not measured. No result is recorded yet.
+`cache_httpfs` is not measured.
+
+2026-12-09 at `ea9b717`, the same shape of runner in `us-east-1c` with
+the same four endpoints; connects of 0.47 ms to S3, 0.30 ms to RDS and
+0.22 ms to Quack. Parquet on the standard bucket for every catalog,
+three repeats, medians:
+
+| phase | moraine | log on Express | duckdb | postgres | quack |
+|---|---:|---:|---:|---:|---:|
+| attach | 606 ms | 579 ms | 4 ms | 53 ms | 68 ms |
+| cold scan, 8 files | 73 ms | 116 ms | 101 ms | 136 ms | 148 ms |
+| warm scan, 8 files | 4 ms | 4 ms | 6 ms | 11 ms | 17 ms |
+| pruned scan, 1 of 8 | 4 ms | 4 ms | 10 ms | 17 ms | 25 ms |
+| `count(*)` | 1 ms | 1 ms | 2 ms | 4 ms | 5 ms |
+| full scan, 1 file | 65 ms | 56 ms | 87 ms | 105 ms | 118 ms |
+| filtered scan | 5 ms | 5 ms | 11 ms | 18 ms | 26 ms |
+| time travel | 2 ms | 3 ms | 5 ms | 10 ms | 15 ms |
+
+- **The catalog's saving is a constant, not a share.** The one-file scan
+  is 65 ms against 87 for the file, 105 for RDS and 118 for Quack; over
+  local Parquet the same four were 11, 39, 62 and 76. The fetch added
+  about 50 ms to every column and the gaps between them stayed where
+  they were, so the catalog is about a third of a remote scan here and
+  most of a local one.
+- **Once the files are cached, the catalog is the scan.** A warm scan
+  over eight files is 4 ms against 6, 11 and 17; pruned to one file it is
+  4 against 10, 17 and 25. The data read is the same in every column.
+- **A cold scan with the log on Express came in at 116 ms** against 73
+  on the standard store, from the same bucket of Parquet. Its three
+  repeats were 111 to 143 ms against 67 to 79, so it is not spread; it is
+  unexplained and worth a second run.
 <!-- /site:omit -->
 
 ## Reads
