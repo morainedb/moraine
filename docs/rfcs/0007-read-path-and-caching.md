@@ -405,9 +405,12 @@ store never read each other's results.
 
 A value heavier than its kind allows is served to its query and not retained:
 64 MiB for a directory, 32 MiB for a deletion ledger, 8 MiB for a probe,
-located rows, or positioned files. Weights are estimates covering retained
-summaries, file metadata, path strings, keys, and container capacity, and
-shared allocations are weighed conservatively.
+located rows, or positioned files, and in every case no more than the whole
+allowance, which a small budget puts below all three. Weights are estimates
+covering retained summaries, file metadata, path strings, keys, and container
+capacity, and shared allocations are weighed conservatively. A refused value
+displaces whatever its key already held, that being the older read of the
+same result.
 
 Occupancy is the cache's own. A reader keeps reading the value it took after
 that value's entry has been evicted, but those bytes stop counting the moment
