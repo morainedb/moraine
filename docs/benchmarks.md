@@ -527,9 +527,11 @@ three repeats, medians:
   over eight files is 4 ms against 6, 11 and 17; pruned to one file it is
   4 against 10, 17 and 25. The data read is the same in every column.
 - **A cold scan with the log on Express came in at 116 ms** against 73
-  on the standard store, from the same bucket of Parquet. Its three
-  repeats were 111 to 143 ms against 67 to 79, so it is not spread; it is
-  unexplained and worth a second run.
+  on the standard store, from the same bucket of Parquet. A second run
+  in the other order with five repeats gave 113 ms (67…159) against 76
+  (67…125): the same floor, so the read path is the same, and a median
+  that lands in S3's tail more often with the log on Express. Nothing a
+  scan reads lives on the log's store; the cause is unexplained.
 <!-- /site:omit -->
 
 ## Reads
