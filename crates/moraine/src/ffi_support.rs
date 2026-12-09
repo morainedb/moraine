@@ -1759,26 +1759,28 @@ mod tests {
             .unwrap();
         if records {
             let rows = dump_schema_versions(catalog).await.unwrap();
+            let plan = async |_: &commit::SnapshotPreservingAttempt<'_>| {
+                let writes: Vec<commit::StagedWrite> = rows
+                    .iter()
+                    .map(|row| {
+                        (
+                            Key::SchemaVersion {
+                                table_id: row.table_id,
+                                begin_snapshot: row.begin_snapshot,
+                            }
+                            .encode(),
+                            None,
+                        )
+                    })
+                    .collect();
+                Ok(writes)
+            };
             commit::commit_snapshot_preserving(
                 &catalog.store(),
                 catalog.projections(),
                 &catalog.cache_counters(),
                 catalog.commits(),
-                async |_| {
-                    Ok(rows
-                        .iter()
-                        .map(|row| {
-                            (
-                                Key::SchemaVersion {
-                                    table_id: row.table_id,
-                                    begin_snapshot: row.begin_snapshot,
-                                }
-                                .encode(),
-                                None,
-                            )
-                        })
-                        .collect())
-                },
+                plan,
             )
             .await
             .unwrap();
