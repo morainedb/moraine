@@ -22,6 +22,8 @@ struct DuckLakeTableStats;
 namespace moraine_duckdb {
 
 struct MetadataTableSpec;
+class MoraineInlineDataTableEntry;
+class MoraineTransaction;
 
 //! Names the context whose statement is driving the metadata connection
 //! this is registered on. DuckLake creates that connection and never hands
@@ -266,6 +268,11 @@ private:
 	duckdb::unique_ptr<duckdb::QueryResult> ReadInlineRows(int32_t scan_kind, uint64_t start, uint64_t snapshot,
 	                                                       const duckdb::Identifier &table_name,
 	                                                       const duckdb::vector<duckdb::string> &columns);
+	//! Reads the stored columns that the projection expressions name, then evaluates the expressions over them.
+	duckdb::unique_ptr<duckdb::QueryResult>
+	EvaluateInlineExpressions(duckdb::ClientContext &context, MoraineInlineDataTableEntry &inline_table,
+	                          MoraineTransaction &metadata_transaction, int32_t scan_kind, uint64_t snapshot,
+	                          uint64_t start, duckdb::vector<duckdb::unique_ptr<duckdb::ParsedExpression>> expressions);
 	const MetadataTableSpec &MetadataSpec(const char *name);
 	void VisitMetadata(const char *name, duckdb::optional_idx snapshot, uint64_t scope,
 	                   const std::function<void(const std::vector<duckdb::Value> &)> &visit,
