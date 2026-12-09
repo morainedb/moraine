@@ -6,7 +6,7 @@ use std::{
 };
 
 use super::{
-    CommitSession, Error, InlineKey, InlineOperation, Key, ProjectionCache, Result, commit,
+    CommitSession, Error, FoldedHeadState, InlineKey, InlineOperation, Key, Result, commit,
     inline_chunk_range_delete, inline_chunk_range_write, inline_insert_write,
     materialize_inline_rows, proto, prune_removed_tombstones, reconcile_chunk_directory,
     store_inline,
@@ -16,7 +16,7 @@ use crate::data_file::{decode_inline_schema, slice_inline_batch};
 /// Rewrites the chunks holding `selected` without those rows.
 pub(crate) async fn translate(
     db_tx: &CommitSession,
-    projections: &std::sync::RwLock<ProjectionCache>,
+    folded_head: &std::sync::RwLock<FoldedHeadState>,
     table_id: u64,
     selected: &BTreeSet<(u64, u64, u64)>,
 ) -> Result<Vec<commit::StagedWrite>> {
@@ -48,7 +48,7 @@ pub(crate) async fn translate(
     let (mut writes, deleted) =
         rewrite_chunks(db_tx, table_id, &chunks, &removed, &mut sequences).await?;
     reconcile_chunk_directory(
-        projections,
+        folded_head,
         table_id,
         &chunks,
         &ranges,

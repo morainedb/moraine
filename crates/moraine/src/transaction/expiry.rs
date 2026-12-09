@@ -11,7 +11,7 @@ pub(crate) use planner::Planner;
 
 use crate::{
     MemoryReservation,
-    catalog::projection::ProjectionCache,
+    catalog::folded_head::FoldedHeadState,
     error::{Error, Result},
     store::{
         handle::ReadHandle,
@@ -60,7 +60,7 @@ type DeadTables = BTreeMap<u64, Vec<Option<u64>>>;
 /// otherwise.
 pub(crate) async fn plan_expiry(
     attempt: &SnapshotPreservingAttempt<'_>,
-    projections: &std::sync::RwLock<ProjectionCache>,
+    folded_head: &std::sync::RwLock<FoldedHeadState>,
     snapshots: &[u64],
 ) -> Result<(Vec<StagedWrite>, ExpiryReport)> {
     let head = attempt.head.snapshot.snapshot_id;
@@ -73,7 +73,7 @@ pub(crate) async fn plan_expiry(
 
     let mut expiry = Expiry {
         attempt,
-        projections,
+        folded_head,
         writes: Vec::new(),
         pruned_files: BTreeSet::new(),
         report: ExpiryReport::default(),
@@ -168,7 +168,7 @@ fn version_key(entity: EntityKey, end_snapshot: Option<u64>) -> Key {
 /// One expiry's walk of the catalog, accumulating the writes it decides on.
 struct Expiry<'a> {
     attempt: &'a SnapshotPreservingAttempt<'a>,
-    projections: &'a std::sync::RwLock<ProjectionCache>,
+    folded_head: &'a std::sync::RwLock<FoldedHeadState>,
     writes: Vec<StagedWrite>,
     /// Data files hard-deleted, whose inlined deletions go with them.
     pruned_files: BTreeSet<(u64, u64)>,
@@ -692,7 +692,7 @@ impl Expiry<'_> {
             if !selected.is_empty() {
                 let rewritten = writes::pruning::translate(
                     self.attempt.session,
-                    self.projections,
+                    self.folded_head,
                     table_id,
                     &selected,
                 )

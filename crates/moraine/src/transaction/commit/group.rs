@@ -15,7 +15,7 @@ use super::{
     fold, prepare_and_stage, submit_batch,
 };
 use crate::{
-    catalog::{CatalogSnapshot, SnapshotId, Store, projection::ProjectionCache},
+    catalog::{CatalogSnapshot, SnapshotId, Store, folded_head::FoldedHeadState},
     commit_log::LogCommitter,
     error::{Error, Result},
     store::StagedBytes,
@@ -119,7 +119,7 @@ pub(crate) trait StageOnto {
         &self,
         batch: &mut Batch,
         db: &Store,
-        projections: &std::sync::RwLock<ProjectionCache>,
+        folded_head: &std::sync::RwLock<FoldedHeadState>,
     ) -> Result<Staging>;
 }
 
@@ -132,9 +132,9 @@ where
         &self,
         batch: &mut Batch,
         _db: &Store,
-        projections: &std::sync::RwLock<ProjectionCache>,
+        folded_head: &std::sync::RwLock<FoldedHeadState>,
     ) -> Result<Staging> {
-        let (ids, ours) = batch.stage(self, projections).await?;
+        let (ids, ours) = batch.stage(self, folded_head).await?;
         Ok(Staging::Staged { ids, ours })
     }
 }
@@ -148,9 +148,9 @@ where
         &self,
         batch: &mut Batch,
         db: &Store,
-        projections: &std::sync::RwLock<ProjectionCache>,
+        folded_head: &std::sync::RwLock<FoldedHeadState>,
     ) -> Result<Staging> {
-        self.as_slice().stage_onto(batch, db, projections).await
+        self.as_slice().stage_onto(batch, db, folded_head).await
     }
 }
 
@@ -168,12 +168,12 @@ where
         &self,
         batch: &mut Batch,
         _db: &Store,
-        projections: &std::sync::RwLock<ProjectionCache>,
+        folded_head: &std::sync::RwLock<FoldedHeadState>,
     ) -> Result<Staging> {
         let mut view = self.selection.load(batch.db_tx.handle()).await?;
         batch.apply_pending(&mut view)?;
         batch.count_member();
-        let prepared = prepare_and_stage(&batch.db_tx, projections, &self.mutate, &view).await?;
+        let prepared = prepare_and_stage(&batch.db_tx, folded_head, &self.mutate, &view).await?;
         let (snapshot, ours) = match prepared {
             Prepared::Nothing { head } => (head, Vec::new()),
             Prepared::Staged {
@@ -208,10 +208,10 @@ where
         &self,
         batch: &mut Batch,
         _db: &Store,
-        projections: &std::sync::RwLock<ProjectionCache>,
+        folded_head: &std::sync::RwLock<FoldedHeadState>,
     ) -> Result<Staging> {
         batch
-            .stage_demand(&self.callback, projections, &self.reads)
+            .stage_demand(&self.callback, folded_head, &self.reads)
             .await
     }
 }
@@ -226,7 +226,7 @@ impl StageOnto for DemandGroup<'_> {
         &self,
         batch: &mut Batch,
         _db: &Store,
-        projections: &std::sync::RwLock<ProjectionCache>,
+        folded_head: &std::sync::RwLock<FoldedHeadState>,
     ) -> Result<Staging> {
         let mut ids = Vec::new();
         let mut ours = Vec::new();
@@ -235,7 +235,7 @@ impl StageOnto for DemandGroup<'_> {
             transaction.derive.reads = Arc::clone(&self.reads);
             let result = member(&mut transaction).await;
             match batch
-                .finish_demand(transaction, observed, result, projections, None)
+                .finish_demand(transaction, observed, result, folded_head, None)
                 .await?
             {
                 Staging::Staged {
@@ -256,7 +256,7 @@ impl Batch {
     async fn stage_demand<F>(
         &mut self,
         callback: &F,
-        projections: &std::sync::RwLock<ProjectionCache>,
+        folded_head: &std::sync::RwLock<FoldedHeadState>,
         reads: &Arc<crate::data_file::DataStoreCounters>,
     ) -> Result<Staging>
     where
@@ -265,7 +265,7 @@ impl Batch {
         let (mut transaction, observed) = self.begin_demand().await?;
         transaction.derive.reads = Arc::clone(reads);
         let result = callback(&mut transaction).await;
-        self.finish_demand(transaction, observed, result, projections, None)
+        self.finish_demand(transaction, observed, result, folded_head, None)
             .await
     }
 
@@ -299,7 +299,7 @@ impl Batch {
         transaction: crate::transaction::demand::Transaction,
         observed: crate::store::proto::HeadValue,
         result: Result<()>,
-        projections: &std::sync::RwLock<ProjectionCache>,
+        folded_head: &std::sync::RwLock<FoldedHeadState>,
         context: Option<&super::RequestContext>,
     ) -> Result<Staging> {
         if super::read_head_value(self.db_tx.handle()).await? != observed {
@@ -310,7 +310,7 @@ impl Batch {
         result?;
         let prepared = super::finish_and_stage(
             &self.db_tx,
-            projections,
+            folded_head,
             transaction.inner.into_parts(),
             &transaction.base,
             context,
@@ -336,7 +336,7 @@ impl Batch {
         })
     }
 
-    async fn open(db: &Store, _projections: &std::sync::RwLock<ProjectionCache>) -> Result<Self> {
+    async fn open(db: &Store, _folded_head: &std::sync::RwLock<FoldedHeadState>) -> Result<Self> {
         let db_tx = db.begin_commit_session().await?;
         let base = match super::header(db_tx.handle()).await {
             Ok(base) => Arc::new(base),
@@ -430,13 +430,13 @@ impl Batch {
     async fn stage<F>(
         &mut self,
         members: &[F],
-        projections: &std::sync::RwLock<ProjectionCache>,
+        folded_head: &std::sync::RwLock<FoldedHeadState>,
     ) -> Result<(Vec<SnapshotId>, Vec<ChangeSet>)>
     where
         F: Fn(&mut Transaction) -> Result<()>,
     {
         if !self.complete_base {
-            self.base = super::head_view_for(self.db_tx.handle(), projections).await?;
+            self.base = super::head_view_for(self.db_tx.handle(), folded_head).await?;
             Arc::make_mut(&mut self.base).batch_seq = self.sequence_before;
             self.complete_base = true;
             self.premise = None;
@@ -449,7 +449,7 @@ impl Batch {
             self.count_member();
             self.refold()?;
             let db_tx = Arc::clone(&self.db_tx);
-            let prepared = prepare_and_stage(&db_tx, projections, member, self.premise()).await?;
+            let prepared = prepare_and_stage(&db_tx, folded_head, member, self.premise()).await?;
             match prepared {
                 Prepared::Nothing { head } => ids.push(SnapshotId::new(head)),
                 Prepared::Staged {
@@ -490,7 +490,7 @@ pub(crate) struct Coalescer {
     holds: AtomicUsize,
     /// Bumped whenever a batch leaves flight or a hold is released.
     flights: watch::Sender<u64>,
-    projections: Arc<std::sync::RwLock<ProjectionCache>>,
+    folded_head: Arc<std::sync::RwLock<FoldedHeadState>>,
     /// How a sealed batch reaches object storage.
     durability: CommitDurability,
     /// The commit log a sealed batch is offered to, when commits are slots.
@@ -499,7 +499,7 @@ pub(crate) struct Coalescer {
 
 impl Coalescer {
     pub(crate) fn new(
-        projections: Arc<std::sync::RwLock<ProjectionCache>>,
+        folded_head: Arc<std::sync::RwLock<FoldedHeadState>>,
         durability: CommitDurability,
         commit_log: Option<LogCommitter>,
     ) -> Self {
@@ -509,7 +509,7 @@ impl Coalescer {
             in_flight: AtomicBool::new(false),
             holds: AtomicUsize::new(0),
             flights: watch::Sender::new(0),
-            projections,
+            folded_head,
             durability,
             commit_log,
         }
@@ -610,12 +610,12 @@ impl Coalescer {
 
         let mut batch = match shared.forming.take() {
             Some(batch) => batch,
-            None => reporting_phase("open", Batch::open(db, &self.projections)).await?,
+            None => reporting_phase("open", Batch::open(db, &self.folded_head)).await?,
         };
 
         let staging = match reporting_phase(
             "stage",
-            members.stage_onto(&mut batch, db, &self.projections),
+            members.stage_onto(&mut batch, db, &self.folded_head),
         )
         .await
         {
@@ -704,7 +704,7 @@ impl Coalescer {
                 &writes,
                 staged_bytes,
                 super::Landing {
-                    projections: &self.projections,
+                    folded_head: &self.folded_head,
                     log: self.commit_log.as_ref(),
                 },
             ),
@@ -719,7 +719,7 @@ impl Coalescer {
             Ok(Ok(Submission::Submitted(submitted))) => {
                 match std::panic::AssertUnwindSafe(reporting_phase(
                     "durable",
-                    await_submitted(submitted, &self.projections, &self.durability, members),
+                    await_submitted(submitted, &self.folded_head, &self.durability, members),
                 ))
                 .catch_unwind()
                 .await
@@ -732,7 +732,7 @@ impl Coalescer {
                         Outcome::Unknown(err.to_string())
                     }
                     Err(_) => {
-                        super::invalidate_head_view(&self.projections);
+                        super::invalidate_head_view(&self.folded_head);
                         Outcome::Unknown(
                             "the submitted batch panicked before acknowledgement".into(),
                         )
@@ -747,7 +747,7 @@ impl Coalescer {
                 Outcome::Unknown(err.to_string())
             }
             Err(_) => {
-                super::invalidate_head_view(&self.projections);
+                super::invalidate_head_view(&self.folded_head);
                 Outcome::Unknown("the submitted batch panicked before acknowledgement".into())
             }
         };
@@ -905,21 +905,21 @@ mod tests {
             .await
             .unwrap();
         let store = catalog.store();
-        let mut batch = Batch::open(&store, catalog.projections()).await.unwrap();
+        let mut batch = Batch::open(&store, catalog.folded_head()).await.unwrap();
         batch
             .stage(
                 &[|tx: &mut Transaction| {
                     tx.create_schema("pending")?;
                     Ok(())
                 }],
-                catalog.projections(),
+                catalog.folded_head(),
             )
             .await
             .unwrap();
         let outcome = batch.outcome.subscribe();
         catalog.close().await.unwrap();
         let coalescer = Arc::new(Coalescer::new(
-            Arc::clone(catalog.projections()),
+            Arc::clone(catalog.folded_head()),
             catalog.store().commit_durability(),
             None,
         ));
@@ -945,21 +945,21 @@ mod tests {
         // pacer does; `OnFlushInterval` would wait for a timer that does
         // not exist.
         let coalescer = Arc::new(Coalescer::new(
-            Arc::clone(catalog.projections()),
+            Arc::clone(catalog.folded_head()),
             store.commit_durability(),
             None,
         ));
 
         // Staged, not sealed: exactly what a caller leaves behind when it is
         // not the last arrival in.
-        let mut batch = Batch::open(&store, catalog.projections()).await.unwrap();
+        let mut batch = Batch::open(&store, catalog.folded_head()).await.unwrap();
         batch
             .stage(
                 &[|tx: &mut Transaction| {
                     tx.create_schema("stranded")?;
                     Ok(())
                 }],
-                catalog.projections(),
+                catalog.folded_head(),
             )
             .await
             .unwrap();
@@ -989,7 +989,7 @@ mod tests {
             .unwrap();
         let store = catalog.store();
         let coalescer = Arc::new(Coalescer::new(
-            Arc::clone(catalog.projections()),
+            Arc::clone(catalog.folded_head()),
             store.commit_durability(),
             None,
         ));
@@ -1006,7 +1006,7 @@ mod tests {
 
         // Another writer lands ahead of the batch.
         let rival = Arc::new(Coalescer::new(
-            Arc::new(std::sync::RwLock::new(ProjectionCache::empty())),
+            Arc::new(std::sync::RwLock::new(FoldedHeadState::empty())),
             store.commit_durability(),
             None,
         ));
@@ -1052,7 +1052,7 @@ mod tests {
             .await
             .unwrap();
         let coalescer = Arc::new(Coalescer::new(
-            Arc::clone(catalog.projections()),
+            Arc::clone(catalog.folded_head()),
             catalog.store().commit_durability(),
             None,
         ));
@@ -1077,7 +1077,7 @@ mod tests {
             .await
             .unwrap();
         let coalescer = Arc::new(Coalescer::new(
-            Arc::clone(catalog.projections()),
+            Arc::clone(catalog.folded_head()),
             catalog.store().commit_durability(),
             None,
         ));
@@ -1135,14 +1135,14 @@ mod tests {
         let member =
             |request| RequestMember::new(request, catalog.cache_counters(), catalog.data_reads());
         let (first, second) = (update(1), update(2));
-        let mut batch = Batch::open(&store, catalog.projections()).await.unwrap();
+        let mut batch = Batch::open(&store, catalog.folded_head()).await.unwrap();
         let staged = member(&first)
-            .stage_onto(&mut batch, &store, catalog.projections())
+            .stage_onto(&mut batch, &store, catalog.folded_head())
             .await
             .unwrap();
         assert!(matches!(staged, Staging::Staged { .. }));
         let declined = member(&second)
-            .stage_onto(&mut batch, &store, catalog.projections())
+            .stage_onto(&mut batch, &store, catalog.folded_head())
             .await
             .unwrap();
         let Staging::Declined(Error::CommitConflict(reason)) = declined else {
@@ -1159,10 +1159,10 @@ mod tests {
             baseline,
             operations: vec![insert(3)],
         };
-        let mut batch = Batch::open(&store, catalog.projections()).await.unwrap();
+        let mut batch = Batch::open(&store, catalog.folded_head()).await.unwrap();
         for _ in 0..2 {
             let appended = member(&append)
-                .stage_onto(&mut batch, &store, catalog.projections())
+                .stage_onto(&mut batch, &store, catalog.folded_head())
                 .await
                 .unwrap();
             assert!(matches!(appended, Staging::Staged { .. }));

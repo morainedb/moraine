@@ -7,8 +7,8 @@ use super::{InlineDirectory, Intervals};
 use crate::{
     cache::shared::Shared,
     catalog::{
-        ReadOnlyCatalog, RecentRow, TableId, handle::inline_scan::InlineRowSource,
-        inline::InlineRow, projection,
+        ReadOnlyCatalog, RecentRow, TableId, folded_head, handle::inline_scan::InlineRowSource,
+        inline::InlineRow,
     },
     error::Result,
     store::{
@@ -40,7 +40,7 @@ impl ReadOnlyCatalog {
         // The writer folds every batch's locator writes, so its set already
         // stands at this head: rebuilt from memory, with no scan at all.
         if let Some(locators) =
-            projection::folded_inline_locators(&self.projections, table.get(), &head)
+            folded_head::folded_inline_locators(&self.folded_head, table.get(), &head)
         {
             let directory = Shared::new(InlineDirectory {
                 head,
@@ -55,7 +55,7 @@ impl ReadOnlyCatalog {
         }
         self.row_lookups.note_inline_directory_built();
         let mut scanned = None;
-        let locators = if projection::inline_directory_complete(&self.projections, table.get()) {
+        let locators = if folded_head::inline_directory_complete(&self.folded_head, table.get()) {
             store_inline::scan_inline_chunk_locators(handle, table.get()).await?
         } else {
             let chunks = store_inline::scan_inline_chunks(handle, table.get()).await?;
@@ -75,8 +75,8 @@ impl ReadOnlyCatalog {
         };
         // Seeded so every later batch folds it forward instead of sending
         // the next lookup back to the store.
-        projection::seed_inline_locators(
-            &self.projections,
+        folded_head::seed_inline_locators(
+            &self.folded_head,
             table.get(),
             &head,
             locators

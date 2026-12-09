@@ -26,8 +26,8 @@ use crate::{
     cache::CacheCounters,
     catalog::{
         CatalogSnapshot, SnapshotId, Store, Timestamp,
-        projection::{
-            ProjectionCache, fold_committed_batch, invalidate_head_view, migration_clear_at,
+        folded_head::{
+            FoldedHeadState, fold_committed_batch, invalidate_head_view, migration_clear_at,
             note_migration_clear, raise_format_floor,
         },
     },
@@ -737,18 +737,18 @@ async fn offer_batch(
     head_before: u64,
     head_after: u64,
     staged_writes: &[StagedWrite],
-    projections: &std::sync::RwLock<ProjectionCache>,
+    folded_head: &std::sync::RwLock<FoldedHeadState>,
 ) -> Offered {
     match offer_slot(log, head_before, head_after, staged_writes).await {
         Ok(SlotOffer::Won { sequence }) => Offered::Won(sequence),
         // What beat the batch is in this process's store already; the held
         // view is dropped so the retry re-prepares against it.
         Ok(SlotOffer::Lost { .. }) => {
-            invalidate_head_view(projections);
+            invalidate_head_view(folded_head);
             Offered::Lost
         }
         Err(err) => {
-            invalidate_head_view(projections);
+            invalidate_head_view(folded_head);
             Offered::Failed(err)
         }
     }
@@ -855,14 +855,14 @@ pub(crate) async fn validate_reader(
 /// head, so a batch cannot begin one without moving `head` off the stamp.
 pub(crate) async fn refuse_mid_migration_at(
     tx: ReadHandle<'_>,
-    projections: &std::sync::RwLock<ProjectionCache>,
+    folded_head: &std::sync::RwLock<FoldedHeadState>,
     head: &proto::HeadValue,
 ) -> Result<()> {
-    if migration_clear_at(projections, head) {
+    if migration_clear_at(folded_head, head) {
         return Ok(());
     }
     refuse_mid_migration(tx).await?;
-    note_migration_clear(projections, *head);
+    note_migration_clear(folded_head, *head);
 
     Ok(())
 }
@@ -1206,7 +1206,7 @@ pub(crate) use snapshot_preserving::{
 /// What a batch's durable write did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Landed {
-    /// The batch is durable, with its write and projection costs separated.
+    /// The batch is durable, with its write and fold costs separated.
     Committed(CommitTimings),
     /// A concurrent commit advanced the head first; nothing was written.
     LostRace,
@@ -1217,8 +1217,8 @@ pub(crate) enum Landed {
 pub(crate) struct CommitTimings {
     /// Time waiting for the store to make the batch durable.
     pub(crate) durable: Duration,
-    /// Time folding the landed batch into the maintained projections.
-    pub(crate) projection: Duration,
+    /// Time folding the landed batch into the head state it maintains.
+    pub(crate) fold: Duration,
 }
 
 /// The result of one attempt at a group.
@@ -1280,10 +1280,10 @@ where
 #[cfg(test)]
 pub(crate) async fn head_view_for(
     handle: ReadHandle<'_>,
-    projections: &std::sync::RwLock<ProjectionCache>,
+    folded_head: &std::sync::RwLock<FoldedHeadState>,
 ) -> Result<Arc<CatalogSnapshot>> {
     let head = read_head_value(handle).await?;
-    refuse_mid_migration_at(handle, projections, &head).await?;
+    refuse_mid_migration_at(handle, folded_head, &head).await?;
     materialize(handle, None).await.map(Arc::new)
 }
 
@@ -1358,7 +1358,7 @@ fn snapshot_record(
 /// Options-only commits stage no snapshot record and no head advance.
 async fn prepare_and_stage<F>(
     db_tx: &Arc<CommitSession>,
-    projections: &std::sync::RwLock<ProjectionCache>,
+    folded_head: &std::sync::RwLock<FoldedHeadState>,
     f: &F,
     base: &CatalogSnapshot,
 ) -> Result<Prepared>
@@ -1371,7 +1371,7 @@ where
     state.admit(0)?;
     let mut tx = Transaction::new(state, new_id);
     f(&mut tx)?;
-    finish_and_stage(db_tx, projections, tx.into_parts(), base, None, None).await
+    finish_and_stage(db_tx, folded_head, tx.into_parts(), base, None, None).await
 }
 
 /// The counters a request commit reports to, and what it reads to derive
@@ -1405,7 +1405,7 @@ pub(crate) fn next_transaction_id() -> u64 {
 /// left to the commit.
 fn derive_index_entries<'a>(
     db_tx: &'a Arc<CommitSession>,
-    projections: &'a std::sync::RwLock<ProjectionCache>,
+    folded_head: &'a std::sync::RwLock<FoldedHeadState>,
     parts: &'a TransactionParts,
     base: &'a CatalogSnapshot,
     derive: &'a DeriveContext,
@@ -1436,7 +1436,7 @@ fn derive_index_entries<'a>(
             derive.store.as_ref(),
             &derive.prefix,
             metrics,
-            projections,
+            folded_head,
         )
         .await?;
         entries
@@ -1457,7 +1457,7 @@ fn derive_index_entries<'a>(
 #[allow(clippy::too_many_arguments)]
 async fn stage_entries(
     db_tx: &Arc<CommitSession>,
-    projections: &std::sync::RwLock<ProjectionCache>,
+    folded_head: &std::sync::RwLock<FoldedHeadState>,
     index_entries: Vec<index_maintenance::StagedIndexEntry>,
     derived: Option<index_maintenance::StagedEntries>,
     inline_ops: &[inline::InlineStage],
@@ -1468,7 +1468,7 @@ async fn stage_entries(
     let probe_scope = ProbeScope::of(&index_entries);
     let (mut entries, inline_writes) = futures::try_join!(
         index_maintenance::stage_index_entries(db_tx, index_entries),
-        inline::stage_inline_writes(db_tx, projections, inline_ops),
+        inline::stage_inline_writes(db_tx, folded_head, inline_ops),
     )?;
     probe_scope.report(state, &entries.metrics);
     if let Some(derived) = derived {
@@ -1551,7 +1551,7 @@ fn seal_snapshot(
 
 async fn finish_and_stage(
     db_tx: &Arc<CommitSession>,
-    projections: &std::sync::RwLock<ProjectionCache>,
+    folded_head: &std::sync::RwLock<FoldedHeadState>,
     parts: TransactionParts,
     base: &CatalogSnapshot,
     context: Option<&RequestContext>,
@@ -1562,7 +1562,7 @@ async fn finish_and_stage(
     let transaction_id = next_transaction_id();
     let derived = match derive {
         Some(derive) => {
-            derive_index_entries(db_tx, projections, &parts, base, derive, transaction_id).await?
+            derive_index_entries(db_tx, folded_head, &parts, base, derive, transaction_id).await?
         }
         _ => None,
     };
@@ -1590,7 +1590,7 @@ async fn finish_and_stage(
     let index_entry_count = index_entries.len();
     let (entries, inline_writes) = stage_entries(
         db_tx,
-        projections,
+        folded_head,
         index_entries,
         derived,
         &inline_ops,
@@ -1714,14 +1714,14 @@ pub(crate) struct HeadTransition {
     pub(crate) after: u64,
 }
 
-/// A batch whose write is visible and folded into the projections, its
+/// A batch whose write is visible and folded into the head state, its
 /// durability still owed.
 pub(crate) struct Submitted {
     handle: Option<slatedb::WriteHandle>,
     staged_bytes: StagedBytes,
     head: u64,
     durable_started: Instant,
-    projection: Duration,
+    fold: Duration,
 }
 
 /// What submitting a batch decided before any flush.
@@ -1743,32 +1743,32 @@ pub(crate) fn rollback(db_tx: Arc<CommitSession>) {
     }
 }
 
-/// Where a batch lands: the projections it folds into and, when commits
+/// Where a batch lands: the head state it folds into and, when commits
 /// are slots, the log it is offered to first.
 #[derive(Clone, Copy)]
 pub(crate) struct Landing<'a> {
-    pub(crate) projections: &'a std::sync::RwLock<ProjectionCache>,
+    pub(crate) folded_head: &'a std::sync::RwLock<FoldedHeadState>,
     pub(crate) log: Option<&'a LogCommitter>,
 }
 
 /// [`Landing`] owned, for a submission that runs on a task of its own.
 pub(crate) struct OwnedLanding {
-    pub(crate) projections: Arc<std::sync::RwLock<ProjectionCache>>,
+    pub(crate) folded_head: Arc<std::sync::RwLock<FoldedHeadState>>,
     pub(crate) log: Option<LogCommitter>,
 }
 
 impl OwnedLanding {
     fn borrow(&self) -> Landing<'_> {
         Landing {
-            projections: &self.projections,
+            folded_head: &self.folded_head,
             log: self.log.as_ref(),
         }
     }
 }
 
-/// Commits the batch's write and folds it into the projections, without
+/// Commits the batch's write and folds it into the head state, without
 /// waiting for the flush. Winning `sys/head` settles the race, so the
-/// projections may fold before the bytes are durable; a flush that then
+/// head state may fold before the bytes are durable; a flush that then
 /// fails invalidates them.
 pub(crate) async fn submit_batch(
     db_tx: Arc<CommitSession>,
@@ -1787,7 +1787,7 @@ pub(crate) async fn submit_batch(
         return Ok(Submission::Rejected(reason));
     }
     validation?;
-    let Landing { projections, log } = landing;
+    let Landing { folded_head, log } = landing;
     // The probes read the transaction from their own tasks, so it is
     // shared; every one is awaited before staging returns, leaving this
     // the last reference.
@@ -1802,7 +1802,7 @@ pub(crate) async fn submit_batch(
     // cache is dropped before the write is visible.
     let head_advanced = head > heads.before;
     if !head_advanced {
-        invalidate_head_view(projections);
+        invalidate_head_view(folded_head);
     }
 
     // With a commit log the slot is the commit point: win it first, and
@@ -1812,7 +1812,7 @@ pub(crate) async fn submit_batch(
     // it, so the session's own transaction is let go rather than committed.
     let (staged_writes, _memory) = db_tx.take_staged()?;
     if let Some(log) = log {
-        let sequence = match offer_batch(log, heads.before, head, &staged_writes, projections).await
+        let sequence = match offer_batch(log, heads.before, head, &staged_writes, folded_head).await
         {
             Offered::Won(sequence) => sequence,
             Offered::Lost => {
@@ -1825,16 +1825,16 @@ pub(crate) async fn submit_batch(
             }
         };
         db_tx.rollback();
-        let projection_started = Instant::now();
-        settle_projections(projections, writes, head);
+        let fold_started = Instant::now();
+        settle_folded_head(folded_head, writes, head);
         debug!(sequence, "the batch holds its slot");
         crate::memory::release_after_phase();
         return Ok(Submission::Submitted(Submitted {
             handle: None,
             staged_bytes,
             head,
-            durable_started: projection_started,
-            projection: projection_started.elapsed(),
+            durable_started: fold_started,
+            fold: fold_started.elapsed(),
         }));
     }
 
@@ -1848,7 +1848,7 @@ pub(crate) async fn submit_batch(
     .await;
     let Ok(written) = written else {
         // The write's fate is unknown, so the held view may be stale.
-        invalidate_head_view(projections);
+        invalidate_head_view(folded_head);
         return Err(Error::CommitOutcomeUnknown(format!(
             "the store did not accept the batch within {} seconds; it may still land",
             FLIGHT_WRITE_DEADLINE.as_secs()
@@ -1856,8 +1856,8 @@ pub(crate) async fn submit_batch(
     };
     match written {
         Ok(handle) => {
-            let projection_started = Instant::now();
-            settle_projections(projections, writes, head);
+            let fold_started = Instant::now();
+            settle_folded_head(folded_head, writes, head);
             // Translation scratch and the write ledger are released by the
             // time a batch is durable.
             crate::memory::release_after_phase();
@@ -1866,44 +1866,44 @@ pub(crate) async fn submit_batch(
                 staged_bytes,
                 head,
                 durable_started,
-                projection: projection_started.elapsed(),
+                fold: fold_started.elapsed(),
             }))
         }
         Err(err) if err.kind() == slatedb::ErrorKind::Transaction => Ok(Submission::LostRace),
         Err(err) if err.kind() == slatedb::ErrorKind::Closed(slatedb::CloseReason::Fenced) => {
-            invalidate_head_view(projections);
+            invalidate_head_view(folded_head);
             Err(err.into())
         }
         Err(err) => {
             // The write's fate is unknown, so the held view may be stale.
-            invalidate_head_view(projections);
+            invalidate_head_view(folded_head);
             Err(Error::CommitOutcomeUnknown(err.to_string()))
         }
     }
 }
 
-/// Folds a batch that landed into the projections: `sys/head` is the
+/// Folds a batch that landed into the head state: `sys/head` is the
 /// conflict anchor, so winning it proves no batch landed between the
 /// base's migration check and this write, and a format stamp is true once
 /// its batch lands.
-fn settle_projections(
-    projections: &std::sync::RwLock<ProjectionCache>,
+fn settle_folded_head(
+    folded_head: &std::sync::RwLock<FoldedHeadState>,
     writes: &[StagedWrite],
     head: u64,
 ) {
     if let Some(head_after) = staged_head_value(writes) {
-        note_migration_clear(projections, head_after);
+        note_migration_clear(folded_head, head_after);
     }
     if let Some(stamped) = staged_format_version(writes) {
-        raise_format_floor(projections, stamped);
+        raise_format_floor(folded_head, stamped);
     }
-    fold_committed_batch(projections, writes, head);
+    fold_committed_batch(folded_head, writes, head);
 }
 
 /// Waits for a submitted batch to reach object storage.
 pub(crate) async fn await_submitted(
     submitted: Submitted,
-    projections: &std::sync::RwLock<ProjectionCache>,
+    folded_head: &std::sync::RwLock<FoldedHeadState>,
     durability: &CommitDurability,
     commits: usize,
 ) -> Result<Landed> {
@@ -1912,7 +1912,7 @@ pub(crate) async fn await_submitted(
         staged_bytes,
         head,
         durable_started,
-        projection,
+        fold,
     } = submitted;
     match await_durable(handle, "commit", staged_bytes, durability, commits).await {
         Ok(()) => {
@@ -1922,23 +1922,20 @@ pub(crate) async fn await_submitted(
                 snapshot = head,
                 staged_bytes = staged_bytes.0,
                 elapsed_ms = crate::telemetry::milliseconds(durable),
-                projection_ms = crate::telemetry::milliseconds(projection),
+                fold_ms = crate::telemetry::milliseconds(fold),
                 elapsed_ns = crate::telemetry::nanoseconds(durable),
-                projection_ns = crate::telemetry::nanoseconds(projection),
+                fold_ns = crate::telemetry::nanoseconds(fold),
                 "durable commit landed"
             );
-            Ok(Landed::Committed(CommitTimings {
-                durable,
-                projection,
-            }))
+            Ok(Landed::Committed(CommitTimings { durable, fold }))
         }
         Err(err) if err.kind() == slatedb::ErrorKind::Closed(slatedb::CloseReason::Fenced) => {
-            invalidate_head_view(projections);
+            invalidate_head_view(folded_head);
             Err(err.into())
         }
         Err(err) => {
             // The write's fate is unknown, so the held view may be stale.
-            invalidate_head_view(projections);
+            invalidate_head_view(folded_head);
             Err(Error::CommitOutcomeUnknown(err.to_string()))
         }
     }
@@ -1958,7 +1955,7 @@ pub(crate) async fn commit_batch(
         Submission::Rejected(reason) => Err(Error::Constraint(reason)),
         Submission::LostRace => Ok(Landed::LostRace),
         Submission::Submitted(submitted) => {
-            await_submitted(submitted, landing.projections, durability, 1).await
+            await_submitted(submitted, landing.folded_head, durability, 1).await
         }
     }
 }

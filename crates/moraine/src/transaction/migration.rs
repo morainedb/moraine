@@ -298,7 +298,7 @@ async fn land(
     let value = value.unwrap_or_default();
     staged.add(key.len(), value.len());
     session.put(key, value)?;
-    let projections = std::sync::RwLock::default();
+    let folded_head = std::sync::RwLock::default();
     commit::commit_batch(
         std::sync::Arc::new(session),
         commit::HeadTransition {
@@ -308,7 +308,7 @@ async fn land(
         &[],
         staged,
         commit::Landing {
-            projections: &projections,
+            folded_head: &folded_head,
             log,
         },
         &CommitDurability::OnFlushInterval,

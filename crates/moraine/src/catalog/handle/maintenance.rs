@@ -18,7 +18,7 @@ use crate::{
             CensusRequest, CompactStoreReport, CompactStoreRequest, CompactionTarget, LiveCount,
             MergeOutcome, StoreCensus, StoreObjects, SubspaceCensus, SubspaceMerge, SubspaceName,
         },
-        projection::invalidate_current_state,
+        folded_head::invalidate_current_state,
     },
     error::{Error, Result},
     store::{
@@ -983,9 +983,9 @@ impl Catalog {
                 reclaimed += batch.len() as u64;
                 self.maintenance_batch_completed().await;
             }
-            // Inlined keys fold into no projection, so the maintained ones
-            // still hold what the batches removed.
-            invalidate_current_state(&self.projections);
+            // Inlined keys are not folded, so the maintained state still
+            // holds what the batches removed.
+            invalidate_current_state(&self.folded_head);
             swept += 1;
             info!(
                 table_id,

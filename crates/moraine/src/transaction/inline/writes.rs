@@ -10,8 +10,8 @@ use futures::{StreamExt, TryStreamExt, stream};
 
 use crate::{
     catalog::{
+        folded_head::{self, FoldedHeadState},
         inline::{InlineRow, materialize_inline_rows, materialize_locator_rows},
-        projection::{self, ProjectionCache},
     },
     error::{Error, Result},
     store::{
@@ -35,7 +35,7 @@ const INLINE_TRANSLATION_CONCURRENCY: usize = 8;
 /// it), and any gaps healed onto this batch.
 pub(crate) async fn translate_inline_flush_delete(
     db_tx: &CommitSession,
-    projections: &std::sync::RwLock<ProjectionCache>,
+    folded_head: &std::sync::RwLock<FoldedHeadState>,
     table_id: u64,
     schema_version: u64,
     flush_snapshot: u64,
@@ -46,7 +46,7 @@ pub(crate) async fn translate_inline_flush_delete(
             if version == schema_version && begin_snapshot <= flush_snapshot)
     };
     let (rows, tombstones, flushed) =
-        if projection::inline_directory_complete(projections, table_id) {
+        if folded_head::inline_directory_complete(folded_head, table_id) {
             let (locators, tombstones) = futures::try_join!(
                 store_inline::scan_inline_chunk_locators(db_tx.handle(), table_id),
                 store_inline::scan_inline_deletes(db_tx.handle(), table_id),
@@ -110,7 +110,7 @@ pub(crate) async fn translate_inline_flush_delete(
             }
 
             reconcile_chunk_directory(
-                projections,
+                folded_head,
                 table_id,
                 &chunks,
                 &range_ends,
@@ -193,14 +193,14 @@ fn prune_removed_tombstones(
 /// for uncovered surviving chunks, deletions for locators naming no chunk.
 /// Nothing is remembered off a repair still riding the batch.
 fn reconcile_chunk_directory(
-    projections: &std::sync::RwLock<ProjectionCache>,
+    folded_head: &std::sync::RwLock<FoldedHeadState>,
     table_id: u64,
     chunks: &[(InlineOperation, proto::InlineChunkValue)],
     range_ends: &[(u64, InlineOperation)],
     deleted: &BTreeSet<InlineOperation>,
     writes: &mut Vec<commit::StagedWrite>,
 ) -> Result<()> {
-    if projection::format_floor(projections) < commit::FORMAT_WITH_INLINE_CHUNK_DIRECTORY {
+    if folded_head::format_floor(folded_head) < commit::FORMAT_WITH_INLINE_CHUNK_DIRECTORY {
         return Ok(());
     }
 
@@ -243,7 +243,7 @@ fn reconcile_chunk_directory(
     }
 
     if complete {
-        projection::note_inline_directory_complete(projections, table_id);
+        folded_head::note_inline_directory_complete(folded_head, table_id);
     }
 
     Ok(())

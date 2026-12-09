@@ -320,7 +320,7 @@ The store has one flight slot. It is claimed under the lock that moves a batch
 out of forming and released when the `Flight` guard that claimed it is
 dropped, so a submission that panics or is dropped still admits the next
 batch. Submission ends when the batch's write is visible and folded into the
-projections, before it is durable. The next batch forms and submits while the
+head state, before it is durable. The next batch forms and submits while the
 first awaits its flush, and the two share that flush.
 
 A snapshot-preserving commit takes the slot through a hold rather than by

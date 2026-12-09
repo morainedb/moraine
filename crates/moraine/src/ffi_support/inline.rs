@@ -751,8 +751,8 @@ mod tests {
         .unwrap();
         assert_eq!(record.rows.len(), 2);
         assert!(
-            crate::catalog::projection::inline_directory_complete(
-                catalog.projections(),
+            crate::catalog::folded_head::inline_directory_complete(
+                catalog.folded_head(),
                 table.get()
             ),
             "the first walk must verify and remember a complete directory"

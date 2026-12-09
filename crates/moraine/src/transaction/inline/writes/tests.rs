@@ -22,7 +22,7 @@ where
 {
     commit_snapshot_preserving(
         &catalog.store(),
-        catalog.projections(),
+        catalog.folded_head(),
         &catalog.cache_counters(),
         catalog.commits(),
         plan,
@@ -331,7 +331,7 @@ async fn prune(catalog: &Catalog, table: TableId, schema_version: u64, rows: &[(
     commit_writes(catalog, async |attempt| {
         pruning::translate(
             attempt.session,
-            catalog.projections(),
+            catalog.folded_head(),
             table.get(),
             &selected,
         )
@@ -404,7 +404,7 @@ async fn missing_inline_version_rolls_back_snapshot_and_row_deletions() {
         writes.extend(
             pruning::translate(
                 attempt.session,
-                catalog.projections(),
+                catalog.folded_head(),
                 table.get(),
                 &selected,
             )

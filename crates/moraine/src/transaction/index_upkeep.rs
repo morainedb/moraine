@@ -19,7 +19,7 @@ use tokio::sync::OnceCell;
 use crate::{
     catalog::{
         CatalogSnapshot, ColumnInfo, IndexInfo, TableId,
-        projection::{self, ProjectionCache},
+        folded_head::{self, FoldedHeadState},
     },
     data_file::{self, DataStore},
     error::{Error, Result},
@@ -300,9 +300,9 @@ pub(super) struct FileContext<'a> {
     indexing: std::sync::Mutex<HashMap<u64, Arc<TableIndexing>>>,
     mappings: HashMap<(u64, u64), proto::MappingValue>,
     pending_columns: HashMap<(u64, u64), proto::ColumnValue>,
-    /// The handle's projection cache, for the inline locator scan's width
+    /// The handle's folded head state, for the inline locator scan's width
     /// bound.
-    projections: &'a std::sync::RwLock<ProjectionCache>,
+    folded_head: &'a std::sync::RwLock<FoldedHeadState>,
     /// The row-id bounds of the files read for their entries, handed back
     /// with the locator writes.
     bounds_writes: std::sync::Mutex<Vec<commit::StagedWrite>>,
@@ -595,7 +595,7 @@ pub(crate) async fn stage_index_maintenance(
     data_store: Option<&DataStore>,
     data_prefix: &str,
     metrics: Arc<data_file::ScopedReadMetrics>,
-    projections: &std::sync::RwLock<ProjectionCache>,
+    folded_head: &std::sync::RwLock<FoldedHeadState>,
 ) -> Result<StagedEntries> {
     for (table, indexes) in &base.indexes {
         if indexes
@@ -623,7 +623,7 @@ pub(crate) async fn stage_index_maintenance(
         indexing: std::sync::Mutex::new(HashMap::new()),
         mappings: inputs.mappings.clone(),
         pending_columns: inputs.pending_columns.clone(),
-        projections,
+        folded_head,
         bounds_writes: std::sync::Mutex::new(Vec::new()),
     };
 
@@ -1290,7 +1290,7 @@ async fn stage_inline_delete_entries(
             db_tx.handle(),
             table_id,
             row_ids,
-            projection::inline_chunk_width(context.projections, table_id),
+            folded_head::inline_chunk_width(context.folded_head, table_id),
         )
         .await?;
         if let Some(locators) = locators {

@@ -53,7 +53,7 @@ use crate::{
         CacheCounters, CacheTally, MemoryTally, ObjectStoreTally, cache_status, metadata_shortfall,
     },
     catalog::{
-        RecentRow, SnapshotId, StoreCheckpoint, TableId, Timestamp, projection::ProjectionCache,
+        RecentRow, SnapshotId, StoreCheckpoint, TableId, Timestamp, folded_head::FoldedHeadState,
     },
     commit_log::LogCommitter,
     data_file,
@@ -754,7 +754,7 @@ pub struct ReadOnlyCatalog {
     row_lookups: Arc<row_lookup::RowLookupCounters>,
     retained: Arc<cache::CatalogCache>,
     location: Arc<StoreLocation>,
-    projections: Arc<std::sync::RwLock<ProjectionCache>>,
+    folded_head: Arc<std::sync::RwLock<FoldedHeadState>>,
     commits: Arc<commit::Coalescer>,
     // `None` on a read-only handle.
     writer_status: Option<watch::Receiver<DbStatus>>,
@@ -797,11 +797,11 @@ impl ReadOnlyCatalog {
     /// Invalidates revision-derived lookup bounds after a host-side conflict.
     /// Kept for callers using the former decoded-view invalidation API.
     pub fn forget_head_view(&self) {
-        crate::catalog::projection::invalidate_head_view(self.projections());
+        crate::catalog::folded_head::invalidate_head_view(self.folded_head());
     }
 
-    pub(crate) fn projections(&self) -> &Arc<std::sync::RwLock<ProjectionCache>> {
-        &self.projections
+    pub(crate) fn folded_head(&self) -> &Arc<std::sync::RwLock<FoldedHeadState>> {
+        &self.folded_head
     }
 
     /// Where this catalog's concurrent commits meet.
@@ -1157,7 +1157,7 @@ impl ReadOnlyCatalog {
                 commit::refuse_mid_migration(handle.borrow()).await?;
             } else {
                 let head = commit::read_head_value(handle.borrow()).await?;
-                commit::refuse_mid_migration_at(handle.borrow(), &self.projections, &head).await?;
+                commit::refuse_mid_migration_at(handle.borrow(), &self.folded_head, &head).await?;
             }
             return Ok(ReadSession::Pinned(handle));
         }
@@ -1173,7 +1173,7 @@ impl ReadOnlyCatalog {
 
         let refused = async {
             let head = commit::read_head_value(session.handle()).await?;
-            commit::refuse_mid_migration_at(session.handle(), &self.projections, &head).await
+            commit::refuse_mid_migration_at(session.handle(), &self.folded_head, &head).await
         };
         if let Err(error) = refused.await {
             session.finish();
@@ -1266,7 +1266,7 @@ impl Catalog {
         )
         .await?;
         if !dry_run {
-            crate::catalog::projection::raise_format_floor(self.projections(), raised.to_format);
+            crate::catalog::folded_head::raise_format_floor(self.folded_head(), raised.to_format);
         }
         Ok(raised)
     }
@@ -1415,10 +1415,10 @@ impl Catalog {
             "opened catalog read-write"
         );
         warn_if_slow_open_without_cache(&options, elapsed);
-        let projections = Arc::new(std::sync::RwLock::new(ProjectionCache::empty()));
+        let folded_head = Arc::new(std::sync::RwLock::new(FoldedHeadState::empty()));
         // The open already validated the stamp; commits below this floor
         // owe no format read.
-        crate::catalog::projection::raise_format_floor(&projections, format);
+        crate::catalog::folded_head::raise_format_floor(&folded_head, format);
         let durability = commit::CommitDurability::Paced(Arc::clone(&pacer));
         Ok(Self {
             inner: ReadOnlyCatalog {
@@ -1441,11 +1441,11 @@ impl Catalog {
                 row_lookups: Arc::default(),
                 retained: Arc::default(),
                 commits: Arc::new(commit::Coalescer::new(
-                    Arc::clone(&projections),
+                    Arc::clone(&folded_head),
                     durability,
                     None,
                 )),
-                projections,
+                folded_head,
             },
         })
     }
@@ -1514,7 +1514,7 @@ impl Catalog {
                 .ok_or_else(|| Error::Corruption("committer has no fixed reader factory".into()))?,
         });
         inner.commits = Arc::new(commit::Coalescer::new(
-            Arc::clone(&inner.projections),
+            Arc::clone(&inner.folded_head),
             commit::CommitDurability::OnFlushInterval,
             Some(log),
         ));
@@ -1570,7 +1570,7 @@ impl Catalog {
         let counters = self.cache_counters();
         commit::submit_snapshot_preserving(
             &self.store,
-            &self.projections,
+            &self.folded_head,
             &counters,
             self.commits(),
             commit::SnapshotPreservingOptions { await_durable },
@@ -1753,8 +1753,8 @@ impl Catalog {
             "opened catalog read-only"
         );
         warn_if_slow_open_without_cache(&options, elapsed);
-        let projections = Arc::new(std::sync::RwLock::new(ProjectionCache::empty()));
-        crate::catalog::projection::raise_format_floor(&projections, format);
+        let folded_head = Arc::new(std::sync::RwLock::new(FoldedHeadState::empty()));
+        crate::catalog::folded_head::raise_format_floor(&folded_head, format);
         Ok(ReadOnlyCatalog {
             pinned: None,
             reader_scopes: Some(reader_scopes),
@@ -1771,11 +1771,11 @@ impl Catalog {
             row_lookups: Arc::default(),
             retained: Arc::default(),
             commits: Arc::new(commit::Coalescer::new(
-                Arc::clone(&projections),
+                Arc::clone(&folded_head),
                 commit::CommitDurability::OnFlushInterval,
                 None,
             )),
-            projections,
+            folded_head,
         })
     }
 
@@ -2236,7 +2236,7 @@ impl Catalog {
         let report = planner
             .land(
                 &self.store,
-                self.projections(),
+                self.folded_head(),
                 &self.cache_counters(),
                 self.commits(),
             )

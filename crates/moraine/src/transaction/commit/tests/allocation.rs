@@ -52,7 +52,7 @@ impl Visit for CommitEvent {
     fn record_u64(&mut self, field: &Field, value: u64) {
         match field.name() {
             "elapsed_ns" => self.elapsed = value,
-            "projection_ns" => self.committed = true,
+            "fold_ns" => self.committed = true,
             _ => {}
         }
     }
