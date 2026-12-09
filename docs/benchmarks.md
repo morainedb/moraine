@@ -501,44 +501,38 @@ own caches are global to the process and the harness sets none, so each
 catalog's scan pays the same fetches; a cross-process disk cache such as
 `cache_httpfs` is not measured.
 
-2026-12-09 at `ea9b717`, the same shape of runner in `us-east-1c` with
-the same four endpoints; connects of 0.47 ms to S3, 0.30 ms to RDS and
-0.22 ms to Quack. Parquet on the standard bucket for every catalog,
-three repeats, medians:
+2026-12-09 at `036f7b5`, the same shape of runner in `us-east-1c` with
+the same four endpoints; a connect of 0.52 ms to S3. Parquet on the
+standard bucket for every catalog, three repeats, medians:
 
 | phase | moraine | log on Express | duckdb | postgres | quack |
 |---|---:|---:|---:|---:|---:|
-| attach | 606 ms | 579 ms | 4 ms | 53 ms | 68 ms |
-| cold scan, 8 files | 73 ms | 116 ms | 101 ms | 136 ms | 148 ms |
-| warm scan, 8 files | 4 ms | 4 ms | 6 ms | 11 ms | 17 ms |
-| pruned scan, 1 of 8 | 4 ms | 4 ms | 10 ms | 17 ms | 25 ms |
+| attach | 580 ms | 593 ms | 4 ms | 54 ms | 69 ms |
+| cold scan, 8 files | 87 ms | 99 ms | 98 ms | 126 ms | 127 ms |
+| warm scan, 8 files | 4 ms | 4 ms | 6 ms | 11 ms | 15 ms |
+| pruned scan, 1 of 8 | 4 ms | 4 ms | 11 ms | 17 ms | 24 ms |
 | `count(*)` | 1 ms | 1 ms | 2 ms | 4 ms | 5 ms |
-| full scan, 1 file | 65 ms | 56 ms | 87 ms | 105 ms | 118 ms |
-| filtered scan | 5 ms | 5 ms | 11 ms | 18 ms | 26 ms |
-| time travel | 2 ms | 3 ms | 5 ms | 10 ms | 15 ms |
+| full scan, 1 file | 57 ms | 59 ms | 86 ms | 105 ms | 124 ms |
+| filtered scan | 5 ms | 5 ms | 11 ms | 17 ms | 27 ms |
+| time travel | 2 ms | 3 ms | 6 ms | 10 ms | 16 ms |
 
 - **The catalog's saving is a constant, not a share.** The one-file scan
-  is 65 ms against 87 for the file, 105 for RDS and 118 for Quack; over
+  is 57 ms against 86 for the file, 105 for RDS and 124 for Quack; over
   local Parquet the same four were 11, 39, 62 and 76. The fetch added
   about 50 ms to every column and the gaps between them stayed where
   they were, so the catalog is about a third of a remote scan here and
   most of a local one.
 - **Once the files are cached, the catalog is the scan.** A warm scan
-  over eight files is 4 ms against 6, 11 and 17; pruned to one file it is
-  4 against 10, 17 and 25. The data read is the same in every column.
-- **A cold scan with the log on Express came in at 116 ms** against 73
-  on the standard store, from the same bucket of Parquet. The cause is a
-  read-write attach, not the log's store: a read-only attach scans in
-  72 ms on both, and moraine issues no request during it. A read-write
-  attach starts the row-summary backfill, which during the first
-  statement walks the file records with a reuse-only cursor (6 to 13
-  main-store GETs, 50 to 120 ms of them) and reads every data file in
-  full, 805 KB here, because the summaries never reach the lake
-  (`moraine_sidecar_tally()` reports none published). The catalog with
-  its log on Express carries twice the L0 SSTs after the same seed, so
-  its cursor fetches more blocks inside the scan window. A cache
-  directory removes the data reads on later attaches but not the cursor's
-  GETs, and the scan stays slow.
+  over eight files is 4 ms against 6, 11 and 15; pruned to one file it is
+  4 against 11, 17 and 24. The data read is the same in every column.
+- **The two moraine stores scan cold alike.** A recheck of the two in
+  reversed order, seven repeats, put the log on Express at 73 ms
+  (67 to 101) and the standard store at 87 ms (73 to 132): both floors
+  within a few milliseconds, the spread S3's tail. An earlier run at
+  `ea9b717` had Express at 116 ms against 73, which was the row-summary
+  backfill a read-write attach started inside the first statement's
+  window; the backfill now waits for the catalog to go quiet, and a
+  dense file's record says so, so no data file is read to find out.
 <!-- /site:omit -->
 
 ## Reads
