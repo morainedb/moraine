@@ -471,10 +471,9 @@ std::string MaintenanceScheduler::ResolveLakeName(duckdb::Connection &connection
 }
 
 MaintenanceScheduler::~MaintenanceScheduler() {
-	// The timer thread holds a reference while it runs, so on any other
-	// thread the loop is already over or `Stop` ends it. On the timer
-	// thread this is that reference going away as the thread finishes:
-	// there is nothing left to wait for, and joining would be joining itself.
+	// On the timer thread this is the loop's own reference going away as
+	// the thread finishes: nothing left to wait for, and joining would be
+	// joining itself.
 	if (thread_.joinable() && thread_.get_id() == std::this_thread::get_id()) {
 		thread_.detach();
 		return;
@@ -496,11 +495,8 @@ void MaintenanceScheduler::Start() {
 
 void MaintenanceScheduler::Stop() {
 	if (running_scheduler == this) {
-		// Called from inside a pass: the database tearing down under it, or
-		// the last host connection's close state running on this thread.
-		// Raising the flag is all that can be done here; the loop sees it
-		// when the pass returns. Taking `stop_lock_` could deadlock with
-		// another thread holding it while it joins this one.
+		// Called from inside a pass: raising the flag is all this can do,
+		// and `stop_lock_` may be held by a thread already joining this one.
 		{
 			std::lock_guard<std::mutex> guard(wake_lock_);
 			stopping_ = true;

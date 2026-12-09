@@ -61,11 +61,9 @@ int main(int argc, char **argv) {
 			Query(connection, "DETACH lake");
 		}
 		{
-			// The host closes its last connection while its context lives on.
-			// The next pass's DuckLake transaction opens its internal
-			// connection on a DuckDB worker and closes it on the timer thread;
-			// that close must not stop the scheduler by joining the timer
-			// thread from itself, which aborts the process.
+			// The host closes its last connection while its context lives
+			// on. A pass's DuckLake transaction then closes its internal
+			// connection on the timer thread, where a stop must not join.
 			DBConfig config;
 			config.SetOptionByName("allow_unsigned_extensions", Value(true));
 			auto database = make_uniq<DuckDB>(nullptr, &config);
