@@ -9,7 +9,6 @@
 //! catalog's own keyspace out of SlateDB, and [`crate::catalog`] interprets
 //! what either returns.
 
-mod auxiliary_cache;
 mod columns;
 mod data_store;
 mod delete_file;
@@ -18,11 +17,12 @@ pub(crate) mod inline_batch;
 mod inline_rows;
 mod located_rows;
 mod metrics;
+mod parquet_cache;
 mod read_workers;
 mod reader;
 mod row_location;
 #[cfg(test)]
-pub(crate) use auxiliary_cache::evict_summary;
+pub(crate) use parquet_cache::evict_summary;
 mod row_set;
 mod scan_coverage;
 mod schema;
@@ -34,7 +34,7 @@ pub use metrics::{SidecarTally, sidecar_tally};
 pub use sidecar::SidecarSweep;
 
 #[cfg(test)]
-mod auxiliary_cache_tests;
+mod parquet_cache_tests;
 #[cfg(test)]
 mod row_location_tests;
 #[cfg(test)]
@@ -64,9 +64,6 @@ use parquet::{
 
 pub use crate::data_file::data_store::DataStore;
 pub(crate) use crate::data_file::{
-    auxiliary_cache::{
-        install as install_auxiliary, occupancy as auxiliary_occupancy, row_summary_occupancy,
-    },
     data_store::WIDEST_PATH_FAN_OUT,
     delete_file::{delete_file_positions, delete_file_positions_at},
     inline_batch::{
@@ -75,6 +72,9 @@ pub(crate) use crate::data_file::{
     inline_rows::InlineRows,
     located_rows::{inline_rows_batch, located_batch, scoped_read_row_stream},
     metrics::{DataStoreCounters, ScopedReadMetrics, ScopedReadTally, run_bounded_index_encoding},
+    parquet_cache::{
+        install as install_parquet_cache, occupancy as parquet_occupancy, row_summary_occupancy,
+    },
     read_workers::{ReadWorkers, prefetched_row_stream, read_worker_limit, row_group_selections},
     row_location::{
         FileSummary, PUBLISH_CONCURRENCY, Want, file_summary, publish_if_missing,

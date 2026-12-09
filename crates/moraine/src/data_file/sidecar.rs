@@ -1,4 +1,4 @@
-//! A published row summary: the bytes the auxiliary cache's disk tier
+//! A published row summary: the bytes the Parquet cache's disk tier
 //! holds, written beside the data file they describe.
 
 use std::io::Write;
@@ -9,7 +9,7 @@ use tracing::debug;
 
 use super::{
     DataStore,
-    auxiliary_cache::{decode_membership, decode_summary, encode_summary_halves_checked},
+    parquet_cache::{decode_membership, decode_summary, encode_summary_halves_checked},
     row_set::{FileRowSet, PositionedRowSet},
 };
 use crate::error::{Error, Result};

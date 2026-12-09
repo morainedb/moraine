@@ -730,7 +730,7 @@ mod tests {
         }
 
         let config = CacheConfig {
-            auxiliary_percent: None,
+            parquet_percent: None,
             memory: Some(8 * 1024 * 1024),
             dir: Some(cache_root),
             disk_size: Some(64 * 1024 * 1024),
@@ -832,7 +832,7 @@ mod tests {
     #[tokio::test]
     async fn a_later_attachs_cache_options_are_reported_as_ignored() {
         let first = CacheConfig {
-            auxiliary_percent: None,
+            parquet_percent: None,
             memory: Some(4 * 1024 * 1024),
             ..CacheConfig::default()
         };
@@ -844,7 +844,7 @@ mod tests {
 
         // Whatever the second asks for, it is sized by the first's config.
         let second = CacheConfig {
-            auxiliary_percent: None,
+            parquet_percent: None,
             memory: Some(64 * 1024 * 1024),
             dir: Some(std::path::PathBuf::from("/tmp/moraine-ignored")),
             disk_size: Some(1),

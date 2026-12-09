@@ -212,10 +212,10 @@ async fn retained_summaries_preserve_positions_and_validate_the_source() {
     warm.catalog.close().await.unwrap();
 }
 
-/// Auxiliary eviction does not make positioning decode a retained summary
+/// Parquet eviction does not make positioning decode a retained summary
 /// again.
 #[tokio::test]
-async fn retained_permuted_summaries_survive_auxiliary_eviction() {
+async fn retained_permuted_summaries_survive_parquet_eviction() {
     let catalog = Catalog::open(Arc::new(InMemory::new()), CatalogOptions::default())
         .await
         .unwrap();
@@ -281,7 +281,7 @@ async fn retained_permuted_summaries_survive_auxiliary_eviction() {
         [Some(99_999), Some(99_900), None]
     );
     eprintln!(
-        "100,000 permuted row IDs, positioning after auxiliary eviction: {:?}, no summary rebuild",
+        "100,000 permuted row IDs, positioning after Parquet-cache eviction: {:?}, no summary rebuild",
         start.elapsed()
     );
     catalog.close().await.unwrap();

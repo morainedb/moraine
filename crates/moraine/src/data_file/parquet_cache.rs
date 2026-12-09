@@ -1,7 +1,7 @@
 //! The process-wide cache of parsed Parquet footers and decoded file row-id
-//! summaries, sharing one byte allowance reserved from the store cache's
-//! budget, and the store cache's directory when it has one. Concurrent
-//! misses on one footer share a single fill.
+//! summaries. It takes one share of the process cache budget and sits under
+//! the configured cache directory when there is one. Concurrent misses on
+//! one footer share a single fill.
 
 use std::{
     collections::HashMap,
@@ -57,7 +57,7 @@ pub(crate) fn evict_summary(
     path: &str,
     file_size: u64,
 ) {
-    let key = AuxiliaryCache::file_summary_key(
+    let key = ParquetCache::file_summary_key(
         store,
         &FileSummaryKey {
             table_id,
@@ -86,7 +86,7 @@ pub(super) struct FileSummaryKey<'a> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-enum AuxiliaryKey {
+enum ParquetKey {
     /// One file's footer, whatever page-index policy first loaded it: a
     /// reader needing the page index adds it to the entry in place.
     Metadata {
@@ -140,7 +140,7 @@ enum AuxiliaryKey {
 }
 
 #[derive(Debug, Clone)]
-pub(super) enum AuxiliaryValue {
+pub(super) enum ParquetValue {
     /// A parsed footer; `page_index` says whether its page index was
     /// loaded, which a file without one also satisfies.
     Metadata {
@@ -157,21 +157,21 @@ pub(super) enum AuxiliaryValue {
 /// A value with its charge measured once, at insertion.
 #[derive(Debug, Clone)]
 pub(super) struct Weighed {
-    pub(super) value: AuxiliaryValue,
+    pub(super) value: ParquetValue,
     bytes: usize,
 }
 
-impl From<AuxiliaryValue> for Weighed {
-    fn from(value: AuxiliaryValue) -> Self {
+impl From<ParquetValue> for Weighed {
+    fn from(value: ParquetValue) -> Self {
         let bytes = match &value {
-            AuxiliaryValue::Metadata { metadata, .. } => metadata.memory_size(),
-            AuxiliaryValue::Summary(positioned) => {
+            ParquetValue::Metadata { metadata, .. } => metadata.memory_size(),
+            ParquetValue::Summary(positioned) => {
                 usize::try_from(positioned.estimated_bytes()).unwrap_or(usize::MAX)
             }
-            AuxiliaryValue::Membership(rows) | AuxiliaryValue::DeletePositions(rows) => {
+            ParquetValue::Membership(rows) | ParquetValue::DeletePositions(rows) => {
                 usize::try_from(rows.estimated_bytes()).unwrap_or(usize::MAX)
             }
-            AuxiliaryValue::Block(bytes) => bytes.len(),
+            ParquetValue::Block(bytes) => bytes.len(),
         };
 
         Self { value, bytes }
@@ -765,7 +765,7 @@ fn validate_positions(positions: &[u32]) -> foyer::Result<()> {
 }
 
 fn parse_failed(error: impl std::error::Error + Send + Sync + 'static) -> foyer::Error {
-    foyer::Error::new(foyer::ErrorKind::Parse, "auxiliary cache value").with_source(error)
+    foyer::Error::new(foyer::ErrorKind::Parse, "parquet cache value").with_source(error)
 }
 
 fn read_u64(reader: &mut impl Read) -> foyer::Result<u64> {
@@ -780,7 +780,7 @@ impl foyer::Code for Weighed {
     fn encode(&self, writer: &mut impl Write) -> foyer::Result<()> {
         let io = foyer::Error::io_error;
         match &self.value {
-            AuxiliaryValue::Metadata {
+            ParquetValue::Metadata {
                 metadata,
                 page_index,
             } => {
@@ -796,14 +796,12 @@ impl foyer::Code for Weighed {
                     .map_err(parse_failed)?;
                 writer.write_all(&buffer).map_err(io)
             }
-            AuxiliaryValue::Summary(positioned) => encode_positioned_row_set(positioned, writer),
-            AuxiliaryValue::Membership(rows) => {
-                encode_row_set(rows, tag::MEMBERSHIP_SHAPES, writer)
-            }
-            AuxiliaryValue::DeletePositions(positions) => {
+            ParquetValue::Summary(positioned) => encode_positioned_row_set(positioned, writer),
+            ParquetValue::Membership(rows) => encode_row_set(rows, tag::MEMBERSHIP_SHAPES, writer),
+            ParquetValue::DeletePositions(positions) => {
                 encode_row_set(positions, tag::DELETE_SHAPES, writer)
             }
-            AuxiliaryValue::Block(bytes) => {
+            ParquetValue::Block(bytes) => {
                 writer.write_all(&[tag::BLOCK]).map_err(io)?;
                 writer.write_all(bytes).map_err(io)
             }
@@ -828,7 +826,7 @@ impl foyer::Code for Weighed {
                     .with_page_index_policy(policy)
                     .parse_and_finish(&buffer)
                     .map_err(parse_failed)?;
-                AuxiliaryValue::Metadata {
+                ParquetValue::Metadata {
                     metadata: Arc::new(metadata),
                     page_index,
                 }
@@ -847,37 +845,36 @@ impl foyer::Code for Weighed {
             | tag::ROARING_REPEATED_PACKED
             | tag::SORTED_REPEATED_PACKED
             | tag::RANGE_ASCENDING => {
-                AuxiliaryValue::Summary(Arc::new(decode_positioned_row_set(tag[0], reader)?))
+                ParquetValue::Summary(Arc::new(decode_positioned_row_set(tag[0], reader)?))
             }
             tag::MEMBERSHIP_RANGE => {
-                AuxiliaryValue::Membership(Arc::new(decode_row_set(RowSetShape::Range, reader)?))
+                ParquetValue::Membership(Arc::new(decode_row_set(RowSetShape::Range, reader)?))
             }
             tag::MEMBERSHIP_ROARING => {
-                AuxiliaryValue::Membership(Arc::new(decode_row_set(RowSetShape::Roaring, reader)?))
+                ParquetValue::Membership(Arc::new(decode_row_set(RowSetShape::Roaring, reader)?))
             }
             tag::MEMBERSHIP_SORTED => {
-                AuxiliaryValue::Membership(Arc::new(decode_row_set(RowSetShape::Sorted, reader)?))
+                ParquetValue::Membership(Arc::new(decode_row_set(RowSetShape::Sorted, reader)?))
             }
-            tag::DELETE_RANGE => AuxiliaryValue::DeletePositions(Arc::new(decode_row_set(
-                RowSetShape::Range,
-                reader,
-            )?)),
-            tag::DELETE_ROARING => AuxiliaryValue::DeletePositions(Arc::new(decode_row_set(
+            tag::DELETE_RANGE => {
+                ParquetValue::DeletePositions(Arc::new(decode_row_set(RowSetShape::Range, reader)?))
+            }
+            tag::DELETE_ROARING => ParquetValue::DeletePositions(Arc::new(decode_row_set(
                 RowSetShape::Roaring,
                 reader,
             )?)),
-            tag::DELETE_SORTED => AuxiliaryValue::DeletePositions(Arc::new(decode_row_set(
+            tag::DELETE_SORTED => ParquetValue::DeletePositions(Arc::new(decode_row_set(
                 RowSetShape::Sorted,
                 reader,
             )?)),
             tag::BLOCK => {
                 let buffer = crate::memory::read_bytes(reader).map_err(io)?;
-                AuxiliaryValue::Block(buffer)
+                ParquetValue::Block(buffer)
             }
             other => {
                 return Err(foyer::Error::new(
                     foyer::ErrorKind::Parse,
-                    format!("unknown auxiliary cache tag {other}"),
+                    format!("unknown parquet cache tag {other}"),
                 ));
             }
         };
@@ -911,13 +908,13 @@ impl RowSummaryCounters {
 
     /// The membership a value holds, whether it is a whole summary or a
     /// lookup's half of one. Both are charged to the row-summary share.
-    fn counted(value: &AuxiliaryValue) -> Option<FileRowSetKind> {
+    fn counted(value: &ParquetValue) -> Option<FileRowSetKind> {
         match value {
-            AuxiliaryValue::Summary(positioned) => Some(positioned.rows.kind()),
-            AuxiliaryValue::Membership(rows) => Some(rows.kind()),
-            AuxiliaryValue::Metadata { .. }
-            | AuxiliaryValue::Block(_)
-            | AuxiliaryValue::DeletePositions(_) => None,
+            ParquetValue::Summary(positioned) => Some(positioned.rows.kind()),
+            ParquetValue::Membership(rows) => Some(rows.kind()),
+            ParquetValue::Metadata { .. }
+            | ParquetValue::Block(_)
+            | ParquetValue::DeletePositions(_) => None,
         }
     }
 
@@ -952,8 +949,8 @@ fn saturating_decrement(counter: &AtomicU64, by: u64) {
     });
 }
 
-type MemoryTier = Cache<AuxiliaryKey, Weighed>;
-type HybridTier = HybridCache<AuxiliaryKey, Weighed>;
+type MemoryTier = Cache<ParquetKey, Weighed>;
+type HybridTier = HybridCache<ParquetKey, Weighed>;
 
 /// The cache in whichever tiering the process configured. Only the memory
 /// tier is resized; a disk device keeps the capacity it opened with.
@@ -977,13 +974,13 @@ impl Tier {
         }
     }
 
-    async fn get(&self, key: &AuxiliaryKey) -> Option<Weighed> {
+    async fn get(&self, key: &ParquetKey) -> Option<Weighed> {
         match self {
             Self::Memory(cache) => cache.get(key).map(|entry| entry.value().clone()),
             Self::Hybrid(cache) => match cache.get(key).await {
                 Ok(entry) => entry.map(|entry| entry.value().clone()),
                 Err(error) => {
-                    warn!(%error, "an auxiliary cache read failed; treating it as a miss");
+                    warn!(%error, "an parquet cache read failed; treating it as a miss");
                     None
                 }
             },
@@ -992,7 +989,7 @@ impl Tier {
 
     async fn get_or_fetch<F, Fut, E>(
         &self,
-        key: &AuxiliaryKey,
+        key: &ParquetKey,
         fill: F,
     ) -> std::result::Result<Weighed, foyer::Error>
     where
@@ -1020,7 +1017,7 @@ impl Tier {
         }
     }
 
-    fn insert(&self, key: AuxiliaryKey, value: Weighed) {
+    fn insert(&self, key: ParquetKey, value: Weighed) {
         match self {
             Self::Memory(cache) => {
                 cache.insert(key, value);
@@ -1033,7 +1030,7 @@ impl Tier {
 
     /// Admits a re-fetchable block, hinted so it leaves before the
     /// metadata sharing this allowance.
-    fn insert_block(&self, key: AuxiliaryKey, value: Weighed) {
+    fn insert_block(&self, key: ParquetKey, value: Weighed) {
         match self {
             Self::Memory(cache) => {
                 cache.insert_with_properties(
@@ -1060,18 +1057,18 @@ type PageIndexUpgrade =
     Shared<BoxFuture<'static, std::result::Result<Arc<ParquetMetaData>, String>>>;
 
 /// One weighted cache over both footers and summaries.
-pub(super) struct AuxiliaryCache {
+pub(super) struct ParquetCache {
     tier: Tier,
     capacity: Arc<AtomicUsize>,
     summaries: Arc<RowSummaryCounters>,
-    upgrades: Mutex<HashMap<AuxiliaryKey, PageIndexUpgrade>>,
+    upgrades: Mutex<HashMap<ParquetKey, PageIndexUpgrade>>,
 }
 
 /// The parts of a build both tiers share.
 struct Parts {
     admitted: Arc<AtomicUsize>,
     summaries: Arc<RowSummaryCounters>,
-    listener: Arc<dyn foyer::EventListener<Key = AuxiliaryKey, Value = Weighed>>,
+    listener: Arc<dyn foyer::EventListener<Key = ParquetKey, Value = Weighed>>,
 }
 
 impl Parts {
@@ -1087,16 +1084,16 @@ impl Parts {
     }
 
     /// Refuses a value the allowance could never hold.
-    fn filter(&self) -> impl Fn(&AuxiliaryKey, &Weighed) -> bool + Send + Sync + 'static {
+    fn filter(&self) -> impl Fn(&ParquetKey, &Weighed) -> bool + Send + Sync + 'static {
         let limit = Arc::clone(&self.admitted);
-        move |_: &AuxiliaryKey, value: &Weighed| {
+        move |_: &ParquetKey, value: &Weighed| {
             let limit = limit.load(Ordering::Relaxed);
             limit > 0 && value.bytes <= limit
         }
     }
 }
 
-impl AuxiliaryCache {
+impl ParquetCache {
     pub(super) fn new(capacity: usize) -> Self {
         let parts = Parts::new(capacity);
 
@@ -1107,7 +1104,7 @@ impl AuxiliaryCache {
         let cache = foyer::CacheBuilder::new(capacity)
             .with_shards(1)
             .with_eviction_config(cache::eviction_config())
-            .with_weighter(|_: &AuxiliaryKey, value: &Weighed| value.bytes)
+            .with_weighter(|_: &ParquetKey, value: &Weighed| value.bytes)
             .with_filter(parts.filter())
             .with_event_listener(Arc::clone(&parts.listener))
             .build();
@@ -1130,7 +1127,7 @@ impl AuxiliaryCache {
             .memory(capacity)
             .with_shards(1)
             .with_eviction_config(cache::eviction_config())
-            .with_weighter(|_: &AuxiliaryKey, value: &Weighed| value.bytes)
+            .with_weighter(|_: &ParquetKey, value: &Weighed| value.bytes)
             .with_filter(parts.filter());
 
         Some(Self {
@@ -1150,7 +1147,7 @@ impl AuxiliaryCache {
         reader: &ObjectStoreReader,
         prefetch: Option<usize>,
     ) -> ParquetResult<Arc<ParquetMetaData>> {
-        let key = AuxiliaryKey::Metadata {
+        let key = ParquetKey::Metadata {
             store: reader.file.store.identity,
             path: reader.file.path.to_string(),
             file_size: reader.file.file_size,
@@ -1172,7 +1169,7 @@ impl AuxiliaryCache {
                     .load_and_finish(&mut loader, file_size)
                     .await
                     .map(|metadata| {
-                        Weighed::from(AuxiliaryValue::Metadata {
+                        Weighed::from(ParquetValue::Metadata {
                             metadata: Arc::new(metadata),
                             page_index: policy != PageIndexPolicy::Skip,
                         })
@@ -1198,7 +1195,7 @@ impl AuxiliaryCache {
     /// result, so a cancelled leader leaves nothing stuck.
     async fn upgrade_page_index(
         &self,
-        key: AuxiliaryKey,
+        key: ParquetKey,
         metadata: Arc<ParquetMetaData>,
         reader: &ObjectStoreReader,
         policy: PageIndexPolicy,
@@ -1242,7 +1239,7 @@ impl AuxiliaryCache {
         let metadata = outcome.map_err(ParquetError::General)?;
         self.tier.insert(
             key,
-            Weighed::from(AuxiliaryValue::Metadata {
+            Weighed::from(ParquetValue::Metadata {
                 metadata: Arc::clone(&metadata),
                 page_index: true,
             }),
@@ -1281,7 +1278,7 @@ impl AuxiliaryCache {
         let summaries = Arc::clone(&self.summaries);
         let fill = || async move {
             fill.await.map(|positioned| {
-                let weighed = Weighed::from(AuxiliaryValue::Summary(positioned));
+                let weighed = Weighed::from(ParquetValue::Summary(positioned));
                 summaries.entered(&weighed);
                 weighed
             })
@@ -1325,7 +1322,7 @@ impl AuxiliaryCache {
         let summaries = Arc::clone(&self.summaries);
         let fill = || async move {
             fill.await.map(|rows| {
-                let weighed = Weighed::from(AuxiliaryValue::Membership(rows));
+                let weighed = Weighed::from(ParquetValue::Membership(rows));
                 summaries.entered(&weighed);
                 weighed
             })
@@ -1378,7 +1375,7 @@ impl AuxiliaryCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<Arc<FileRowSet>>> + Send + 'static,
     {
-        let key = AuxiliaryKey::DeletePositionsAt {
+        let key = ParquetKey::DeletePositionsAt {
             store: file.store.identity,
             path: file.path.to_string(),
             file_size: file.file_size,
@@ -1389,7 +1386,7 @@ impl AuxiliaryCache {
 
     async fn delete_positions_under<F, Fut>(
         &self,
-        key: AuxiliaryKey,
+        key: ParquetKey,
         decode: F,
     ) -> Result<Arc<FileRowSet>>
     where
@@ -1400,7 +1397,7 @@ impl AuxiliaryCache {
         let fetch = || async move {
             pending
                 .await
-                .map(|positions| Weighed::from(AuxiliaryValue::DeletePositions(positions)))
+                .map(|positions| Weighed::from(ParquetValue::DeletePositions(positions)))
         };
 
         let entry = self.tier.get_or_fetch(&key, fetch).await.map_err(|error| {
@@ -1410,7 +1407,7 @@ impl AuxiliaryCache {
         })?;
 
         match &entry.value {
-            AuxiliaryValue::DeletePositions(positions) => Ok(Arc::clone(positions)),
+            ParquetValue::DeletePositions(positions) => Ok(Arc::clone(positions)),
             _ => Err(Error::Corruption(
                 "another value was cached under a delete-position key".to_owned(),
             )),
@@ -1424,7 +1421,7 @@ impl AuxiliaryCache {
         key: &FileSummaryKey<'_>,
         positioned: &Arc<PositionedRowSet>,
     ) {
-        let weighed = Weighed::from(AuxiliaryValue::Summary(Arc::clone(positioned)));
+        let weighed = Weighed::from(ParquetValue::Summary(Arc::clone(positioned)));
         self.summaries.entered(&weighed);
         self.tier
             .insert(Self::file_summary_key(store, key), weighed);
@@ -1567,7 +1564,7 @@ impl AuxiliaryCache {
         range: &std::ops::Range<u64>,
     ) -> Option<Bytes> {
         match self.tier.get(&Self::range_key(file, range)).await?.value {
-            AuxiliaryValue::Block(bytes) => Some(bytes),
+            ParquetValue::Block(bytes) => Some(bytes),
             _ => None,
         }
     }
@@ -1587,12 +1584,12 @@ impl AuxiliaryCache {
 
         self.tier.insert_block(
             Self::range_key(file, range),
-            Weighed::from(AuxiliaryValue::Block(bytes.clone())),
+            Weighed::from(ParquetValue::Block(bytes.clone())),
         );
     }
 
-    fn range_key(file: &ParquetFile, range: &std::ops::Range<u64>) -> AuxiliaryKey {
-        AuxiliaryKey::Range {
+    fn range_key(file: &ParquetFile, range: &std::ops::Range<u64>) -> ParquetKey {
+        ParquetKey::Range {
             store: file.store.identity,
             path: file.path.to_string(),
             file_size: file.file_size,
@@ -1601,16 +1598,16 @@ impl AuxiliaryCache {
         }
     }
 
-    fn delete_positions_key(file: &ParquetFile) -> AuxiliaryKey {
-        AuxiliaryKey::DeletePositions {
+    fn delete_positions_key(file: &ParquetFile) -> ParquetKey {
+        ParquetKey::DeletePositions {
             store: file.store.identity,
             path: file.path.to_string(),
             file_size: file.file_size,
         }
     }
 
-    fn file_summary_key(store: &DataStore, key: &FileSummaryKey<'_>) -> AuxiliaryKey {
-        AuxiliaryKey::Summary {
+    fn file_summary_key(store: &DataStore, key: &FileSummaryKey<'_>) -> ParquetKey {
+        ParquetKey::Summary {
             store: store.identity,
             table_id: key.table_id,
             data_file_id: key.data_file_id,
@@ -1619,8 +1616,8 @@ impl AuxiliaryCache {
         }
     }
 
-    fn membership_key(store: &DataStore, key: &FileSummaryKey<'_>) -> AuxiliaryKey {
-        AuxiliaryKey::Membership {
+    fn membership_key(store: &DataStore, key: &FileSummaryKey<'_>) -> ParquetKey {
+        ParquetKey::Membership {
             store: store.identity,
             table_id: key.table_id,
             data_file_id: key.data_file_id,
@@ -1639,7 +1636,7 @@ impl AuxiliaryCache {
             Err(error) => warn!(
                 capacity,
                 %error,
-                "could not resize the auxiliary cache; its previous capacity stands"
+                "could not resize the parquet cache; its previous capacity stands"
             ),
         }
     }
@@ -1696,36 +1693,36 @@ fn slice_of(
     }
 }
 
-fn summary_of(value: &AuxiliaryValue) -> Option<Arc<PositionedRowSet>> {
+fn summary_of(value: &ParquetValue) -> Option<Arc<PositionedRowSet>> {
     match value {
-        AuxiliaryValue::Summary(positioned) => Some(Arc::clone(positioned)),
-        AuxiliaryValue::Metadata { .. }
-        | AuxiliaryValue::Block(_)
-        | AuxiliaryValue::Membership(_)
-        | AuxiliaryValue::DeletePositions(_) => None,
+        ParquetValue::Summary(positioned) => Some(Arc::clone(positioned)),
+        ParquetValue::Metadata { .. }
+        | ParquetValue::Block(_)
+        | ParquetValue::Membership(_)
+        | ParquetValue::DeletePositions(_) => None,
     }
 }
 
-fn membership_of(value: &AuxiliaryValue) -> Option<Arc<FileRowSet>> {
+fn membership_of(value: &ParquetValue) -> Option<Arc<FileRowSet>> {
     match value {
-        AuxiliaryValue::Membership(rows) => Some(Arc::clone(rows)),
-        AuxiliaryValue::Summary(positioned) => Some(Arc::clone(&positioned.rows)),
-        AuxiliaryValue::Metadata { .. }
-        | AuxiliaryValue::Block(_)
-        | AuxiliaryValue::DeletePositions(_) => None,
+        ParquetValue::Membership(rows) => Some(Arc::clone(rows)),
+        ParquetValue::Summary(positioned) => Some(Arc::clone(&positioned.rows)),
+        ParquetValue::Metadata { .. }
+        | ParquetValue::Block(_)
+        | ParquetValue::DeletePositions(_) => None,
     }
 }
 
-fn metadata_of(value: &AuxiliaryValue) -> ParquetResult<(Arc<ParquetMetaData>, bool)> {
+fn metadata_of(value: &ParquetValue) -> ParquetResult<(Arc<ParquetMetaData>, bool)> {
     match value {
-        AuxiliaryValue::Metadata {
+        ParquetValue::Metadata {
             metadata,
             page_index,
         } => Ok((Arc::clone(metadata), *page_index)),
-        AuxiliaryValue::Summary(_)
-        | AuxiliaryValue::Block(_)
-        | AuxiliaryValue::Membership(_)
-        | AuxiliaryValue::DeletePositions(_) => Err(ParquetError::General(
+        ParquetValue::Summary(_)
+        | ParquetValue::Block(_)
+        | ParquetValue::Membership(_)
+        | ParquetValue::DeletePositions(_) => Err(ParquetError::General(
             "a row set or block was cached under a metadata key".to_owned(),
         )),
     }
@@ -1736,23 +1733,23 @@ struct EvictionCounter {
 }
 
 impl foyer::EventListener for EvictionCounter {
-    type Key = AuxiliaryKey;
+    type Key = ParquetKey;
     type Value = Weighed;
 
-    fn on_leave(&self, reason: foyer::Event, _: &AuxiliaryKey, value: &Weighed) {
+    fn on_leave(&self, reason: foyer::Event, _: &ParquetKey, value: &Weighed) {
         self.summaries.left(value);
         if reason == foyer::Event::Evict {
-            cache::auxiliary_evicted();
+            cache::parquet_evicted();
         }
     }
 }
 
 /// The process's cache: the one the first attach installs, or a memory
 /// cache at the default allowance if a read comes first.
-static SHARED: OnceLock<AuxiliaryCache> = OnceLock::new();
+static SHARED: OnceLock<ParquetCache> = OnceLock::new();
 
-pub(super) fn shared() -> &'static AuxiliaryCache {
-    SHARED.get_or_init(|| AuxiliaryCache::new(cache::auxiliary_metadata_memory()))
+pub(super) fn shared() -> &'static ParquetCache {
+    SHARED.get_or_init(|| ParquetCache::new(cache::parquet_metadata_memory()))
 }
 
 /// The allowance's current size and occupancy, for the process's cache
@@ -1777,10 +1774,10 @@ pub(crate) async fn install(capacity: usize, dir: Option<PathBuf>, disk: u64) {
     }
 
     let built = match dir {
-        Some(dir) => AuxiliaryCache::hybrid(capacity, &dir, disk).await,
+        Some(dir) => ParquetCache::hybrid(capacity, &dir, disk).await,
         None => None,
     };
-    let built = built.unwrap_or_else(|| AuxiliaryCache::new(capacity));
+    let built = built.unwrap_or_else(|| ParquetCache::new(capacity));
 
     if let Err(built) = SHARED.set(built) {
         drop(built);

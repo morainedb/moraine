@@ -590,11 +590,11 @@ pub struct MoraineCacheStatus {
     /// Configured disk capacity when `has_block_disk` is true.
     pub block_disk_capacity_bytes: u64,
     /// Memory reserved for parsed Parquet metadata.
-    pub auxiliary_metadata_capacity_bytes: u64,
+    pub parquet_metadata_capacity_bytes: u64,
     /// Memory currently occupied by parsed Parquet metadata.
-    pub auxiliary_metadata_occupancy_bytes: u64,
+    pub parquet_metadata_occupancy_bytes: u64,
     /// Parsed Parquet metadata entries evicted from memory.
-    pub auxiliary_metadata_evictions: u64,
+    pub parquet_metadata_evictions: u64,
 }
 
 /// Logical memory attributed to one catalog and the process-shared caches.
@@ -610,7 +610,7 @@ pub struct MoraineMemoryTally {
     /// Process-wide SlateDB data-block cache occupancy.
     pub cache_block_bytes: u64,
     /// Process-wide parsed Parquet metadata occupancy.
-    pub auxiliary_metadata_bytes: u64,
+    pub parquet_metadata_bytes: u64,
     /// Equality-index entries derived by the last commit.
     pub last_commit_index_entries: u64,
     /// Encoded bytes in the last commit's batch.
@@ -1077,9 +1077,9 @@ pub unsafe extern "C" fn moraine_cache_status(out_status: *mut MoraineCacheStatu
                 block_evictions: status.block_evictions,
                 has_block_disk: status.block_disk_capacity_bytes.is_some(),
                 block_disk_capacity_bytes: status.block_disk_capacity_bytes.unwrap_or_default(),
-                auxiliary_metadata_capacity_bytes: status.auxiliary_metadata_capacity_bytes,
-                auxiliary_metadata_occupancy_bytes: status.auxiliary_metadata_occupancy_bytes,
-                auxiliary_metadata_evictions: status.auxiliary_metadata_evictions,
+                parquet_metadata_capacity_bytes: status.parquet_metadata_capacity_bytes,
+                parquet_metadata_occupancy_bytes: status.parquet_metadata_occupancy_bytes,
+                parquet_metadata_evictions: status.parquet_metadata_evictions,
             };
         }
         codes::OK
@@ -1139,7 +1139,7 @@ pub unsafe extern "C" fn moraine_catalog_memory_tally(
                 projection_bytes: tally.projection_bytes,
                 cache_metadata_bytes: tally.cache_metadata_bytes,
                 cache_block_bytes: tally.cache_block_bytes,
-                auxiliary_metadata_bytes: tally.auxiliary_metadata_bytes,
+                parquet_metadata_bytes: tally.parquet_metadata_bytes,
                 last_commit_index_entries: tally.last_commit_index_entries,
                 last_commit_staged_bytes: tally.last_commit_staged_bytes,
             };

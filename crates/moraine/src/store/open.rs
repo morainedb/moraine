@@ -117,7 +117,7 @@ pub(crate) struct StoreBuilder<'a> {
     cache_identity: crate::CacheIdentity,
     cache_size: Option<u64>,
     cache_memory: Option<u64>,
-    cache_auxiliary_percent: Option<u32>,
+    cache_parquet_percent: Option<u32>,
     cache_puts: bool,
     cache_compaction_puts: bool,
     external_compaction: bool,
@@ -155,7 +155,7 @@ impl<'a> StoreBuilder<'a> {
             cache_identity: crate::CacheIdentity::default(),
             cache_size: None,
             cache_memory: None,
-            cache_auxiliary_percent: None,
+            cache_parquet_percent: None,
             cache_puts: true,
             cache_compaction_puts: true,
             external_compaction: false,
@@ -268,12 +268,12 @@ impl<'a> StoreBuilder<'a> {
         self
     }
 
-    /// Sets the percent of each cache budget the auxiliary slot takes, for
+    /// Sets the percent of each cache budget the Parquet slot takes, for
     /// parsed Parquet metadata and file row summaries. Process-wide and
     /// settled by the first attach, like the budgets it divides. Unset
     /// keeps the derived share.
-    pub(crate) fn cache_auxiliary_percent(mut self, percent: Option<u32>) -> Self {
-        self.cache_auxiliary_percent = percent;
+    pub(crate) fn cache_parquet_percent(mut self, percent: Option<u32>) -> Self {
+        self.cache_parquet_percent = percent;
         self
     }
 
@@ -555,7 +555,7 @@ impl<'a> StoreBuilder<'a> {
     /// How this store asks for the process-shared cache.
     fn cache_config(&self) -> cache::CacheConfig {
         cache::CacheConfig {
-            auxiliary_percent: self.cache_auxiliary_percent,
+            parquet_percent: self.cache_parquet_percent,
             memory: self.cache_memory,
             dir: self.cache_dir.clone(),
             disk_size: self.cache_size,
@@ -943,7 +943,7 @@ mod tests {
         assert_eq!(
             configured.cache_config(),
             cache::CacheConfig {
-                auxiliary_percent: None,
+                parquet_percent: None,
                 memory: Some(1 << 30),
                 dir: Some(dir),
                 disk_size: Some(64 * 1024 * 1024),

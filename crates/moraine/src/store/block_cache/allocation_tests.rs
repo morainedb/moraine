@@ -101,7 +101,7 @@ async fn idle_stores(
 
 async fn scenario(disk: bool, admission: bool, root: &Path) {
     let config = CacheConfig {
-        auxiliary_percent: None,
+        parquet_percent: None,
         memory: Some(8 * 1024 * 1024),
         dir: disk.then(|| root.to_owned()),
         disk_size: Some(64 * 1024 * 1024),
@@ -264,7 +264,7 @@ async fn open_store(
 /// fuller shards below what they hold.
 async fn small_working_set_scenario() {
     let config = CacheConfig {
-        auxiliary_percent: None,
+        parquet_percent: None,
         memory: Some(8 * 1024 * 1024),
         dir: None,
         disk_size: None,
@@ -351,7 +351,7 @@ const GRANT_CHILD: &str = "MORAINE_CACHE_GRANT_CHILD";
 /// second's reclaim runs while the first's grant has no usage behind it.
 async fn fresh_grant_scenario() {
     let config = CacheConfig {
-        auxiliary_percent: None,
+        parquet_percent: None,
         memory: Some(8 * 1024 * 1024),
         dir: None,
         disk_size: None,
@@ -426,7 +426,7 @@ const BURST_CHILD: &str = "MORAINE_CACHE_BURST_CHILD";
 
 async fn burst_scenario() {
     let config = CacheConfig {
-        auxiliary_percent: None,
+        parquet_percent: None,
         memory: Some(8 * 1024 * 1024),
         dir: None,
         disk_size: None,

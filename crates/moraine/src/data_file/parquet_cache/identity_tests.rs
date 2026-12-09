@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use object_store::{ObjectStoreExt, memory::InMemory, path::Path};
 
-use super::{AuxiliaryCache, Tier};
+use super::{ParquetCache, Tier};
 use crate::{CacheIdentity, DataStore, data_file::ParquetFile};
 
 #[tokio::test]
@@ -15,7 +15,7 @@ async fn disk_recovery_keeps_object_namespaces_separate() {
     let objects = [first, second];
     let namespaces = ["https://one.example/bucket", "https://two.example/bucket"];
     let values = [b"left", b"rght"];
-    let cache = AuxiliaryCache::hybrid(1 << 20, &directory, 64 << 20)
+    let cache = ParquetCache::hybrid(1 << 20, &directory, 64 << 20)
         .await
         .unwrap();
     for index in 0..2 {
@@ -42,7 +42,7 @@ async fn disk_recovery_keeps_object_namespaces_separate() {
     for object in &objects {
         object.delete(&path).await.unwrap();
     }
-    let cache = AuxiliaryCache::hybrid(1 << 20, &directory, 64 << 20)
+    let cache = ParquetCache::hybrid(1 << 20, &directory, 64 << 20)
         .await
         .unwrap();
     for index in [1, 0] {

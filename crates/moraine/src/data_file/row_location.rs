@@ -13,7 +13,7 @@ use tracing::debug;
 
 use crate::{
     data_file::{
-        ParquetFile, RowIdSource, ScopedRows, auxiliary_cache, carries_embedded_row_ids, metrics,
+        ParquetFile, RowIdSource, ScopedRows, carries_embedded_row_ids, metrics, parquet_cache,
         row_set::{FileRowSet, PositionedRowSet, RowOrder},
         scoped_read_entry_batches, sidecar,
     },
@@ -185,14 +185,14 @@ pub(crate) async fn file_summary(
     let path = file.path.clone();
     let file_size = file.file_size;
     let store = file.store.clone();
-    let key = auxiliary_cache::FileSummaryKey {
+    let key = parquet_cache::FileSummaryKey {
         table_id,
         data_file_id,
         path: &path,
         file_size,
     };
 
-    if let Some(rows) = auxiliary_cache::shared().summary(&store, &key).await {
+    if let Some(rows) = parquet_cache::shared().summary(&store, &key).await {
         return Ok(FileSummary {
             rows: Held::Positioned(rows),
             built: false,
@@ -206,7 +206,7 @@ pub(crate) async fn file_summary(
             rows: FileRowSet::range(start, record_count)?.into(),
             order: RowOrder::Ascending,
         });
-        auxiliary_cache::shared().insert_summary(&store, &key, &rows);
+        parquet_cache::shared().insert_summary(&store, &key, &rows);
 
         Ok(FileSummary {
             rows: Held::Positioned(rows),
@@ -229,7 +229,7 @@ pub(crate) async fn file_summary(
                     }
                 };
                 Held::Positioned(
-                    auxiliary_cache::shared()
+                    parquet_cache::shared()
                         .fetch_summary(&store, &key, read)
                         .await?,
                 )
@@ -249,9 +249,9 @@ pub(crate) async fn file_summary(
                         // The whole summary is in hand, so a later caller
                         // wanting positions finds it rather than reading
                         // the column over again.
-                        auxiliary_cache::shared().insert_summary(
+                        parquet_cache::shared().insert_summary(
                             &store,
-                            &auxiliary_cache::FileSummaryKey {
+                            &parquet_cache::FileSummaryKey {
                                 table_id,
                                 data_file_id,
                                 path: &file.path,
@@ -262,13 +262,13 @@ pub(crate) async fn file_summary(
                         Ok(Arc::clone(&rows.rows))
                     }
                 };
-                let membership = auxiliary_cache::shared()
+                let membership = parquet_cache::shared()
                     .fetch_membership(&store, &key, read)
                     .await?;
                 // A fill that had to read the column cached the whole
                 // summary as well. Prefer it: the order is already paid
                 // for, and holding it spares a later position the read.
-                match auxiliary_cache::shared().summary(&store, &key).await {
+                match parquet_cache::shared().summary(&store, &key).await {
                     Some(positioned) => Held::Positioned(positioned),
                     None => Held::Membership(membership),
                 }

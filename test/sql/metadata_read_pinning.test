@@ -197,7 +197,7 @@ SELECT count(*) FROM moraine_cache_status();
 query I
 SELECT metadata_occupancy_bytes <= metadata_capacity_bytes
    AND block_occupancy_bytes <= block_capacity_bytes
-   AND auxiliary_metadata_occupancy_bytes <= auxiliary_metadata_capacity_bytes
+   AND parquet_metadata_occupancy_bytes <= parquet_metadata_capacity_bytes
 FROM moraine_cache_status();
 ----
 true
@@ -397,11 +397,11 @@ SELECT held_metadata_bytes = 0 FROM moraine_memory_tally('scoped');
 ----
 true
 
-# The auxiliary slot's share is configurable and comes out of the budget it
+# The Parquet slot's share is configurable and comes out of the budget it
 # divides rather than adding to it, so a caller sets the whole size.
 query I
-SELECT auxiliary_metadata_capacity_bytes > 0
-   AND auxiliary_metadata_capacity_bytes < metadata_capacity_bytes + block_capacity_bytes
+SELECT parquet_metadata_capacity_bytes > 0
+   AND parquet_metadata_capacity_bytes < metadata_capacity_bytes + block_capacity_bytes
 FROM moraine_cache_status();
 ----
 true

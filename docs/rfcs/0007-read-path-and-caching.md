@@ -234,7 +234,7 @@ sized by what is settled.
 | Share | Size | Default at 640 MiB |
 |---|---|---|
 | Lookup retention | one eighth of the budget | 80 MiB |
-| Auxiliary metadata | one eightieth, or `moraine_cache_auxiliary_percent` up to 50 | 8 MiB |
+| Parquet metadata | one eightieth, or `moraine_cache_parquet_percent` up to 50 | 8 MiB |
 | Blocks and SST metadata | the remainder, shared elastically by stores | 552 MiB |
 
 The default budget without `moraine_cache_memory` is 640 MiB. Within the block
@@ -280,12 +280,13 @@ fills only with what the store reads. The cache builds its own runtime for
 foyer's background tasks, so no attach's runtime is borrowed and later dropped
 under them.
 
-**Auxiliary cache.** The scoped Parquet reader keeps a separate foyer hybrid
-at `<dir>/auxiliary-v2`, holding parsed footers, page indexes, and row
-summaries keyed by cache identity, path, and recorded file size. A resident
-footer gains its page index in place. Footers and summaries are admitted
-whatever the read declares. Projected column ranges are admitted at low
-priority, so they leave before any footer or summary. A read declared
+**Parquet cache.** The scoped Parquet reader keeps a separate foyer hybrid
+at `<dir>/auxiliary-v2`, a directory named for the cache's former name and
+kept so an existing disk tier stays readable. It holds parsed footers, page
+indexes, and row summaries keyed by cache identity, path, and recorded file
+size. A resident footer gains its page index in place. Footers and summaries
+are admitted whatever the read declares. Projected column ranges are admitted
+at low priority, so they leave before any footer or summary. A read declared
 single-touch, an index build or a backfill, fetches ranges without admitting
 them. An object recorded at or below `WHOLE_OBJECT_READ_BYTES`, one mebibyte,
 is fetched whole on first touch. Every data-file read passes through one
@@ -406,7 +407,7 @@ reader keeps a value and its charge until its query finishes, after eviction.
 facilities hold.
 
 **Configuration.** `moraine_cache_dir`, `moraine_cache_size`,
-`moraine_cache_memory`, and `moraine_cache_auxiliary_percent` are settings,
+`moraine_cache_memory`, and `moraine_cache_parquet_percent` are settings,
 one per process; `CACHE_PUTS` and `CACHE_COMPACTION_PUTS` are attach options,
 one per lake. Both are documented with the [extension
 surface](0006-extension-surface.md).
@@ -422,7 +423,7 @@ instrumentation does not reach.
 Data bytes are held in DuckDB's external-file cache under its `memory_limit`.
 The scoped Parquet reader exists for equality-index upkeep and located reads,
 which bypass DuckDB's reader, and it never retains data pages past the
-auxiliary allowance. Every registered file read carries DuckLake's recorded
+Parquet allowance. Every registered file read carries DuckLake's recorded
 file size and footer size in its `ParquetFile`, so the first request on a
 large object fetches the serialized footer in one read. Data files then fetch
 only indexed values and row ids, and delete files only their position column.
@@ -449,7 +450,7 @@ under the same prefix and credentials. It is never named `.parquet`, because
 DuckLake's orphan cleanup deletes any `.parquet` object its catalog does not
 know.
 
-**Format.** The sidecar is the auxiliary cache's disk-tier encoding, so a
+**Format.** The sidecar is the Parquet cache's disk-tier encoding, so a
 fetch fills the disk tier by copying.
 
 | Part | Contents |
@@ -521,7 +522,7 @@ reported distinctly and may be rebuilt.
 **Read path.** A summary is resolved in strict fallback order.
 
 1. The dense range from catalog metadata, with no read.
-2. The cached summary: memory, then the auxiliary disk tier.
+2. The cached summary: memory, then the Parquet cache's disk tier.
 3. The sidecar: its set, plus only the order entries a caller naming positions
    asks for.
 4. The data file's row-id column.
@@ -1014,9 +1015,9 @@ its reservation together. No new helper is introduced for each record kind.
 
 ### Keep the cache architecture
 
-Keep the per-store Foyer block cache and Parquet auxiliary cache, with their
+Keep the per-store Foyer block cache and the Parquet cache, with their
 existing process budget shares. They serve different storage representations.
-The block cache cannot replace domain-level snapshot checks, and the auxiliary
+The block cache cannot replace domain-level snapshot checks, and the Parquet
 cache does not become a catalog-record repository.
 
 There is no general decoded catalog cache added by this refactor. Existing

@@ -2,8 +2,8 @@
 //! shares, the sizing the first attach settles, and the tallies read back.
 //!
 //! Three caches draw on it. The block cache in `store::block_cache` holds
-//! SlateDB blocks and SST metadata per store. The auxiliary cache in
-//! `data_file::auxiliary_cache` holds parsed Parquet footers and row
+//! SlateDB blocks and SST metadata per store. The Parquet cache in
+//! `data_file::parquet_cache` holds parsed Parquet footers and row
 //! summaries. Lookup retention in `catalog::handle` holds decoded results
 //! at one store revision under [`budget::Budget`].
 
@@ -48,9 +48,9 @@ const DEFAULT_CACHE_MEMORY: u64 = 640 * 1024 * 1024;
 /// The most of the cache SST metadata may hold under eviction protection.
 const METADATA_PRIORITY_POOL_RATIO: f64 = 0.9;
 
-/// The standing auxiliary share's divisor against each budget, an
+/// The standing Parquet share's divisor against each budget, an
 /// eightieth, when an attach asks for no share of its own.
-const AUXILIARY_METADATA_SHARE_DIVISOR: u64 = 80;
+const PARQUET_METADATA_SHARE_DIVISOR: u64 = 80;
 
 /// Bytes of disk the block slot's device takes when no cap is configured
 /// (SlateDB's own default).
@@ -75,21 +75,21 @@ pub(crate) fn disk_cache_block_size(capacity: u64) -> u64 {
 /// later stores share what it built, whatever they ask for.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct CacheConfig {
-    /// Memory budget across block, auxiliary, and lookup retention.
+    /// Memory budget across block, Parquet, and lookup retention.
     pub(crate) memory: Option<u64>,
     /// The block slot's disk device, when one is configured.
     pub(crate) dir: Option<PathBuf>,
     /// That device's byte cap.
     pub(crate) disk_size: Option<u64>,
-    /// Percent of each budget the auxiliary slot takes, in both memory and
+    /// Percent of each budget the Parquet slot takes, in both memory and
     /// disk. Unset takes one eightieth of each budget.
-    pub(crate) auxiliary_percent: Option<u32>,
+    pub(crate) parquet_percent: Option<u32>,
 }
 
-/// The widest auxiliary share a caller may ask for. The slot it competes
+/// The widest Parquet share a caller may ask for. The slot it competes
 /// with holds SlateDB's own metadata and blocks, which a lookup needs
 /// before it needs a summary.
-const MAX_AUXILIARY_PERCENT: u32 = 50;
+const MAX_PARQUET_PERCENT: u32 = 50;
 
 impl CacheConfig {
     pub(crate) fn lookup_share(&self) -> u64 {
@@ -100,43 +100,43 @@ impl CacheConfig {
     /// metadata and data blocks share.
     pub(crate) fn slots(&self) -> (u64, u64) {
         let budget = self.memory.unwrap_or(DEFAULT_CACHE_MEMORY).max(2);
-        let auxiliary_metadata = self.auxiliary_share(budget);
+        let parquet_metadata = self.parquet_share(budget);
         let shared = budget
-            .saturating_sub(auxiliary_metadata)
+            .saturating_sub(parquet_metadata)
             .saturating_sub(self.lookup_share())
             .max(1);
 
-        (auxiliary_metadata, shared)
+        (parquet_metadata, shared)
     }
 
-    /// The auxiliary slot's bytes out of `budget`: the share asked for, or
+    /// The Parquet slot's bytes out of `budget`: the share asked for, or
     /// the standing one an eightieth wide. Both come out of the budget, so
     /// lookup retention and the two slots always sum to it.
-    fn auxiliary_share(&self, budget: u64) -> u64 {
-        match self.auxiliary_percent {
+    fn parquet_share(&self, budget: u64) -> u64 {
+        match self.parquet_percent {
             Some(percent) => {
-                budget.saturating_mul(u64::from(percent.min(MAX_AUXILIARY_PERCENT))) / 100
+                budget.saturating_mul(u64::from(percent.min(MAX_PARQUET_PERCENT))) / 100
             }
-            None => budget / AUXILIARY_METADATA_SHARE_DIVISOR,
+            None => budget / PARQUET_METADATA_SHARE_DIVISOR,
         }
     }
 
-    /// Bytes for the one auxiliary device and for each store's own, out of
+    /// Bytes for the one Parquet device and for each store's own, out of
     /// the configured cap. One store's two devices sum to it, so the cap is
     /// the whole size a single-store process takes.
     ///
     /// A share too small to cut into blocks is no device at all: it comes
-    /// back as zero, the store keeps the whole cap, and the auxiliary slot
+    /// back as zero, the store keeps the whole cap, and the Parquet slot
     /// stays in memory rather than opening a device that holds less than
     /// one of its own blocks.
     pub(crate) fn disk_slots(&self) -> (u64, u64) {
         let budget = self.disk_size.unwrap_or(DEFAULT_CACHE_DISK);
-        let auxiliary = self.auxiliary_share(budget);
-        if auxiliary < MIN_AUXILIARY_DISK {
+        let parquet_disk = self.parquet_share(budget);
+        if parquet_disk < MIN_PARQUET_DISK {
             return (0, budget);
         }
 
-        (auxiliary, budget.saturating_sub(auxiliary).max(1))
+        (parquet_disk, budget.saturating_sub(parquet_disk).max(1))
     }
 }
 
@@ -174,20 +174,20 @@ pub(crate) fn index_share_shortfall(
         .filter(|shortfall| *shortfall > 0)
 }
 
-static AUXILIARY_METADATA_MEMORY: AtomicU64 =
-    AtomicU64::new(DEFAULT_CACHE_MEMORY / AUXILIARY_METADATA_SHARE_DIVISOR);
+static PARQUET_METADATA_MEMORY: AtomicU64 =
+    AtomicU64::new(DEFAULT_CACHE_MEMORY / PARQUET_METADATA_SHARE_DIVISOR);
 
-static AUXILIARY_METADATA_EVICTIONS: AtomicU64 = AtomicU64::new(0);
+static PARQUET_METADATA_EVICTIONS: AtomicU64 = AtomicU64::new(0);
 
 /// The process-wide allowance for parsed Parquet metadata and file row-id
 /// summaries, reserved from the first attach's memory budget.
-pub(crate) fn auxiliary_metadata_memory() -> usize {
-    usize::try_from(AUXILIARY_METADATA_MEMORY.load(Ordering::Relaxed)).unwrap_or(usize::MAX)
+pub(crate) fn parquet_metadata_memory() -> usize {
+    usize::try_from(PARQUET_METADATA_MEMORY.load(Ordering::Relaxed)).unwrap_or(usize::MAX)
 }
 
-/// Records one auxiliary cache eviction, of either kind.
-pub(crate) fn auxiliary_evicted() {
-    AUXILIARY_METADATA_EVICTIONS.fetch_add(1, Ordering::Relaxed);
+/// Records one Parquet cache eviction, of either kind.
+pub(crate) fn parquet_evicted() {
+    PARQUET_METADATA_EVICTIONS.fetch_add(1, Ordering::Relaxed);
 }
 
 /// The eviction config both tiers take. Must be LRU: it is the only policy
@@ -198,36 +198,38 @@ pub(crate) fn eviction_config() -> LruConfig {
     }
 }
 
-/// Applies the first attach's sizing to the process: the auxiliary
-/// allowance, and where the auxiliary cache keeps its disk tier.
+/// Applies the first attach's sizing to the process: the Parquet
+/// allowance, and where the Parquet cache keeps its disk tier.
 pub(crate) async fn settle(config: &CacheConfig) {
     LOOKUP_BUDGET.get_or_init(|| budget::Budget::new(config.lookup_share()));
-    let (auxiliary_metadata_bytes, shared_bytes) = config.slots();
-    AUXILIARY_METADATA_MEMORY.store(auxiliary_metadata_bytes, Ordering::Relaxed);
-    let (auxiliary_disk, _) = config.disk_slots();
-    let auxiliary_dir = (auxiliary_disk > 0)
+    let (parquet_metadata_bytes, shared_bytes) = config.slots();
+    PARQUET_METADATA_MEMORY.store(parquet_metadata_bytes, Ordering::Relaxed);
+    let (parquet_disk, _) = config.disk_slots();
+    // The directory keeps its old name so an existing disk tier stays
+    // readable; the suffix is the encoding's version, not the cache's.
+    let parquet_dir = (parquet_disk > 0)
         .then(|| config.dir.as_deref().map(|dir| dir.join("auxiliary-v2")))
         .flatten();
-    data_file::install_auxiliary(
-        usize::try_from(auxiliary_metadata_bytes).unwrap_or(usize::MAX),
-        auxiliary_dir,
-        auxiliary_disk,
+    data_file::install_parquet_cache(
+        usize::try_from(parquet_metadata_bytes).unwrap_or(usize::MAX),
+        parquet_dir,
+        parquet_disk,
     )
     .await;
 
     info!(
         shared_bytes,
         metadata_ceiling = metadata_ceiling(shared_bytes),
-        auxiliary_metadata_bytes,
+        parquet_metadata_bytes,
         disk = config.dir.is_some(),
         "settled the process's cache sizing"
     );
 }
 
-/// The least disk an auxiliary device is worth opening with: four of
+/// The least disk a Parquet device is worth opening with: four of
 /// foyer's blocks, under which it holds less than it is cut into and the
 /// device will not open at all.
-const MIN_AUXILIARY_DISK: u64 = 4 * MIN_DISK_CACHE_BLOCK;
+const MIN_PARQUET_DISK: u64 = 4 * MIN_DISK_CACHE_BLOCK;
 
 /// The runtime the cache spawns its fetch and flush tasks on. Must not be
 /// an attach's runtime: the cache outlives every attach, and tokio cancels
@@ -309,7 +311,7 @@ pub fn cache_status() -> CacheStatus {
         return CacheStatus::default();
     };
     let (_, shared_bytes) = blocks.settled.slots();
-    let (auxiliary_capacity, auxiliary_usage) = data_file::auxiliary_occupancy();
+    let (parquet_capacity, parquet_usage) = data_file::parquet_occupancy();
 
     CacheStatus {
         attached_stores: blocks.attached_stores,
@@ -324,9 +326,9 @@ pub fn cache_status() -> CacheStatus {
         block_disk_capacity_bytes: blocks
             .hybrid
             .then(|| blocks.settled.disk_size.unwrap_or(DEFAULT_CACHE_DISK)),
-        auxiliary_metadata_capacity_bytes: auxiliary_capacity,
-        auxiliary_metadata_occupancy_bytes: auxiliary_usage,
-        auxiliary_metadata_evictions: AUXILIARY_METADATA_EVICTIONS.load(Ordering::Relaxed),
+        parquet_metadata_capacity_bytes: parquet_capacity,
+        parquet_metadata_occupancy_bytes: parquet_usage,
+        parquet_metadata_evictions: PARQUET_METADATA_EVICTIONS.load(Ordering::Relaxed),
         lookup_capacity_bytes: blocks.settled.lookup_share(),
         lookup_occupancy_bytes: lookup_budget().used(),
         row_summaries: data_file::row_summary_occupancy(),
@@ -349,27 +351,27 @@ mod tests {
     /// The budget splits across both SlateDB slots and parsed Parquet
     /// metadata, with data blocks retaining the largest share.
     #[test]
-    fn the_budget_includes_auxiliary_metadata() {
+    fn the_budget_includes_parquet_metadata() {
         let config = CacheConfig {
-            auxiliary_percent: None,
+            parquet_percent: None,
             memory: Some(1_000),
             ..CacheConfig::default()
         };
-        let (auxiliary, shared) = config.slots();
-        assert_eq!(auxiliary + shared + config.lookup_share(), 1_000);
-        assert!(auxiliary < shared);
+        let (parquet, shared) = config.slots();
+        assert_eq!(parquet + shared + config.lookup_share(), 1_000);
+        assert!(parquet < shared);
     }
 
     /// An unset budget totals SlateDB's single-store default, with metadata
     /// free to grow into most of it.
     #[test]
     fn an_unset_budget_matches_one_stores_defaults() {
-        let (auxiliary, shared) = CacheConfig::default().slots();
+        let (parquet, shared) = CacheConfig::default().slots();
         assert_eq!(
-            auxiliary + shared + CacheConfig::default().lookup_share(),
+            parquet + shared + CacheConfig::default().lookup_share(),
             DEFAULT_CACHE_MEMORY
         );
-        assert_eq!(auxiliary, 8 * 1024 * 1024);
+        assert_eq!(parquet, 8 * 1024 * 1024);
         assert_eq!(shared, 552 * 1024 * 1024);
         assert!(metadata_ceiling(shared) > 4 * 120 * 1024 * 1024);
     }
@@ -377,10 +379,10 @@ mod tests {
     /// The parsed-metadata allowance scales with the budget and is deducted
     /// from the shared slot.
     #[test]
-    fn the_auxiliary_allowance_scales_with_the_budget() {
+    fn the_parquet_allowance_scales_with_the_budget() {
         let allowance = |memory: u64| {
             CacheConfig {
-                auxiliary_percent: None,
+                parquet_percent: None,
                 memory: Some(memory),
                 ..CacheConfig::default()
             }
@@ -394,7 +396,7 @@ mod tests {
         // The share follows the budget rather than stopping at a ceiling.
         assert_eq!(
             allowance(64 * 1024 * 1024 * 1024),
-            64 * 1024 * 1024 * 1024 / AUXILIARY_METADATA_SHARE_DIVISOR
+            64 * 1024 * 1024 * 1024 / PARQUET_METADATA_SHARE_DIVISOR
         );
     }
 
@@ -477,12 +479,12 @@ mod tests {
     #[test]
     fn a_tiny_budget_still_splits() {
         let config = CacheConfig {
-            auxiliary_percent: None,
+            parquet_percent: None,
             memory: Some(1),
             ..CacheConfig::default()
         };
-        let (auxiliary, shared) = config.slots();
-        assert_eq!(auxiliary, 0);
+        let (parquet, shared) = config.slots();
+        assert_eq!(parquet, 0);
         assert!(shared >= 1);
     }
 
@@ -503,43 +505,41 @@ mod tests {
         assert!(status.metadata_capacity_bytes < status.block_capacity_bytes);
         assert!(status.metadata_occupancy_bytes <= status.block_capacity_bytes);
         assert!(status.block_occupancy_bytes <= status.block_capacity_bytes);
-        assert!(
-            status.auxiliary_metadata_occupancy_bytes <= status.auxiliary_metadata_capacity_bytes
-        );
+        assert!(status.parquet_metadata_occupancy_bytes <= status.parquet_metadata_capacity_bytes);
     }
 
-    /// An auxiliary share is taken out of the budget it divides, not added
+    /// A Parquet share is taken out of the budget it divides, not added
     /// to it: one store's two devices sum to the configured cap, and the
     /// memory slots sum to the configured budget. Unset keeps the derived
     /// share, and a share wider than half the budget is clamped.
     #[test]
-    fn an_auxiliary_share_comes_out_of_the_budget_it_divides() {
+    fn an_parquet_share_comes_out_of_the_budget_it_divides() {
         let config = |percent| CacheConfig {
             memory: Some(8_000_000_000),
             dir: None,
             disk_size: Some(20 * 1024 * 1024 * 1024),
-            auxiliary_percent: percent,
+            parquet_percent: percent,
         };
 
         // Unset: the standing eightieth, in both tiers, summing either way.
         let derived = config(None);
-        let (auxiliary, shared) = derived.slots();
-        assert_eq!(auxiliary, 8_000_000_000 / 80);
-        assert_eq!(auxiliary + shared + 1_000_000_000, 8_000_000_000);
-        let (auxiliary_disk, store_disk) = derived.disk_slots();
-        assert_eq!(auxiliary_disk, 20 * 1024 * 1024 * 1024 / 80);
-        assert_eq!(auxiliary_disk + store_disk, 20 * 1024 * 1024 * 1024);
+        let (parquet, shared) = derived.slots();
+        assert_eq!(parquet, 8_000_000_000 / 80);
+        assert_eq!(parquet + shared + 1_000_000_000, 8_000_000_000);
+        let (parquet_disk, store_disk) = derived.disk_slots();
+        assert_eq!(parquet_disk, 20 * 1024 * 1024 * 1024 / 80);
+        assert_eq!(parquet_disk + store_disk, 20 * 1024 * 1024 * 1024);
 
         // Asked for: the share is honoured in both tiers and still summed.
         let asked = config(Some(10));
-        let (auxiliary, shared) = asked.slots();
-        assert_eq!(auxiliary, 800_000_000);
-        assert_eq!(auxiliary + shared + 1_000_000_000, 8_000_000_000);
-        let (auxiliary_disk, store_disk) = asked.disk_slots();
-        assert_eq!(auxiliary_disk, 2 * 1024 * 1024 * 1024);
-        assert_eq!(auxiliary_disk + store_disk, 20 * 1024 * 1024 * 1024);
+        let (parquet, shared) = asked.slots();
+        assert_eq!(parquet, 800_000_000);
+        assert_eq!(parquet + shared + 1_000_000_000, 8_000_000_000);
+        let (parquet_disk, store_disk) = asked.disk_slots();
+        assert_eq!(parquet_disk, 2 * 1024 * 1024 * 1024);
+        assert_eq!(parquet_disk + store_disk, 20 * 1024 * 1024 * 1024);
 
-        // A cap too small to cut an auxiliary device out of leaves the
+        // A cap too small to cut a Parquet device out of leaves the
         // store's own whole, which is what the e2e attach configures.
         let small = CacheConfig {
             disk_size: Some(64 * 1024 * 1024),
@@ -548,11 +548,11 @@ mod tests {
         assert_eq!(small.disk_slots(), (0, 64 * 1024 * 1024));
 
         // Clamped: the slot it competes with is never starved outright.
-        let (auxiliary, shared) = config(Some(90)).slots();
+        let (parquet, shared) = config(Some(90)).slots();
         assert_eq!(
-            auxiliary,
-            8_000_000_000 / 100 * u64::from(MAX_AUXILIARY_PERCENT)
+            parquet,
+            8_000_000_000 / 100 * u64::from(MAX_PARQUET_PERCENT)
         );
-        assert!(shared + config(Some(90)).lookup_share() >= auxiliary);
+        assert!(shared + config(Some(90)).lookup_share() >= parquet);
     }
 }

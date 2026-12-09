@@ -291,10 +291,10 @@ pub struct CatalogOptions {
     /// write buffers, staging, DuckDB, and allocator overhead require
     /// additional memory.
     pub cache_memory: Option<u64>,
-    /// Percent of each cache budget the auxiliary slot takes, for parsed
+    /// Percent of each cache budget the Parquet slot takes, for parsed
     /// Parquet metadata and file row summaries. Process-wide and settled by
     /// the first attach; unset takes one eightieth of each configured budget.
-    pub cache_auxiliary_percent: Option<u32>,
+    pub cache_parquet_percent: Option<u32>,
     /// Whether flushed SST metadata and data blocks enter
     /// the process-shared decoded cache on write. Works with or without
     /// [`cache_dir`](Self::cache_dir); admitted blocks remain subject to
@@ -348,7 +348,7 @@ impl Default for CatalogOptions {
             cache_identity: None,
             cache_size: None,
             cache_memory: None,
-            cache_auxiliary_percent: None,
+            cache_parquet_percent: None,
             cache_puts: true,
             cache_compaction_puts: true,
             external_compaction: false,
@@ -383,7 +383,7 @@ fn writer_store_builder<'a>(
         .cache_identity(options.cache_identity)
         .cache_size(options.cache_size)
         .cache_memory(options.cache_memory)
-        .cache_auxiliary_percent(options.cache_auxiliary_percent)
+        .cache_parquet_percent(options.cache_parquet_percent)
         .cache_puts(options.cache_puts)
         .cache_compaction_puts(options.cache_compaction_puts)
         .external_compaction(external_compaction(options))
@@ -927,7 +927,7 @@ impl ReadOnlyCatalog {
             projection_bytes: self.projection_bytes(),
             cache_metadata_bytes: status.metadata_occupancy_bytes,
             cache_block_bytes: status.block_occupancy_bytes,
-            auxiliary_metadata_bytes: status.auxiliary_metadata_occupancy_bytes,
+            parquet_metadata_bytes: status.parquet_metadata_occupancy_bytes,
             last_commit_index_entries,
             last_commit_staged_bytes,
         }
@@ -1808,7 +1808,7 @@ impl Catalog {
                 .cache_identity(options.cache_identity)
                 .cache_size(options.cache_size)
                 .cache_memory(options.cache_memory)
-                .cache_auxiliary_percent(options.cache_auxiliary_percent)
+                .cache_parquet_percent(options.cache_parquet_percent)
                 .cache_puts(options.cache_puts)
                 .cache_compaction_puts(options.cache_compaction_puts)
                 .external_compaction(external_compaction(&options))
@@ -2015,7 +2015,7 @@ impl Catalog {
                 .cache_identity(options.cache_identity)
                 .cache_size(options.cache_size)
                 .cache_memory(options.cache_memory)
-                .cache_auxiliary_percent(options.cache_auxiliary_percent)
+                .cache_parquet_percent(options.cache_parquet_percent)
                 .external_compaction(external_compaction(&options))
         };
 
