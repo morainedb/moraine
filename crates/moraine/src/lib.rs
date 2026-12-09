@@ -302,7 +302,7 @@
 #![forbid(unsafe_code)]
 
 mod background;
-pub use background::{BackgroundRequest, BackgroundWork};
+pub use background::{BackgroundRequest, BackgroundWork, Foreground, ForegroundGuard};
 mod catalog;
 mod commit_log;
 mod data_file;

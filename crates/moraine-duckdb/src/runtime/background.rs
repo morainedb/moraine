@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 pub(super) use moraine::BackgroundRequest as Pass;
-use moraine::{BackgroundWork, DataStore, ReadOnlyCatalog};
+use moraine::{BackgroundWork, DataStore, Foreground, ReadOnlyCatalog};
 use tokio::{runtime::Runtime, task::JoinHandle};
 
 pub(super) struct Worker {
@@ -17,8 +17,9 @@ impl Worker {
         catalog: ReadOnlyCatalog,
         store: Option<DataStore>,
         prefix: String,
+        foreground: Arc<Foreground>,
     ) -> Self {
-        let pending = Arc::new(BackgroundWork::default());
+        let pending = Arc::new(BackgroundWork::yielding_to(foreground));
         let queue = Arc::clone(&pending);
         let task = runtime.spawn(async move {
             Box::pin(queue.run(&catalog, store.as_ref(), &prefix)).await;
@@ -58,7 +59,13 @@ mod tests {
                 moraine::CatalogOptions::default(),
             ))
             .unwrap();
-        let worker = Worker::start(&runtime, (*catalog).clone(), None, String::new());
+        let worker = Worker::start(
+            &runtime,
+            (*catalog).clone(),
+            None,
+            String::new(),
+            Arc::default(),
+        );
         let pending = Arc::downgrade(&worker.pending);
         worker.push(Pass::attach());
         worker.stop(&runtime);

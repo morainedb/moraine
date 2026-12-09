@@ -289,3 +289,10 @@ full queues; explicit summary backfill remains the recovery mechanism.
 lanes until cancelled. Hosts own spawning, cancellation, and joining; the
 catalog must outlive that task. Dropping the queue releases pending inputs.
 No runtime is created by the core and no on-disk format changes.
+
+`BackgroundWork::yielding_to(foreground)` makes the backfill lane yield to
+the transactions a `Foreground` counts: the host holds a `ForegroundGuard`
+from `Foreground::enter()` for each open transaction. A backfill pass starts
+only once no transaction has been open for a second, and pauses at its next
+step when one opens, resuming the same way without a retry. The warming and
+publication lanes are not held back.
