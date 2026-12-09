@@ -550,16 +550,9 @@ impl Coalescer {
         }
     }
 
-    /// Holds the slot against writer batches until the returned guard
-    /// drops. One snapshot-preserving commit holds it at a time, and its
-    /// own commit is the only one that can move the head while it does.
-    ///
-    /// Any batch already forming is sealed and landed first, so a writer's
-    /// staged commit lands ahead of the hold rather than losing its race
-    /// to the head stamp the hold writes.
-    ///
-    /// A commit log puts the head beyond the hold, since a peer process
-    /// offers slots of its own.
+    /// Holds the slot against writer batches until the returned guard drops,
+    /// sealing and landing any forming batch first so a writer lands ahead of
+    /// the hold rather than racing the head stamp it writes.
     pub(crate) async fn hold_submissions(self: &Arc<Self>) -> SubmissionHold {
         // Counted into a guard before the wait, so a cancelled acquisition
         // still releases the count rather than blocking writers forever.
