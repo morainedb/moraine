@@ -1,11 +1,14 @@
 //! Demand-driven cache allocation through real flushed SlateDB stores.
 
+use std::{path::PathBuf, time::Duration};
+
 use slatedb::{
     BlockCachePolicy, CacheTarget, Db, WriteBatch,
     config::{FlushOptions, FlushType, Settings},
 };
 
 use super::*;
+use crate::cache::{cache_status, recorder, store_counters};
 
 const CHILD: &str = "MORAINE_CACHE_ALLOCATION_CHILD";
 
@@ -211,7 +214,8 @@ async fn idle_attaches_do_not_evict_an_active_working_set() {
         return;
     }
     let root = std::env::temp_dir().join(format!("moraine-allocation-{}", uuid::Uuid::new_v4()));
-    let name = "store::cache::allocation_tests::idle_attaches_do_not_evict_an_active_working_set";
+    let name =
+        "store::block_cache::allocation_tests::idle_attaches_do_not_evict_an_active_working_set";
     for mode in ["memory-reads", "memory-puts", "disk-reads", "disk-puts"] {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", name, "--nocapture"])
@@ -327,7 +331,7 @@ async fn a_reclaim_leaves_a_donor_twice_what_it_holds() {
         small_working_set_scenario().await;
         return;
     }
-    let name = "store::cache::allocation_tests::a_reclaim_leaves_a_donor_twice_what_it_holds";
+    let name = "store::block_cache::allocation_tests::a_reclaim_leaves_a_donor_twice_what_it_holds";
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", name, "--nocapture"])
         .env(SMALL_SET_CHILD, "1")
@@ -404,7 +408,7 @@ async fn a_fresh_grant_survives_a_peer_reclaim() {
         fresh_grant_scenario().await;
         return;
     }
-    let name = "store::cache::allocation_tests::a_fresh_grant_survives_a_peer_reclaim";
+    let name = "store::block_cache::allocation_tests::a_fresh_grant_survives_a_peer_reclaim";
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", name, "--nocapture"])
         .env(GRANT_CHILD, "1")
@@ -524,7 +528,7 @@ async fn a_concurrent_burst_settles_into_a_fair_split() {
         burst_scenario().await;
         return;
     }
-    let name = "store::cache::allocation_tests::a_concurrent_burst_settles_into_a_fair_split";
+    let name = "store::block_cache::allocation_tests::a_concurrent_burst_settles_into_a_fair_split";
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", name, "--nocapture"])
         .env(BURST_CHILD, "1")

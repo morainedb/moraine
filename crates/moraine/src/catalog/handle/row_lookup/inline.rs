@@ -5,13 +5,13 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use super::{InlineDirectory, Intervals};
 use crate::{
+    cache::budget::Shared,
     catalog::{
         ReadOnlyCatalog, RecentRow, TableId, handle::inline_scan::InlineRowSource,
         inline::InlineRow, projection,
     },
     error::Result,
     store::{
-        cache::retention::Shared,
         handle::{ReadHandle, ReadSession},
         inline::{self as store_inline, InlineChunkLocator, stream::InlineTombstones},
         key::InlineOperation,

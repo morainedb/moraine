@@ -18,9 +18,10 @@ use slatedb::{
 use uuid::Uuid;
 
 use crate::{
+    cache,
     error::{Error, Result},
     store::{
-        cache, census, counted,
+        block_cache, census, counted,
         handle::{ReadHandle, ScanShape},
         key, retry,
         segment::TagSegmentExtractor,
@@ -340,7 +341,7 @@ impl<'a> StoreBuilder<'a> {
         let location = self.location();
         let cache_id = location.cache_id();
         if let Some(cache) =
-            cache::shared(&self.cache_config(), location, Arc::clone(&counters)).await
+            block_cache::shared(&self.cache_config(), location, Arc::clone(&counters)).await
         {
             builder = builder.with_db_cache(cache, cache_id);
         }
@@ -422,7 +423,7 @@ impl<'a> StoreBuilder<'a> {
         let location = self.location();
         let cache_id = location.cache_id();
         if let Some(cache) =
-            cache::shared(&self.cache_config(), location, Arc::clone(&counters)).await
+            block_cache::shared(&self.cache_config(), location, Arc::clone(&counters)).await
         {
             builder = builder.with_db_cache(cache, cache_id);
         }
@@ -544,8 +545,8 @@ impl<'a> StoreBuilder<'a> {
         settings
     }
 
-    fn location(&self) -> cache::StoreLocation {
-        cache::StoreLocation {
+    fn location(&self) -> block_cache::StoreLocation {
+        block_cache::StoreLocation {
             identity: self.cache_identity,
             path: self.path.to_owned(),
         }

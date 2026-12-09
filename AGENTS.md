@@ -5,12 +5,13 @@ summary; [ARCHITECTURE.md](ARCHITECTURE.md) is the map.
 
 ## Layout
 
-- `crates/moraine` — core library. `catalog` (DuckLake domain) owns the
-  store handle but no key/value knowledge — that lives in `store`
-  (keys/codecs, which knows nothing about DuckLake); `transaction` (the commit
-  protocol) bridges them. `data_file` is the only module that reads Parquet:
-  scoped reads of registered files, knowing nothing about the catalog
-  keyspace. `lib.rs` is docs + re-exports only.
+- `crates/moraine` — core library. `catalog` (DuckLake domain) owns the store
+  handle but no key/value knowledge — that lives in `store` (keys/codecs, which
+  knows nothing about DuckLake); `transaction` (the commit protocol) bridges
+  them. `cache` is what the three caches share: the process budget, its shares,
+  and the tallies. `data_file` is the only module that reads Parquet: scoped
+  reads of registered files, knowing nothing about the catalog keyspace.
+  `lib.rs` is docs + re-exports only.
 - `crates/moraine-duckdb` — DuckDB extension: a thin C++ shim registering a
   `StorageExtension` over a C ABI to the Rust core (RFC 0006). Thin by policy:
   if logic accumulates here, move it to the core.

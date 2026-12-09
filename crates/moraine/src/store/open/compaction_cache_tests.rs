@@ -19,7 +19,7 @@ async fn read_rows(db: &Db) {
 
 async fn compacted_fixture(
     admission: bool,
-    cache: &cache::TestCache,
+    cache: &block_cache::TestCache,
 ) -> (Db, Arc<cache::CacheCounters>) {
     let objects: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
     let options = StoreBuilder::new("compaction-cache", objects.clone())
@@ -88,7 +88,7 @@ async fn compaction_admission_and_eviction() {
         for admission in [false, true] {
             let path = directory.join(admission.to_string());
             let cache =
-                cache::TestCache::new(16 * 1024 * 1024, disk.then_some(path.as_path())).await;
+                block_cache::TestCache::new(16 * 1024 * 1024, disk.then_some(path.as_path())).await;
             let (db, counters) = compacted_fixture(admission, &cache).await;
             let before = counters.object_store_tally();
             let before_cache = counters.tally();

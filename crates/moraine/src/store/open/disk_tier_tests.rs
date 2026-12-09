@@ -9,7 +9,7 @@ use super::*;
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn non_admitting_scans_reuse_disk_blocks_but_do_not_fill_misses() {
     let directory = std::env::temp_dir().join(format!("moraine-scan-tier-{}", Uuid::new_v4()));
-    let cache = cache::TestCache::new(64 * 1024 * 1024, Some(directory.as_path())).await;
+    let cache = block_cache::TestCache::new(64 * 1024 * 1024, Some(directory.as_path())).await;
     let objects: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
     let options = StoreBuilder::new("scan-tier", Arc::clone(&objects)).cache_puts(false);
     let db = Db::builder("scan-tier", objects)
@@ -81,7 +81,7 @@ async fn non_admitting_scans_reuse_disk_blocks_but_do_not_fill_misses() {
 
 /// Polls until the disk tier's write counter stops moving, so a later
 /// sample is not racing the flusher finishing earlier work.
-async fn settled_disk_writes(cache: &cache::TestCache) -> usize {
+async fn settled_disk_writes(cache: &block_cache::TestCache) -> usize {
     let mut stable = 0;
     let mut last = cache.disk_write_bytes().unwrap();
     for _ in 0..200 {
@@ -106,7 +106,7 @@ async fn settled_disk_writes(cache: &cache::TestCache) -> usize {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lookups_served_from_memory_never_rewrite_the_disk_tier() {
     let directory = std::env::temp_dir().join(format!("moraine-disk-tier-{}", Uuid::new_v4()));
-    let cache = cache::TestCache::new(64 * 1024 * 1024, Some(directory.as_path())).await;
+    let cache = block_cache::TestCache::new(64 * 1024 * 1024, Some(directory.as_path())).await;
 
     let objects: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
     let options = StoreBuilder::new("disk-tier", Arc::clone(&objects));
@@ -167,7 +167,7 @@ async fn lookups_served_from_memory_never_rewrite_the_disk_tier() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_filter_read_back_from_disk_counts_as_metadata() {
     let directory = std::env::temp_dir().join(format!("moraine-filter-tier-{}", Uuid::new_v4()));
-    let cache = cache::TestCache::new(64 * 1024 * 1024, Some(directory.as_path())).await;
+    let cache = block_cache::TestCache::new(64 * 1024 * 1024, Some(directory.as_path())).await;
 
     let objects: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
     let options = StoreBuilder::new("filter-tier", Arc::clone(&objects));

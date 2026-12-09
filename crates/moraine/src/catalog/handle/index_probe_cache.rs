@@ -3,10 +3,7 @@
 use std::ops::Bound;
 
 use super::revision_memo::RevisionMemo;
-use crate::{
-    IndexId, TableId,
-    store::{cache::retention::Shared, index_encoding::CanonicalKey},
-};
+use crate::{IndexId, TableId, cache::budget::Shared, store::index_encoding::CanonicalKey};
 
 const CAPACITY: usize = 8 * 1024 * 1024;
 const MAX_ENTRIES: usize = 4096;

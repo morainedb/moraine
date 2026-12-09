@@ -31,9 +31,9 @@ fn value(number: u64) -> CanonicalKey {
     .unwrap()
 }
 
-async fn fixture(keys: u64) -> (Db, cache::TestCache, Arc<transport::Transport>) {
+async fn fixture(keys: u64) -> (Db, block_cache::TestCache, Arc<transport::Transport>) {
     let objects = transport::Transport::new();
-    let cache = cache::TestCache::new(CACHE_BYTES, None).await;
+    let cache = block_cache::TestCache::new(CACHE_BYTES, None).await;
     let options = StoreBuilder::new("probe-policy", objects.clone()).cache_puts(false);
     let db = Db::builder("probe-policy", read_batch::ReadBatch::new(objects.clone()))
         .with_settings(Settings {

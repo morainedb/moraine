@@ -72,7 +72,7 @@ async fn fixture_with_cache(
         .with_db_cache(
             match isolated {
                 Some(cache) => cache,
-                None => cache::shared(
+                None => block_cache::shared(
                     &options.cache_config(),
                     options.location(),
                     cache::store_counters(),
@@ -116,7 +116,7 @@ async fn fixture_with_cache(
 async fn equality_read_ahead_sweep() {
     use slatedb::config::ScanOptions;
 
-    let cache = cache::TestCache::new(128 * 1024 * 1024, None).await;
+    let cache = block_cache::TestCache::new(128 * 1024 * 1024, None).await;
     let (db, counters, _) = fixture_with_cache(true, false, Some(cache.handle.clone())).await;
     let mut batch = WriteBatch::new();
     for row_id in 0..131_072 {

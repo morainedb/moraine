@@ -9,7 +9,7 @@ use bytes::Bytes;
 
 use crate::{
     Error, Result,
-    store::cache::retention::{Budget, Charge},
+    cache::budget::{Budget, Charge},
 };
 
 /// The process's memory budgets, in bytes. A budget left `None` comes from
@@ -257,7 +257,7 @@ pub(crate) fn read_bytes(reader: &mut impl std::io::Read) -> std::io::Result<Byt
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::cache::retention::Budget;
+    use crate::cache::budget::Budget;
 
     #[test]
     fn byte_slices_retain_admission_until_the_last_owner_drops() {

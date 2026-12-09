@@ -34,6 +34,7 @@ use tracing::warn;
 
 use crate::{
     CacheIdentity,
+    cache::{self, RowSummaryOccupancy},
     data_file::{
         DataStore, ParquetFile,
         reader::ObjectStoreReader,
@@ -41,7 +42,6 @@ use crate::{
         usize_as_u64,
     },
     error::{Error, Result},
-    store::cache::{self, RowSummaryOccupancy},
 };
 
 /// Objects at or below this recorded size are fetched whole on their first

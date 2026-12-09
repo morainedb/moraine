@@ -51,6 +51,9 @@ use tracing::{info, warn};
 #[cfg(test)]
 use crate::CatalogSnapshot;
 use crate::{
+    cache::{
+        CacheCounters, CacheTally, MemoryTally, ObjectStoreTally, cache_status, metadata_shortfall,
+    },
     catalog::{
         RecentRow, SnapshotId, StoreCheckpoint, TableId, Timestamp, projection::ProjectionCache,
     },
@@ -58,10 +61,6 @@ use crate::{
     data_file,
     error::{Error, Result},
     store::{
-        cache::{
-            CacheCounters, CacheTally, MemoryTally, ObjectStoreTally, cache_status,
-            metadata_shortfall,
-        },
         census,
         handle::{ReadHandle, ReadSession},
         open::{self, StoreBuilder},
@@ -146,7 +145,7 @@ pub(crate) enum Store {
     Writer {
         db: Db,
         pacer: Arc<commit::FlushPacer>,
-        counters: Arc<crate::store::cache::CacheCounters>,
+        counters: Arc<crate::cache::CacheCounters>,
     },
     /// A read-only reader following the manifest, shared into read sessions.
     Reader(Arc<DbReader>),
@@ -365,7 +364,7 @@ impl Default for CatalogOptions {
 /// format after any adoption, its pacer, and the log it commits through.
 struct OpenedWriter {
     db: Db,
-    cache: Arc<crate::store::cache::CacheCounters>,
+    cache: Arc<crate::cache::CacheCounters>,
     format: u64,
     pacer: Arc<commit::FlushPacer>,
 }
@@ -537,7 +536,7 @@ fn commit_log_provider(options: &CatalogOptions) -> Option<Arc<dyn crate::Commit
 /// format it stands at, and the scopes its transactions read through.
 type OpenedReader = (
     Arc<DbReader>,
-    Arc<crate::store::cache::CacheCounters>,
+    Arc<crate::cache::CacheCounters>,
     u64,
     Arc<reader_scopes::ReaderScopes>,
 );
@@ -555,7 +554,7 @@ async fn open_anchored_reader(
         options.clone(),
         None,
         reuse,
-        crate::store::cache::store_counters(),
+        crate::cache::store_counters(),
     ));
     let opening = Instant::now();
     let (anchor, cache) = scopes.anchor().await?;
@@ -653,7 +652,7 @@ fn warn_if_block_cache_cannot_hold_index(path: &str, index_bytes: Option<u64>) {
     let status = cache_status();
     let attached_stores = status.attached_stores.max(1);
     let share_bytes = status.block_capacity_bytes / attached_stores;
-    if let Some(shortfall) = crate::store::cache::index_share_shortfall(
+    if let Some(shortfall) = crate::cache::index_share_shortfall(
         index_bytes,
         status.block_capacity_bytes,
         attached_stores,

@@ -1257,7 +1257,7 @@ pub(crate) struct RequestMember<'a> {
 impl<'a> RequestMember<'a> {
     pub(crate) fn new(
         request: &'a CommitRequest,
-        counters: Arc<crate::store::cache::CacheCounters>,
+        counters: Arc<crate::cache::CacheCounters>,
         reads: Arc<crate::data_file::DataStoreCounters>,
     ) -> Self {
         Self {

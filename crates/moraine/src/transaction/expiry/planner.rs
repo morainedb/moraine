@@ -9,10 +9,10 @@ use super::{
 };
 use crate::{
     MemoryReservation,
+    cache::CacheCounters,
     catalog::{Store, projection::ProjectionCache},
     error::Result,
     store::{
-        cache::CacheCounters,
         key::{CurrentKey, Key},
         read,
     },

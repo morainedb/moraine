@@ -185,7 +185,7 @@ fn denied_retention_does_not_copy_query_results() {
     let copies = Arc::new(AtomicUsize::new(0));
     let value = Counted(copies.clone());
     let budget = Budget::new(4096);
-    let mut other = crate::store::cache::retention::Charge::new(budget.clone());
+    let mut other = crate::cache::budget::Charge::new(budget.clone());
     assert!(other.resize(4096));
     let memo = RevisionMemo::with_budget(4096, 16, budget);
     memo.put_cloned(1, TableId::new(1), 1, &value, 0, 0);
