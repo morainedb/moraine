@@ -290,9 +290,15 @@ falls to zero.
 
 Members stage in order against a premise folded forward from the member before
 them, so member `i` allocates ids and detects name collisions against
-everything members `1..i` did. Intra-batch conflicts are unreachable. Each
-member mints its own snapshot, and time travel resolves each separately.
-Batching changes durability granularity only.
+everything members `1..i` did. A verb closure reads that premise, so it cannot
+conflict with an earlier member. A `CommitRequest` read at its baseline
+instead, which precedes every member staged before it, and the scan of landed
+commits cannot see members that have not landed. A request therefore also
+classifies itself against the change sets of the members before it
+(`Batch::change_sets`) with the same matrix, and declines on overlap. Without
+that check, two concurrent UPDATEs of one inlined row both land and the second
+overwrites a value it never read. Each member mints its own snapshot, and time
+travel resolves each separately. Batching changes durability granularity only.
 
 A sealed batch lands on a task of its own, so the caller that sealed it cannot
 take the other members down when its own future is dropped. Members wait on a

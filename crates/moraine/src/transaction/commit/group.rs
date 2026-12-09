@@ -408,6 +408,12 @@ impl Batch {
         self.staged_bytes.0 = self.staged_bytes.0.saturating_add(staged_bytes.0);
     }
 
+    /// What the members staged so far changed. A later member's baseline
+    /// precedes all of them, so any overlap with one is a conflict.
+    pub(crate) fn change_sets(&self) -> &[ChangeSet] {
+        &self.change_sets
+    }
+
     /// Counts a member against the batch's ceiling.
     /// The head snapshot id the batch's premise was read at.
     pub(crate) fn head_before(&self) -> u64 {
@@ -1014,6 +1020,105 @@ mod tests {
             .await
             .expect("the waiter must observe the flight ending")
             .unwrap();
+        catalog.close().await.unwrap();
+    }
+
+    /// Two requests that read one inlined row at the same baseline and both
+    /// replace it. Staged onto one batch, the first commits ahead of the
+    /// second without being in the store yet, so the second must decline
+    /// against the batch itself; otherwise it lands on a value it never read.
+    #[tokio::test]
+    async fn a_request_declines_against_an_earlier_member_of_its_batch() {
+        use crate::transaction::{
+            CommitRequest, ObjectRef, RequestOperation, request::RequestMember,
+        };
+
+        let catalog = Catalog::open(Arc::new(InMemory::new()), CatalogOptions::default())
+            .await
+            .unwrap();
+        let created = std::sync::Mutex::new(None);
+        let created_at = catalog
+            .commit(async |tx| {
+                let schema = match tx.schema_by_name("main").await? {
+                    Some(schema) => schema.id,
+                    None => tx.create_schema("main").await?,
+                };
+                let column = crate::catalog::ColumnDef {
+                    name: "v".to_string(),
+                    column_type: "BIGINT".to_string(),
+                    nulls_allowed: true,
+                    ..Default::default()
+                };
+                *created.lock().unwrap() = Some(tx.create_table(schema, "t", &[column]).await?);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let table = created.into_inner().unwrap().unwrap();
+        let insert = || RequestOperation::InlineInsert {
+            table: ObjectRef::Existing(table),
+            chunk: crate::catalog::InlineChunk {
+                schema_version: 0,
+                arrow_schema: b"schema".to_vec(),
+                arrow_body: b"body".to_vec(),
+                row_count: 1,
+            },
+            row_id_start: None,
+        };
+        let seeded = catalog
+            .commit_request(&CommitRequest {
+                baseline: created_at,
+                operations: vec![insert()],
+            })
+            .await
+            .unwrap();
+        let baseline = seeded.snapshot.unwrap();
+
+        // UPDATE of the only row, as DuckLake sends it: delete, then insert.
+        let update = CommitRequest {
+            baseline,
+            operations: vec![
+                RequestOperation::InlineDelete {
+                    table: ObjectRef::Existing(table),
+                    row_id: 0,
+                },
+                insert(),
+            ],
+        };
+        let store = catalog.store();
+        let member =
+            |request| RequestMember::new(request, catalog.cache_counters(), catalog.data_reads());
+        let mut batch = Batch::open(&store, catalog.projections()).await.unwrap();
+        let first = member(&update)
+            .stage_onto(&mut batch, &store, catalog.projections())
+            .await
+            .unwrap();
+        assert!(matches!(first, Staging::Staged { .. }));
+        let second = member(&update)
+            .stage_onto(&mut batch, &store, catalog.projections())
+            .await
+            .unwrap();
+        assert!(
+            matches!(second, Staging::Declined(Error::CommitConflict(_))),
+            "the second update of one row in a batch must conflict"
+        );
+
+        super::super::rollback(batch.db_tx);
+
+        // Two appends stay benign within a batch, as they do across commits.
+        let append = CommitRequest {
+            baseline,
+            operations: vec![insert()],
+        };
+        let mut batch = Batch::open(&store, catalog.projections()).await.unwrap();
+        for _ in 0..2 {
+            let appended = member(&append)
+                .stage_onto(&mut batch, &store, catalog.projections())
+                .await
+                .unwrap();
+            assert!(matches!(appended, Staging::Staged { .. }));
+        }
+        super::super::rollback(batch.db_tx);
         catalog.close().await.unwrap();
     }
 }

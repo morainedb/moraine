@@ -1331,6 +1331,24 @@ impl StageOnto for RequestMember<'_> {
                 ))));
             }
         }
+        // Members staged earlier onto this batch commit ahead of this request
+        // but are not in the store yet, so the scan above cannot see them.
+        // The baseline precedes every one of them: any overlap is a conflict.
+        if result.is_ok() && !batch.change_sets().is_empty() {
+            let ours = ChangeSet::from_operations(transaction.inner.operations());
+            if !ours.is_empty()
+                && batch
+                    .change_sets()
+                    .iter()
+                    .any(|theirs| inputs.conflicts(&ours, theirs))
+            {
+                return Ok(Staging::Declined(Error::CommitConflict(
+                    "commit conflict: a commit ahead of this request in the same batch changed \
+                     state this request read or wrote"
+                        .into(),
+                )));
+            }
+        }
 
         let staging = batch
             .finish_demand(
