@@ -9,7 +9,10 @@ use arrow::{
 use moraine::{Catalog, DataFile, DataFileId, DataStore, DeleteFile, Error, InlineChunk, TableId};
 use object_store::{ObjectStore, ObjectStoreExt, memory::InMemory};
 
-use crate::fixtures::{col, datafile, open_memory, row_id_field, write_parquet as write};
+use crate::{
+    counting_store::CountingStore,
+    fixtures::{col, datafile, open_memory, row_id_field, write_parquet as write},
+};
 
 /// A batch of `a` values carrying explicit row ids.
 #[allow(clippy::unwrap_used)]
@@ -348,6 +351,51 @@ async fn warming_builds_the_summaries_a_cold_lookup_would_pay_for() {
         .get();
     assert_eq!(files_for(&located, 9), vec![Some(file)]);
     assert_eq!(files_for(&located, 11), vec![None]);
+    catalog.close().await.unwrap();
+}
+
+/// A file record carrying no row-id verdict is probed at its footer, not
+/// fetched whole.
+#[tokio::test]
+async fn probing_a_file_record_without_a_verdict_reads_its_footer_only() {
+    let catalog = open_memory().await;
+    let counting = Arc::new(CountingStore::new(Arc::new(InMemory::new())));
+    let store = DataStore::new(counting.clone());
+    // Wide enough that the data pages dwarf the footer, and still under
+    // the size a whole-object read covers.
+    let values: Vec<i64> = (0..4096).collect();
+    let (file_size_bytes, footer_size) = write(
+        counting.as_ref(),
+        "main/orders/data-4096.parquet",
+        &dense_batch(&values),
+    )
+    .await;
+    let table = table_with(
+        &catalog,
+        vec![DataFile {
+            file_size_bytes,
+            footer_size,
+            // The shape of a file registered before the writer recorded it.
+            embedded_row_ids: None,
+            ..datafile(4096)
+        }],
+    )
+    .await;
+    // Only the publication pass's reads count.
+    counting.take_bytes();
+
+    let warmth = catalog
+        .publish_row_summaries(store, "", table)
+        .await
+        .unwrap();
+
+    assert_eq!(warmth.files_considered, 1);
+    assert_eq!(warmth.summaries_built, 0);
+    let read = counting.take_bytes();
+    assert!(
+        read < file_size_bytes / 4,
+        "the probe read {read} of {file_size_bytes} bytes"
+    );
     catalog.close().await.unwrap();
 }
 
