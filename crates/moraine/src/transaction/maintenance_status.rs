@@ -1,5 +1,6 @@
 //! Durable, bounded maintenance-pass status.
 
+#[cfg(test)]
 use std::sync::Arc;
 
 use crate::{
@@ -14,7 +15,7 @@ use crate::{
         },
         read, value,
     },
-    transaction::commit::{self, MAX_COMMIT_ATTEMPTS, StagedWrite},
+    transaction::commit,
 };
 
 const RETAINED_PASSES: usize = 16;
@@ -68,98 +69,76 @@ pub(crate) async fn state(catalog: &ReadOnlyCatalog) -> Result<MaintenanceState>
 pub(crate) async fn record(catalog: &Catalog, mut pass: MaintenanceStatusPass) -> Result<()> {
     let completed_at = Timestamp::now();
     let store = catalog.store();
-    let durability = store.commit_durability();
+    let counters = catalog.cache_counters();
 
-    for attempt in 0..MAX_COMMIT_ATTEMPTS {
-        if attempt > 0 {
-            tokio::time::sleep(commit::retry_backoff(attempt)).await;
-        }
-
-        let session = store.begin_commit_session().await?;
-        let base = commit::read_head_value(session.handle()).await?;
-        commit::refuse_mid_migration_at(session.handle(), catalog.projections(), &base).await?;
-        let status = read::read_maintenance_status(session.handle()).await?;
-        pass.head_snapshot_id = base.snapshot_id;
-        pass.head_batch_seq = base.batch_seq;
-        let mut status = status.unwrap_or_default();
-        if let Some(coverage) = pass.coverage {
-            if coverage.boundary.snapshot_id > base.snapshot_id
-                || coverage.boundary.batch_seq > base.batch_seq
-            {
-                return Err(Error::Constraint(
-                    "maintenance coverage is ahead of the catalog head".into(),
-                ));
-            }
-            if pass
-                .steps
-                .iter()
-                .all(|step| matches!(step.status.as_str(), "ran" | "skipped"))
-            {
-                let encoded = encode_coverage(coverage);
-                let previous = status.progress.iter().position(|progress| {
-                    progress
-                        .coverage
-                        .as_ref()
-                        .is_some_and(|value| value.kind == encoded.kind)
-                });
-                let newer = previous.is_none_or(|index| {
-                    status.progress[index]
-                        .coverage
-                        .as_ref()
-                        .is_none_or(|value| encoded.batch_seq > value.batch_seq)
-                });
-                if newer {
-                    let progress = MaintenanceProgressValue {
-                        definition: pass.definition.clone(),
-                        coverage: Some(encoded),
-                        completed_at_micros: completed_at.as_micros(),
-                        work_pending: pass.work_pending,
-                    };
-                    if let Some(index) = previous {
-                        status.progress[index] = progress;
-                    } else {
-                        status.progress.push(progress);
+    commit::submit_snapshot_preserving(
+        &store,
+        catalog.projections(),
+        &counters,
+        catalog.commits(),
+        commit::SnapshotPreservingOptions::default(),
+        async |attempt| {
+            let base_snapshot_id = attempt.head.snapshot.snapshot_id;
+            let base_batch_seq = attempt.head.batch_seq;
+            let status = read::read_maintenance_status(attempt.session.handle()).await?;
+            pass.head_snapshot_id = base_snapshot_id;
+            pass.head_batch_seq = base_batch_seq;
+            let mut status = status.unwrap_or_default();
+            if let Some(coverage) = pass.coverage {
+                if coverage.boundary.snapshot_id > base_snapshot_id
+                    || coverage.boundary.batch_seq > base_batch_seq
+                {
+                    return Err(Error::Constraint(
+                        "maintenance coverage is ahead of the catalog head".into(),
+                    ));
+                }
+                if pass
+                    .steps
+                    .iter()
+                    .all(|step| matches!(step.status.as_str(), "ran" | "skipped"))
+                {
+                    let encoded = encode_coverage(coverage);
+                    let previous = status.progress.iter().position(|progress| {
+                        progress
+                            .coverage
+                            .as_ref()
+                            .is_some_and(|value| value.kind == encoded.kind)
+                    });
+                    let newer = previous.is_none_or(|index| {
+                        status.progress[index]
+                            .coverage
+                            .as_ref()
+                            .is_none_or(|value| encoded.batch_seq > value.batch_seq)
+                    });
+                    if newer {
+                        let progress = MaintenanceProgressValue {
+                            definition: pass.definition.clone(),
+                            coverage: Some(encoded),
+                            completed_at_micros: completed_at.as_micros(),
+                            work_pending: pass.work_pending,
+                        };
+                        if let Some(index) = previous {
+                            status.progress[index] = progress;
+                        } else {
+                            status.progress.push(progress);
+                        }
                     }
                 }
             }
-        }
-        status.passes.push(encode_pass(pass.clone()));
-        if status.passes.len() > RETAINED_PASSES {
-            let remove = status.passes.len() - RETAINED_PASSES;
-            status.passes.drain(..remove);
-        }
+            status.passes.push(encode_pass(pass.clone()));
+            if status.passes.len() > RETAINED_PASSES {
+                let remove = status.passes.len() - RETAINED_PASSES;
+                status.passes.drain(..remove);
+            }
 
-        let head = base.snapshot_id;
-        let mut writes: Vec<StagedWrite> = vec![(
-            Key::Sys(SysKey::MaintenanceStatus).encode(),
-            Some(value::encode_value(&status)),
-        )];
-        writes.push(commit::head_stamp(head, base.batch_seq));
-        let staged = commit::stage_writes_on(&session, &writes).await?;
-
-        let landed = commit::commit_batch(
-            Arc::new(session),
-            commit::HeadTransition {
-                before: head,
-                after: head,
-            },
-            &writes,
-            staged,
-            commit::Landing {
-                projections: catalog.projections(),
-                log: store.commit_log(),
-            },
-            &durability,
-        )
-        .await?;
-        if matches!(landed, commit::Landed::Committed(_)) {
-            return Ok(());
-        }
-    }
-
-    Err(Error::RetryBudgetExhausted(format!(
-        "maintenance status did not settle in {MAX_COMMIT_ATTEMPTS} attempts"
-    )))
+            Ok(Some(vec![(
+                Key::Sys(SysKey::MaintenanceStatus).encode(),
+                Some(value::encode_value(&status)),
+            )]))
+        },
+    )
+    .await
+    .map(|_| ())
 }
 
 fn encode_pass(pass: MaintenanceStatusPass) -> MaintenanceStatusPassValue {

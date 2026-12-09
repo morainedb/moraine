@@ -1196,9 +1196,12 @@ use diff::diff_options;
 pub(crate) use diff::diff_writes;
 use group::Outcome;
 pub(crate) use group::{
-    Batch, Coalescer, DemandGroup, DemandMember, ScopedMember, StageOnto, Staging,
+    Batch, Coalescer, DemandGroup, DemandMember, ScopedMember, StageOnto, Staging, SubmissionHold,
 };
-pub(crate) use snapshot_preserving::{SnapshotPreservingAttempt, commit_snapshot_preserving};
+pub(crate) use snapshot_preserving::{
+    SnapshotPreservingAttempt, SnapshotPreservingOptions, commit_snapshot_preserving,
+    submit_snapshot_preserving,
+};
 
 /// What a batch's durable write did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1956,46 +1959,6 @@ pub(crate) async fn commit_batch(
         Submission::LostRace => Ok(Landed::LostRace),
         Submission::Submitted(submitted) => {
             await_submitted(submitted, landing.projections, durability, 1).await
-        }
-    }
-}
-
-/// Runs [`commit_batch`] on a task of its own and waits for it, putting
-/// the durable write out of reach of the caller's cancellation. A task
-/// that never reports leaves the write's fate unknown and surfaces as
-/// [`Error::CommitOutcomeUnknown`]; the caller must reconcile the operation
-/// before resubmitting.
-pub(crate) async fn commit_batch_off_task(
-    db_tx: Arc<CommitSession>,
-    heads: HeadTransition,
-    writes: Vec<StagedWrite>,
-    staged_bytes: StagedBytes,
-    landing: OwnedLanding,
-    durability: CommitDurability,
-) -> Result<Landed> {
-    let projections = Arc::clone(&landing.projections);
-    let task = tokio::spawn(async move {
-        commit_batch(
-            db_tx,
-            heads,
-            &writes,
-            staged_bytes,
-            landing.borrow(),
-            &durability,
-        )
-        .await
-    });
-
-    match task.await {
-        Ok(landed) => landed,
-        Err(err) => {
-            // The task may have died between the durable write and the fold.
-            invalidate_head_view(&projections);
-            warn!(error = %err, "the durable write did not report back; its outcome is unknown");
-            Err(Error::CommitOutcomeUnknown(format!(
-                "the durable write did not report back ({err}); it may or may not have \
-                 landed — reconcile the operation before resubmitting"
-            )))
         }
     }
 }
