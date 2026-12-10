@@ -20,12 +20,13 @@ const DUCKLAKE_FETCH_DEPTH: &str = "50";
 const SHALLOW: &str = "1";
 const VCPKG_URL: &str = "https://github.com/microsoft/vcpkg.git";
 const VCPKG_REVISION: &str = "ea1a7396b05637a53bf23c078647ecc0edee4b80";
-pub(crate) const PATCH_PATHS: [&str; 5] = [
+pub(crate) const PATCH_PATHS: [&str; 6] = [
     "patches/ducklake/0012-perf-scope-table-statistics-reads.patch",
     "patches/ducklake/0013-feat-authorize-orphan-deletion-before-removing-files.patch",
     "patches/ducklake/0014-fix-ordered-copy-for-duckdb-2.0.patch",
     "patches/ducklake/0015-feat-record-whether-a-written-file-carries-row-ids.patch",
     "patches/ducklake/0016-fix-rebind-prepared-statements-after-schema-reload.patch",
+    "patches/ducklake/0017-perf-read-rest-scan-files-before-inlined-rows.patch",
 ];
 pub(crate) const CONFIG_PATH: &str = "patches/ducklake/ducklake.cmake";
 

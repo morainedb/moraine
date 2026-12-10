@@ -1,0 +1,182 @@
+# name: test/sql/rest_scan_requests.test
+# group: [moraine]
+#
+# A REST client reads the file list and the inlined rows of a table from a
+# moraine catalog served by ducklake_rest_serve with one scan request.
+#
+# DuckLake asked the server whether the table had inlined rows before it read
+# the files, with a scan request of its own that the server answered with the
+# complete file list. The scan response carries the inlined rows, so patch 0017
+# reads the files first and answers the question from it. See
+# duckdb/ducklake#2028.
+#
+# The server reads the partition values of the files once for every scan
+# request that returns files, which counts the scan requests of the client. The
+# filters of the queries below keep at least one file. The client and the
+# server share this database, so the query log holds the queries of both.
+#
+# Needs the built extension, which `cargo xtask e2e` supplies.
+
+require-env MORAINE_DUCKDB_EXT
+
+require-env MORAINE_EXTENSION_DIR
+
+statement ok
+SET extension_directory='{MORAINE_EXTENSION_DIR}';
+
+statement ok
+LOAD parquet;
+
+statement ok
+LOAD '{MORAINE_DUCKDB_EXT}';
+
+statement ok
+ATTACH 'ducklake:moraine:{TEST_DIR}/rest-scan-store' AS lake (DATA_PATH '{TEST_DIR}/rest-scan-data/', DATA_INLINING_ROW_LIMIT 10);
+
+statement ok
+CREATE TABLE lake.t AS SELECT i FROM range(1000) t(i);
+
+statement ok
+INSERT INTO lake.t SELECT i FROM range(1000, 2000) t(i);
+
+# An ephemeral port, so a run never collides with whatever else holds one.
+statement ok
+SET VARIABLE rest_uri = (SELECT listen_uri FROM ducklake_rest_serve('lake', host := '127.0.0.1'));
+
+statement ok
+ATTACH 'ducklake:rest:' || getvariable('rest_uri') AS remote;
+
+statement ok
+CALL enable_logging('QueryLog', storage = 'memory');
+
+statement ok
+CREATE MACRO scan_requests() AS (
+	SELECT count(*) FROM duckdb_logs
+	WHERE type = 'QueryLog' AND message LIKE '%ducklake_file_partition_value%' AND message NOT LIKE '%duckdb_logs%'
+);
+
+
+# a table without inlined rows
+statement ok
+CALL truncate_duckdb_logs()
+
+query I
+SELECT * FROM remote.t WHERE i = 777
+----
+777
+
+query I
+SELECT scan_requests()
+----
+1
+
+# a scan without filters
+statement ok
+CALL truncate_duckdb_logs()
+
+query II
+SELECT count(*), sum(i) FROM remote.t
+----
+2000	1999000
+
+query I
+SELECT scan_requests()
+----
+1
+
+# a table with files and inlined rows, some of them deleted
+statement ok
+INSERT INTO remote.t VALUES (5000), (5001), (5002)
+
+statement ok
+DELETE FROM remote.t WHERE i = 5001 OR i = 3
+
+statement ok
+CALL truncate_duckdb_logs()
+
+query I
+SELECT * FROM remote.t WHERE i >= 1999 ORDER BY i
+----
+1999
+5000
+5002
+
+query I
+SELECT scan_requests()
+----
+1
+
+statement ok
+CALL truncate_duckdb_logs()
+
+query II
+SELECT count(*), sum(i) FROM remote.t
+----
+2001	2008999
+
+query I
+SELECT scan_requests()
+----
+1
+
+# a transaction reads the files of a snapshot once
+statement ok
+CALL truncate_duckdb_logs()
+
+statement ok
+BEGIN
+
+query I
+SELECT * FROM remote.t WHERE i = 5002
+----
+5002
+
+query I
+SELECT * FROM remote.t WHERE i = 4
+----
+4
+
+statement ok
+COMMIT
+
+query I
+SELECT scan_requests()
+----
+1
+
+# rows the transaction inserted itself are read along with the committed ones
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO remote.t VALUES (6000)
+
+query II
+SELECT count(*), max(i) FROM remote.t
+----
+2002	6000
+
+statement ok
+ROLLBACK
+
+# Two scans of one table in one query read different fields of a struct column
+# that has an inlined row. A scan finds the inlined rows by column name, so the
+# client asks for whole columns: with the fields of one scan, the other one
+# missed the inlined row. See duckdb/ducklake#2029.
+statement ok
+SET threads = 4
+
+statement ok
+CREATE TABLE lake.nested AS SELECT {'x': 1::BIGINT, 'y': 10::BIGINT} AS s FROM range(1000)
+
+statement ok
+INSERT INTO lake.nested VALUES ({'x': 2, 'y': 20})
+
+loop attempt 0 100
+
+query II
+SELECT (SELECT sum(s.x) FROM remote.nested), (SELECT sum(s.y) FROM remote.nested)
+----
+1002	10020
+
+endloop

@@ -1,0 +1,51 @@
+diff --git a/src/metadata_manager/rest_inlined_rows_cache.cpp b/src/metadata_manager/rest_inlined_rows_cache.cpp
+index 4919cd25..6d6ecc6e 100644
+--- a/src/metadata_manager/rest_inlined_rows_cache.cpp
++++ b/src/metadata_manager/rest_inlined_rows_cache.cpp
+@@ -6,21 +6,14 @@
+ 
+ namespace duckdb {
+ 
+-static RESTInlinedField ToInlinedField(const DuckLakeProjectedColumn &column) {
+-	RESTInlinedField result;
+-	result.all = column.children.empty();
+-	for (auto &child : column.children) {
+-		result.fields[child.field_index.index] = ToInlinedField(child);
+-	}
+-	return result;
+-}
+-
+ RESTInlinedProjection RESTInlinedProjection::From(optional_ptr<const vector<DuckLakeProjectedColumn>> projection) {
+ 	RESTInlinedProjection result;
+ 	if (projection) {
+ 		result.all = false;
+ 		for (auto &column : *projection) {
+-			result.columns[column.field_index.index] = ToInlinedField(column);
++			// a scan finds its rows in the cache by column name, so every response has whole columns: two scans that
++			// read different fields of a struct would otherwise read each other's rows
++			result.columns[column.field_index.index] = RESTInlinedField();
+ 		}
+ 	}
+ 	return result;
+diff --git a/src/storage/ducklake_multi_file_list.cpp b/src/storage/ducklake_multi_file_list.cpp
+index d8e29a98..8f7dac62 100644
+--- a/src/storage/ducklake_multi_file_list.cpp
++++ b/src/storage/ducklake_multi_file_list.cpp
+@@ -748,10 +748,15 @@ vector<DuckLakeFileListEntry> DuckLakeMultiFileList::ReadCommittedFiles(
+ void DuckLakeMultiFileList::GetFilesForTable() const {
+ 	auto transaction_ref = read_info.GetTransaction();
+ 	auto &transaction = *transaction_ref;
++	identifier_map_t<shared_ptr<DuckLakeCommittedInlinedRows>> inlined_rows;
++	// a remote catalog returns the inlined rows with the file list, so it reads the files first
++	bool files_first = transaction.GetMetadataManager().IsRemote() && !IsTransactionLocal(read_info.table_id);
++	if (files_first) {
++		files = ReadCommittedFiles(transaction, inlined_rows);
++	}
+ 	inlined_data_tables =
+ 	    read_info.table.GetInlinedDataTables(transaction, read_info.snapshot, read_info.include_local_changes);
+-	identifier_map_t<shared_ptr<DuckLakeCommittedInlinedRows>> inlined_rows;
+-	if (!IsTransactionLocal(read_info.table_id)) {
++	if (!files_first && !IsTransactionLocal(read_info.table_id)) {
+ 		files = ReadCommittedFiles(transaction, inlined_rows);
+ 	}
+ 	if (read_info.include_local_changes) {
