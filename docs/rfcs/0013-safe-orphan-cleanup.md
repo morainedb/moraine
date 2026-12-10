@@ -10,9 +10,9 @@ The extension lists candidates using DuckLake's existing filters. Immediately
 before deletion it asks the core to reserve those paths. The core acquires a
 fresh commit session, removes paths referenced by any retained data-file,
 delete-file, or scheduled-deletion record, then commits the remaining paths as
-one head-preserving batch. A lost slot repeats the reference check against the
-winner. Physical deletion starts only after the plan is durably acknowledged.
-An error or unknown acknowledgement deletes nothing.
+one snapshot-preserving batch. A lost slot repeats the reference check against
+the winner. Physical deletion starts only after the plan is durably
+acknowledged. An error or unknown acknowledgement deletes nothing.
 
 Every catalog publication validates its resolved data-file and delete-file
 paths against deletion records before submitting its batch. Publication that
@@ -69,6 +69,6 @@ The method does not perform object-store deletion. An empty result is a
 successful no-op; an error authorizes no deletion.
 
 The shared batch submission path checks file and delete-file publications,
-including grouped commits and head-preserving maintenance. Path-changing
+including grouped commits and snapshot-preserving maintenance. Path-changing
 metadata updates also check the files they would redirect. A deletion plan
 advances the batch count without creating a catalog snapshot.

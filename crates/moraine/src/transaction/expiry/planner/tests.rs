@@ -14,7 +14,7 @@ async fn hold(catalog: &Catalog, writes: &[StagedWrite]) -> Result<Option<Plan>>
     let session = store.begin_commit_session().await.unwrap();
     let head = commit::header(session.handle()).await.unwrap();
     let outcome = Plan::hold(
-        &HeadPreservingAttempt {
+        &SnapshotPreservingAttempt {
             session: &session,
             head: &head,
             transaction_id: 0,
@@ -37,7 +37,7 @@ async fn valid(catalog: &Catalog, plan: &Plan) -> bool {
     let store = catalog.store();
     let session = store.begin_commit_session().await.unwrap();
     let head = commit::header(session.handle()).await.unwrap();
-    plan.valid(&HeadPreservingAttempt {
+    plan.valid(&SnapshotPreservingAttempt {
         session: &session,
         head: &head,
         transaction_id: 0,
@@ -197,7 +197,7 @@ async fn a_key_written_twice_keeps_its_last_write() {
     let store = catalog.store();
     let session = store.begin_commit_session().await.unwrap();
     let head = commit::header(session.handle()).await.unwrap();
-    let attempt = HeadPreservingAttempt {
+    let attempt = SnapshotPreservingAttempt {
         session: &session,
         head: &head,
         transaction_id: 0,

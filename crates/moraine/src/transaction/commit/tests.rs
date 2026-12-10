@@ -3234,7 +3234,7 @@ async fn maintain_resumes_each_batch_where_the_last_one_stopped() {
 
 /// A dead range is scanned once however small the batch: a scan per
 /// batch pays a seek and a fresh read-ahead for every commit, dozens of
-/// reads per batch over this range. Each batch is a head-preserving
+/// reads per batch over this range. Each batch is a snapshot-preserving
 /// commit that reads the head once, served from the memtable or the cache
 /// except under eviction, so the bound allows one read per batch.
 #[tokio::test]
@@ -4981,7 +4981,7 @@ async fn a_mixed_delete_commit_classifies_at_table_grain_from_its_record() {
     catalog.close().await.unwrap();
 }
 
-/// The other half of that path. An expiry is head-preserving, so it clears
+/// The other half of that path. An expiry is snapshot-preserving, so it clears
 /// the cached view, and the next verb commit rematerializes over a keyspace
 /// whose intervening snapshot records are gone. It must land: a
 /// materialization resolves head, and head is not what expiry reclaimed.
@@ -5350,7 +5350,7 @@ async fn settles(mut check: impl AsyncFnMut() -> bool) -> bool {
 }
 
 /// A committer that holds no store sweeps a dropped index through the log:
-/// every batch is a head-preserving slot, the head snapshot stands, and
+/// every batch is a snapshot-preserving slot, the head snapshot stands, and
 /// the folder is served the deletes through the log.
 #[tokio::test]
 async fn a_committer_sweeps_a_dropped_index_through_the_log() {

@@ -1626,20 +1626,14 @@ impl Catalog {
         catalog_hooks(object_store, options)
     }
 
-    /// Commits `writes` as one head-preserving batch: the head keeps its
+    /// Commits `writes` as one snapshot-preserving batch: the head keeps its
     /// snapshot and its batch counter moves by one, so a reader learns state
     /// moved and, on a commit log, the batch lands as a slot of its own.
-    /// Retries a lost race against a fresh head. Returns once the store has
-    /// the batch, not once it is durable: on a log the slot already is, and
-    /// on a store of its own the batch sits in the memtable until the next
-    /// flush. For rows idempotent to rewrite, the sweeps, where a batch
-    /// lost to a crash is rediscovered.
     ///
     /// # Errors
     ///
-    /// [`Error::RetryBudgetExhausted`] after
-    /// [`MAX_COMMIT_ATTEMPTS`](commit::MAX_COMMIT_ATTEMPTS) lost races, or
-    /// the store's error.
+    /// [`Error::CommitConflict`] once a snapshot-preserving commit has lost
+    /// its head race on every attempt, or the store's error.
     pub(crate) async fn commit_own_rows(&self, writes: Vec<commit::StagedWrite>) -> Result<()> {
         self.commit_own_rows_with(writes, false).await
     }
@@ -1660,45 +1654,17 @@ impl Catalog {
         writes: Vec<commit::StagedWrite>,
         await_durable: bool,
     ) -> Result<()> {
-        for _ in 0..commit::MAX_COMMIT_ATTEMPTS {
-            let session = self.store.begin_commit_session().await?;
-            let base = commit::read_head_value(session.handle()).await?;
-            commit::refuse_mid_migration_at(session.handle(), &self.projections, &base).await?;
-            let head = base.snapshot_id;
-            let mut batch = writes.clone();
-            batch.push(commit::head_stamp(head, base.batch_seq));
-            let staged = commit::stage_writes_on(&session, &batch).await?;
-            let heads = commit::HeadTransition {
-                before: head,
-                after: head,
-            };
-            let landing = commit::Landing {
-                projections: &self.projections,
-                log: self.store.commit_log(),
-            };
-            let submitted =
-                commit::submit_batch(Arc::new(session), heads, &batch, staged, landing).await?;
-            match submitted {
-                commit::Submission::Rejected(reason) => return Err(Error::Constraint(reason)),
-                commit::Submission::LostRace => {}
-                commit::Submission::Submitted(submitted) if await_durable => {
-                    commit::await_submitted(
-                        submitted,
-                        &self.projections,
-                        &self.store.commit_durability(),
-                        1,
-                    )
-                    .await?;
-                    return Ok(());
-                }
-                // The batch is in the store; nothing waits on its flush.
-                commit::Submission::Submitted(_) => return Ok(()),
-            }
-        }
-
-        Err(Error::RetryBudgetExhausted(
-            "a head-preserving batch lost every race it ran".to_string(),
-        ))
+        let counters = self.cache_counters();
+        commit::submit_snapshot_preserving(
+            &self.store,
+            &self.projections,
+            &counters,
+            self.commits(),
+            commit::SnapshotPreservingOptions { await_durable },
+            async |_| Ok(Some(writes.clone())),
+        )
+        .await
+        .map(|_| ())
     }
 
     /// Whether the stored catalog format requires a commit-log provider.
@@ -2367,7 +2333,12 @@ impl Catalog {
 
         let mut planner = expiry::Planner::new(snapshots, files);
         let report = planner
-            .land(&self.store, self.projections(), &self.cache_counters())
+            .land(
+                &self.store,
+                self.projections(),
+                &self.cache_counters(),
+                self.commits(),
+            )
             .await?;
 
         Ok(crate::transaction::CommitReceipt {

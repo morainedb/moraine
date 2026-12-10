@@ -1,0 +1,110 @@
+# name: test/sql/concurrent_expiry.test
+# group: [moraine]
+#
+# Snapshot expiry against a backlog, end to end through the extension, while
+# a second connection holds an uncommitted write transaction against the same
+# lake.
+#
+# Expiry is snapshot-preserving: it mints no snapshot and moves only the
+# head's batch count, so it lands by taking the head exclusively rather than
+# by racing for it. That exclusive admission drains any batch already forming
+# and blocks arriving writers until it lets go. The question this file asks is
+# whether that exclusive take wedges when a DuckLake transaction is already
+# open elsewhere: if the drain needed something the open transaction holds, it
+# would hang.
+#
+# The answer is that it does not. Expiry completes against the backlog with
+# `con1`'s transaction open and the snapshot count collapses. `con1` then
+# commits cleanly behind it: expiry moved only the head's batch count and
+# minted no snapshot, and the held insert is data-only, so nothing expiry did
+# invalidates it. A later expiry still runs, so no earlier one left the slot
+# held.
+#
+# What this file does *not* test is the dynamic race the exclusive take was
+# built to win — a writer committing over and over *during* a single expiry.
+# The runner executes statements serially, so nothing moves the head inside
+# the expiry call here; that guarantee is pinned by a deterministic Rust unit
+# test (`a_writer_cannot_overtake_a_snapshot_preserving_commit`). A true
+# parallel reproduction belongs in the C writer harness, not this runner.
+#
+# A regression here hangs rather than fails, since a wedged take has nothing
+# to report. That is the honest failure mode for the question being asked.
+#
+# Skipped unless the packaged Moraine extension is named in the environment;
+# `cargo xtask e2e` supplies it.
+
+require-env MORAINE_DUCKDB_EXT
+
+require-env MORAINE_EXTENSION_DIR
+
+# DuckLake's catalog cache races under multiple threads independently of
+# moraine, so pin one thread and let the connections be the concurrency.
+statement ok
+SET threads=1;
+
+statement ok
+SET extension_directory='{MORAINE_EXTENSION_DIR}';
+
+statement ok
+LOAD parquet;
+
+statement ok
+LOAD '{MORAINE_DUCKDB_EXT}';
+
+statement ok
+ATTACH 'ducklake:moraine:{TEST_DIR}/expiry-store' AS lake (DATA_PATH '{TEST_DIR}/expiry-data/', META_DATA_PATH '{TEST_DIR}/expiry-data/');
+
+statement ok
+CREATE TABLE lake.main.t(a BIGINT);
+
+# A backlog of snapshots, one small autocommit insert per commit, as the
+# issue's steady writer produces.
+loop i 0 32
+
+statement ok con0
+INSERT INTO lake.main.t VALUES ({i});
+
+endloop
+
+# The backlog is there to expire.
+query I
+SELECT (count(*) >= 32)::INT FROM ducklake_snapshots('lake');
+----
+1
+
+# A DuckLake transaction open on another connection for the whole of the
+# expiry below: the uncommitted write means the exclusive take runs with a
+# transaction held elsewhere.
+statement ok con1
+BEGIN;
+
+statement ok con1
+INSERT INTO lake.main.t VALUES (9000);
+
+# The expiry, on a third connection, while con1's write transaction is still
+# open. It must complete: taking the head exclusively drains no work con1
+# holds, and con1's open transaction is not in its way.
+statement ok con2
+CALL ducklake_expire_snapshots('lake', older_than => TIMESTAMP '2999-01-01');
+
+# The backlog collapsed, so expiry did real work rather than skipping.
+query I con2
+SELECT (count(*) < 32)::INT FROM ducklake_snapshots('lake');
+----
+1
+
+# The held writer commits cleanly, neither hung nor conflicted: expiry
+# changed no snapshot the insert depends on, so DuckLake has nothing to
+# retry.
+statement ok con1
+COMMIT;
+
+# con1's row landed behind expiry alongside the 32 seed rows.
+query I
+SELECT count(*) FROM lake.main.t;
+----
+33
+
+# A later expiry still runs, so no earlier one left the slot held.
+statement ok con2
+CALL ducklake_expire_snapshots('lake', older_than => TIMESTAMP '2999-01-01');

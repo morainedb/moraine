@@ -1,5 +1,6 @@
 //! Durable orphan-deletion reservations and publication validation.
 
+#[cfg(test)]
 use std::sync::Arc;
 
 use crate::{
@@ -63,30 +64,31 @@ impl Catalog {
             originals.push((path.clone(), identity));
         }
         let store = self.store();
-        let durability = store.commit_durability();
-        for attempt in 0..commit::MAX_COMMIT_ATTEMPTS {
-            if attempt > 0 {
-                tokio::time::sleep(commit::retry_backoff(attempt)).await;
-            }
-            let session = store.begin_commit_session().await?;
-            let base = commit::read_head_value(session.handle()).await?;
-            commit::refuse_mid_migration_at(session.handle(), self.projections(), &base).await?;
-            if read::read_format(session.handle())
+        let counters = self.cache_counters();
+        // The committing attempt's approved paths, read back after it lands.
+        let approved = std::sync::Mutex::new(Vec::new());
+        let plan = async |attempt: &commit::SnapshotPreservingAttempt<'_>| {
+            if read::read_format(attempt.session.handle())
                 .await?
                 .is_none_or(|format| format.format_version < commit::FORMAT_WITH_ORPHAN_DELETION)
             {
                 return Err(Error::Migration("safe orphan deletion requires format 13; quiesce writers and migrate the catalog first".into()));
             }
             let retained =
-                references::retained(session.handle(), &[], Some(&canonical.values)).await?;
-            let approved: Vec<_> = originals
+                references::retained(attempt.session.handle(), &[], Some(&canonical.values))
+                    .await?;
+            let unreferenced: Vec<&(String, Vec<String>)> = originals
                 .iter()
                 .filter(|(_, paths)| !paths.iter().any(|path| retained.values.contains(path)))
                 .collect();
-            if approved.is_empty() {
-                return Ok(Vec::new());
+            let mut guard = approved
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if unreferenced.is_empty() {
+                guard.clear();
+                return Ok(None);
             }
-            let mut writes: Vec<StagedWrite> = approved
+            let mut writes: Vec<StagedWrite> = unreferenced
                 .iter()
                 .flat_map(|(_, paths)| {
                     paths
@@ -95,30 +97,22 @@ impl Catalog {
                 })
                 .collect();
             writes.push((paths::key(""), Some(Vec::new())));
-            writes.push(commit::head_stamp(base.snapshot_id, base.batch_seq));
-            let staged = commit::stage_writes_on(&session, &writes).await?;
-            let landed = commit::commit_batch(
-                Arc::new(session),
-                commit::HeadTransition {
-                    before: base.snapshot_id,
-                    after: base.snapshot_id,
-                },
-                &writes,
-                staged,
-                commit::Landing {
-                    projections: self.projections(),
-                    log: store.commit_log(),
-                },
-                &durability,
-            )
-            .await?;
-            if matches!(landed, commit::Landed::Committed(_)) {
-                return Ok(approved.into_iter().map(|(path, _)| path.clone()).collect());
-            }
-        }
-        Err(Error::RetryBudgetExhausted(
-            "orphan deletion plan lost every commit attempt".into(),
-        ))
+            *guard = unreferenced.iter().map(|(path, _)| path.clone()).collect();
+            Ok(Some(writes))
+        };
+
+        commit::submit_snapshot_preserving(
+            &store,
+            self.projections(),
+            &counters,
+            self.commits(),
+            commit::SnapshotPreservingOptions::default(),
+            plan,
+        )
+        .await?;
+        Ok(approved
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner))
     }
 }
 

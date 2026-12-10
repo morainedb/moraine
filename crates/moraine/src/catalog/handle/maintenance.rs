@@ -548,7 +548,7 @@ impl Catalog {
     }
 
     /// Deletes up to `limit` orphaned entries of a dropped index, in one
-    /// bounded head-preserving batch, durable before it returns. Returns
+    /// bounded snapshot-preserving batch, durable before it returns. Returns
     /// the number deleted; a host loops until it returns 0.
     ///
     /// # Errors
@@ -1115,7 +1115,7 @@ impl Catalog {
                 break;
             }
             let batch = deletes.len() as u64;
-            // A head-preserving commit per batch; the deletes are
+            // A snapshot-preserving commit per batch; the deletes are
             // idempotent, so a batch lost to a crash leaves entries a later
             // pass rediscovers.
             self.commit_own_rows(deletes).await?;

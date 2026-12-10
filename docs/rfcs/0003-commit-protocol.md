@@ -219,7 +219,16 @@ closure, re-allocates ids from the advanced counters, and re-stages.
 batch with one snapshot per member. The verb surface is specified in [the
 public API](0002-public-api.md).
 
-### Maintenance path
+### Snapshot-preserving path
+
+Some commits mint no snapshot: `sys/head` keeps its snapshot id while its
+batch count advances. Four do so — snapshot expiry and scheduled-file
+removal, the reclamation of an index's own rows, orphan-file deletion, and
+the maintenance-status record — and all four share one driver,
+`submit_snapshot_preserving`. It takes the coalescer's submission slot
+through a hold, plans against the held head, stamps the head to preserve its
+snapshot id, and submits. A plan returns nothing to decline: it stages no
+write, leaves the head untouched, and the call reports no commit.
 
 Snapshot expiry and scheduled-file removal arrive as the request operations
 `ExpireSnapshots` and `RemoveScheduledFiles`, alone in their request. The
@@ -227,14 +236,17 @@ core plans the cascade [maintenance](0010-maintenance.md) specifies directly
 as store writes against the head: key deletes for every record no surviving
 snapshot can see, rewritten container records where an embedded entry dies
 alone, and a schedule record per file. No row form exists between the plan
-and the keyed layout.
+and the keyed layout. Expiring the head itself is refused with
+`Error::Constraint`.
 
-A maintenance commit is head-preserving: it mints no snapshot, and `sys/head`
-keeps its snapshot id while its batch count advances. Expiring the head
-itself is refused with `Error::Constraint`. Losing the head race is moraine's
-to re-drive, up to `MAX_HEAD_PRESERVING_ATTEMPTS` of 10 with the commit
-backoff. The retry driver always invokes the planner against the new fixed
-read view; it does not cache or rebase writes itself.
+Each attempt holds the submission slot (below) until its write is visible, so
+no writer batch lands between the head it plans against and the stamp that
+preserves it: in writer mode the single writing process serializes through
+that slot, so the attempt cannot lose. The retry budget of
+`MAX_SNAPSHOT_PRESERVING_ATTEMPTS`, 10, with the commit backoff, covers a
+commit-log peer, whose slots the hold does not reach. The retry driver always
+invokes the planner against the new fixed read view; it does not cache or
+rebase writes itself.
 
 The expiry planner plans a request once and lands it in commits of at most
 `MAX_BYTES_PER_MAINTENANCE_COMMIT` (64 MiB of staged writes), ordered
@@ -256,10 +268,10 @@ Every newly minted snapshot records its durable `commit_batch_seq`. Members
 of a group share the same sequence. The planner requires the intervening
 snapshots to cover every batch sequence from the original head through the
 new head, in order. A skipped sequence or a trailing batch without a snapshot
-means a head-preserving write intervened, so the plan is discarded. Comparing
-snapshot and batch counts is insufficient: a group can mint two snapshots in
-one batch and conceal a maintenance batch in equal aggregate counts. Older
-snapshots without the optional sequence never authorize reuse.
+means a snapshot-preserving write intervened, so the plan is discarded.
+Comparing snapshot and batch counts is insufficient: a group can mint two
+snapshots in one batch and conceal a maintenance batch in equal aggregate
+counts. Older snapshots without the optional sequence never authorize reuse.
 
 For the reusable subset, every version the plan removes ended at or before
 the head it was planned against, and no snapshot a later commit mints falls
@@ -310,6 +322,19 @@ dropped, so a submission that panics or is dropped still admits the next
 batch. Submission ends when the batch's write is visible and folded into the
 projections, before it is durable. The next batch forms and submits while the
 first awaits its flush, and the two share that flush.
+
+A snapshot-preserving commit takes the slot through a hold rather than by
+staging onto a batch, since it mints no snapshot to fold forward and advances
+only the batch count. The hold is counted before it waits, so arriving writers
+stop at admission rather than racing for the slot it waits on; any batch still
+forming is sealed and landed first, so a writer's staged commit lands ahead of
+the hold rather than losing its race to the stamp the hold writes. One
+snapshot-preserving commit holds the slot at a time, and its own commit is the
+only one that can move the head while it does. The hold drops the moment its
+commit is visible and folded, before the flush, so a writer resumes against
+the stamped head rather than waiting for it to go durable, and the two share
+that flush. Dropping the hold admits writer batches again, including after
+cancellation or panic.
 
 The write that holds the slot is bounded by `FLIGHT_WRITE_DEADLINE` of five
 minutes. A write still pending at the deadline is reported as

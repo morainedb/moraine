@@ -83,10 +83,11 @@ pub async fn deregister_inline_table_version(
 ) -> Result<()> {
     use crate::transaction::{commit, inline::writes::translate_inline_schema_drop};
 
-    commit::commit_head_preserving(
+    commit::commit_snapshot_preserving(
         &catalog.store(),
         catalog.projections(),
         &catalog.cache_counters(),
+        catalog.commits(),
         async |attempt| {
             let mut writes = Vec::new();
             translate_inline_schema_drop(attempt.session, table_id, schema_version, &mut writes)
@@ -95,7 +96,6 @@ pub async fn deregister_inline_table_version(
         },
     )
     .await
-    .map(|_| ())
 }
 
 // Re-exported so the ABI crate can name the record types its dumps convert
@@ -1759,25 +1759,28 @@ mod tests {
             .unwrap();
         if records {
             let rows = dump_schema_versions(catalog).await.unwrap();
-            commit::commit_head_preserving(
+            let plan = async |_: &commit::SnapshotPreservingAttempt<'_>| {
+                let writes: Vec<commit::StagedWrite> = rows
+                    .iter()
+                    .map(|row| {
+                        (
+                            Key::SchemaVersion {
+                                table_id: row.table_id,
+                                begin_snapshot: row.begin_snapshot,
+                            }
+                            .encode(),
+                            None,
+                        )
+                    })
+                    .collect();
+                Ok(writes)
+            };
+            commit::commit_snapshot_preserving(
                 &catalog.store(),
                 catalog.projections(),
                 &catalog.cache_counters(),
-                async |_| {
-                    Ok(rows
-                        .iter()
-                        .map(|row| {
-                            (
-                                Key::SchemaVersion {
-                                    table_id: row.table_id,
-                                    begin_snapshot: row.begin_snapshot,
-                                }
-                                .encode(),
-                                None,
-                            )
-                        })
-                        .collect())
-                },
+                catalog.commits(),
+                plan,
             )
             .await
             .unwrap();

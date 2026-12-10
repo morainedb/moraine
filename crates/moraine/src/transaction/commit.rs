@@ -1191,14 +1191,17 @@ pub(crate) type StagedWrite = (Vec<u8>, Option<Vec<u8>>);
 mod diff;
 mod fold;
 mod group;
-pub(crate) mod head_preserving;
+pub(crate) mod snapshot_preserving;
 use diff::diff_options;
 pub(crate) use diff::diff_writes;
 use group::Outcome;
 pub(crate) use group::{
-    Batch, Coalescer, DemandGroup, DemandMember, ScopedMember, StageOnto, Staging,
+    Batch, Coalescer, DemandGroup, DemandMember, ScopedMember, StageOnto, Staging, SubmissionHold,
 };
-pub(crate) use head_preserving::{HeadPreservingAttempt, commit_head_preserving};
+pub(crate) use snapshot_preserving::{
+    SnapshotPreservingAttempt, SnapshotPreservingOptions, commit_snapshot_preserving,
+    submit_snapshot_preserving,
+};
 
 /// What a batch's durable write did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1704,7 +1707,7 @@ fn staged_sys_value<M: prost::Message + Default>(writes: &[StagedWrite], key: Sy
 }
 
 /// The head pointer a batch moves: the id it commits against, and the id
-/// it leaves standing. A head-preserving commit repeats the same id.
+/// it leaves standing. A snapshot-preserving commit repeats the same id.
 #[derive(Clone, Copy)]
 pub(crate) struct HeadTransition {
     pub(crate) before: u64,
@@ -1795,7 +1798,7 @@ pub(crate) async fn submit_batch(
     };
 
     let head = heads.after;
-    // A head-preserving commit reuses the head id with new content, so the
+    // A snapshot-preserving commit reuses the head id with new content, so the
     // cache is dropped before the write is visible.
     let head_advanced = head > heads.before;
     if !head_advanced {
@@ -1956,46 +1959,6 @@ pub(crate) async fn commit_batch(
         Submission::LostRace => Ok(Landed::LostRace),
         Submission::Submitted(submitted) => {
             await_submitted(submitted, landing.projections, durability, 1).await
-        }
-    }
-}
-
-/// Runs [`commit_batch`] on a task of its own and waits for it, putting
-/// the durable write out of reach of the caller's cancellation. A task
-/// that never reports leaves the write's fate unknown and surfaces as
-/// [`Error::CommitOutcomeUnknown`]; the caller must reconcile the operation
-/// before resubmitting.
-pub(crate) async fn commit_batch_off_task(
-    db_tx: Arc<CommitSession>,
-    heads: HeadTransition,
-    writes: Vec<StagedWrite>,
-    staged_bytes: StagedBytes,
-    landing: OwnedLanding,
-    durability: CommitDurability,
-) -> Result<Landed> {
-    let projections = Arc::clone(&landing.projections);
-    let task = tokio::spawn(async move {
-        commit_batch(
-            db_tx,
-            heads,
-            &writes,
-            staged_bytes,
-            landing.borrow(),
-            &durability,
-        )
-        .await
-    });
-
-    match task.await {
-        Ok(landed) => landed,
-        Err(err) => {
-            // The task may have died between the durable write and the fold.
-            invalidate_head_view(&projections);
-            warn!(error = %err, "the durable write did not report back; its outcome is unknown");
-            Err(Error::CommitOutcomeUnknown(format!(
-                "the durable write did not report back ({err}); it may or may not have \
-                 landed — reconcile the operation before resubmitting"
-            )))
         }
     }
 }
