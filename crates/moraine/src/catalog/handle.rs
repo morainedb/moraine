@@ -17,7 +17,7 @@ mod inline_scan;
 mod maintenance;
 #[cfg(test)]
 mod memory_fixture;
-mod migration_store;
+pub(crate) mod migration_store;
 mod mutations;
 mod read_tally;
 mod row_location;

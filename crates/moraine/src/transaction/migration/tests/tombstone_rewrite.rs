@@ -124,7 +124,8 @@ async fn old_formats_migrate_to_versioned_inline_tombstones() {
                 "index-delete-file-targets",
                 "enable-orphan-deletion-reservations",
                 "backfill-schema-versions",
-                "index-file-column-bounds"
+                "index-file-column-bounds",
+                "column-major-file-column-stats"
             ]
         );
         assert_rewritten(&store, 3).await;

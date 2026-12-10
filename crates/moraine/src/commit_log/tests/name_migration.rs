@@ -3,51 +3,28 @@ use crate::{
     fault::{CrashPoint, inject_crash},
     store::{
         handle::ReadHandle,
-        key::{EntityKey, NameKey, NameKind},
+        key::{EntityKey, NameKind},
         read,
     },
-    transaction::commit,
+    transaction::{commit, migration::legacy},
 };
 
-async fn legacy_store(format_version: u64) -> Arc<InMemory> {
+/// The store every test here opens, the fixture included.
+const PATH: &str = "name-migration";
+
+async fn fresh_store() -> Arc<InMemory> {
     let objects = Arc::new(InMemory::new());
-    bootstrapped(objects.clone(), "name-migration").await;
-    let (db, _) = StoreBuilder::new("name-migration", objects.clone())
-        .open_writer()
-        .await
-        .unwrap();
-    db.put(
-        Key::Sys(SysKey::Format).encode(),
-        value::encode_value(&proto::FormatValue {
-            format_version,
-            writer_version: "legacy".into(),
-            commit_log_batch_origin: None,
-        }),
-    )
-    .await
-    .unwrap();
-    db.delete(
-        Key::Name(NameKey {
-            kind: NameKind::Schema,
-            parent: 0,
-            name: "main".into(),
-            entity_id: 0,
-        })
-        .encode(),
-    )
-    .await
-    .unwrap();
-    db.close().await.unwrap();
+    bootstrapped(objects.clone(), PATH).await;
     objects
 }
 
 #[tokio::test]
 async fn schema_version_migration_resumes_through_log_slots() {
-    let objects = legacy_store(13).await;
+    let objects = fresh_store().await;
     let provider = Arc::new(TestProvider::default());
     let options = CatalogOptions {
         commit_log: Some(provider.clone()),
-        ..options_at("name-migration")
+        ..options_at(PATH)
     };
     let catalog = Catalog::open(objects.clone(), options.clone())
         .await
@@ -70,6 +47,7 @@ async fn schema_version_migration_resumes_through_log_slots() {
     let before = read::read_format(session.handle()).await.unwrap().unwrap();
     session.finish();
     catalog.close().await.unwrap();
+    legacy::stamp(objects.clone(), &options, 13).await.unwrap();
 
     let sequence = provider.folded_sequence();
     inject_crash(Some(CrashPoint::AfterStep));
@@ -115,9 +93,7 @@ async fn schema_version_migration_resumes_through_log_slots() {
     reader.close().await.unwrap();
 
     demote(objects.clone(), options).await.unwrap();
-    let catalog = Catalog::open(objects, options_at("name-migration"))
-        .await
-        .unwrap();
+    let catalog = Catalog::open(objects, options_at(PATH)).await.unwrap();
     let session = catalog.begin_read().await.unwrap();
     let format = read::read_format(session.handle()).await.unwrap().unwrap();
     assert_eq!(format.format_version, commit::MAX_FORMAT_VERSION);
@@ -128,11 +104,11 @@ async fn schema_version_migration_resumes_through_log_slots() {
 
 #[tokio::test]
 async fn name_migration_resumes_through_log_slots_and_preserves_adoption() {
-    let objects = legacy_store(9).await;
+    let objects = fresh_store().await;
     let provider = Arc::new(TestProvider::default());
     let options = CatalogOptions {
         commit_log: Some(provider.clone()),
-        ..options_at("name-migration")
+        ..options_at(PATH)
     };
     let catalog = Catalog::open(objects.clone(), options.clone())
         .await
@@ -148,9 +124,9 @@ async fn name_migration_resumes_through_log_slots_and_preserves_adoption() {
         .unwrap();
     let session = catalog.begin_read().await.unwrap();
     let before = read::read_format(session.handle()).await.unwrap().unwrap();
-    assert_eq!(before.format_version, 10);
     session.finish();
     catalog.close().await.unwrap();
+    legacy::stamp(objects.clone(), &options, 9).await.unwrap();
     let previous_sequence = provider.folded_sequence();
     inject_crash(Some(CrashPoint::AfterStep));
     let interrupted = Catalog::migrate(
@@ -209,11 +185,11 @@ async fn name_migration_resumes_through_log_slots_and_preserves_adoption() {
     session.finish();
     catalog.close().await.unwrap();
     assert!(
-        Catalog::open(objects.clone(), options_at("name-migration"))
+        Catalog::open(objects.clone(), options_at(PATH))
             .await
             .is_err()
     );
-    let (reader, _) = StoreBuilder::new("name-migration", objects)
+    let (reader, _) = StoreBuilder::new(PATH, objects)
         .open_reader()
         .await
         .unwrap();
@@ -230,11 +206,11 @@ async fn name_migration_resumes_through_log_slots_and_preserves_adoption() {
 async fn delete_target_migration_resumes_through_log_slots() {
     use crate::transaction::file_targets::DeleteCursor;
 
-    let objects = legacy_store(11).await;
+    let objects = fresh_store().await;
     let provider = Arc::new(TestProvider::default());
     let options = CatalogOptions {
         commit_log: Some(provider.clone()),
-        ..options_at("name-migration")
+        ..options_at(PATH)
     };
     let catalog = Catalog::open(objects.clone(), options.clone())
         .await
@@ -261,6 +237,7 @@ async fn delete_target_migration_resumes_through_log_slots() {
     let before = read::read_format(read.handle()).await.unwrap().unwrap();
     read.finish();
     catalog.close().await.unwrap();
+    legacy::stamp(objects.clone(), &options, 11).await.unwrap();
     let sequence = provider.folded_sequence();
     inject_crash(Some(CrashPoint::AfterStep));
     assert!(

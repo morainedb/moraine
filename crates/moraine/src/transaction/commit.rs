@@ -56,8 +56,6 @@ use crate::{
 pub(crate) const FORMAT_VERSION: u64 = 1;
 /// The earliest format containing inline chunk row-range locators.
 pub(crate) const FORMAT_WITH_INLINE_CHUNK_DIRECTORY: u64 = 6;
-/// Inline tombstones retain each deletion snapshot under its own key.
-pub(crate) const FORMAT_WITH_INLINE_TOMBSTONE_HISTORY: u64 = 9;
 /// The store's commits are slot objects in a bucket-resident commit log, and
 /// the store is their fold. Opening one needs the commit-log library's plugs;
 /// a binary without them must refuse rather than commit past the log.
@@ -73,12 +71,15 @@ pub(crate) const FORMAT_WITH_COMPLETE_SCHEMA_VERSIONS: u64 = 14;
 /// A data file's lowest and highest value of a column are keyed in their
 /// own order, for scans that exclude files without reading statistics.
 pub(crate) const FORMAT_WITH_FILE_BOUNDS: u64 = 15;
+/// File column statistics are keyed column-major, so a scan reads the
+/// columns its filters name as a range apiece.
+pub(crate) const FORMAT_WITH_COLUMN_MAJOR_STATS: u64 = 16;
 
 /// The lowest format this binary reads directly; a store below it must be
 /// migrated up first. Rises only when a format rewrites the keyspace.
-pub(crate) const MIN_FORMAT_VERSION: u64 = FORMAT_WITH_INLINE_TOMBSTONE_HISTORY;
+pub(crate) const MIN_FORMAT_VERSION: u64 = FORMAT_WITH_COLUMN_MAJOR_STATS;
 /// The highest format this binary understands.
-pub(crate) const MAX_FORMAT_VERSION: u64 = FORMAT_WITH_FILE_BOUNDS;
+pub(crate) const MAX_FORMAT_VERSION: u64 = FORMAT_WITH_COLUMN_MAJOR_STATS;
 
 /// Bounded internal retries before a benign race is reported as a
 /// conflict.
