@@ -51,10 +51,16 @@ set. The [commit protocol](0003-commit-protocol.md) defines the conflict matrix.
 references fail with `Constraint`: the encoding is type-bound, so the index must
 be dropped first. `drop_table` ends the table's indexes with it.
 
-`create_index` refuses columns whose Parquet form and inline Arrow form cannot
-derive the same bytes: `HUGEINT`, `UHUGEINT`, `INT128`, and `UINT128`, which
-DuckDB writes to Parquet as a lossy `double`, and `VARIANT`, which has no single
-scalar to encode. The check is `ensure_indexable` in
+`create_index` covers the column types the canonical encoding below defines —
+integers, floats, `BOOLEAN`, `VARCHAR`/`TEXT`/`JSON`, `BLOB`, `UUID`, `DATE`,
+and the `TIMESTAMP` widths — and refuses every other type, because neither the
+entry derivation nor a lookup can produce a key for one. `DECIMAL`, the `TIME`
+widths, `TIMETZ`, `INTERVAL`, and `GEOMETRY` are refused on that ground alone;
+two types carry a reason of their own. `HUGEINT`, `UHUGEINT`, `INT128`, and
+`UINT128` have a Parquet form and an inline Arrow form that cannot derive the
+same bytes, since DuckDB writes them to Parquet as a lossy `double`; a
+`VARIANT` has no single scalar to encode. The allowed set is `INDEXABLE_TYPES`
+and the check is `ensure_indexable`, both in
 `crates/moraine/src/catalog/index_policy.rs`.
 
 ## Entry keys

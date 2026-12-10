@@ -15,9 +15,50 @@ pub(crate) fn ducklake_base_type(column_type: &str) -> String {
         .to_ascii_uppercase()
 }
 
-/// Refuses a column equality indexes cannot cover faithfully: DuckDB writes
-/// a 128-bit integer to Parquet as a lossy `double`, and a `VARIANT` has no
-/// single scalar an index key could encode.
+/// The DuckLake column types an index key encodes, by base name. Entry
+/// derivation from Arrow and lookup coercion cover exactly these, so a type
+/// absent here has no key to write or probe for.
+pub(crate) const INDEXABLE_TYPES: &[&str] = &[
+    "TINYINT",
+    "INT8",
+    "SMALLINT",
+    "INT16",
+    "INTEGER",
+    "INT32",
+    "BIGINT",
+    "INT64",
+    "UTINYINT",
+    "UINT8",
+    "USMALLINT",
+    "UINT16",
+    "UINTEGER",
+    "UINT32",
+    "UBIGINT",
+    "UINT64",
+    "FLOAT",
+    "FLOAT32",
+    "REAL",
+    "DOUBLE",
+    "FLOAT64",
+    "BOOLEAN",
+    "VARCHAR",
+    "TEXT",
+    "JSON",
+    "BLOB",
+    "UUID",
+    "DATE",
+    "TIMESTAMP",
+    "TIMESTAMP_S",
+    "TIMESTAMP_MS",
+    "TIMESTAMP_US",
+    "TIMESTAMP_NS",
+    "TIMESTAMPTZ",
+    "TIMESTAMP WITH TIME ZONE",
+];
+
+/// Refuses a column equality indexes cannot cover faithfully: anything
+/// outside [`INDEXABLE_TYPES`]. A 128-bit integer and a `VARIANT` are refused
+/// with the reason specific to each.
 pub(crate) fn ensure_indexable(column_name: &str, column_type: &str) -> Result<()> {
     let base = ducklake_base_type(column_type);
     if matches!(base.as_str(), "HUGEINT" | "UHUGEINT" | "INT128" | "UINT128") {
@@ -32,6 +73,14 @@ pub(crate) fn ensure_indexable(column_name: &str, column_type: &str) -> Result<(
              index key can encode"
         )));
     }
+
+    if !INDEXABLE_TYPES.contains(&base.as_str()) {
+        return Err(Error::Constraint(format!(
+            "column {column_name} is {column_type}; an index key has no canonical encoding for \
+             that type"
+        )));
+    }
+
     Ok(())
 }
 
@@ -47,7 +96,7 @@ mod tests {
     }
 
     #[test]
-    fn unencodable_key_types_are_refused_everything_else_allowed() {
+    fn unencodable_key_types_are_refused() {
         for ty in ["HUGEINT", "UHUGEINT", "INT128", "UINT128"] {
             assert!(matches!(
                 ensure_indexable("c", ty),
@@ -58,7 +107,32 @@ mod tests {
             ensure_indexable("v", "VARIANT"),
             Err(Error::Constraint(_))
         ));
-        for ty in ["BIGINT", "VARCHAR", "UUID", "TIMESTAMP_MS", "DECIMAL(18,3)"] {
+        for ty in ["BIGINT", "VARCHAR", "UUID", "TIMESTAMP_MS"] {
+            assert!(ensure_indexable("c", ty).is_ok(), "{ty}");
+        }
+    }
+
+    #[test]
+    fn a_type_the_key_encoding_omits_is_refused() {
+        for ty in [
+            "DECIMAL(18,3)",
+            "TIME",
+            "TIME_NS",
+            "TIMETZ",
+            "TIME WITH TIME ZONE",
+            "INTERVAL",
+            "GEOMETRY",
+        ] {
+            assert!(
+                matches!(ensure_indexable("c", ty), Err(Error::Constraint(_))),
+                "{ty}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_encodable_type_is_indexable() {
+        for ty in INDEXABLE_TYPES {
             assert!(ensure_indexable("c", ty).is_ok(), "{ty}");
         }
     }
