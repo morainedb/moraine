@@ -36,6 +36,7 @@ else()
             ${CMAKE_CURRENT_LIST_DIR}/0013-feat-authorize-orphan-deletion-before-removing-files.patch
             ${CMAKE_CURRENT_LIST_DIR}/0014-fix-ordered-copy-for-duckdb-2.0.patch
             ${CMAKE_CURRENT_LIST_DIR}/0015-feat-record-whether-a-written-file-carries-row-ids.patch
+            ${CMAKE_CURRENT_LIST_DIR}/0016-fix-rebind-prepared-statements-after-schema-reload.patch
     )
     FetchContent_GetProperties(moraine_patched_ducklake)
     if(NOT moraine_patched_ducklake_POPULATED)

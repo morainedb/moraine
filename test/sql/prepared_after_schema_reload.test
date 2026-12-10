@@ -1,0 +1,70 @@
+# name: test/sql/prepared_after_schema_reload.test
+# group: [moraine]
+#
+# A prepared insert that runs after the schema version it was bound to was
+# evicted from DuckLake's cache and loaded again.
+#
+# DuckDB keeps a prepared plan while the catalog version is unchanged.
+# DuckLake reported the schema version as that version, but a schema-changing
+# commit on another connection evicts the cached schema, and the next lookup
+# loads the same version as new catalog entries. The old plan then ran against
+# freed entries. The catalog version now changes with every load, so the plan
+# is bound again.
+#
+# Skipped unless the packaged Moraine extension is named in the environment;
+# `cargo xtask e2e` supplies it.
+
+require-env MORAINE_DUCKDB_EXT
+
+require-env MORAINE_EXTENSION_DIR
+
+statement ok
+SET threads=1;
+
+statement ok
+SET extension_directory='{MORAINE_EXTENSION_DIR}';
+
+statement ok
+LOAD parquet;
+
+statement ok
+LOAD '{MORAINE_DUCKDB_EXT}';
+
+statement ok
+ATTACH 'ducklake:moraine:{TEST_DIR}/reload-store' AS lake (DATA_PATH '{TEST_DIR}/reload-data/');
+
+statement ok
+CREATE TABLE lake.main.t1(i INTEGER);
+
+statement ok con1
+PREPARE p AS INSERT INTO lake.main.t1 VALUES (42);
+
+# Each round takes a snapshot at the version `p` was bound to without loading
+# its schema, evicts that schema from another connection, and runs `p` once the
+# schema is loaded again.
+loop round 0 200
+
+statement ok con1
+BEGIN;
+
+statement ok con1
+FROM ducklake_current_snapshot('lake');
+
+statement ok con2
+INSERT INTO lake.main.t1 VALUES (-1);
+
+statement ok con2
+CALL ducklake_expire_snapshots('lake', older_than => now());
+
+statement ok con1
+EXECUTE p;
+
+statement ok con1
+COMMIT;
+
+endloop
+
+query I
+SELECT count(*) FROM lake.main.t1;
+----
+400
