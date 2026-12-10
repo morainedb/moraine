@@ -158,3 +158,25 @@ SELECT count(*), max(i) FROM remote.t
 
 statement ok
 ROLLBACK
+
+# Two scans of one table in one query read different fields of a struct column
+# that has an inlined row. A scan finds the inlined rows by column name, so the
+# client asks for whole columns: with the fields of one scan, the other one
+# missed the inlined row. See duckdb/ducklake#2029.
+statement ok
+SET threads = 4
+
+statement ok
+CREATE TABLE lake.nested AS SELECT {'x': 1::BIGINT, 'y': 10::BIGINT} AS s FROM range(1000)
+
+statement ok
+INSERT INTO lake.nested VALUES ({'x': 2, 'y': 20})
+
+loop attempt 0 100
+
+query II
+SELECT (SELECT sum(s.x) FROM remote.nested), (SELECT sum(s.y) FROM remote.nested)
+----
+1002	10020
+
+endloop
