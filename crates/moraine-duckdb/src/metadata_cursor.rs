@@ -10,7 +10,7 @@ use moraine::ffi_support::{
 };
 
 use crate::{
-    abi::{borrow, guard, guard_into, write_reserved_array},
+    abi::{borrow, borrow_slice, guard, guard_into, write_reserved_array},
     dumps::{
         DumpRow, MoraineColumnMappingRow, MoraineColumnRow, MoraineDataFileRow,
         MoraineDeleteFileRow, MoraineFileColumnStatsRow, MoraineMacroRow, MorainePartitionInfoRow,
@@ -124,17 +124,22 @@ pub unsafe extern "C" fn moraine_metadata_cursor_at_snapshot(
 }
 
 /// Opens a fixed metadata scan; `u64::MAX` means no table or live bound. For
-/// the snapshot kinds the bound is the first snapshot id read.
+/// the snapshot kinds the bound is the first snapshot id read. `columns`
+/// scopes a file-column-stats scan to those column field ids, and an empty
+/// list reads every column; any other kind refuses a non-empty list.
 ///
 /// # Safety
-/// `handle` must be live; `out` writable; `err` null or writable. The probe
-/// must be callable with its context from any thread during this call.
+/// `handle` must be live; `out` writable; `err` null or writable; `columns`
+/// null only with a zero length, else readable for `columns_len` ids. The
+/// probe must be callable with its context from any thread during this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn moraine_metadata_cursor_open(
     handle: *mut MoraineCatalogHandle,
     table_kind: i32,
     table_id: u64,
     live_bound: u64,
+    columns: *const u64,
+    columns_len: usize,
     out: *mut *mut MoraineMetadataCursor,
     probe: MoraineInterruptProbe,
     probe_ctx: *mut c_void,
@@ -148,16 +153,19 @@ pub unsafe extern "C" fn moraine_metadata_cursor_open(
         let handle = unsafe { borrow(handle, "handle") }?;
         let kind = TableKind::try_from(table_kind)
             .map_err(|_| AbiError::invalid_argument("unknown metadata kind"))?;
+        // SAFETY: caller contract — `columns` is readable for its length.
+        let columns = unsafe { borrow_slice(columns, columns_len, "columns") }?;
         // SAFETY: the caller supplies the callback and context lifetime.
         let cursor = unsafe {
             handle.block_on_cancellable(
                 probe,
                 probe_ctx,
-                MetadataCursor::open(
+                MetadataCursor::open_for_columns(
                     handle.catalog.reads(),
                     kind,
                     (table_id != u64::MAX).then_some(table_id),
                     (live_bound != u64::MAX).then_some(live_bound),
+                    columns,
                 ),
             )
         }?;
@@ -1059,6 +1067,8 @@ mod tests {
                     10,
                     u64::MAX,
                     u64::MAX,
+                    ptr::null(),
+                    0,
                     &raw mut cursor,
                     None,
                     ptr::null_mut(),
@@ -1116,6 +1126,8 @@ mod tests {
                         10,
                         u64::MAX,
                         u64::MAX,
+                        ptr::null(),
+                        0,
                         &raw mut cursor,
                         None,
                         ptr::null_mut(),

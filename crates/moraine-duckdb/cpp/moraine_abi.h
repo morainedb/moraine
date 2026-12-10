@@ -3505,15 +3505,20 @@ int32_t moraine_metadata_cursor_at_snapshot(struct MoraineMetadataCursor *cursor
                                             struct MoraineError *err);
 
 // Opens a fixed metadata scan; `u64::MAX` means no table or live bound. For
-// the snapshot kinds the bound is the first snapshot id read.
+// the snapshot kinds the bound is the first snapshot id read. `columns`
+// scopes a file-column-stats scan to those column field ids, and an empty
+// list reads every column; any other kind refuses a non-empty list.
 //
 // # Safety
-// `handle` must be live; `out` writable; `err` null or writable. The probe
-// must be callable with its context from any thread during this call.
+// `handle` must be live; `out` writable; `err` null or writable; `columns`
+// null only with a zero length, else readable for `columns_len` ids. The
+// probe must be callable with its context from any thread during this call.
 int32_t moraine_metadata_cursor_open(struct MoraineCatalogHandle *handle,
                                      int32_t table_kind,
                                      uint64_t table_id,
                                      uint64_t live_bound,
+                                     const uint64_t *columns,
+                                     size_t columns_len,
                                      struct MoraineMetadataCursor **out,
                                      MoraineInterruptProbe probe,
                                      void *probe_ctx,

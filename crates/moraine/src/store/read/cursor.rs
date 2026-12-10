@@ -11,12 +11,47 @@ use crate::{
     store::{
         handle::{OwnedReadHandle, ReadHandle, ScanIterator, ScanOrder, ScanShape},
         key::{
-            EntityKey, Key, current_entity_kind_prefix, current_gc_file_prefix,
+            CurrentKey, EntityKey, Key, current_entity_kind_prefix, current_gc_file_prefix,
             current_table_prefix, history_entity_kind_prefix, history_entity_prefix,
             history_table_prefix,
         },
     },
 };
+
+/// The columns a file-column-stats scan keeps, sorted. An empty scope keeps
+/// every column; any other scope drops a record before its value is decoded.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ColumnScope(Vec<u64>);
+
+impl ColumnScope {
+    pub(crate) fn new(columns: &[u64]) -> Self {
+        let mut columns = columns.to_vec();
+        columns.sort_unstable();
+        columns.dedup();
+        Self(columns)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Whether `key` names a column this scope drops. Only a file-column-stats
+    /// key carries a column a scan can skip on; every other key is kept.
+    fn drops(&self, key: &Key) -> bool {
+        match key {
+            Key::Current(CurrentKey::Entity(EntityKey::FileColumnStats { column_id, .. })) => {
+                self.drops_column(*column_id)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether this scope drops `column_id`, for a reader holding a decoded
+    /// record rather than the key it was stored under.
+    pub(crate) fn drops_column(&self, column_id: u64) -> bool {
+        !self.0.is_empty() && self.0.binary_search(&column_id).is_err()
+    }
+}
 
 /// One kind's current records followed by its ended records, in key order.
 pub(crate) struct EntityCursor<'a> {
@@ -33,6 +68,7 @@ struct CursorState {
     visited: usize,
     latest_only: bool,
     previous_history_entity: Option<EntityKey>,
+    columns: ColumnScope,
 }
 
 impl<'a> EntityCursor<'a> {
@@ -72,6 +108,13 @@ impl OwnedEntityCursor {
         Ok(Self { handle, state })
     }
 
+    /// Restricts this scan to one column scope, dropping the records of
+    /// every other column before they are decoded.
+    pub(crate) fn for_columns(mut self, columns: ColumnScope) -> Self {
+        self.state.columns = columns;
+        self
+    }
+
     /// Reads one entity's current record and optional history range.
     pub(crate) async fn open_entity(
         handle: OwnedReadHandle,
@@ -98,6 +141,7 @@ impl OwnedEntityCursor {
                 visited: 0,
                 latest_only: false,
                 previous_history_entity: None,
+                columns: ColumnScope::default(),
             },
         })
     }
@@ -136,6 +180,7 @@ impl OwnedEntityCursor {
                 visited: 0,
                 latest_only: false,
                 previous_history_entity: None,
+                columns: ColumnScope::default(),
             },
         })
     }
@@ -270,13 +315,17 @@ impl CursorState {
             visited: 0,
             latest_only: false,
             previous_history_entity: None,
+            columns: ColumnScope::default(),
         })
     }
 
-    /// Whether `key` belongs to a file a predicate excluded. A record of
-    /// another kind is never dropped: the set names files, and a scan
-    /// without one drops nothing.
+    /// Whether `key` belongs to a file a predicate excluded or to a column
+    /// outside the scan's scope. The set names files, so a record of another
+    /// kind is never dropped by it; a scan without either drops nothing.
     fn drops(&self, key: &Key) -> bool {
+        if self.columns.drops(key) {
+            return true;
+        }
         let Some(excluded) = &self.excluded else {
             return false;
         };

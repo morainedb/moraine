@@ -32,13 +32,13 @@ void MoraineMetadataManager::VisitFiles(duckdb::DuckLakeTableEntry &table, duckd
 	              [&](const Row &row) { deletions.emplace(Number(row, 4), row); });
 	MetadataFileFilters selection(filters);
 	duckdb::unordered_map<duckdb::idx_t, duckdb::unordered_map<duckdb::idx_t, Row>> statistics;
-	if (filters) {
-		VisitMetadata("ducklake_file_column_stats", duckdb::optional_idx(), table_id, [&](const Row &row) {
-			auto column = Number(row, 2);
-			if (selection.NeedsColumn(column)) {
-				statistics[Number(row, 0)].emplace(column, row);
-			}
-		});
+	// The scan reads only the columns the filters name, so the rows of every
+	// other column are never decoded or built.
+	auto needed = selection.NeededColumns();
+	if (filters && !needed.empty()) {
+		VisitMetadata(
+		    "ducklake_file_column_stats", duckdb::optional_idx(), table_id,
+		    [&](const Row &row) { statistics[Number(row, 0)].emplace(Number(row, 2), row); }, false, &needed);
 	}
 	MetadataBucketFilters buckets(*transaction.GetConnection().context, table, filters);
 	duckdb::unordered_map<duckdb::idx_t, duckdb::map<duckdb::idx_t, duckdb::Value>> partitions;

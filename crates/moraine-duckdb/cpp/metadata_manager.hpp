@@ -276,7 +276,7 @@ private:
 	const MetadataTableSpec &MetadataSpec(const char *name);
 	void VisitMetadata(const char *name, duckdb::optional_idx snapshot, uint64_t scope,
 	                   const std::function<void(const std::vector<duckdb::Value> &)> &visit,
-	                   bool schema_history = false);
+	                   bool schema_history = false, const std::vector<uint64_t> *columns = nullptr);
 	void VisitCatalogMetadata(const char *name, duckdb::idx_t snapshot, uint64_t scope,
 	                          const std::function<void(const std::vector<duckdb::Value> &)> &visit);
 	void
