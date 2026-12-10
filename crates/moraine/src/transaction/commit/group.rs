@@ -524,16 +524,18 @@ impl Coalescer {
         }
     }
 
-    /// Waits until no batch is in flight and no snapshot-preserving commit
-    /// holds the slot, and returns the lock on the forming batch. Callers
-    /// are admitted one at a time.
+    /// Admits a writer to the forming batch: waits until no batch is in flight
+    /// and no [`admit_exclusive`](Self::admit_exclusive) holds the slot, then
+    /// returns the lock on it. Callers are admitted one at a time.
     async fn admit(&self) -> MutexGuard<'_, Shared> {
         self.admit_once_idle(true).await
     }
 
-    /// As [`admit`](Self::admit), optionally ignoring the holds: the commit
-    /// taking a hold waits out a batch in flight without waiting on its own
-    /// hold.
+    /// The wait shared by [`admit`](Self::admit) and
+    /// [`admit_exclusive`](Self::admit_exclusive): returns the forming-batch
+    /// lock once the slot is idle. `yield_to_holds` also waits out an
+    /// exclusive admission; the exclusive caller passes `false`, since it
+    /// waits out only a batch in flight and not its own hold.
     async fn admit_once_idle(&self, yield_to_holds: bool) -> MutexGuard<'_, Shared> {
         loop {
             // Subscribed before the slot is read: a flight that ends in
@@ -550,10 +552,11 @@ impl Coalescer {
         }
     }
 
-    /// Holds the slot against writer batches until the returned guard drops,
-    /// sealing and landing any forming batch first so a writer lands ahead of
-    /// the hold rather than racing the head stamp it writes.
-    pub(crate) async fn hold_submissions(self: &Arc<Self>) -> SubmissionHold {
+    /// Admits one commit exclusively, holding the slot against writer batches
+    /// until the returned guard drops and sealing and landing any forming
+    /// batch first so a writer lands ahead of it rather than racing the head
+    /// stamp it writes.
+    pub(crate) async fn admit_exclusive(self: &Arc<Self>) -> SubmissionHold {
         // Counted into a guard before the wait, so a cancelled acquisition
         // still releases the count rather than blocking writers forever.
         // Arriving writers stop at admission rather than racing for the slot

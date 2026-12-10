@@ -121,7 +121,7 @@ where
         // Held from before the session opens, so no writer batch lands
         // between the view this attempt plans against and the stamp that
         // preserves it. The landing drops it once the write is visible.
-        let hold = reporting_phase("hold", commits.hold_submissions()).await;
+        let hold = reporting_phase("hold", commits.admit_exclusive()).await;
         let session = Arc::new(store.begin_commit_session().await?);
 
         let phase_started = Instant::now();
