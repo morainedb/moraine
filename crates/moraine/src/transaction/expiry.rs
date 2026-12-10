@@ -22,7 +22,7 @@ use crate::{
         value,
     },
     transaction::{
-        commit::{self, HeadPreservingAttempt, StagedWrite},
+        commit::{self, SnapshotPreservingAttempt, StagedWrite},
         inline::writes,
     },
 };
@@ -59,7 +59,7 @@ type DeadTables = BTreeMap<u64, Vec<Option<u64>>>;
 /// [`Error::Constraint`] when `snapshots` names the head; a read error
 /// otherwise.
 pub(crate) async fn plan_expiry(
-    attempt: &HeadPreservingAttempt<'_>,
+    attempt: &SnapshotPreservingAttempt<'_>,
     projections: &std::sync::RwLock<ProjectionCache>,
     snapshots: &[u64],
 ) -> Result<(Vec<StagedWrite>, ExpiryReport)> {
@@ -167,7 +167,7 @@ fn version_key(entity: EntityKey, end_snapshot: Option<u64>) -> Key {
 
 /// One expiry's walk of the catalog, accumulating the writes it decides on.
 struct Expiry<'a> {
-    attempt: &'a HeadPreservingAttempt<'a>,
+    attempt: &'a SnapshotPreservingAttempt<'a>,
     projections: &'a std::sync::RwLock<ProjectionCache>,
     writes: Vec<StagedWrite>,
     /// Data files hard-deleted, whose inlined deletions go with them.

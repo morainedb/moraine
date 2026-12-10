@@ -12,7 +12,7 @@ or `skipped` steps. Failures remain in history without advancing progress.
 A bounded successful pass may advance its examined boundary while leaving
 `work_pending`; that flag requires another pass even without new commits.
 
-The report and progress update land in one head-preserving commit. Conflict
+The report and progress update land in one snapshot-preserving commit. Conflict
 retries reread both records. A completion replaces progress only when its
 captured batch sequence is newer, so overlapping or delayed completions
 cannot regress coverage. A boundary beyond the recording head is rejected.

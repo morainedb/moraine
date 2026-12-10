@@ -1,4 +1,4 @@
-//! Maintenance requests land head-preserving.
+//! Maintenance requests land snapshot-preserving.
 
 use super::*;
 use crate::catalog::NameMappingDef;

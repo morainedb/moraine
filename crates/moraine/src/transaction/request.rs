@@ -394,7 +394,7 @@ pub enum RequestOperation {
 }
 
 impl RequestOperation {
-    /// Whether this operation lands head-preserving, outside the replayed
+    /// Whether this operation lands snapshot-preserving, outside the replayed
     /// verb path.
     #[must_use]
     pub fn is_maintenance(&self) -> bool {
@@ -426,8 +426,8 @@ pub struct CommitRequest {
 }
 
 impl CommitRequest {
-    /// Whether every operation is maintenance, which commits head-preserving
-    /// outside the replayed verb path.
+    /// Whether every operation is maintenance, which commits
+    /// snapshot-preserving outside the replayed verb path.
     ///
     /// # Errors
     ///
