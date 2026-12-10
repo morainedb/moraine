@@ -973,6 +973,55 @@ mod tests {
         assert_eq!(read, vec![files[1].get()]);
     }
 
+    /// A pruned scan served from a held list drops the files a store read
+    /// would drop: the list carries every file record, so the exclusion is
+    /// applied on replay rather than by the cursor it replaces.
+    #[tokio::test]
+    async fn a_replayed_pruned_cursor_skips_the_files_outside_its_range() {
+        let catalog = Catalog::open(
+            Arc::new(object_store::memory::InMemory::new()),
+            CatalogOptions::default(),
+        )
+        .await
+        .unwrap();
+        let (table, column, files) =
+            crate::transaction::fixtures::seed_column_ranges(&catalog, &[(0, 9), (20, 29)]).await;
+
+        // Only a table-scoped scan that reads to the end at the head fills
+        // a list, so read one out before the pruned scan replays it.
+        let mut warm = MetadataCursor::open(&catalog, TableKind::DataFile, Some(table.get()), None)
+            .await
+            .unwrap();
+        loop {
+            if warm.data_files().await.unwrap().records.is_empty() {
+                break;
+            }
+        }
+
+        let ranges = [ColumnRange {
+            column_id: column.get(),
+            lower: Some("20".into()),
+            upper: Some("25".into()),
+        }];
+        let mut cursor =
+            MetadataCursor::open_pruned(&catalog, TableKind::DataFile, table.get(), None, &ranges)
+                .await
+                .unwrap();
+        assert!(
+            matches!(cursor.source, MetadataSource::Replayed { .. }),
+            "the warmed list should serve the pruned scan"
+        );
+        let mut read = Vec::new();
+        loop {
+            let page = cursor.data_files().await.unwrap();
+            if page.records.is_empty() {
+                break;
+            }
+            read.extend(page.records.iter().map(|row| row.data_file_id));
+        }
+        assert_eq!(read, vec![files[1].get()]);
+    }
+
     #[tokio::test]
     async fn table_scope_reads_current_and_ended_versions_only() {
         let catalog = Catalog::open(
