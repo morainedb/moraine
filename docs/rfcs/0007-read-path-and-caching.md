@@ -541,6 +541,40 @@ publishers of one file are serialized on its key. Publishing neither reads nor
 fills the summary caches, so a backfill does not evict the working set of the
 process running it.
 
+## Pruning files by recorded bounds
+
+`exclude_files(table_id, columns)` returns the data file ids the `file_bound`
+entries of [the storage format](0001-storage-format.md) rule out for a set of
+per-column ranges: per column, a scan of `bound/high` below the range's lower
+bound and a scan of `bound/low` above its upper bound, each side skipped when
+that side of the predicate is open. Predicates hold together, so one column
+excluding a file is enough and their union is the answer. The bounds arrive as
+canonical bytes, so each scan is a byte comparison against stored bytes and
+nothing is interpreted at read time. The excluded set holds its file ids under
+working memory.
+
+The entries answer which files cannot match rather than which can. Both
+framings read the same keys, but only exclusion is safe while the index is
+incomplete: a file it never recorded is never in the excluded set, where a
+selection scan would have to know that every live file carries a key. A file
+with no key for a column is never excluded on it, so an absent, unparseable,
+or unsupported bound costs pruning rather than correctness, and no
+completeness state is kept.
+
+A metadata cursor opened with a set of per-column ranges computes that set
+once and then skips the records of excluded files by key, before reserving
+memory for a value or decoding one. Only the file-keyed kinds narrow — the
+data file list and the file statistics — and a record of any other kind passes
+through. A scan served from a held file list applies the same exclusion on
+replay, so what it yields does not depend on where it read from.
+
+The extension derives each column's range from the scan's pushed-down
+filters, the same information it evaluates against the statistics afterwards,
+and only from a filter it can express as a closed or half-open range on one
+column; everything else contributes no bound. The statistics the surviving
+files return still decide the result, so the entries can only make a scan read
+less.
+
 ## Working memory
 
 Cache allowances bound retention. The working budget, default 1 GiB, is a
@@ -898,6 +932,14 @@ dedicated harnesses. Measurement commands and results belong in
 - `store::value::tests::measure_decoding_and_shared_reuse` measures synchronous
   thread CPU and allocations for decode, deep clone, and shared ownership,
   excluding I/O.
+- A predicate excludes every file whose recorded range misses it and no file
+  whose range meets it, over open and closed sides alike, and a pruned cursor
+  returns neither an excluded file's record nor its statistics while returning
+  every file it may match. A scan replaying a held list excludes the files a
+  store read excludes.
+- A rewritten statistics row retires the bound entry it replaces, so the stale
+  range excludes nothing, and a retyped column keeps no entry of the old
+  type.
 
 ## Alternatives
 
@@ -907,6 +949,12 @@ dedicated harnesses. Measurement commands and results belong in
 - **A fixed metadata slot.** Rejected: a fixed fifth of the budget was both
   floor and ceiling, so holding a large store's filters meant inflating the
   whole budget. Eviction priority lets idle metadata space go to blocks.
+- **Interpret the file statistics at read time.** Compare each file's
+  statistics strings against the predicate as the records stream past, with no
+  derived keys. It needs no keyspace and no write amplification, but it reads
+  and decodes every statistics row to decide, which is the cost the bound
+  entries exist to remove, and it puts the type-by-type comparison on the read
+  path for every row rather than once per file at commit.
 - **Retained decoded catalog maps.** Rejected as a whole-catalog map: memory
   proportional to catalog size, duplicating the block cache's reuse layer.
   Kept for one shape, a table's file list, where the measurement carried the

@@ -60,6 +60,7 @@ A commit lands a set of staged catalog mutations in one batch:
 | Entity records | New versions into `current`. An ended version deletes its `current` key and writes its `history` key. |
 | Inline records | Inlined inserts, inlined deletes, and file deletes, in the same batch as their metadata. |
 | Table statistics | The advanced `next_row_id` and merged column statistics per touched table. |
+| Derived entries | The directory and bound keys the staged records imply: a new or changed record puts its keys and deletes those of the record it replaces, and a retired record deletes its keys. |
 | Snapshot record | Snapshot `N+1`: advanced global counters, `schema_version`, `changes_made`, and the moraine-internal conflict fields. |
 | Head pointer | `snapshot_id` and `batch_seq`. |
 
@@ -75,6 +76,19 @@ before the write is sequenced, and its detection state is in-process. That is
 sufficient because the topology admits one writer process. Cross-process
 safety is carried by fencing. The key layout is specified in [the storage
 format](0001-storage-format.md).
+
+Staging a file's bound keys reads the column's type, since that decides how the
+bound text encodes. A type written in the same commit wins over the stored
+record, so a table created and loaded in one commit keys its bounds, while the
+stored type is what the keys being replaced were written under. A column no
+record describes, the reserved row-id field among them, keys nothing. A commit
+that gives a column a new type retires every bound entry of that column: the
+entries hold text in the old type's order, which the new type does not read,
+and the statistics rows are not rewritten, so there is nothing to re-derive
+them from; pruning on that column resumes as its files turn over. A store below
+the format holding the subspace stages no bound keys at all, since an older
+binary writing statistics would leave an entry standing for a bound it had
+replaced, and a stale entry is the one way the index can drop a row.
 
 ## Conflict detection
 

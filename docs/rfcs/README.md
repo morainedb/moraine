@@ -42,8 +42,6 @@ Rust embedders.
   catalog and flushed to Parquet
 - [Equality and range indexes](0009-equality-indexes.md) — index entries,
   canonical encoding, builds, lookups
-- [File bound index](0015-file-bound-index.md) — per-file column ranges a
-  scan excludes files by without reading their statistics
 
 ### Reads and durability
 
