@@ -89,7 +89,7 @@ live with the owning document.
 | `FLUSH_INTERVAL_MS` | `CatalogOptions::flush_interval`, zero maps to continuous flush | 100 |
 | `FLUSH_ON_COMMIT` | `CatalogOptions::flush_on_commit` | `false` |
 | `READER_POLL_INTERVAL_MS` | `CatalogOptions::reader_poll_interval` | 10000 |
-| `STORAGE_TIMEOUT_MS` | the handle's `StorageWatch`, see [the read path](0007-read-path-and-caching.md#the-statements-storage-timeout); zero waits without bound | 120000 |
+| `STORAGE_TIMEOUT_MS` | the handle's `StorageWatch`, see [the read path](0007-read-path-and-caching.md#cancellation-and-the-statements-storage-timeout); zero waits without bound | 120000 |
 | `CHECKPOINT` | `CatalogOptions::checkpoint`, read-only attach only | unset |
 | `CACHE_DIR`, `CACHE_SIZE`, `CACHE_MEMORY`, `CACHE_PARQUET_PERCENT` | the cache settings below, which these stand in for on the first attach; accepted for existing attaches | the settings |
 | `CACHE_PUTS` | `CatalogOptions::cache_puts` | `true` |
@@ -566,7 +566,7 @@ non-cancellable. `block_on_cancellable_within` races the core future in a
 interrupt wins a tie. A third branch polls the handle's `StorageWatch` on the
 same tick and reports `STORAGE_UNAVAILABLE` once the attach's stores have
 answered nothing for its timeout, as
-[the read path](0007-read-path-and-caching.md#the-statements-storage-timeout)
+[the read path](0007-read-path-and-caching.md#cancellation-and-the-statements-storage-timeout)
 specifies. A fourth, `STATEMENT_DEADLINE` of one hour, reports `INTERRUPTED` for
 a call that outruns it. The probe is per call, so one connection's interrupt
 cannot cancel another's query on the same handle. The signal is level-triggered
