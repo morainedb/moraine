@@ -135,6 +135,7 @@ It has no lifecycle and no `history` mirror.
 | `index` | `Unique { index_id, key }` or `Multi { index_id, key, row_id }` | Equality-index entries. A unique entry's value is the holding row id. A multi entry's value is empty |
 | `name` | `kind, parent, name, entity_id` | Empty value. `kind` 0 is a schema with `parent` 0. `kind` 1 is a table with `parent` its schema id |
 | `delete_target` | `table_id, data_file_id, delete_file_id` | Empty value. A `(table_id, data_file_id)` prefix lists the current delete files targeting one data file |
+| `bound/low`, `bound/high` | `table_id, column_id, canon(bound), data_file_id` | Empty value. One data file's lowest and highest value of one column, in canonical order, for the pruning of [the file bound index](0015-file-bound-index.md) |
 | `orphan_deletion` | `path` | Empty value. Reserves an object identity permanently; the empty path marks that reservations exist |
 
 From format 14, every schema change in a surviving snapshot has a dedicated
@@ -149,10 +150,16 @@ snapshot has expired. It processes snapshots in key order, at most 256 per
 step, stopping after a snapshot when staged writes reach 1 MiB. Each step
 commits its keys and last snapshot key together. The format advances only
 after the whole scan finishes, so an interrupted migration resumes safely.
-New catalogs bootstrap at format 14. Existing catalogs use
+Format 15 adds the `bound/low` and `bound/high` subspaces, and its
+`14 → 15` migration derives their keys from every standing
+`current/file_column_stats` row, at most 256 rows per step and stopping at
+1 MiB of staged writes. A store below it writes no bound keys at all, since an
+older writer would leave an entry standing for a bound it had replaced.
+
+New catalogs bootstrap at the newest format. Existing catalogs use
 `Catalog::migrate` or `moraine_migrate('<path>')` explicitly; ordinary opens,
-including read-only opens, retain the legacy path until then. Older binaries
-whose maximum format is 13 refuse migrated catalogs.
+including read-only opens, retain the legacy path until then. A binary whose
+maximum format predates a migrated catalog refuses it.
 
 The `name` and `delete_target` subspaces are directories over `current`. The
 commit that changes a current schema, table, or delete file deletes the old

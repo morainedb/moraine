@@ -70,12 +70,15 @@ pub(crate) const FORMAT_WITH_DELETE_TARGETS: u64 = 12;
 pub(crate) const FORMAT_WITH_ORPHAN_DELETION: u64 = 13;
 /// Every snapshot schema change has a dedicated schema-version record.
 pub(crate) const FORMAT_WITH_COMPLETE_SCHEMA_VERSIONS: u64 = 14;
+/// A data file's lowest and highest value of a column are keyed in their
+/// own order, for scans that exclude files without reading statistics.
+pub(crate) const FORMAT_WITH_FILE_BOUNDS: u64 = 15;
 
 /// The lowest format this binary reads directly; a store below it must be
 /// migrated up first. Rises only when a format rewrites the keyspace.
 pub(crate) const MIN_FORMAT_VERSION: u64 = FORMAT_WITH_INLINE_TOMBSTONE_HISTORY;
 /// The highest format this binary understands.
-pub(crate) const MAX_FORMAT_VERSION: u64 = FORMAT_WITH_COMPLETE_SCHEMA_VERSIONS;
+pub(crate) const MAX_FORMAT_VERSION: u64 = FORMAT_WITH_FILE_BOUNDS;
 
 /// Bounded internal retries before a benign race is reported as a
 /// conflict.
@@ -1657,7 +1660,8 @@ pub(crate) async fn stage_writes_on(
     let mut staged = super::names::stage(session, writes).await?;
     staged.0 = staged
         .0
-        .saturating_add(super::file_targets::stage(session, writes).await?.0);
+        .saturating_add(super::file_targets::stage(session, writes).await?.0)
+        .saturating_add(super::file_bounds::stage(session, writes).await?.0);
     for (key, write) in writes {
         staged.add(key.len(), write.as_ref().map_or(0, Vec::len));
         match write {

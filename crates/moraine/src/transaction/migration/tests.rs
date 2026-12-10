@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+mod file_bound_backfill;
 mod schema_version_backfill;
 mod tombstone_rewrite;
 

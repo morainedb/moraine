@@ -1,7 +1,10 @@
 //! Incremental entity reads at a caller-owned read point.
 
+use std::sync::Arc;
+
 use super::{
     EntityRecord, EntityRecordKind, Versions, decode_current_record, decode_history_record,
+    file_bounds::ExcludedFiles,
 };
 use crate::{
     Error, MemoryReservation, Result,
@@ -23,6 +26,7 @@ pub(crate) struct EntityCursor<'a> {
 
 struct CursorState {
     iterator: ScanIterator,
+    excluded: Option<Arc<ExcludedFiles>>,
     history: Option<Vec<u8>>,
     historical: bool,
     shape: ScanShape,
@@ -86,6 +90,7 @@ impl OwnedEntityCursor {
             handle,
             state: CursorState {
                 iterator,
+                excluded: None,
                 history: (versions == Versions::LiveAndEnded)
                     .then(|| history_entity_prefix(entity)),
                 historical: false,
@@ -124,6 +129,7 @@ impl OwnedEntityCursor {
             handle,
             state: CursorState {
                 iterator,
+                excluded: None,
                 history: None,
                 historical: true,
                 shape: ScanShape::bounded().reuse_only(),
@@ -150,6 +156,13 @@ impl OwnedEntityCursor {
         .await?;
         cursor.state.latest_only = true;
         Ok(cursor)
+    }
+
+    /// Skips the records of data files a predicate excluded. Records of
+    /// other kinds are unaffected.
+    pub(crate) fn excluding(mut self, files: Arc<ExcludedFiles>) -> Self {
+        self.state.excluded = Some(files);
+        self
     }
 
     pub(crate) async fn next(&mut self) -> Result<Option<crate::memory::Reserved<EntityRecord>>> {
@@ -250,6 +263,7 @@ impl CursorState {
         let iterator = handle.scan_prefix(current, .., shape).await?;
         Ok(Self {
             iterator,
+            excluded: None,
             history,
             historical: false,
             shape,
@@ -257,6 +271,23 @@ impl CursorState {
             latest_only: false,
             previous_history_entity: None,
         })
+    }
+
+    /// Whether `key` belongs to a file a predicate excluded. A record of
+    /// another kind is never dropped: the set names files, and a scan
+    /// without one drops nothing.
+    fn drops(&self, key: &Key) -> bool {
+        let Some(excluded) = &self.excluded else {
+            return false;
+        };
+        let entity = match key {
+            Key::Current(crate::store::key::CurrentKey::Entity(entity)) => *entity,
+            Key::History(history) => history.entity,
+            _ => return false,
+        };
+        entity
+            .data_file()
+            .is_some_and(|data_file_id| excluded.holds(data_file_id))
     }
 
     /// Decodes one record, retaining its estimated working allowance.
@@ -299,13 +330,16 @@ impl CursorState {
                         Error::Corruption("history parent disappeared within a fixed read".into())
                     })?;
                 }
+                let key = Key::decode(&entry.key)?;
+                if self.drops(&key) {
+                    continue;
+                }
                 let memory = MemoryReservation::reserve(
                     (entry.key.len() as u64)
                         .saturating_add(entry.value.len() as u64)
                         .saturating_mul(2)
                         .saturating_add(super::RECORD_BYTES),
                 )?;
-                let key = Key::decode(&entry.key)?;
                 let record = if self.historical {
                     decode_history_record(key, &entry.value)?
                 } else {

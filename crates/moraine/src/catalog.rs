@@ -4,6 +4,7 @@
 //! [`crate::transaction`] drives it.
 
 mod census;
+pub(crate) mod file_bounds;
 mod handle;
 
 pub(crate) use handle::{
