@@ -50,9 +50,9 @@ revision. The build and wire-contract tests validate the resulting pair.
    answered from it. Asked first, it cost a request of its own in every
    transaction, which the server answered with the table's complete file list.
    The client now asks for the inlined rows of whole columns: a scan finds them
-   by column name, and with only the struct fields of another scan it missed
-   the inlined rows. Upstream: duckdb/ducklake#2028 and #2029; the patch can be dropped once a
-   DuckLake release has the fix.
+   by column name, and with only the struct fields of another scan it missed the
+   inlined rows. Upstream: duckdb/ducklake#2028 and #2029; the patch can be
+   dropped once a DuckLake release has the fix.
 
 The series is applied in one `git apply` invocation rather than one per file.
 
