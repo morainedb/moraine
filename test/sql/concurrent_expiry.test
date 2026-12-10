@@ -14,9 +14,10 @@
 # would hang.
 #
 # The answer is that it does not. Expiry completes against the backlog with
-# `con1`'s transaction open, the snapshot count collapses, and `con1` is told
-# it lost by DuckLake's own conflict path rather than waiting on a lock nobody
-# will release. A later expiry still runs, so no earlier one left the slot
+# `con1`'s transaction open and the snapshot count collapses. `con1` then
+# commits cleanly behind it: expiry moved only the head's batch count and
+# minted no snapshot, and the held insert is data-only, so nothing expiry did
+# invalidates it. A later expiry still runs, so no earlier one left the slot
 # held.
 #
 # What this file does *not* test is the dynamic race the exclusive take was
@@ -92,20 +93,17 @@ SELECT (count(*) < 32)::INT FROM ducklake_snapshots('lake');
 ----
 1
 
-# con1 gets a conflict, not a hang and not corruption: expiry altered the
-# table it was inserting into, and DuckLake says exactly that in the
-# retryable language its own writers understand.
-statement error con1
+# The held writer commits cleanly, neither hung nor conflicted: expiry
+# changed no snapshot the insert depends on, so DuckLake has nothing to
+# retry.
+statement ok con1
 COMMIT;
-----
-Transaction conflict
 
-# con1's rows are gone with its conflicted transaction; the 32 seed rows
-# stand.
+# con1's row landed behind expiry alongside the 32 seed rows.
 query I
 SELECT count(*) FROM lake.main.t;
 ----
-32
+33
 
 # A later expiry still runs, so no earlier one left the slot held.
 statement ok con2
