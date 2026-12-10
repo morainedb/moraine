@@ -566,7 +566,9 @@ once and then skips the records of excluded files by key, before reserving
 memory for a value or decoding one. Only the file-keyed kinds narrow — the
 data file list and the file statistics — and a record of any other kind passes
 through. A scan served from a held file list applies the same exclusion on
-replay, so what it yields does not depend on where it read from.
+replay, so what it yields does not depend on where it read from. A pruned
+scan reading the store holds no list of what it read: it read a subset, and
+holding it would answer a later scan without the records its ranges dropped.
 
 The extension derives each column's range from the scan's pushed-down
 filters, the same information it evaluates against the statistics afterwards,
@@ -936,7 +938,8 @@ dedicated harnesses. Measurement commands and results belong in
   whose range meets it, over open and closed sides alike, and a pruned cursor
   returns neither an excluded file's record nor its statistics while returning
   every file it may match. A scan replaying a held list excludes the files a
-  store read excludes.
+  store read excludes, and a pruned scan over the store leaves no list
+  behind, so a later full scan still reads every file.
 - A rewritten statistics row retires the bound entry it replaces, so the stale
   range excludes nothing, and a retyped column keeps no entry of the old
   type.

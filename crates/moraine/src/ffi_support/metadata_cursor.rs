@@ -348,7 +348,7 @@ impl MetadataCursor {
         excluded: Option<Arc<ExcludedFiles>>,
     ) -> Result<Self> {
         let scope = catalog.index_read_scope().await?.reads().clone();
-        let (mut source, filling) = open_source(
+        let (mut source, mut filling) = open_source(
             &scope,
             scope.owned_read_handle(),
             table,
@@ -358,6 +358,9 @@ impl MetadataCursor {
         .await?;
         if let Some(excluded) = &excluded {
             source = source.exclude(Arc::clone(excluded));
+            // What a narrowed scan reads is not the table's list: holding it
+            // would answer a later scan without the records this range drops.
+            filling = None;
         }
         Ok(Self {
             table,
@@ -1020,6 +1023,57 @@ mod tests {
             read.extend(page.records.iter().map(|row| row.data_file_id));
         }
         assert_eq!(read, vec![files[1].get()]);
+    }
+
+    /// A pruned scan holds no list of what it read: it read a subset, which
+    /// would answer a later full scan without the files its range dropped.
+    #[tokio::test]
+    async fn a_pruned_cursor_holds_no_list_of_the_files_it_read() {
+        let catalog = Catalog::open(
+            Arc::new(object_store::memory::InMemory::new()),
+            CatalogOptions::default(),
+        )
+        .await
+        .unwrap();
+        let (table, column, files) =
+            crate::transaction::fixtures::seed_column_ranges(&catalog, &[(0, 9), (20, 29)]).await;
+        let ranges = [ColumnRange {
+            column_id: column.get(),
+            lower: Some("20".into()),
+            upper: Some("25".into()),
+        }];
+
+        let mut pruned =
+            MetadataCursor::open_pruned(&catalog, TableKind::DataFile, table.get(), None, &ranges)
+                .await
+                .unwrap();
+        assert!(
+            matches!(pruned.source, MetadataSource::Entities(_)),
+            "a cold pruned scan reads the store"
+        );
+        loop {
+            if pruned.data_files().await.unwrap().records.is_empty() {
+                break;
+            }
+        }
+
+        let mut every =
+            MetadataCursor::open(&catalog, TableKind::DataFile, Some(table.get()), None)
+                .await
+                .unwrap();
+        let mut read = Vec::new();
+        loop {
+            let page = every.data_files().await.unwrap();
+            if page.records.is_empty() {
+                break;
+            }
+            read.extend(page.records.iter().map(|row| row.data_file_id));
+        }
+        assert_eq!(
+            read,
+            files.iter().map(|file| file.get()).collect::<Vec<_>>(),
+            "every file is read after a pruned scan"
+        );
     }
 
     #[tokio::test]
