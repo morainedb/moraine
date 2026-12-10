@@ -36,6 +36,14 @@ revision. The build and wire-contract tests validate the resulting pair.
    a reader never opens a dense file's footer to learn its ids follow from
    `row_id_start`.
 
+5. `0016-fix-rebind-prepared-statements-after-schema-reload.patch` gives each
+   loaded schema cache entry its own catalog version and has a transaction keep
+   the entry it first pinned for a schema version. A prepared plan holds
+   pointers into the entries of the schema it was bound to; when a commit
+   evicted that schema and a lookup loaded the same version again, DuckDB kept
+   the plan because the version was unchanged, and it ran on freed entries.
+   Reloading now changes the catalog version, so the plan is bound again.
+
 The series is applied in one `git apply` invocation rather than one per file.
 
 The series is pinned to the explicit DuckLake revision paired with each

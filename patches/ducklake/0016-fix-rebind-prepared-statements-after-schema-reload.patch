@@ -1,0 +1,168 @@
+diff --git a/src/include/storage/ducklake_catalog.hpp b/src/include/storage/ducklake_catalog.hpp
+index e062888..d208cac 100644
+--- a/src/include/storage/ducklake_catalog.hpp
++++ b/src/include/storage/ducklake_catalog.hpp
+@@ -114,11 +114,13 @@ struct DuckLakeTableRecordCountCacheEntry : public ObjectCacheEntry {
+
+ //! Cache entry for a DuckLake schema version
+ struct DuckLakeSchemaCacheEntry : public ObjectCacheEntry {
+-	explicit DuckLakeSchemaCacheEntry(unique_ptr<DuckLakeCatalogSet> catalog_set_p)
+-	    : catalog_set(std::move(*catalog_set_p)) {
++	DuckLakeSchemaCacheEntry(unique_ptr<DuckLakeCatalogSet> catalog_set_p, idx_t catalog_version_p)
++	    : catalog_set(std::move(*catalog_set_p)), catalog_version(catalog_version_p) {
+ 	}
+
+ 	DuckLakeCatalogSet catalog_set;
++	//! Unique per load, so plans bound to an evicted and reloaded schema version are re-bound
++	const idx_t catalog_version;
+
+ 	static string ObjectType() {
+ 		return "ducklake_schema";
+@@ -148,14 +150,17 @@ struct DuckLakeAttachedCatalogs : public ObjectCacheEntry {
+ //! Holds pins on DuckLake schema cache entries, keeping them alive while they are still referenced.
+ class DuckLakeSchemaPinState {
+ public:
+-	void Pin(shared_ptr<DuckLakeSchemaCacheEntry> entry);
++	//! The entry pinned for the cache key, if any
++	shared_ptr<DuckLakeSchemaCacheEntry> Get(const string &key);
++	//! Pins the entry for the cache key, returning the entry that was already pinned for it if there is one
++	shared_ptr<DuckLakeSchemaCacheEntry> Pin(const string &key, shared_ptr<DuckLakeSchemaCacheEntry> entry);
+ 	//! Clear all pinned schema cache entries for this pin state.
+ 	void Clear();
+
+ private:
+ 	mutex lock;
+-	// Maps from address of the schema cache entry to the schema cache entry.
+-	unordered_map<DuckLakeSchemaCacheEntry *, shared_ptr<DuckLakeSchemaCacheEntry>> pins;
++	// Maps from the schema cache key to the schema cache entry.
++	unordered_map<string, shared_ptr<DuckLakeSchemaCacheEntry>> pins;
+ };
+
+ enum class InlinedDeletionCacheResult { EXISTS, DOES_NOT_EXIST, UNKNOWN };
+@@ -447,6 +452,8 @@ public:
+ 	                                                   DuckLakeCatalogSet &schema);
+ 	//! Return the schema for the given snapshot - loading it if it is not yet loaded
+ 	DuckLakeCatalogSet &GetSchemaForSnapshot(DuckLakeTransaction &transaction, DuckLakeSnapshot snapshot);
++	//! The catalog version of the loaded schema for the snapshot
++	idx_t GetSchemaCatalogVersion(DuckLakeTransaction &transaction, DuckLakeSnapshot snapshot);
+
+ 	//! Callback type for instrumenting metadata queries
+ 	using QueryCallback = std::function<void(const string &query, std::chrono::steady_clock::duration elapsed)>;
+diff --git a/src/include/storage/ducklake_transaction.hpp b/src/include/storage/ducklake_transaction.hpp
+index e3d70ef..a8a2ca5 100644
+--- a/src/include/storage/ducklake_transaction.hpp
++++ b/src/include/storage/ducklake_transaction.hpp
+@@ -217,8 +217,11 @@ public:
+
+ 	//! Keep a schema cache entry alive for as long as this transaction lives. Transaction-local catalog entries hold
+ 	//! bare references into the cached catalog set, and those references are read again at commit time, so the entry
+-	//! must not be evicted from the ObjectCache in between.
+-	void PinSchemaCacheEntry(shared_ptr<DuckLakeSchemaCacheEntry> entry);
++	//! must not be evicted from the ObjectCache in between. Returns the entry already pinned for the key, if any.
++	shared_ptr<DuckLakeSchemaCacheEntry> PinSchemaCacheEntry(const string &key,
++	                                                         shared_ptr<DuckLakeSchemaCacheEntry> entry);
++	//! The schema cache entry pinned for the key, if any
++	shared_ptr<DuckLakeSchemaCacheEntry> GetPinnedSchemaCacheEntry(const string &key);
+
+ 	DuckLakeSnapshot GetSnapshot();
+ 	//! Pins the snapshot that the transaction operates on
+diff --git a/src/storage/ducklake_catalog.cpp b/src/storage/ducklake_catalog.cpp
+index 7324ec9..6eb3a9d 100644
+--- a/src/storage/ducklake_catalog.cpp
++++ b/src/storage/ducklake_catalog.cpp
+@@ -301,11 +301,20 @@ void DuckLakeSchemaPinState::Clear() {
+ 	pins.clear();
+ }
+
+-void DuckLakeSchemaPinState::Pin(shared_ptr<DuckLakeSchemaCacheEntry> entry) {
++shared_ptr<DuckLakeSchemaCacheEntry> DuckLakeSchemaPinState::Get(const string &key) {
++	lock_guard<mutex> guard(lock);
++	auto entry = pins.find(key);
++	if (entry == pins.end()) {
++		return nullptr;
++	}
++	return entry->second;
++}
++
++shared_ptr<DuckLakeSchemaCacheEntry> DuckLakeSchemaPinState::Pin(const string &key,
++                                                                 shared_ptr<DuckLakeSchemaCacheEntry> entry) {
+ 	D_ASSERT(entry);
+ 	lock_guard<mutex> guard(lock);
+-	auto *raw = entry.get();
+-	pins.emplace(raw, std::move(entry));
++	return pins.emplace(key, std::move(entry)).first->second;
+ }
+
+ void DuckLakeCatalog::EnsureCommitInfoProvided(const DuckLakeSnapshotCommit &commit_info) const {
+@@ -570,22 +579,29 @@ shared_ptr<DuckLakeSchemaCacheEntry> DuckLakeCatalog::GetSchemaCacheEntry(DuckLa
+                                                                           DuckLakeSnapshot snapshot) {
+ 	auto &cache = GetObjectCacheInstance();
+ 	auto key = SchemaCacheKey(snapshot.schema_version);
++	// the transaction keeps the entry it pinned, also when the version was evicted and loaded again since
++	auto pinned = transaction.GetPinnedSchemaCacheEntry(key);
++	if (pinned) {
++		return pinned;
++	}
+ 	auto cached = cache.Get<DuckLakeSchemaCacheEntry>(key);
+ 	if (cached) {
+-		return cached;
++		return transaction.PinSchemaCacheEntry(key, std::move(cached));
+ 	}
+ 	auto catalog_set = LoadSchemaForSnapshot(transaction, snapshot);
+ 	lock_guard<mutex> guard(cache_entries_lock);
+-	auto entry = cache.GetOrCreate<DuckLakeSchemaCacheEntry>(key, std::move(catalog_set));
++	auto entry =
++	    cache.GetOrCreate<DuckLakeSchemaCacheEntry>(key, std::move(catalog_set), GetNewUncommittedCatalogVersion());
+ 	TrackCacheEntry(key, entry);
+-	return entry;
++	return transaction.PinSchemaCacheEntry(key, std::move(entry));
+ }
+
+ DuckLakeCatalogSet &DuckLakeCatalog::GetSchemaForSnapshot(DuckLakeTransaction &transaction, DuckLakeSnapshot snapshot) {
+-	auto entry = GetSchemaCacheEntry(transaction, snapshot);
+-	auto &catalog_set = entry->catalog_set;
+-	transaction.PinSchemaCacheEntry(std::move(entry));
+-	return catalog_set;
++	return GetSchemaCacheEntry(transaction, snapshot)->catalog_set;
++}
++
++idx_t DuckLakeCatalog::GetSchemaCatalogVersion(DuckLakeTransaction &transaction, DuckLakeSnapshot snapshot) {
++	return GetSchemaCacheEntry(transaction, snapshot)->catalog_version;
+ }
+
+ //! `parent_path` is the quoted path of the enclosing column (e.g. "s"), empty for a top-level column
+diff --git a/src/storage/ducklake_transaction.cpp b/src/storage/ducklake_transaction.cpp
+index 7f11c41..160f86b 100644
+--- a/src/storage/ducklake_transaction.cpp
++++ b/src/storage/ducklake_transaction.cpp
+@@ -866,13 +866,18 @@ DuckLakeTransaction::DuckLakeTransaction(DuckLakeCatalog &ducklake_catalog, Tran
+ DuckLakeTransaction::~DuckLakeTransaction() {
+ }
+
+-void DuckLakeTransaction::PinSchemaCacheEntry(shared_ptr<DuckLakeSchemaCacheEntry> entry) {
++shared_ptr<DuckLakeSchemaCacheEntry>
++DuckLakeTransaction::PinSchemaCacheEntry(const string &key, shared_ptr<DuckLakeSchemaCacheEntry> entry) {
+ 	if (!entry) {
+ 		// LCOV_EXCL_START
+-		return;
++		return entry;
+ 		// LCOV_EXCL_STOP
+ 	}
+-	schema_pins->Pin(std::move(entry));
++	return schema_pins->Pin(key, std::move(entry));
++}
++
++shared_ptr<DuckLakeSchemaCacheEntry> DuckLakeTransaction::GetPinnedSchemaCacheEntry(const string &key) {
++	return schema_pins->Get(key);
+ }
+
+ void DuckLakeTransaction::ClearSchemaCachePins() {
+@@ -3163,7 +3168,7 @@ idx_t DuckLakeTransaction::GetCatalogVersion() {
+ 	if (catalog_version > 0) {
+ 		return catalog_version;
+ 	}
+-	return GetSnapshot().schema_version;
++	return ducklake_catalog.GetSchemaCatalogVersion(*this, GetSnapshot());
+ }
+
+ } // namespace duckdb
