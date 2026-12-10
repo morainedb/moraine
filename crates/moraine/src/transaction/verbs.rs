@@ -766,24 +766,49 @@ impl Transaction {
         Ok(())
     }
 
-    /// Drops a column's table-level bounds, keeping its other statistics.
+    /// Drops a column's bounds, the table's and every file's, keeping all
+    /// its other statistics.
     fn clear_column_bounds(&mut self, table: TableId, column: ColumnId) {
-        let Some(stats) = self
+        if let Some(stats) = self
             .state
             .table_column_stats
             .get(&table.get())
             .and_then(|columns| columns.get(&column.get()))
             .map(|value| (**value).clone())
-        else {
-            return;
-        };
-        self.state.put_table_column_stats(TableColumnStatsValue {
-            min_value: None,
-            max_value: None,
-            min_is_exact: None,
-            max_is_exact: None,
-            ..stats
-        });
+        {
+            self.state.put_table_column_stats(TableColumnStatsValue {
+                min_value: None,
+                max_value: None,
+                min_is_exact: None,
+                max_is_exact: None,
+                ..stats
+            });
+        }
+
+        let bounded: Vec<_> = self
+            .state
+            .file_column_stats
+            .get(&table.get())
+            .into_iter()
+            .flatten()
+            .filter(|((_, column_id), stats)| {
+                *column_id == column.get()
+                    && (stats.min_value.is_some()
+                        || stats.max_value.is_some()
+                        || stats.min_is_exact.is_some()
+                        || stats.max_is_exact.is_some())
+            })
+            .map(|(_, stats)| (**stats).clone())
+            .collect();
+        for stats in bounded {
+            self.state.put_file_column_stats(FileColumnStatsValue {
+                min_value: None,
+                max_value: None,
+                min_is_exact: None,
+                max_is_exact: None,
+                ..stats
+            });
+        }
     }
 
     /// Adds a field beneath a struct column, in DuckLake's model a column
@@ -2825,8 +2850,8 @@ impl Transaction {
                 contains_nan: entry.contains_nan,
                 extra_stats: entry.extra_stats.clone(),
                 variant_stats: variant_stats_values(&entry.variant_stats),
-                min_is_exact: None,
-                max_is_exact: None,
+                min_is_exact: entry.min_is_exact,
+                max_is_exact: entry.max_is_exact,
             });
         }
     }
@@ -3875,6 +3900,73 @@ mod tests {
         assert_eq!(stats.file_size_bytes, 1500);
     }
 
+    /// A type change clears the file-level bounds as well as the
+    /// table-level ones: text written in the old type does not compare in
+    /// the new type's order.
+    #[test]
+    fn retyping_a_column_clears_the_bounds_of_every_file() {
+        let mut transaction = empty_transaction();
+        let schema = transaction.create_schema("s").unwrap();
+        let table = transaction
+            .create_table(schema, "t", &[col("a"), col("b")])
+            .unwrap();
+        let columns = transaction.columns_of(table);
+        let (retyped, kept) = (columns[0].id, columns[1].id);
+
+        let stats = |column: ColumnId, min: &str, max: &str| FileColumnStats {
+            column_id: column,
+            column_size_bytes: 8,
+            value_count: Some(1),
+            null_count: Some(0),
+            min_value: Some(min.into()),
+            max_value: Some(max.into()),
+            contains_nan: None,
+            extra_stats: None,
+            min_is_exact: Some(true),
+            max_is_exact: Some(true),
+            variant_stats: Vec::new(),
+        };
+        let file = transaction
+            .register_data_file_fixture(
+                table,
+                datafile(1, vec![stats(retyped, "9", "10"), stats(kept, "1", "2")]),
+                &[],
+            )
+            .unwrap();
+
+        transaction
+            .alter_column(
+                table,
+                retyped,
+                ColumnAlteration {
+                    column_type: Some("VARCHAR".into()),
+                    ..ColumnAlteration::default()
+                },
+            )
+            .unwrap();
+
+        let of = |column: ColumnId| {
+            transaction.state.file_column_stats[&table.get()][&(file.get(), column.get())].clone()
+        };
+        let cleared = of(retyped);
+        assert_eq!(
+            (cleared.min_value.clone(), cleared.max_value.clone()),
+            (None, None)
+        );
+        assert_eq!(
+            (cleared.min_is_exact, cleared.max_is_exact),
+            (None, None),
+            "a cleared bound carries no exactness"
+        );
+        assert_eq!(cleared.value_count, Some(1), "other statistics are kept");
+        let untouched = of(kept);
+        assert_eq!(
+            (untouched.min_value.clone(), untouched.max_value.clone()),
+            (Some("1".into()), Some("2".into())),
+            "another column's bounds are left alone"
+        );
+    }
+
     #[test]
     fn register_validates_table_and_stat_columns() {
         let mut transaction = empty_transaction();
@@ -3893,6 +3985,8 @@ mod tests {
             max_value: None,
             contains_nan: None,
             extra_stats: None,
+            min_is_exact: None,
+            max_is_exact: None,
             variant_stats: Vec::new(),
         }];
         assert!(matches!(

@@ -541,6 +541,8 @@ pub(crate) async fn seed_expired_file(catalog: &Catalog) -> ExpiredFile {
                 max_value: Some("9".to_string()),
                 contains_nan: None,
                 extra_stats: None,
+                min_is_exact: None,
+                max_is_exact: None,
                 variant_stats: Vec::new(),
             });
             let file = tx.register_data_file(table, file).await?;
@@ -594,6 +596,8 @@ pub(crate) async fn seed_column_ranges(
                     max_value: Some(high.to_string()),
                     contains_nan: None,
                     extra_stats: None,
+                    min_is_exact: None,
+                    max_is_exact: None,
                     variant_stats: Vec::new(),
                 });
                 files.push(tx.register_data_file(table, file).await?);

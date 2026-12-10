@@ -209,6 +209,8 @@ async fn column_stats_round_trip_verbatim() {
                         max_value: Some("10".into()),
                         contains_nan: None,
                         extra_stats: None,
+                        min_is_exact: None,
+                        max_is_exact: None,
                         variant_stats: Vec::new(),
                     }],
                     ..datafile(100)
@@ -328,6 +330,8 @@ async fn expiry_keeps_file_column_stats_the_past_still_resolves() {
                         max_value: Some("99".into()),
                         contains_nan: None,
                         extra_stats: None,
+                        min_is_exact: None,
+                        max_is_exact: None,
                         variant_stats: Vec::new(),
                     }],
                     ..datafile(100)

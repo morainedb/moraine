@@ -16,11 +16,7 @@ use crate::{
     catalog::file_bounds::{BoundSide, stats_bound},
     store::{
         StagedBytes,
-        handle::ScanShape,
-        key::{
-            CurrentKey, EntityKey, EntityKind, FileBoundKind, Key, current_entity_kind_prefix,
-            file_bound_column_prefix,
-        },
+        key::{CurrentKey, EntityKey, EntityKind, FileBoundKind, Key, current_entity_kind_prefix},
         proto::{ColumnValue, FileColumnStatsValue},
         read, value,
     },
@@ -124,26 +120,11 @@ impl ColumnTypes {
             None => self.stored(session, table_id, column_id).await,
         }
     }
-
-    /// The columns this commit gives a new type, whose standing entries no
-    /// longer compare in the type's order.
-    fn retyped(&self) -> Vec<(u64, u64)> {
-        self.staged
-            .iter()
-            .filter(|((table_id, column_id), staged)| {
-                self.stored
-                    .get(&(*table_id, *column_id))
-                    .is_some_and(|stored| stored.is_some() && stored != *staged)
-            })
-            .map(|(column, _)| *column)
-            .collect()
-    }
 }
 
-/// Stages the entries the statistics rows among `writes` move, and retires
-/// every entry of a column this commit retypes. A store below the format
-/// holding them stages none: an older binary writing statistics would
-/// leave entries standing for bounds it had replaced.
+/// Stages the entries the statistics rows among `writes` move. A store
+/// below the format holding them stages none: an older binary writing
+/// statistics would leave entries standing for bounds it had replaced.
 pub(crate) async fn stage(session: &CommitSession, writes: &[StagedWrite]) -> Result<StagedBytes> {
     let prefix = current_entity_kind_prefix(EntityKind::FileColumnStats);
     let mut changed = BTreeMap::new();
@@ -155,8 +136,7 @@ pub(crate) async fn stage(session: &CommitSession, writes: &[StagedWrite]) -> Re
             changed.insert(entity, bytes.as_deref());
         }
     }
-    let mut types = ColumnTypes::of_writes(writes)?;
-    if (changed.is_empty() && types.staged.is_empty())
+    if changed.is_empty()
         || read::read_format(session.handle())
             .await?
             .is_none_or(|stamp| stamp.format_version < FORMAT_WITH_FILE_BOUNDS)
@@ -164,17 +144,8 @@ pub(crate) async fn stage(session: &CommitSession, writes: &[StagedWrite]) -> Re
         return Ok(StagedBytes::default());
     }
 
-    // Reads the standing type of every column this commit writes, which is
-    // what tells a retype from a column created here.
-    for (table_id, column_id) in types.staged.keys().copied().collect::<Vec<_>>() {
-        types.stored(session, table_id, column_id).await?;
-    }
-
+    let mut types = ColumnTypes::of_writes(writes)?;
     let mut staged = StagedBytes::default();
-    for (table_id, column_id) in types.retyped() {
-        retire_column(session, &mut staged, table_id, column_id).await?;
-    }
-
     for (entity, after) in changed {
         let EntityKey::FileColumnStats {
             table_id,
@@ -225,41 +196,16 @@ pub(crate) async fn stage(session: &CommitSession, writes: &[StagedWrite]) -> Re
     Ok(staged)
 }
 
-/// Deletes every standing entry of one column, of both kinds.
-async fn retire_column(
-    session: &CommitSession,
-    staged: &mut StagedBytes,
-    table_id: u64,
-    column_id: u64,
-) -> Result<()> {
-    for kind in [FileBoundKind::Low, FileBoundKind::High] {
-        let mut entries = session
-            .handle()
-            .scan_prefix(
-                file_bound_column_prefix(kind, table_id, column_id),
-                ..,
-                ScanShape::bounded().reuse_only(),
-            )
-            .await?;
-        while let Some(entry) = entries.next().await? {
-            let key = entry.key.to_vec();
-            staged.add(key.len(), 0);
-            session.delete(key)?;
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     use object_store::memory::InMemory;
 
     use super::*;
     use crate::{
-        Catalog, CatalogOptions, SchemaId,
-        catalog::file_bounds::encode_bound,
+        Catalog, CatalogOptions,
+        catalog::{DataFileId, file_bounds::encode_bound},
         store::read::file_bounds::{ColumnBounds, exclude_files},
         transaction::fixtures::seed_column_ranges,
     };
@@ -282,7 +228,7 @@ mod tests {
         (
             table.get(),
             column.get(),
-            files.into_iter().map(|file| file.get()).collect(),
+            files.into_iter().map(DataFileId::get).collect(),
         )
     }
 

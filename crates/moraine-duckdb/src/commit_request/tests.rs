@@ -552,6 +552,8 @@ fn identity_initial_default_and_column_refs_cross_the_boundary() {
         arena.cell("9"),
         null_cell(),
         null_cell(),
+        bool_cell(true),
+        bool_cell(false),
     ];
     assert_eq!(add_detail(request, 6, &stats), codes::OK);
     assert_eq!(
@@ -592,6 +594,8 @@ fn identity_initial_default_and_column_refs_cross_the_boundary() {
             let records = stats.file_column_stats().await?.records;
             assert_eq!(records.len(), 1);
             assert_eq!(records[0].column_id, amount);
+            let exactness = (records[0].min_is_exact, records[0].max_is_exact);
+            assert_eq!(exactness, (Some(true), Some(false)), "exactness crosses");
             Ok::<_, moraine::Error>(())
         })
         .unwrap();

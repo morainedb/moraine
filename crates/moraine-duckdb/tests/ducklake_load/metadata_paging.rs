@@ -98,6 +98,8 @@ fn statistics_file(id: u64, column: Option<moraine::ColumnId>, payload: &str) ->
                 max_value: Some(payload.to_owned()),
                 contains_nan: None,
                 extra_stats: None,
+                min_is_exact: None,
+                max_is_exact: None,
                 variant_stats: Vec::new(),
             })
             .into_iter()

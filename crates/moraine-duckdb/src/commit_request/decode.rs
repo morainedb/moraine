@@ -893,6 +893,8 @@ fn file_detail(kind: i32, cells: &[Cell], last: &mut Op) -> Result<(), AbiError>
                 max_value: cursor.opt_str()?,
                 contains_nan: cursor.opt_bool()?,
                 extra_stats: cursor.opt_str()?,
+                min_is_exact: cursor.opt_bool()?,
+                max_is_exact: cursor.opt_bool()?,
                 variant_stats: Vec::new(),
             };
             cursor.finish()?;
