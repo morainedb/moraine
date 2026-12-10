@@ -88,21 +88,12 @@ where
     .map(|_committed| ())
 }
 
-/// The single driver for every commit that moves only the batch count.
-/// Each attempt takes the coalescer's submission slot (so no writer lands
-/// between the head it plans against and the stamp that preserves it),
-/// opens a session, runs `plan` against the held head, stamps the head, and
-/// submits. The slot is released once the write is visible, before
-/// durability is awaited, so a writer stalls for the submission alone.
-///
-/// `plan` returns `None` to decline: nothing is staged, no head stamp is
-/// written, and the call returns `Ok(false)`. A committed batch returns
-/// `Ok(true)`. `plan` reads and must not itself commit, which from inside
-/// the slot would deadlock on the slot it holds.
-///
-/// In writer mode the single process serializes through the slot, so an
-/// attempt cannot lose; the retry budget covers a commit-log peer, whose
-/// slots the hold does not reach.
+/// The single driver for every commit that moves only the batch count: each
+/// attempt holds the coalescer's submission slot until its write is visible
+/// so no writer moves the head between the view `plan` runs against and the
+/// stamp that preserves it, and `plan` — which reads the held head but must
+/// never itself commit — either stages writes to commit (`Ok(true)`) or
+/// returns `None` to decline (`Ok(false)`).
 ///
 /// # Errors
 ///
