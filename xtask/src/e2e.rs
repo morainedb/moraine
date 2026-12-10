@@ -27,7 +27,7 @@ const DUCKLAKE_LOAD_TEST_COUNT: &str = "305 passed";
 /// the suites above — and a file that *skips* (its `require-env` unmet, or
 /// an extension download failing) reports no passing case at all, so a
 /// silent skip fails the gate instead of looking like a pass.
-const SQLLOGIC_TEST_COUNT: &str = "9 test cases";
+const SQLLOGIC_TEST_COUNT: &str = "10 test cases";
 
 /// Builds Moraine and patched DuckLake, then runs every repository test
 /// against those artifacts and the CLI the same build produces.

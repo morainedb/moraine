@@ -44,6 +44,14 @@ revision. The build and wire-contract tests validate the resulting pair.
    the plan because the version was unchanged, and it ran on freed entries.
    Reloading now changes the catalog version, so the plan is bound again.
 
+6. `0017-perf-read-rest-scan-files-before-inlined-rows.patch` has a scan of a
+   REST catalog read the table's files before it asks whether the table has
+   inlined rows. The scan response carries the inlined rows, so the question is
+   answered from it. Asked first, it cost a request of its own in every
+   transaction, which the server answered with the table's complete file list.
+   Upstream: duckdb/ducklake#2028 and #2029; the patch can be dropped once a
+   DuckLake release has the fix.
+
 The series is applied in one `git apply` invocation rather than one per file.
 
 The series is pinned to the explicit DuckLake revision paired with each
