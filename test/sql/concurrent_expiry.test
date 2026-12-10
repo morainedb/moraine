@@ -61,7 +61,7 @@ CREATE TABLE lake.main.t(a BIGINT);
 loop i 0 32
 
 statement ok con0
-INSERT INTO lake.main.t VALUES (${i});
+INSERT INTO lake.main.t VALUES ({i});
 
 endloop
 
@@ -84,7 +84,7 @@ INSERT INTO lake.main.t VALUES (9000);
 # open. It must complete: taking the head exclusively drains no work con1
 # holds, and con1's open transaction is not in its way.
 statement ok con2
-CALL ducklake_expire_snapshots('lake', older_than => now() + INTERVAL 1 HOUR);
+CALL ducklake_expire_snapshots('lake', older_than => TIMESTAMP '2999-01-01');
 
 # The backlog collapsed, so expiry did real work rather than skipping.
 query I con2
@@ -109,4 +109,4 @@ SELECT count(*) FROM lake.main.t;
 
 # A later expiry still runs, so no earlier one left the slot held.
 statement ok con2
-CALL ducklake_expire_snapshots('lake', older_than => now() + INTERVAL 1 HOUR);
+CALL ducklake_expire_snapshots('lake', older_than => TIMESTAMP '2999-01-01');
