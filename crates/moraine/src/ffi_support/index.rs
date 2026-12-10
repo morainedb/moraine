@@ -121,3 +121,31 @@ pub fn coerce_lookup_value(
     };
     Ok(value)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::index_policy::INDEXABLE_TYPES;
+
+    /// Every type the policy calls indexable coerces from some lookup kind,
+    /// so the two lists cannot drift apart.
+    #[test]
+    fn every_indexable_type_coerces_from_some_lookup_kind() {
+        for ty in INDEXABLE_TYPES {
+            let inputs = [
+                LookupInput::Int(1),
+                LookupInput::UInt(1),
+                LookupInput::Float(1.0),
+                LookupInput::Bool(true),
+                LookupInput::Str("x".to_owned()),
+                LookupInput::Bytes(vec![1, 2]),
+            ];
+            assert!(
+                inputs
+                    .iter()
+                    .any(|input| coerce_lookup_value(input, ty).is_ok()),
+                "{ty}"
+            );
+        }
+    }
+}
