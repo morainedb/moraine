@@ -7,6 +7,83 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0](https://github.com/morainedb/moraine/compare/v0.10.0...v0.11.0) - 2026-12-10
+
+### Added
+
+- *(catalog)* record whether a data file carries embedded row ids ([#607](https://github.com/morainedb/moraine/pull/607))
+- *(transaction)* name the commit an index upkeep event derived for ([#586](https://github.com/morainedb/moraine/pull/586))
+- [**breaking**] commit snapshot expiry and file cleanup as typed-request operations ([#570](https://github.com/morainedb/moraine/pull/570))
+- capture DuckLake DDL for typed commits ([#524](https://github.com/morainedb/moraine/pull/524))
+- commit replayable requests against a client baseline ([#523](https://github.com/morainedb/moraine/pull/523))
+- *(maintenance)* share scheduling decisions and pass definitions ([#509](https://github.com/morainedb/moraine/pull/509))
+- persist maintenance coverage by kind ([#506](https://github.com/morainedb/moraine/pull/506))
+- order orphan deletion against file publication ([#504](https://github.com/morainedb/moraine/pull/504))
+- *(catalog)* reuse protected log views and open incremental successors ([#503](https://github.com/morainedb/moraine/pull/503))
+- *(duckdb)* complete an index key from a column every row holds one value in ([#498](https://github.com/morainedb/moraine/pull/498))
+- *(duckdb)* delete by complete key sets without a scan ([#497](https://github.com/morainedb/moraine/pull/497))
+- trust an index whose every entry the catalog derived itself ([#496](https://github.com/morainedb/moraine/pull/496))
+- [**breaking**] make the metadata catalog read-only ([#525](https://github.com/morainedb/moraine/pull/525))
+- *(duckdb)* locate UPDATE and DELETE over a transaction's inlined rows ([#495](https://github.com/morainedb/moraine/pull/495))
+
+### Fixed
+
+- *(transaction)* land snapshot-preserving commits through the coalescer ([#609](https://github.com/morainedb/moraine/pull/609)) ([#625](https://github.com/morainedb/moraine/pull/625))
+- *(catalog)* refuse index columns the key encoding does not cover ([#629](https://github.com/morainedb/moraine/pull/629))
+- *(transaction)* decline a request that conflicts with an earlier member of its batch ([#615](https://github.com/morainedb/moraine/pull/615))
+- *(transaction)* bump the schema version when a table's sort order changes ([#606](https://github.com/morainedb/moraine/pull/606))
+- *(transaction)* plan an expiry once and reuse it across data commits ([#595](https://github.com/morainedb/moraine/pull/595))
+- *(transaction)* read an absent statistics record as zero ([#604](https://github.com/morainedb/moraine/pull/604))
+- *(inline)* accept inlined TIMESTAMPTZ rows from any session time zone ([#602](https://github.com/morainedb/moraine/pull/602))
+- *(store)* write out the memtable an open replayed from the log ([#596](https://github.com/morainedb/moraine/pull/596))
+- *(store)* give every storage failure one retrying owner ([#592](https://github.com/morainedb/moraine/pull/592))
+- stop opening when S3 refuses a list's credentials ([#593](https://github.com/morainedb/moraine/pull/593))
+- fail an open whose credentials the store rejects instead of retrying forever ([#560](https://github.com/morainedb/moraine/pull/560))
+- *(transaction)* take a merged source's inlined deletions with it ([#588](https://github.com/morainedb/moraine/pull/588))
+- *(transaction)* keep a registered file's variant statistics ([#585](https://github.com/morainedb/moraine/pull/585))
+- *(transaction)* mint a snapshot for a commit whose only change is a name mapping ([#584](https://github.com/morainedb/moraine/pull/584))
+- open a local DATA_PATH on Windows ([#557](https://github.com/morainedb/moraine/pull/557))
+- *(commits)* preserve prepared maintenance across races ([#542](https://github.com/morainedb/moraine/pull/542))
+- *(tests)* read the second open's own cache tally ([#533](https://github.com/morainedb/moraine/pull/533))
+- *(duckdb)* evaluate the REST service's inline projections ([#616](https://github.com/morainedb/moraine/pull/616))
+- *(maintenance)* never join the scheduler thread from itself ([#612](https://github.com/morainedb/moraine/pull/612))
+- *(duckdb)* keep one copy of a blocked-on future, on the heap ([#583](https://github.com/morainedb/moraine/pull/583))
+- *(duckdb)* hold a request future by pointer on the statement stack ([#582](https://github.com/morainedb/moraine/pull/582))
+- *(duckdb)* take a bare S3 endpoint's scheme from the secret's USE_SSL ([#559](https://github.com/morainedb/moraine/pull/559))
+- *(duckdb)* report an unknown outcome when a submitted commit request is cancelled ([#558](https://github.com/morainedb/moraine/pull/558))
+
+### Other
+
+- *(catalog)* probe a file's row-id column without fetching it whole ([#620](https://github.com/morainedb/moraine/pull/620))
+- *(duckdb)* defer the attach backfill until the catalog is quiet ([#608](https://github.com/morainedb/moraine/pull/608))
+- *(cache)* wait for the disk tier before a restart phase exits ([#603](https://github.com/morainedb/moraine/pull/603))
+- migrate schema versions to skip snapshot scans ([#581](https://github.com/morainedb/moraine/pull/581))
+- *(transaction)* pin concurrent typed appends under a commit log ([#587](https://github.com/morainedb/moraine/pull/587))
+- *(transaction)* [**breaking**] plan expiry as store writes and remove the row-form transaction ([#580](https://github.com/morainedb/moraine/pull/580))
+- run the open-residency tests in a binary of their own ([#575](https://github.com/morainedb/moraine/pull/575))
+- *(staged)* [**breaking**] reduce the row-form path to head-preserving maintenance ([#574](https://github.com/morainedb/moraine/pull/574))
+- *(index)* classify an inline flush as a flush and record compaction bounds from the footer ([#573](https://github.com/morainedb/moraine/pull/573))
+- [**breaking**] remove the client-staged row path ([#572](https://github.com/morainedb/moraine/pull/572))
+- name the key-spreading offset and borrow handles in one place ([#555](https://github.com/morainedb/moraine/pull/555))
+- *(index)* [**breaking**] derive index entries through the commit path ([#543](https://github.com/morainedb/moraine/pull/543))
+- *(benchmarks)* restamp the AWS tables for the typed commit route ([#529](https://github.com/morainedb/moraine/pull/529))
+- read DuckLake catalog metadata without SQL ([#521](https://github.com/morainedb/moraine/pull/521))
+- *(reads)* warm every written segment inside the open ([#532](https://github.com/morainedb/moraine/pull/532))
+- *(reads)* warm every written segment at attach ([#530](https://github.com/morainedb/moraine/pull/530))
+- *(reads)* retain WAL sessions across scope advances ([#522](https://github.com/morainedb/moraine/pull/522))
+- *(reads)* reuse migration validation within pinned views ([#517](https://github.com/morainedb/moraine/pull/517))
+- *(reads)* load global options only once ([#516](https://github.com/morainedb/moraine/pull/516))
+- [**breaking**] move commit-log maintenance policy out of core ([#511](https://github.com/morainedb/moraine/pull/511))
+- *(reads)* retain completed views as replay seeds ([#510](https://github.com/morainedb/moraine/pull/510))
+- *(catalog)* [**breaking**] remove commit-store inspection API ([#508](https://github.com/morainedb/moraine/pull/508))
+- clarify provider maintenance ownership ([#507](https://github.com/morainedb/moraine/pull/507))
+- *(catalog)* [**breaking**] remove unused provider maintenance options ([#505](https://github.com/morainedb/moraine/pull/505))
+- *(duckdb)* cancel the stalled raise by elapsed time, not by poll count ([#589](https://github.com/morainedb/moraine/pull/589))
+- *(duckdb)* isolate CLI results from diagnostic logs ([#545](https://github.com/morainedb/moraine/pull/545))
+- *(abi)* share the entry points' pointer checks and guarded writes ([#528](https://github.com/morainedb/moraine/pull/528))
+- pair DuckDB with the DuckLake REST interfaces ([#519](https://github.com/morainedb/moraine/pull/519))
+- serve the metadata tables from cursors alone ([#526](https://github.com/morainedb/moraine/pull/526))
+
 ## [0.10.0](https://github.com/morainedb/moraine/compare/v0.9.2...v0.10.0) - 2026-11-19
 
 ### Added
