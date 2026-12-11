@@ -1012,6 +1012,63 @@ pub unsafe extern "C" fn moraine_catalog_cache_tally_tiers(
     catch_unwind(AssertUnwindSafe(attempt)).unwrap_or(codes::INTERNAL)
 }
 
+/// Table-scoped metadata scans that replayed a decoded file list the
+/// catalog cache held, and those that walked the store instead.
+/// Process-wide; [`moraine_catalog_cache_tally_file_lists`] narrows to
+/// one attach.
+///
+/// # Safety
+///
+/// Both out-pointers must be valid and writable for the duration of the
+/// call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn moraine_cache_tally_file_lists(
+    out_hits: *mut u64,
+    out_misses: *mut u64,
+) -> i32 {
+    let attempt = || {
+        if out_hits.is_null() || out_misses.is_null() {
+            return codes::INVALID_ARGUMENT;
+        }
+        let tally = moraine::cache_tally();
+        // SAFETY: checked non-null above; caller contract for validity.
+        unsafe {
+            *out_hits = tally.file_list_hits;
+            *out_misses = tally.file_list_misses;
+        }
+        codes::OK
+    };
+    catch_unwind(AssertUnwindSafe(attempt)).unwrap_or(codes::INTERNAL)
+}
+
+/// As [`moraine_cache_tally_file_lists`], for one attach.
+///
+/// # Safety
+///
+/// `handle` must be a live catalog handle and both out-pointers valid and
+/// writable for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn moraine_catalog_cache_tally_file_lists(
+    handle: *mut MoraineCatalogHandle,
+    out_hits: *mut u64,
+    out_misses: *mut u64,
+) -> i32 {
+    let attempt = || {
+        if handle.is_null() || out_hits.is_null() || out_misses.is_null() {
+            return codes::INVALID_ARGUMENT;
+        }
+        // SAFETY: caller contract for `handle`.
+        let tally = unsafe { &*handle }.catalog.reads().cache_tally();
+        // SAFETY: checked non-null above; caller contract for validity.
+        unsafe {
+            *out_hits = tally.file_list_hits;
+            *out_misses = tally.file_list_misses;
+        }
+        codes::OK
+    };
+    catch_unwind(AssertUnwindSafe(attempt)).unwrap_or(codes::INTERNAL)
+}
+
 /// The counts [`moraine_cache_tally`] reports, narrowed to what the
 /// catalog `handle` names has spent since it attached.
 ///

@@ -3,6 +3,7 @@
 
 mod backfill;
 pub(crate) mod cache;
+pub(crate) mod file_records;
 mod index_build;
 mod index_lookup;
 mod index_predicate;
@@ -836,8 +837,9 @@ impl ReadOnlyCatalog {
 
     /// Bytes this catalog's entries hold in the shared lookup cache: its row
     /// and inline directories, index probes, located rows, positioned files,
-    /// and inlined deletions. A value a reader still holds after its entry
-    /// was evicted is not counted. Catalog descriptors are operation-owned.
+    /// inlined deletions, and its tables' file lists. A value a reader still
+    /// holds after its entry was evicted is not counted. Catalog descriptors
+    /// are operation-owned.
     #[must_use]
     pub fn projection_bytes(&self) -> u64 {
         self.retained.retained_bytes()

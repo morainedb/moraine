@@ -100,14 +100,14 @@ unsafe impl DumpRow for MoraineFileChangeRow {
             .saturating_add(128)
     }
 
-    fn convert(record: FileChange) -> Result<Self, AbiError> {
+    fn convert(record: &FileChange) -> Result<Self, AbiError> {
         let mut row = PendingChange(Self::empty());
         let file_id = record.data.data_file_id;
-        row.0.data = Box::into_raw(Box::new(MoraineDataFileRow::convert(record.data)?));
-        if let Some(delete) = record.delete {
+        row.0.data = Box::into_raw(Box::new(MoraineDataFileRow::convert(&record.data)?));
+        if let Some(delete) = &record.delete {
             row.0.delete_file = Box::into_raw(Box::new(MoraineDeleteFileRow::convert(delete)?));
         }
-        if let Some(previous) = record.previous_delete {
+        if let Some(previous) = &record.previous_delete {
             row.0.previous_delete =
                 Box::into_raw(Box::new(MoraineDeleteFileRow::convert(previous)?));
         }
@@ -118,12 +118,15 @@ unsafe impl DumpRow for MoraineFileChangeRow {
         row.0.has_snapshot_filter_max = record.snapshot_filter_max.is_some();
         row.0.snapshot_filter_max = record.snapshot_filter_max.unwrap_or_default();
         row.0.excluded_len = record.snapshot_filter_excluded.len();
+        // Copied rather than moved out, the change being shared with its
+        // caller. Both lists are empty for all but a rewritten or
+        // inline-deleted file.
         row.0.excluded =
-            Box::into_raw(record.snapshot_filter_excluded.into_boxed_slice()).cast::<u64>();
+            Box::into_raw(record.snapshot_filter_excluded.clone().into_boxed_slice()).cast::<u64>();
         let inline: Vec<_> = record
             .inlined_deletions
-            .into_iter()
-            .map(|(row_id, begin_snapshot)| MoraineInlineFileDeleteRow {
+            .iter()
+            .map(|&(row_id, begin_snapshot)| MoraineInlineFileDeleteRow {
                 file_id,
                 row_id,
                 begin_snapshot,
@@ -267,7 +270,7 @@ pub unsafe extern "C" fn moraine_file_changes_next(
                 .block_on_cancellable(probe, probe_ctx, cursor.next_page())
         }?;
         let _retained = page.retained_memory().to_vec();
-        let rows = convert_rows::<MoraineFileChangeRow>(page.records)?;
+        let rows = convert_rows::<MoraineFileChangeRow, _>(page.records)?;
         *held = Some(cursor);
         Ok(rows)
     };

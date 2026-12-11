@@ -2261,6 +2261,27 @@ int32_t moraine_catalog_cache_tally_tiers(struct MoraineCatalogHandle *handle,
                                           uint64_t *out_metadata_disk_hits,
                                           uint64_t *out_block_disk_hits);
 
+// Table-scoped metadata scans that replayed a decoded file list the
+// catalog cache held, and those that walked the store instead.
+// Process-wide; [`moraine_catalog_cache_tally_file_lists`] narrows to
+// one attach.
+//
+// # Safety
+//
+// Both out-pointers must be valid and writable for the duration of the
+// call.
+int32_t moraine_cache_tally_file_lists(uint64_t *out_hits, uint64_t *out_misses);
+
+// As [`moraine_cache_tally_file_lists`], for one attach.
+//
+// # Safety
+//
+// `handle` must be a live catalog handle and both out-pointers valid and
+// writable for the duration of the call.
+int32_t moraine_catalog_cache_tally_file_lists(struct MoraineCatalogHandle *handle,
+                                               uint64_t *out_hits,
+                                               uint64_t *out_misses);
+
 // The counts [`moraine_cache_tally`] reports, narrowed to what the
 // catalog `handle` names has spent since it attached.
 //

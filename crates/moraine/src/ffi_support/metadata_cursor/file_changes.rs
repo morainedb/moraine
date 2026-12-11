@@ -44,7 +44,7 @@ pub struct FileChange {
     pub inlined_deletions: Vec<(u64, u64)>,
 }
 
-type DeleteRecords = BTreeMap<u64, Vec<(DeleteFileRecord, Arc<MemoryReservation>)>>;
+type DeleteRecords = BTreeMap<u64, Vec<(Arc<DeleteFileRecord>, Arc<MemoryReservation>)>>;
 type InlineRecords = BTreeMap<u64, Vec<(u64, u64)>>;
 
 struct PendingData {
@@ -215,7 +215,7 @@ impl FileChangeCursor {
         })
     }
 
-    fn delete_records(&self, file: u64) -> &[(DeleteFileRecord, Arc<MemoryReservation>)] {
+    fn delete_records(&self, file: u64) -> &[(Arc<DeleteFileRecord>, Arc<MemoryReservation>)] {
         self.deletes.get(&file).map_or(&[], Vec::as_slice)
     }
 
@@ -316,8 +316,8 @@ impl FileChangeCursor {
         Ok((
             FileChange {
                 data: data.as_ref().clone(),
-                delete: delete.map(|(row, _)| row.clone()),
-                previous_delete: previous.map(|(row, _)| row.clone()),
+                delete: delete.map(|(row, _)| (**row).clone()),
+                previous_delete: previous.map(|(row, _)| (**row).clone()),
                 snapshot_id,
                 file_deleted,
                 snapshot_filter_min: (insertion
