@@ -147,15 +147,22 @@ and fills DuckLake's runtime bounds from the same columns.
 Where the scope drops a record depends on what the scan holds. A scan that is
 filling the table's list reads every column and drops the unnamed ones above
 the source, so the list it publishes answers a later scan whichever columns
-that one names; a scan served from that list likewise drops them on the
-decoded record. A scan that holds no list — one bounded by a snapshot, or one
-whose table outgrew the list allowance — does not read the unnamed columns at
-all: statistics are keyed column-major, so one column of one table is a
-contiguous range, and the scan opens a range per column it names rather than
-the kind's whole range. Its cost is then proportional to the columns the query
-filters on rather than to the table's width. A scan reading a subset of the
-table's files holds no list either way, since the files it read are not the
-table's.
+that one names; a scan served from that list replays only the stretches its
+columns occupy, which the key order makes contiguous there too. A scan that
+holds no list — one bounded by a snapshot, or one whose table outgrew the list
+allowance — does not read the unnamed columns at all: statistics are keyed
+column-major, so one column of one table is a contiguous range, and the scan
+opens a range per column it names rather than the kind's whole range. Either
+way its cost is proportional to the columns the query filters on rather than
+to the table's width. A scan reading a subset of the table's files holds no
+list either way, since the files it read are not the table's.
+
+Which of the two a table takes is the allowance, not the table's shape. A
+statistics record costs a few hundred bytes resident, so a list outgrows the
+allowance at order a hundred thousand records: a wide table reaches that only
+with thousands of files, and until then every scan of it replays. The ranged
+store read is therefore what a snapshot-bounded scan and a very large table
+use, and the sliced replay is what an ordinary repeated query uses.
 
 A cursor over the two snapshot tables opens at a floor, the first snapshot id
 it reads, which the shim pushes from a `snapshot_id` comparison against a
@@ -966,6 +973,11 @@ dedicated harnesses. Measurement commands and results belong in
   over a store read and a replayed list alike. One holding no list reads a
   range per column it names: a key no decoder accepts, in a column outside the
   scope, is never read, where the scan over the kind's whole range meets it.
+- A held list slices into one stretch per column per version range, an empty
+  scope and a kind whose records carry no column both replaying the records
+  whole.
+- A wide table holds its statistics list: width alone does not outgrow the
+  allowance, so a scan over one replays rather than reading ranges.
 - A column-scoped scan holds a list of every column, so a later scan naming
   others replays it rather than reading the store again.
 - A rewritten statistics row retires the bound entry it replaces, so the stale

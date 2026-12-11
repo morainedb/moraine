@@ -1,6 +1,8 @@
 //! A table's decoded metadata records, held whole so a later scan replays
 //! them instead of walking and decoding the store again.
 
+use std::{collections::VecDeque, ops::Range};
+
 use futures::{StreamExt, stream};
 
 use crate::{
@@ -39,17 +41,40 @@ pub(crate) struct FileRecords {
     built_at: ReadPoint,
     bytes: u64,
     records: Option<Vec<EntityRecord>>,
+    /// Where each column's records sit, in the order they are held. A kind
+    /// whose records carry no column has none.
+    columns: Vec<(u64, Range<usize>)>,
 }
 
 impl FileRecords {
     /// `records` as the whole of one kind, read at `built_at` and
     /// estimated by their reader at `bytes`.
     pub(crate) fn new(built_at: ReadPoint, bytes: u64, records: Vec<EntityRecord>) -> Self {
+        let columns = column_runs(&records);
         Self {
             built_at,
             bytes,
             records: Some(records),
+            columns,
         }
+    }
+
+    /// The stretches of the held records a scan naming `columns` replays,
+    /// in the order it yields them. An empty scope, or a kind whose records
+    /// carry no column, replays the records whole.
+    pub(crate) fn slices(&self, columns: &[u64]) -> VecDeque<Range<usize>> {
+        let held = self.records.as_deref().unwrap_or_default();
+        if columns.is_empty() || self.columns.is_empty() {
+            return (!held.is_empty())
+                .then_some(0..held.len())
+                .into_iter()
+                .collect();
+        }
+        self.columns
+            .iter()
+            .filter(|(column_id, _)| columns.binary_search(column_id).is_ok())
+            .map(|(_, run)| run.clone())
+            .collect()
     }
 
     /// A table whose records outgrew the allowance when a scan at
@@ -59,6 +84,7 @@ impl FileRecords {
             built_at,
             bytes: 0,
             records: None,
+            columns: Vec::new(),
         }
     }
 
@@ -70,6 +96,22 @@ impl FileRecords {
     pub(crate) fn estimated_bytes(&self) -> u64 {
         self.bytes
     }
+}
+
+/// Each column's stretch of `records`, which are held in key order: one
+/// column's live records are one stretch and its ended ones another.
+fn column_runs(records: &[EntityRecord]) -> Vec<(u64, Range<usize>)> {
+    let mut runs: Vec<(u64, Range<usize>)> = Vec::new();
+    for (index, record) in records.iter().enumerate() {
+        let Some(column_id) = record.column() else {
+            return Vec::new();
+        };
+        match runs.last_mut() {
+            Some((last, run)) if *last == column_id && run.end == index => run.end = index + 1,
+            _ => runs.push((column_id, index..index + 1)),
+        }
+    }
+    runs
 }
 
 /// What a held list weighs beyond its records.
@@ -191,5 +233,78 @@ impl super::ReadOnlyCatalog {
         self.retained
             .file_records_allowance()
             .saturating_sub(sharing_bytes())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::store::proto::{DataFileValue, FileColumnStatsValue};
+
+    fn stats(column_id: u64, data_file_id: u64) -> EntityRecord {
+        EntityRecord::FileColumnStats(Arc::new(FileColumnStatsValue {
+            table_id: 1,
+            column_id,
+            data_file_id,
+            ..Default::default()
+        }))
+    }
+
+    /// Records held in key order give one stretch per column per version
+    /// range, and a scan naming columns replays those stretches alone.
+    #[test]
+    fn a_held_list_slices_into_the_columns_a_scan_names() {
+        let records = vec![
+            stats(2, 1),
+            stats(2, 2),
+            stats(5, 1),
+            stats(5, 2),
+            stats(9, 1),
+            // A column's ended records are a stretch of their own.
+            stats(2, 1),
+        ];
+        let held = FileRecords::new(
+            ReadPoint {
+                snapshot_id: 0,
+                batch_seq: 0,
+            },
+            0,
+            records,
+        );
+
+        assert_eq!(held.slices(&[2]), vec![0..2, 5..6]);
+        assert_eq!(held.slices(&[5, 9]), vec![2..4, 4..5]);
+        assert_eq!(held.slices(&[7]), VecDeque::new());
+        assert_eq!(held.slices(&[]), vec![0..6]);
+    }
+
+    /// A kind whose records carry no column is replayed whole, however a
+    /// scan names its columns.
+    #[test]
+    fn a_held_list_of_files_has_no_column_stretches() {
+        let held = FileRecords::new(
+            ReadPoint {
+                snapshot_id: 0,
+                batch_seq: 0,
+            },
+            0,
+            vec![EntityRecord::File(Arc::new(DataFileValue::default()))],
+        );
+        assert_eq!(held.slices(&[2]), vec![0..1]);
+        assert_eq!(held.slices(&[]), vec![0..1]);
+    }
+
+    /// A table whose records outgrew the allowance has no stretches to
+    /// replay, holding no records at all.
+    #[test]
+    fn a_list_that_outgrew_the_allowance_slices_into_nothing() {
+        let held = FileRecords::outgrew_the_allowance(ReadPoint {
+            snapshot_id: 0,
+            batch_seq: 0,
+        });
+        assert_eq!(held.slices(&[2]), VecDeque::new());
+        assert_eq!(held.slices(&[]), VecDeque::new());
     }
 }

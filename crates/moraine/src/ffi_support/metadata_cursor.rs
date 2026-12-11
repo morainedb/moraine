@@ -123,10 +123,12 @@ enum MetadataSource {
     Entities(OwnedEntityCursor),
     Snapshots(OwnedSnapshotCursor),
     SchemaVersions(Box<schema_versions::Cursor>),
-    /// A list the catalog held, replayed from `next` without a store read.
+    /// A list the catalog held, replayed without a store read. `slices`
+    /// are the stretches left to yield, the first being the one in
+    /// progress: a scan reads the columns it names rather than the whole.
     Replayed {
         records: Shared<FileRecords>,
-        next: usize,
+        slices: std::collections::VecDeque<std::ops::Range<usize>>,
     },
 }
 
@@ -271,7 +273,8 @@ async fn open_source(
         .await?
     {
         if records.records().is_some() {
-            return Ok((MetadataSource::Replayed { records, next: 0 }, None));
+            let slices = records.slices(columns.named());
+            return Ok((MetadataSource::Replayed { records, slices }, None));
         }
         // Known to outgrow the allowance, so read the store out and
         // collect nothing.
@@ -433,10 +436,10 @@ impl MetadataCursor {
             excluded.is_none(),
         )
         .await?;
-        // A fill reads every column and a replay holds decoded records
-        // rather than the keys they came under, so both narrow to the
-        // named columns above the source instead of in it.
-        let source_scoped = filling.is_none() && matches!(source, MetadataSource::Entities(_));
+        // A fill reads every column, so what it hands back is narrowed above
+        // the source. Every other source is narrowed already: a store read
+        // by key, a replay by the stretches it was given.
+        let source_scoped = filling.is_none();
         if let Some(excluded) = &excluded {
             source = source.exclude(Arc::clone(excluded));
         }
@@ -602,11 +605,17 @@ impl MetadataCursor {
         };
 
         let next = match &mut self.source {
-            MetadataSource::Replayed { records, next } => loop {
-                let Some(record) = records.records().and_then(|held| held.get(*next)) else {
+            MetadataSource::Replayed { records, slices } => loop {
+                let Some(slice) = slices.front_mut() else {
                     break None;
                 };
-                *next += 1;
+                let Some(index) = slice.next() else {
+                    slices.pop_front();
+                    continue;
+                };
+                let Some(record) = records.records().and_then(|held| held.get(index)) else {
+                    break None;
+                };
                 if drops(record) {
                     continue;
                 }
@@ -1400,6 +1409,83 @@ mod tests {
                 .await,
             Err(Error::Constraint(_))
         ));
+        catalog.close().await.unwrap();
+    }
+
+    /// A wide table's statistics list is held like any other: width alone
+    /// does not outgrow the allowance, so a scoped scan over a wide table
+    /// replays its columns' stretches rather than reading the store.
+    #[tokio::test]
+    async fn a_wide_table_holds_its_statistics_list() {
+        const COLUMNS: u64 = 64;
+        const FILES: u64 = 32;
+
+        let catalog = Catalog::open(
+            Arc::new(object_store::memory::InMemory::new()),
+            CatalogOptions::default(),
+        )
+        .await
+        .unwrap();
+        let write = catalog.begin_write_tx().unwrap();
+        for column_id in 1..=COLUMNS {
+            for data_file_id in 1..=FILES {
+                write
+                    .put(
+                        Key::current(EntityKey::FileColumnStats {
+                            table_id: 1,
+                            column_id,
+                            data_file_id,
+                        })
+                        .encode(),
+                        crate::store::value::encode_value(&FileColumnStatsRecord {
+                            table_id: 1,
+                            column_id,
+                            data_file_id,
+                            min_value: Some("0".into()),
+                            max_value: Some("1000".into()),
+                            ..Default::default()
+                        }),
+                    )
+                    .unwrap();
+            }
+        }
+        catalog.commit_write_tx(write).await.unwrap();
+
+        let count = |columns: &'static [u64]| async {
+            let mut cursor = MetadataCursor::open_for_columns(
+                &catalog,
+                TableKind::FileColumnStats,
+                Some(1),
+                None,
+                columns,
+            )
+            .await
+            .unwrap();
+            let mut seen = 0_u64;
+            let mut named = std::collections::BTreeSet::new();
+            loop {
+                let page = cursor.file_column_stats().await.unwrap();
+                if page.records.is_empty() {
+                    return (seen, named);
+                }
+                seen += u64::try_from(page.records.len()).unwrap();
+                named.extend(page.records.iter().map(|row| row.column_id));
+            }
+        };
+
+        let before = catalog.cache_tally();
+        assert_eq!(
+            count(&[7]).await,
+            (FILES, std::collections::BTreeSet::from([7]))
+        );
+        assert_eq!(catalog.cache_tally().since(before).file_list_misses, 1);
+
+        let before = catalog.cache_tally();
+        assert_eq!(
+            count(&[3, 61]).await,
+            (2 * FILES, std::collections::BTreeSet::from([3, 61]))
+        );
+        assert_eq!(catalog.cache_tally().since(before).file_list_hits, 1);
         catalog.close().await.unwrap();
     }
 

@@ -36,7 +36,7 @@ impl ColumnScope {
     }
 
     /// The columns this scope names, ascending.
-    fn named(&self) -> &[u64] {
+    pub(crate) fn named(&self) -> &[u64] {
         &self.0
     }
 
