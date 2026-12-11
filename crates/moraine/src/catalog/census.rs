@@ -38,6 +38,8 @@ pub enum SubspaceName {
     OrphanDeletion,
     /// Per-file column bounds.
     FileBound,
+    /// Rows a migration is moving to a new key order.
+    Rekey,
     /// A segment whose prefix names no subspace this build knows. The raw
     /// prefix is carried verbatim; empty means the unsegmented root tree,
     /// which a store moraine wrote never has.
@@ -66,6 +68,7 @@ impl SubspaceName {
             Self::DeleteTarget => Some(Subspace::DeleteTarget),
             Self::OrphanDeletion => Some(Subspace::OrphanDeletion),
             Self::FileBound => Some(Subspace::FileBound),
+            Self::Rekey => Some(Subspace::Rekey),
             Self::Unknown(_) => None,
         }
     }
@@ -86,6 +89,7 @@ impl From<Subspace> for SubspaceName {
             Subspace::DeleteTarget => Self::DeleteTarget,
             Subspace::OrphanDeletion => Self::OrphanDeletion,
             Subspace::FileBound => Self::FileBound,
+            Subspace::Rekey => Self::Rekey,
         }
     }
 }
@@ -105,6 +109,7 @@ impl fmt::Display for SubspaceName {
             Self::DeleteTarget => f.write_str("delete_target"),
             Self::OrphanDeletion => f.write_str("orphan_deletion"),
             Self::FileBound => f.write_str("file_bound"),
+            Self::Rekey => f.write_str("rekey"),
             Self::Unknown(prefix) => {
                 f.write_str("unknown(")?;
                 for byte in prefix {

@@ -1368,7 +1368,7 @@ mod tests {
         // drops the record on its key, where the scan naming every column
         // reads it out and fails.
         let (named, _) = scoped(2, &[2, 4]).await;
-        assert_eq!(named, vec![(1, 2), (1, 4), (2, 2), (2, 4)]);
+        assert_eq!(named, vec![(1, 2), (2, 2), (1, 4), (2, 4)]);
         assert!(matches!(
             MetadataCursor::open(&catalog, TableKind::FileColumnStats, Some(2), Some(0))
                 .await
@@ -1379,7 +1379,7 @@ mod tests {
         ));
 
         let (named, cursor) = scoped(1, &[4, 2, 2]).await;
-        assert_eq!(named, vec![(1, 2), (1, 4), (2, 2), (2, 4)]);
+        assert_eq!(named, vec![(1, 2), (2, 2), (1, 4), (2, 4)]);
         let (every, _) = scoped(1, &[]).await;
         assert_eq!(every.len(), 8);
 
@@ -1390,7 +1390,7 @@ mod tests {
                 .iter()
                 .map(|row| row.column_id)
                 .collect::<Vec<_>>(),
-            vec![2, 4, 2, 4],
+            vec![2, 2, 4, 4],
             "a fork keeps the scope it was opened with"
         );
 
@@ -1539,7 +1539,7 @@ mod tests {
                     .map(|row| (row.data_file_id, row.column_id)),
             );
         }
-        assert_eq!(read, vec![(1, 2), (1, 4), (2, 2), (2, 4)]);
+        assert_eq!(read, vec![(1, 2), (2, 2), (1, 4), (2, 4)]);
         catalog.close().await.unwrap();
     }
 

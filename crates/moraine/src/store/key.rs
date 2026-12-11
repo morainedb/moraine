@@ -89,6 +89,19 @@ pub(crate) enum Key {
     /// One data file's lowest or highest value of one column, in canonical
     /// order. A scan excludes files by these; the value is empty.
     FileBound(FileBoundKey),
+    /// A row a migration is moving to a new key order, held under its new
+    /// key while its old one still stands. Empty outside a migration.
+    Rekey(RekeyKey),
+}
+
+/// A row staged under the key it is moving to, apart from both the range it
+/// came from and the range it is going to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Encode, Decode)]
+pub(crate) enum RekeyKey {
+    /// A live row's copy, under its new entity key.
+    Current(EntityKey),
+    /// An ended row's copy, under its new history key.
+    History(HistoryKey),
 }
 
 /// A per-file column bound, keyed so that one column's entries sort by the
@@ -227,14 +240,15 @@ pub(crate) enum EntityKey {
         /// Global file id.
         delete_file_id: u64,
     },
-    /// `ducklake_file_column_stats`, keyed file-major.
+    /// `ducklake_file_column_stats`, keyed column-major: one column's files
+    /// are one contiguous range for a scan reading only the columns it names.
     FileColumnStats {
         /// Owning table.
         table_id: u64,
-        /// Data file the stats describe.
-        data_file_id: u64,
         /// Column the stats describe.
         column_id: u64,
+        /// Data file the stats describe.
+        data_file_id: u64,
     },
     /// `ducklake_table_stats`.
     TableStats {
@@ -612,12 +626,14 @@ pub(crate) enum Subspace {
     OrphanDeletion,
     /// Per-file column bounds.
     FileBound,
+    /// Rows a migration is moving to a new key order.
+    Rekey,
 }
 
 impl Subspace {
     /// Every subspace, in discriminant order. A census walks this, so a
     /// subspace added to [`Key`] and left out here goes unreported.
-    pub(crate) const ALL: [Self; 12] = [
+    pub(crate) const ALL: [Self; 13] = [
         Self::System,
         Self::Snapshot,
         Self::Current,
@@ -630,6 +646,7 @@ impl Subspace {
         Self::DeleteTarget,
         Self::OrphanDeletion,
         Self::FileBound,
+        Self::Rekey,
     ];
 
     /// The subspace whose keys carry exactly `prefix`, or `None` for a
@@ -674,6 +691,7 @@ impl Subspace {
                 name: String::new(),
                 entity_id: 0,
             }),
+            Self::Rekey => Key::Rekey(RekeyKey::Current(EntityKey::Schema { schema_id: 0 })),
             Self::FileBound => Key::FileBound(FileBoundKey::Low {
                 table_id: 0,
                 column_id: 0,

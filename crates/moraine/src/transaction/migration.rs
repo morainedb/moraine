@@ -14,6 +14,7 @@ use tracing::info;
 
 use super::session::CommitSession;
 
+mod column_major_stats;
 mod delete_targets;
 mod file_bounds;
 mod inline_tombstones;
@@ -73,6 +74,7 @@ pub(crate) const MIGRATIONS: &[MigrationUnit] = &[
     orphan_deletion::MIGRATION,
     schema_versions::MIGRATION,
     file_bounds::MIGRATION,
+    column_major_stats::MIGRATION,
 ];
 
 /// What one raise call did.
@@ -514,6 +516,9 @@ pub(crate) async fn run(
 
 #[cfg(any(test, feature = "fault-injection"))]
 pub(crate) mod synthetic;
+
+#[cfg(test)]
+pub(crate) mod legacy;
 
 #[cfg(test)]
 mod tests;

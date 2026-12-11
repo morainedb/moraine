@@ -7,7 +7,7 @@
 //! finding.
 
 use crate::store::{
-    key::{CurrentKey, Key, SysKey},
+    key::{CurrentKey, HistoryKey, Key, RekeyKey, SysKey},
     proto, read, value,
 };
 
@@ -26,11 +26,12 @@ pub fn decode_record(key_bytes: &[u8], value_bytes: &[u8]) {
         return;
     };
     match key {
-        Key::Current(CurrentKey::Entity(entity)) => {
+        // A row held for a rekey carries the value of the kind it moves, so
+        // it decodes as that kind's record like the ranges it travels between.
+        Key::Current(CurrentKey::Entity(entity))
+        | Key::History(HistoryKey { entity, .. })
+        | Key::Rekey(RekeyKey::Current(entity) | RekeyKey::History(HistoryKey { entity, .. })) => {
             let _ = read::decode_entity(entity, value_bytes);
-        }
-        Key::History(history) => {
-            let _ = read::decode_entity(history.entity, value_bytes);
         }
         Key::Current(CurrentKey::GcFile { .. }) => {
             let _ = value::decode_value::<proto::GcFileValue>(value_bytes);

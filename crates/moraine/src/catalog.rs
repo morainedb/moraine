@@ -5,7 +5,7 @@
 
 mod census;
 pub(crate) mod file_bounds;
-mod handle;
+pub(crate) mod handle;
 
 pub(crate) use handle::{
     cache::{occupancy as lookup_occupancy, settle as settle_lookup_capacity},

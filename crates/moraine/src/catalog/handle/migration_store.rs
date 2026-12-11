@@ -53,7 +53,7 @@ async fn open_raw(
     Ok((db, session))
 }
 
-pub(super) async fn open(
+pub(crate) async fn open(
     object_store: Arc<dyn ObjectStore>,
     options: &CatalogOptions,
 ) -> Result<(Db, Option<LogCommitter>)> {

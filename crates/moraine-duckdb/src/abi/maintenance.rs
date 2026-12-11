@@ -1324,7 +1324,7 @@ fn parse_subspace(name: &str) -> Result<moraine::SubspaceName, AbiError> {
 }
 
 /// The subspaces a merge target may name.
-pub(super) const KNOWN_SUBSPACES: [moraine::SubspaceName; 12] = [
+pub(super) const KNOWN_SUBSPACES: [moraine::SubspaceName; 13] = [
     moraine::SubspaceName::System,
     moraine::SubspaceName::Snapshot,
     moraine::SubspaceName::Current,
@@ -1337,6 +1337,7 @@ pub(super) const KNOWN_SUBSPACES: [moraine::SubspaceName; 12] = [
     moraine::SubspaceName::DeleteTarget,
     moraine::SubspaceName::OrphanDeletion,
     moraine::SubspaceName::FileBound,
+    moraine::SubspaceName::Rekey,
 ];
 
 /// Deletes published row summaries whose data file is gone, reporting what

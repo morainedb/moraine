@@ -98,7 +98,10 @@ async fn backfilled_bounds_exclude_the_files_of_a_legacy_store() {
         (report.from_format, report.to_format),
         (14, MAX_FORMAT_VERSION)
     );
-    assert_eq!(report.units_run, ["index-file-column-bounds"]);
+    assert_eq!(
+        report.units_run,
+        ["index-file-column-bounds", "column-major-file-column-stats"]
+    );
 
     let catalog = Catalog::open_read_only(objects, CatalogOptions::default())
         .await

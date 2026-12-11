@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+mod column_major_rekey;
 mod file_bound_backfill;
 mod schema_version_backfill;
 mod tombstone_rewrite;
@@ -434,10 +435,10 @@ fn the_registry_and_the_readable_floor_agree() {
         );
     }
 
-    let expected_floor = inline_tombstones::MIGRATION.to_format;
+    let expected_floor = column_major_stats::MIGRATION.to_format;
     assert_eq!(
         MIN_FORMAT_VERSION, expected_floor,
-        "the floor must include the tombstone rewrite; older name layouts retain scan compatibility"
+        "the floor must include the statistics rekey; a lower store's keys read as another order"
     );
 }
 
