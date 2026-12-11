@@ -41,8 +41,6 @@ pub(crate) struct FileRecords {
     built_at: ReadPoint,
     bytes: u64,
     records: Option<Vec<EntityRecord>>,
-    /// Where each column's records sit, in the order they are held. A kind
-    /// whose records carry no column has none.
     columns: Vec<(u64, Range<usize>)>,
 }
 
