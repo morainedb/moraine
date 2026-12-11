@@ -310,6 +310,10 @@ impl Transaction {
         if alteration.column_type.is_some() {
             self.range(Kind::TableColumnStats, Some(table.get()))
                 .await?;
+            // The cleared statistics rows only stage while the files they
+            // belong to are in the snapshot.
+            self.range(Kind::File, Some(table.get())).await?;
+            self.range(Kind::FileColumnStats, Some(table.get())).await?;
         }
         self.inner.alter_column(table, column, alteration)
     }

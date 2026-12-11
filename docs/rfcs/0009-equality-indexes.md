@@ -112,6 +112,23 @@ orders.
 A composite key whose component encodings exceed `MAX_INDEX_KEY_BYTES`, 1024
 bytes, is refused with `Constraint` at insert or registration.
 
+The same encoding keys the `file_bound` entries of [the storage
+format](0001-storage-format.md), parsed from DuckLake's own statistics strings
+and so diverging in three places. A 128-bit integer is keyed as a bound though
+an index key refuses it, the bound having no lossy Parquet form to disagree
+with. A bound of a type DuckLake compares as text is already its own canonical
+form, but may be truncated, which DuckLake records in `min_is_exact` and
+`max_is_exact`: a truncated minimum is at or below the true minimum and a
+truncated maximum at or below the true maximum, so a truncated minimum stays
+usable and a truncated maximum is dropped. And a temporal bound is keyed from
+its text rather than its integer count, valid only while it holds the
+zero-padded shape DuckDB writes — a wider year, an unpadded field, or a
+non-UTC offset makes its lexical order diverge from its chronological one, and
+keys nothing. `DECIMAL`, the `TIME` widths, `TIMETZ`, `INTERVAL`, `BLOB`,
+`UUID`, `GEOMETRY`, `VARIANT`, and nested types key no bound. `DECIMAL` is the
+one worth adding, and wants the unscaled-integer encoding an index key also
+lacks.
+
 ## Coverage
 
 Writes to a table with a maintained index must supply or derive entries

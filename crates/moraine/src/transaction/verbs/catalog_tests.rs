@@ -357,6 +357,8 @@ fn variant_column_stats(paths: &[&str]) -> FileColumnStats {
         max_value: None,
         contains_nan: None,
         extra_stats: None,
+        min_is_exact: None,
+        max_is_exact: None,
         variant_stats: paths
             .iter()
             .map(|path| FileVariantStats {

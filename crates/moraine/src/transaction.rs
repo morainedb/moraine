@@ -3,6 +3,7 @@
 
 pub(crate) mod commit;
 pub(crate) mod expiry;
+pub(crate) mod file_bounds;
 pub(crate) mod file_targets;
 pub(crate) mod index_maintenance;
 pub(crate) mod index_upkeep;

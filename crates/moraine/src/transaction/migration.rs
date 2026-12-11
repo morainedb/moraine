@@ -15,6 +15,7 @@ use tracing::info;
 use super::session::CommitSession;
 
 mod delete_targets;
+mod file_bounds;
 mod inline_tombstones;
 mod names;
 mod orphan_deletion;
@@ -71,6 +72,7 @@ pub(crate) const MIGRATIONS: &[MigrationUnit] = &[
     delete_targets::MIGRATION,
     orphan_deletion::MIGRATION,
     schema_versions::MIGRATION,
+    file_bounds::MIGRATION,
 ];
 
 /// What one raise call did.

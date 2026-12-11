@@ -11,6 +11,7 @@ use tracing::debug;
 use crate::store::key::current_entity_kind_prefix;
 
 mod cursor;
+pub(crate) mod file_bounds;
 pub(crate) mod files;
 pub(crate) mod schema_versions;
 pub(crate) use cursor::{EntityCursor, OwnedEntityCursor, OwnedSnapshotCursor};
@@ -94,6 +95,17 @@ fn decode_shared<M: prost::Message + Default>(bytes: &[u8]) -> Result<Arc<M>> {
 const RECORD_BYTES: u64 = 400;
 
 impl EntityRecord {
+    /// The data file this record belongs to, for the kinds a file-bound
+    /// predicate may drop. Mirrors [`EntityKey::data_file`], so a replayed
+    /// record is dropped exactly where a store read drops its key.
+    pub(crate) fn data_file(&self) -> Option<u64> {
+        match self {
+            Self::File(value) => Some(value.data_file_id),
+            Self::FileColumnStats(value) => Some(value.data_file_id),
+            _ => None,
+        }
+    }
+
     /// What this record costs resident: its encoded length stands for the
     /// decoded value, plus the enum and [`RECORD_BYTES`].
     pub(crate) fn estimated_bytes(&self) -> u64 {

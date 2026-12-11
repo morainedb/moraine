@@ -92,7 +92,7 @@ async fn assert_backfilled(objects: &Arc<InMemory>, snapshots: u64) {
         .unwrap();
     let read = catalog.begin_read().await.unwrap();
     let format = read::read_format(read.handle()).await.unwrap().unwrap();
-    assert_eq!(format.format_version, 14);
+    assert_eq!(format.format_version, MAX_FORMAT_VERSION);
     let records = read::scan_schema_versions(read.handle()).await.unwrap();
     assert_eq!(records.len() as u64, snapshots * 2 + 1);
     assert!(records.contains(&(7, 1, 999)));
@@ -132,8 +132,14 @@ async fn schema_version_backfill_preserves_legacy_rows_and_file_floors() {
     )
     .await
     .unwrap();
-    assert_eq!((report.from_format, report.to_format), (13, 14));
-    assert_eq!(report.units_run, ["backfill-schema-versions"]);
+    assert_eq!(
+        (report.from_format, report.to_format),
+        (13, MAX_FORMAT_VERSION)
+    );
+    assert_eq!(
+        report.units_run,
+        ["backfill-schema-versions", "index-file-column-bounds"]
+    );
     assert_backfilled(&objects, 513).await;
     let catalog = Catalog::open_read_only(objects.clone(), CatalogOptions::default())
         .await
@@ -147,7 +153,10 @@ async fn schema_version_backfill_preserves_legacy_rows_and_file_floors() {
     )
     .await
     .unwrap();
-    assert_eq!((again.from_format, again.to_format), (14, 14));
+    assert_eq!(
+        (again.from_format, again.to_format),
+        (MAX_FORMAT_VERSION, MAX_FORMAT_VERSION)
+    );
     assert!(again.units_run.is_empty());
 }
 
@@ -196,7 +205,7 @@ async fn schema_version_backfill_resumes_without_publishing_an_incomplete_format
         )
         .await
         .unwrap();
-        assert_eq!(report.to_format, 14);
+        assert_eq!(report.to_format, MAX_FORMAT_VERSION);
         assert_eq!(report.resumed, point != CrashPoint::AfterFinish);
         assert_backfilled(&objects, 257).await;
     }

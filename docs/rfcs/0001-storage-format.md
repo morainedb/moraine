@@ -31,6 +31,7 @@ convention and opaque to SlateDB.
 | `changelog` | The `current` keys each recent commit wrote | Sliding window of 64 commits |
 | `name` | Exact names of current schemas and tables | Atomic with their entities |
 | `delete_target` | Current delete files by target data file | Atomic with their delete records |
+| `file_bound` | One data file's lowest and highest value of a column, in canonical order | Live-only, insert and delete |
 | `orphan_deletion` | Paths durably reserved for deletion | Permanent publication fence |
 
 The `Key` enum in `crates/moraine/src/store/key.rs` declares the subspaces in
@@ -135,6 +136,7 @@ It has no lifecycle and no `history` mirror.
 | `index` | `Unique { index_id, key }` or `Multi { index_id, key, row_id }` | Equality-index entries. A unique entry's value is the holding row id. A multi entry's value is empty |
 | `name` | `kind, parent, name, entity_id` | Empty value. `kind` 0 is a schema with `parent` 0. `kind` 1 is a table with `parent` its schema id |
 | `delete_target` | `table_id, data_file_id, delete_file_id` | Empty value. A `(table_id, data_file_id)` prefix lists the current delete files targeting one data file |
+| `bound/low`, `bound/high` | `table_id, column_id, canon(bound), data_file_id` | Empty value. One data file's lowest and highest value of one column, in canonical order, for the pruning of [the read path](0007-read-path-and-caching.md) |
 | `orphan_deletion` | `path` | Empty value. Reserves an object identity permanently; the empty path marks that reservations exist |
 
 From format 14, every schema change in a surviving snapshot has a dedicated
@@ -149,10 +151,16 @@ snapshot has expired. It processes snapshots in key order, at most 256 per
 step, stopping after a snapshot when staged writes reach 1 MiB. Each step
 commits its keys and last snapshot key together. The format advances only
 after the whole scan finishes, so an interrupted migration resumes safely.
-New catalogs bootstrap at format 14. Existing catalogs use
+Format 15 adds the `bound/low` and `bound/high` subspaces, and its
+`14 → 15` migration derives their keys from every standing
+`current/file_column_stats` row, at most 256 rows per step and stopping at
+1 MiB of staged writes. A store below it writes no bound keys at all, since an
+older writer would leave an entry standing for a bound it had replaced.
+
+New catalogs bootstrap at the newest format. Existing catalogs use
 `Catalog::migrate` or `moraine_migrate('<path>')` explicitly; ordinary opens,
-including read-only opens, retain the legacy path until then. Older binaries
-whose maximum format is 13 refuse migrated catalogs.
+including read-only opens, retain the legacy path until then. A binary whose
+maximum format predates a migrated catalog refuses it.
 
 The `name` and `delete_target` subspaces are directories over `current`. The
 commit that changes a current schema, table, or delete file deletes the old
@@ -160,6 +168,24 @@ directory entry and inserts the new one in the same batch. An ended entity
 has no entry. A lookup resolves the entry, then point-reads and validates the
 current record. An exact-name lookup chooses the greatest matching
 `entity_id`.
+
+The `file_bound` subspace is a derived index over `current/file_column_stats`,
+written and retired by the commits that write those rows and read only as
+bytes. `table_id` and `column_id` lead, so one column's entries are one
+contiguous range to seek into and one range to drop when its table or column
+goes, and the bound rides as a `CanonicalKey` followed by `data_file_id`, the
+`index/multi` shape. Two kinds rather than one ordering: the files that cannot
+match `column <= upper` are exactly those whose minimum exceeds `upper`, a
+suffix of `bound/low`, and the files that cannot match `column >= lower` are
+those whose maximum falls below `lower`, a prefix of `bound/high`, so each
+predicate side is one contiguous range to seek rather than a walk of the
+column's whole range. A file contributes up to two keys per column with an
+encodable bound, so a file in a 105-column table writes up to 210 of them
+beside its 105 statistics rows; the keys are small and their values empty, so
+the cost is SST bytes and compaction rather than commit latency, and it falls
+on every registration whether or not a query ever prunes on the column.
+Narrowing what is indexed, by table option or by the columns a sort order
+names, is the lever if that cost outweighs the pruning.
 
 ### Snapshot batch provenance
 
@@ -378,6 +404,13 @@ deployment drains readers across the flip or accepts the unavailability.
 - A migration interrupted after start, after any step, and before and after
   finish resumes to a coherent store, and a reader with the marker present gets
   `Error::Migration`.
+- A bound's statistics string, written the way DuckLake writes it, encodes to
+  bytes that order as its column type orders, per encodable type, and a bound
+  that is absent, unparseable at its type, non-finite, or marked as holding
+  NaN writes no key.
+- The `14 → 15` migration keys every standing `file_column_stats` row of a
+  store that predates the subspace, and a store at the previous format version
+  excludes nothing.
 
 ## Alternatives
 
@@ -388,3 +421,17 @@ deployment drains readers across the flip or accepts the unavailability.
 - **Version in the key, `(id, begin_snapshot)`, with no split.** Live reads
   become reverse scans, which SlateDB does not offer, and the live load
   still filters ended versions.
+- **One packed bound summary per column, or per chunk of files.** A single
+  value holding every file's range reads in one get and prunes in memory, with
+  no key per file. Concurrent registrations would contend on it: conflicts are
+  detected per key, so two inserts appending to one summary serialize where
+  per-file keys do not.
+- **One bound ordering instead of two.** Half the keys, but one predicate side
+  then walks the column's whole range instead of seeking into it. The walk is
+  still key-only and still cheaper than decoding the statistics, so this is the
+  fallback if the write amplification proves too high.
+- **Selecting the files a predicate can match, rather than excluding those it
+  cannot.** It scans the selective range rather than its complement, which is
+  less work for a selective predicate, but it is correct only while every live
+  file carries a key — an invariant that registration, expiry, and maintenance
+  must each hold, and whose breach loses rows silently.

@@ -9,7 +9,7 @@ use crate::{
     store::{
         handle::ScanIterator,
         key::{EntityKey, EntityKind, Key, current_entity_kind_prefix},
-        proto::{DataFileValue, SchemaValue, TableValue},
+        proto::{ColumnValue, DataFileValue, SchemaValue, TableValue},
     },
 };
 
@@ -78,6 +78,21 @@ pub(crate) async fn file(
         EntityKey::File {
             table_id,
             data_file_id,
+        },
+    )
+    .await
+}
+
+pub(crate) async fn column(
+    handle: ReadHandle<'_>,
+    table_id: u64,
+    column_id: u64,
+) -> Result<Option<Reserved<ColumnValue>>> {
+    current(
+        handle,
+        EntityKey::Column {
+            table_id,
+            column_id,
         },
     )
     .await

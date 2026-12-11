@@ -60,6 +60,7 @@ pub fn decode_record(key_bytes: &[u8], value_bytes: &[u8]) {
         | Key::Index(_)
         | Key::Name(_)
         | Key::DeleteTarget { .. }
-        | Key::OrphanDeletion { .. } => {}
+        | Key::OrphanDeletion { .. }
+        | Key::FileBound(_) => {}
     }
 }

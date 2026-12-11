@@ -10,10 +10,17 @@ use super::{
 use crate::{
     Error, MemoryReservation, ReadOnlyCatalog, Result, TableId,
     cache::shared::Shared,
-    catalog::{FileRecords, ReadPoint, holds_decoded_list},
+    catalog::{
+        FileRecords, ReadPoint,
+        file_bounds::{BoundSide, encode_bound},
+        holds_decoded_list,
+    },
     store::{
         handle::OwnedReadHandle,
-        read::{self, EntityRecord, EntityRecordKind, OwnedEntityCursor, OwnedSnapshotCursor},
+        read::{
+            self, EntityRecord, EntityRecordKind, OwnedEntityCursor, OwnedSnapshotCursor,
+            file_bounds::{ColumnBounds, ExcludedFiles, exclude_files},
+        },
     },
 };
 
@@ -43,17 +50,67 @@ impl<T> MetadataPage<T> {
     }
 }
 
+/// One column's inclusive range as a scan pushes it down, each side in the
+/// text DuckLake writes its statistics with. An absent side is unbounded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnRange {
+    /// The column the range applies to.
+    pub column_id: u64,
+    /// Lowest value the scan can match.
+    pub lower: Option<String>,
+    /// Highest value the scan can match.
+    pub upper: Option<String>,
+}
+
 /// A metadata scan retaining one immutable read point, without a decoded cache.
 pub struct MetadataCursor {
     table: TableKind,
     scope: ReadOnlyCatalog,
     table_id: Option<u64>,
+    excluded: Option<Arc<ExcludedFiles>>,
     live_bound: Option<u64>,
     selected_snapshot: Option<u64>,
     base_finished: bool,
     source: MetadataSource,
     pending: Option<Box<dyn Any + Send>>,
     filling: Option<Fill>,
+}
+
+impl ColumnRange {
+    /// The canonical bounds of this range on a column of `column_type`. A
+    /// side the type cannot encode is dropped, which only widens the scan.
+    fn canonical(&self, column_type: &str) -> ColumnBounds {
+        let encode = |text: &Option<String>, side| {
+            text.as_deref()
+                .and_then(|text| encode_bound(column_type, side, text, Some(true)))
+        };
+        ColumnBounds {
+            column_id: self.column_id,
+            lower: encode(&self.lower, BoundSide::Low),
+            upper: encode(&self.upper, BoundSide::High),
+        }
+    }
+}
+
+/// The files of `table_id` that no range can match, or `None` when the
+/// ranges exclude nothing and every record is read.
+async fn excluded_files(
+    handle: &OwnedReadHandle,
+    table_id: u64,
+    ranges: &[ColumnRange],
+) -> Result<Option<Arc<ExcludedFiles>>> {
+    let mut columns = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        // A column with no current record has no type its bound text
+        // encodes under, so it narrows nothing.
+        if let Some(column) =
+            read::files::column(handle.borrow(), table_id, range.column_id).await?
+        {
+            columns.push(range.canonical(&column.column_type));
+        }
+    }
+    let excluded = exclude_files(handle.borrow(), table_id, &columns).await?;
+    Ok((!excluded.is_empty()).then(|| Arc::new(excluded)))
 }
 
 enum MetadataSource {
@@ -80,6 +137,16 @@ struct Fill {
 }
 
 impl MetadataSource {
+    /// Skips the records of excluded files; sources holding no file record
+    /// are unaffected. A replayed list carries file records but filters on
+    /// replay instead, against the set the cursor holds.
+    fn exclude(self, files: Arc<ExcludedFiles>) -> Self {
+        match self {
+            Self::Entities(cursor) => Self::Entities(cursor.excluding(files)),
+            other => other,
+        }
+    }
+
     async fn open(
         handle: crate::store::handle::OwnedReadHandle,
         table: TableKind,
@@ -251,8 +318,37 @@ impl MetadataCursor {
         table_id: Option<u64>,
         live_bound: Option<u64>,
     ) -> Result<Self> {
+        Self::open_excluding(catalog, table, table_id, live_bound, None).await
+    }
+
+    /// As [`open`](Self::open), skipping the data files whose recorded column
+    /// bounds put them outside `ranges`. Only the file-keyed kinds narrow,
+    /// and a file whose bound was never recorded is always read, so a range
+    /// drops no record a scan would have matched.
+    ///
+    /// # Errors
+    /// Returns an error for unsupported kinds or an unavailable read scope.
+    pub async fn open_pruned(
+        catalog: &ReadOnlyCatalog,
+        table: TableKind,
+        table_id: u64,
+        live_bound: Option<u64>,
+        ranges: &[ColumnRange],
+    ) -> Result<Self> {
         let scope = catalog.index_read_scope().await?.reads().clone();
-        let (source, filling) = open_source(
+        let excluded = excluded_files(&scope.owned_read_handle(), table_id, ranges).await?;
+        Self::open_excluding(&scope, table, Some(table_id), live_bound, excluded).await
+    }
+
+    async fn open_excluding(
+        catalog: &ReadOnlyCatalog,
+        table: TableKind,
+        table_id: Option<u64>,
+        live_bound: Option<u64>,
+        excluded: Option<Arc<ExcludedFiles>>,
+    ) -> Result<Self> {
+        let scope = catalog.index_read_scope().await?.reads().clone();
+        let (mut source, mut filling) = open_source(
             &scope,
             scope.owned_read_handle(),
             table,
@@ -260,10 +356,17 @@ impl MetadataCursor {
             live_bound,
         )
         .await?;
+        if let Some(excluded) = &excluded {
+            source = source.exclude(Arc::clone(excluded));
+            // What a narrowed scan reads is not the table's list: holding it
+            // would answer a later scan without the records this range drops.
+            filling = None;
+        }
         Ok(Self {
             table,
             scope,
             table_id,
+            excluded,
             live_bound,
             selected_snapshot: None,
             base_finished: false,
@@ -278,8 +381,14 @@ impl MetadataCursor {
     /// # Errors
     /// Returns an error if the retained read point can no longer be read.
     pub async fn fork(&self) -> Result<Self> {
-        let mut cursor =
-            Self::open(&self.scope, self.table, self.table_id, self.live_bound).await?;
+        let mut cursor = Self::open_excluding(
+            &self.scope,
+            self.table,
+            self.table_id,
+            self.live_bound,
+            self.excluded.clone(),
+        )
+        .await?;
         cursor.selected_snapshot = self.selected_snapshot;
         Ok(cursor)
     }
@@ -346,7 +455,14 @@ impl MetadataCursor {
                 "snapshot selection requires an entity cursor".into(),
             ));
         }
-        let mut cursor = Self::open(&self.scope, self.table, self.table_id, Some(snapshot)).await?;
+        let mut cursor = Self::open_excluding(
+            &self.scope,
+            self.table,
+            self.table_id,
+            Some(snapshot),
+            self.excluded.clone(),
+        )
+        .await?;
         cursor.selected_snapshot = Some(snapshot);
         Ok(cursor)
     }
@@ -384,20 +500,27 @@ impl MetadataCursor {
             return Ok(None);
         }
 
+        let excluded = self.excluded.as_deref();
         let next = match &mut self.source {
-            MetadataSource::Replayed { records, next } => {
-                match records.records().and_then(|held| held.get(*next)) {
-                    Some(record) => {
-                        // A page shares a replayed record rather than
-                        // copying it, but eviction can leave the page its
-                        // only owner, so it charges as a store read does.
-                        let memory = MemoryReservation::reserve(record.estimated_bytes())?;
-                        *next += 1;
-                        Some((record.clone(), memory))
-                    }
-                    None => None,
+            MetadataSource::Replayed { records, next } => loop {
+                let Some(record) = records.records().and_then(|held| held.get(*next)) else {
+                    break None;
+                };
+                *next += 1;
+                // The set names files, so a replay drops the same records a
+                // store read drops by key; a scan without one drops nothing.
+                if record
+                    .data_file()
+                    .is_some_and(|data_file_id| excluded.is_some_and(|set| set.holds(data_file_id)))
+                {
+                    continue;
                 }
-            }
+                // A page shares a replayed record rather than copying it,
+                // but eviction can leave the page its only owner, so it
+                // charges as a store read does.
+                let memory = MemoryReservation::reserve(record.estimated_bytes())?;
+                break Some((record.clone(), memory));
+            },
             MetadataSource::Entities(cursor) => cursor
                 .next()
                 .await?
@@ -799,6 +922,158 @@ mod tests {
                 return true;
             }
         }
+    }
+
+    /// A pruned cursor reads neither the data files a predicate's range
+    /// excludes nor their statistics, and reads every file it may match.
+    #[tokio::test]
+    async fn a_pruned_cursor_skips_the_files_outside_its_range() {
+        let catalog = Catalog::open(
+            Arc::new(object_store::memory::InMemory::new()),
+            CatalogOptions::default(),
+        )
+        .await
+        .unwrap();
+        let (table, column, files) =
+            crate::transaction::fixtures::seed_column_ranges(&catalog, &[(0, 9), (20, 29)]).await;
+        let ranges = [ColumnRange {
+            column_id: column.get(),
+            lower: Some("20".into()),
+            upper: Some("25".into()),
+        }];
+
+        let mut cursor =
+            MetadataCursor::open_pruned(&catalog, TableKind::DataFile, table.get(), None, &ranges)
+                .await
+                .unwrap();
+        let mut read = Vec::new();
+        loop {
+            let page = cursor.data_files().await.unwrap();
+            if page.records.is_empty() {
+                break;
+            }
+            read.extend(page.records.iter().map(|row| row.data_file_id));
+        }
+        assert_eq!(read, vec![files[1].get()]);
+
+        let mut cursor = MetadataCursor::open_pruned(
+            &catalog,
+            TableKind::FileColumnStats,
+            table.get(),
+            None,
+            &ranges,
+        )
+        .await
+        .unwrap();
+        let mut read = Vec::new();
+        loop {
+            let page = cursor.file_column_stats().await.unwrap();
+            if page.records.is_empty() {
+                break;
+            }
+            read.extend(page.records.iter().map(|row| row.data_file_id));
+        }
+        assert_eq!(read, vec![files[1].get()]);
+    }
+
+    /// A pruned scan served from a held list drops the files a store read
+    /// would drop: the list carries every file record, so the exclusion is
+    /// applied on replay rather than by the cursor it replaces.
+    #[tokio::test]
+    async fn a_replayed_pruned_cursor_skips_the_files_outside_its_range() {
+        let catalog = Catalog::open(
+            Arc::new(object_store::memory::InMemory::new()),
+            CatalogOptions::default(),
+        )
+        .await
+        .unwrap();
+        let (table, column, files) =
+            crate::transaction::fixtures::seed_column_ranges(&catalog, &[(0, 9), (20, 29)]).await;
+
+        // Only a table-scoped scan that reads to the end at the head fills
+        // a list, so read one out before the pruned scan replays it.
+        let mut warm = MetadataCursor::open(&catalog, TableKind::DataFile, Some(table.get()), None)
+            .await
+            .unwrap();
+        loop {
+            if warm.data_files().await.unwrap().records.is_empty() {
+                break;
+            }
+        }
+
+        let ranges = [ColumnRange {
+            column_id: column.get(),
+            lower: Some("20".into()),
+            upper: Some("25".into()),
+        }];
+        let mut cursor =
+            MetadataCursor::open_pruned(&catalog, TableKind::DataFile, table.get(), None, &ranges)
+                .await
+                .unwrap();
+        assert!(
+            matches!(cursor.source, MetadataSource::Replayed { .. }),
+            "the warmed list should serve the pruned scan"
+        );
+        let mut read = Vec::new();
+        loop {
+            let page = cursor.data_files().await.unwrap();
+            if page.records.is_empty() {
+                break;
+            }
+            read.extend(page.records.iter().map(|row| row.data_file_id));
+        }
+        assert_eq!(read, vec![files[1].get()]);
+    }
+
+    /// A pruned scan holds no list of what it read: it read a subset, which
+    /// would answer a later full scan without the files its range dropped.
+    #[tokio::test]
+    async fn a_pruned_cursor_holds_no_list_of_the_files_it_read() {
+        let catalog = Catalog::open(
+            Arc::new(object_store::memory::InMemory::new()),
+            CatalogOptions::default(),
+        )
+        .await
+        .unwrap();
+        let (table, column, files) =
+            crate::transaction::fixtures::seed_column_ranges(&catalog, &[(0, 9), (20, 29)]).await;
+        let ranges = [ColumnRange {
+            column_id: column.get(),
+            lower: Some("20".into()),
+            upper: Some("25".into()),
+        }];
+
+        let mut pruned =
+            MetadataCursor::open_pruned(&catalog, TableKind::DataFile, table.get(), None, &ranges)
+                .await
+                .unwrap();
+        assert!(
+            matches!(pruned.source, MetadataSource::Entities(_)),
+            "a cold pruned scan reads the store"
+        );
+        loop {
+            if pruned.data_files().await.unwrap().records.is_empty() {
+                break;
+            }
+        }
+
+        let mut every =
+            MetadataCursor::open(&catalog, TableKind::DataFile, Some(table.get()), None)
+                .await
+                .unwrap();
+        let mut read = Vec::new();
+        loop {
+            let page = every.data_files().await.unwrap();
+            if page.records.is_empty() {
+                break;
+            }
+            read.extend(page.records.iter().map(|row| row.data_file_id));
+        }
+        assert_eq!(
+            read,
+            files.iter().map(|file| file.get()).collect::<Vec<_>>(),
+            "every file is read after a pruned scan"
+        );
     }
 
     #[tokio::test]

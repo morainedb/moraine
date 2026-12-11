@@ -237,6 +237,10 @@ pub struct FileColumnStats {
     pub contains_nan: Option<bool>,
     /// Extra statistics, verbatim.
     pub extra_stats: Option<String>,
+    /// Whether `min_value` is the exact minimum rather than a widened bound.
+    pub min_is_exact: Option<bool>,
+    /// Whether `max_value` is the exact maximum rather than a widened bound.
+    pub max_is_exact: Option<bool>,
     /// Statistics of the shredded fields of a `VARIANT` column.
     pub variant_stats: Vec<FileVariantStats>,
 }

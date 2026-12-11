@@ -75,6 +75,8 @@ pub(crate) mod test_support {
             max_value: Some("10".into()),
             contains_nan: None,
             extra_stats: None,
+            min_is_exact: None,
+            max_is_exact: None,
             variant_stats: Vec::new(),
         }
     }

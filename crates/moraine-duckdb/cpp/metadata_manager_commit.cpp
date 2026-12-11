@@ -681,6 +681,8 @@ void AddFileColumnStats(RequestHandle &request, const duckdb::DuckLakeFileInfo &
 		std::string extra;
 		bool has_extra = stats.extra_stats && !stats.ExtraStatsUnknown() && stats.extra_stats->TrySerialize(extra);
 		detail.OptStr(has_extra, UnquoteSqlLiteral(extra));
+		detail.OptBool(stats.has_min, stats.min_is_exact);
+		detail.OptBool(stats.has_max, stats.max_is_exact);
 		request.AddDetail(kColumnStatsDetail, detail);
 		if (!has_extra || stats.extra_stats->GetStatsType() != duckdb::DuckLakeExtraStatsType::VARIANT) {
 			continue;
@@ -1464,6 +1466,8 @@ void MoraineMetadataManager::FlushChangesTyped(duckdb::DuckLakeTransaction &flus
 				bool has_extra =
 				    stats.extra_stats && !stats.ExtraStatsUnknown() && stats.extra_stats->TrySerialize(extra);
 				detail.OptStr(has_extra, extra);
+				detail.OptBool(stats.has_min, stats.min_is_exact);
+				detail.OptBool(stats.has_max, stats.max_is_exact);
 				request.AddDetail(kColumnStatsDetail, detail);
 			}
 		}

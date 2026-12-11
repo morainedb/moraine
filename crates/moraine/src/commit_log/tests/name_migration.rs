@@ -91,7 +91,10 @@ async fn schema_version_migration_resumes_through_log_slots() {
     .await
     .unwrap();
     assert!(report.resumed);
-    assert_eq!((report.from_format, report.to_format), (13, 14));
+    assert_eq!(
+        (report.from_format, report.to_format),
+        (13, commit::MAX_FORMAT_VERSION)
+    );
     let reader = Catalog::open_read_only(objects.clone(), options.clone())
         .await
         .unwrap();
@@ -117,7 +120,7 @@ async fn schema_version_migration_resumes_through_log_slots() {
         .unwrap();
     let session = catalog.begin_read().await.unwrap();
     let format = read::read_format(session.handle()).await.unwrap().unwrap();
-    assert_eq!(format.format_version, 14);
+    assert_eq!(format.format_version, commit::MAX_FORMAT_VERSION);
     assert!(!commit::uses_commit_log(&format));
     session.finish();
     catalog.close().await.unwrap();

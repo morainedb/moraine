@@ -16,8 +16,12 @@ use crate::{
 };
 
 mod delete_targets;
+mod file_bounds;
 mod names;
 pub(crate) use delete_targets::delete_target_prefix;
+pub(crate) use file_bounds::{
+    FileBoundKind, file_bound_column_prefix, file_bound_file_id, file_bound_suffix,
+};
 pub(crate) use names::{NameKey, NameKind, name_prefix};
 
 /// Length in bytes of the encoded subspace prefix — one discriminant
@@ -81,6 +85,38 @@ pub(crate) enum Key {
     OrphanDeletion {
         /// Canonical object path, or empty for the presence marker.
         path: String,
+    },
+    /// One data file's lowest or highest value of one column, in canonical
+    /// order. A scan excludes files by these; the value is empty.
+    FileBound(FileBoundKey),
+}
+
+/// A per-file column bound, keyed so that one column's entries sort by the
+/// bound itself. The two kinds order a column's files by their lowest and
+/// by their highest value.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Encode, Decode)]
+pub(crate) enum FileBoundKey {
+    /// The file's lowest value of the column.
+    Low {
+        /// Owning table.
+        table_id: u64,
+        /// The column the bound describes.
+        column_id: u64,
+        /// The bound, canonically encoded.
+        bound: CanonicalKey,
+        /// The file the bound belongs to.
+        data_file_id: u64,
+    },
+    /// The file's highest value of the column.
+    High {
+        /// Owning table.
+        table_id: u64,
+        /// The column the bound describes.
+        column_id: u64,
+        /// The bound, canonically encoded.
+        bound: CanonicalKey,
+        /// The file the bound belongs to.
+        data_file_id: u64,
     },
 }
 
@@ -269,6 +305,16 @@ impl EntityKey {
                 | Self::Tag { .. }
                 | Self::Mapping { .. }
         )
+    }
+
+    /// The data file this record describes, for the kinds keyed by one.
+    pub(crate) const fn data_file(self) -> Option<u64> {
+        match self {
+            Self::File { data_file_id, .. } | Self::FileColumnStats { data_file_id, .. } => {
+                Some(data_file_id)
+            }
+            _ => None,
+        }
     }
 }
 
@@ -564,12 +610,14 @@ pub(crate) enum Subspace {
     DeleteTarget,
     /// Permanent orphan-deletion reservations.
     OrphanDeletion,
+    /// Per-file column bounds.
+    FileBound,
 }
 
 impl Subspace {
     /// Every subspace, in discriminant order. A census walks this, so a
     /// subspace added to [`Key`] and left out here goes unreported.
-    pub(crate) const ALL: [Self; 11] = [
+    pub(crate) const ALL: [Self; 12] = [
         Self::System,
         Self::Snapshot,
         Self::Current,
@@ -581,6 +629,7 @@ impl Subspace {
         Self::Name,
         Self::DeleteTarget,
         Self::OrphanDeletion,
+        Self::FileBound,
     ];
 
     /// The subspace whose keys carry exactly `prefix`, or `None` for a
@@ -624,6 +673,12 @@ impl Subspace {
                 parent: 0,
                 name: String::new(),
                 entity_id: 0,
+            }),
+            Self::FileBound => Key::FileBound(FileBoundKey::Low {
+                table_id: 0,
+                column_id: 0,
+                bound: CanonicalKey::empty(),
+                data_file_id: 0,
             }),
         }
     }

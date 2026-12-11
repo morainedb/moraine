@@ -656,6 +656,8 @@ async fn file_statistics_resolve_created_columns() {
         max_value: Some("9".to_string()),
         contains_nan: None,
         extra_stats: None,
+        min_is_exact: None,
+        max_is_exact: None,
         variant_stats: Vec::new(),
     }];
     let receipt = catalog
@@ -978,6 +980,8 @@ async fn merge_two_files(catalog: &Catalog) -> Merged {
             max_value: Some("9".to_string()),
             contains_nan: None,
             extra_stats: None,
+            min_is_exact: None,
+            max_is_exact: None,
             variant_stats: Vec::new(),
         }];
         CommitRequest {

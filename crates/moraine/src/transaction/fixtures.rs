@@ -541,6 +541,8 @@ pub(crate) async fn seed_expired_file(catalog: &Catalog) -> ExpiredFile {
                 max_value: Some("9".to_string()),
                 contains_nan: None,
                 extra_stats: None,
+                min_is_exact: None,
+                max_is_exact: None,
                 variant_stats: Vec::new(),
             });
             let file = tx.register_data_file(table, file).await?;
@@ -562,6 +564,50 @@ pub(crate) async fn seed_expired_file(catalog: &Catalog) -> ExpiredFile {
         created,
         dropped,
     }
+}
+
+/// Creates `t` with one `BIGINT` column `a` and registers one ten-row file
+/// per range, each carrying that range as its statistics on `a`. Returns the
+/// table, the column, and the files in range order.
+pub(crate) async fn seed_column_ranges(
+    catalog: &Catalog,
+    ranges: &[(i64, i64)],
+) -> (TableId, crate::catalog::ColumnId, Vec<DataFileId>) {
+    let seeded = Mutex::new(None);
+    catalog
+        .commit(async |tx| {
+            let table = tx
+                .create_table(SchemaId::new(0), "t", &[bigint_column("a")])
+                .await?;
+            let column = tx.columns_of(table).await?[0].id;
+            let mut files = Vec::new();
+            for (index, (low, high)) in ranges.iter().enumerate() {
+                let mut file = parquet_file(
+                    &format!("data{index}.parquet"),
+                    10,
+                    ParquetSize::recorded(1024, 64),
+                );
+                file.column_stats.push(crate::catalog::FileColumnStats {
+                    column_id: column,
+                    column_size_bytes: 64,
+                    value_count: Some(10),
+                    null_count: Some(0),
+                    min_value: Some(low.to_string()),
+                    max_value: Some(high.to_string()),
+                    contains_nan: None,
+                    extra_stats: None,
+                    min_is_exact: None,
+                    max_is_exact: None,
+                    variant_stats: Vec::new(),
+                });
+                files.push(tx.register_data_file(table, file).await?);
+            }
+            *seeded.lock().unwrap() = Some((table, column, files));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    seeded.into_inner().unwrap().unwrap()
 }
 
 /// A table `mapped` with columns `payload`, `id` and `region`, and a name
