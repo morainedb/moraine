@@ -1211,6 +1211,48 @@ async fn acknowledged_log_commits_are_visible_to_fixed_readers() {
 
 mod name_migration;
 
+/// Every open over one store names that one store to the library, whatever
+/// transport the open wraps the handle in.
+#[tokio::test]
+async fn the_hooks_name_the_store_the_caller_opened() {
+    let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+    let provider = Arc::new(TestProvider::default());
+    let options = CatalogOptions {
+        commit_log: Some(provider.clone()),
+        ..options_at("named")
+    };
+    let first = Catalog::open(object_store.clone(), options.clone())
+        .await
+        .unwrap();
+    let second = Catalog::open(object_store.clone(), options).await.unwrap();
+
+    let opened = crate::StoreIdentity::of(&object_store);
+    let named = provider.named_stores();
+    assert!(!named.is_empty(), "the opens hand the library their hooks");
+    assert!(
+        named.iter().all(|store| *store == opened),
+        "every open names the store the caller opened: {named:?} is not all {opened:?}"
+    );
+    second.close().await.unwrap();
+    first.close().await.unwrap();
+}
+
+/// A store a caller built for itself is a store of its own, however another
+/// store is pathed.
+#[tokio::test]
+async fn separate_handles_are_separate_stores() {
+    let first: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+    let second: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+    assert_ne!(
+        crate::StoreIdentity::of(&first),
+        crate::StoreIdentity::of(&second)
+    );
+    assert_eq!(
+        crate::StoreIdentity::of(&first),
+        crate::StoreIdentity::of(&Arc::clone(&first))
+    );
+}
+
 async fn demote(
     object_store: Arc<dyn object_store::ObjectStore>,
     options: CatalogOptions,

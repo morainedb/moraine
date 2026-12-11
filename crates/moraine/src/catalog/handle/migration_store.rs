@@ -64,7 +64,11 @@ pub(crate) async fn open(
     let provider = commit_log_provider(options)
         .ok_or_else(|| Error::Configuration("migration lost its commit-log provider".into()))?;
     let batch_origin = commit::batch_origin(ReadHandle::Writer(&db)).await?;
-    let mut hooks = catalog_hooks(&object_store, options);
+    let mut hooks = catalog_hooks(
+        crate::StoreIdentity::of(&object_store),
+        &object_store,
+        options,
+    );
     hooks.take = Arc::new(Migrator {
         object_store,
         options: options.clone(),

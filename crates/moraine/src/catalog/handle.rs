@@ -471,7 +471,11 @@ impl crate::TakeStore for Folder {
 }
 
 /// What the catalog hands the library with the store or reader it opened.
+/// `identity` names the store the caller opened, which `object_store` cannot:
+/// an open wraps it in transports of its own, so a library holding state per
+/// store has nothing else to key on.
 fn catalog_hooks(
+    identity: crate::StoreIdentity,
     object_store: &Arc<dyn ObjectStore>,
     options: &CatalogOptions,
 ) -> crate::CatalogHooks {
@@ -483,6 +487,7 @@ fn catalog_hooks(
         inspect: Arc::new(inspect_head_stamp),
         path: options.path.clone(),
         object_store: Arc::clone(object_store),
+        store_identity: identity,
     }
 }
 
@@ -1434,13 +1439,15 @@ impl Catalog {
     /// # Ok::<(), moraine::Error>(()) }).unwrap();
     /// ```
     pub async fn open(object_store: Arc<dyn ObjectStore>, options: CatalogOptions) -> Result<Self> {
+        let identity = crate::StoreIdentity::of(&object_store);
         let (opening, object_store, options) = opening_stores(object_store, options);
-        let catalog = Self::open_inner(object_store, options).await?;
+        let catalog = Self::open_inner(identity, object_store, options).await?;
         opening.mark_opened();
         Ok(catalog)
     }
 
     async fn open_inner(
+        identity: crate::StoreIdentity,
         object_store: Arc<dyn ObjectStore>,
         options: CatalogOptions,
     ) -> Result<Self> {
@@ -1453,7 +1460,13 @@ impl Catalog {
         }
         // A logged open takes a writer only if the log needs adoption.
         if let Some(provider) = commit_log_provider(&options) {
-            return Box::pin(Self::open_as_committer(object_store, options, provider)).await;
+            return Box::pin(Self::open_as_committer(
+                identity,
+                object_store,
+                options,
+                provider,
+            ))
+            .await;
         }
         let started = Instant::now();
         let located = Arc::clone(&object_store);
@@ -1524,6 +1537,7 @@ impl Catalog {
     /// Opens an independent log committer with fixed transaction views.
     /// An unadopted log first opens and closes a writer for adoption.
     async fn open_as_committer(
+        identity: crate::StoreIdentity,
         object_store: Arc<dyn ObjectStore>,
         options: CatalogOptions,
         provider: Arc<dyn crate::CommitLogProvider>,
@@ -1545,8 +1559,11 @@ impl Catalog {
         {
             let (db, session, format) =
                 Box::pin(open_writer_db(Arc::clone(&object_store), &options)).await?;
-            let store =
-                provider.holding(db.clone(), session, catalog_hooks(&object_store, &options));
+            let store = provider.holding(
+                db.clone(),
+                session,
+                catalog_hooks(identity, &object_store, &options),
+            );
             let adopted = commit::adopt_commit_log(store.as_ref(), &db, format).await;
             store.close().await?;
             adopted?;
@@ -1570,7 +1587,7 @@ impl Catalog {
         let store = provider.following(
             Arc::clone(&reader),
             session,
-            catalog_hooks(&object_store, &options),
+            catalog_hooks(identity, &object_store, &options),
         );
         let log = LogCommitter {
             store,
@@ -1607,7 +1624,11 @@ impl Catalog {
         object_store: &Arc<dyn ObjectStore>,
         options: &CatalogOptions,
     ) -> crate::CatalogHooks {
-        catalog_hooks(object_store, options)
+        catalog_hooks(
+            crate::StoreIdentity::of(object_store),
+            object_store,
+            options,
+        )
     }
 
     /// Commits `writes` as one snapshot-preserving batch: the head keeps its

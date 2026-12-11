@@ -347,7 +347,8 @@ pub use catalog::{
 };
 pub use commit_log::{
     CatalogHooks, CommitLogProvider, CommitStore, Inspect, ReaderSession, SlotAdoption, SlotCommit,
-    SlotEnvelope, SlotOffer, SlotWrite, TakeStore, WriterSession, register_commit_log,
+    SlotEnvelope, SlotOffer, SlotWrite, StoreIdentity, TakeStore, WriterSession,
+    register_commit_log,
 };
 pub use data_file::{DataStore, SidecarSweep, SidecarTally, sidecar_tally};
 pub use error::{Error, Result};
