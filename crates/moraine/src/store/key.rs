@@ -1239,6 +1239,40 @@ pub(crate) fn subspace_prefix(subspace: Subspace) -> Vec<u8> {
     prefix_of(&subspace.sample(), TAG_PREFIX_LEN)
 }
 
+/// The segment `key` belongs to: the leading subspace prefix the store's
+/// extractor derives. An empty key has no segment.
+pub(crate) fn segment_prefix_of(key: &[u8]) -> &[u8] {
+    &key[..TAG_PREFIX_LEN.min(key.len())]
+}
+
+/// The half-open key range of everything under `prefix`. The end is the
+/// first key past the prefix, or unbounded when the prefix is all `0xff`
+/// and no such key exists; an empty prefix covers the whole keyspace.
+pub(crate) fn prefix_range(prefix: &[u8]) -> (Bound<Vec<u8>>, Bound<Vec<u8>>) {
+    if prefix.is_empty() {
+        return (Bound::Unbounded, Bound::Unbounded);
+    }
+
+    let end = match prefix_successor(prefix) {
+        Some(end) => Bound::Excluded(end),
+        None => Bound::Unbounded,
+    };
+    (Bound::Included(prefix.to_vec()), end)
+}
+
+/// The shortest key ordered after every key under `prefix`, or `None` when
+/// `prefix` is all `0xff`.
+fn prefix_successor(prefix: &[u8]) -> Option<Vec<u8>> {
+    let mut successor = prefix.to_vec();
+    while let Some(last) = successor.pop() {
+        if last != u8::MAX {
+            successor.push(last + 1);
+            return Some(successor);
+        }
+    }
+    None
+}
+
 /// Byte prefix of every live key of `kind` scoped to `table_id`.
 pub(crate) fn current_table_prefix(kind: TableScopedKind, table_id: u64) -> Vec<u8> {
     prefix_of(
@@ -2348,6 +2382,21 @@ mod tests {
             let position = index.index(bytes.len());
             bytes[position] = byte;
             let _ = Key::decode(&bytes);
+        }
+    }
+
+    proptest! {
+        /// A key is inside `prefix_range(prefix)` exactly when it starts
+        /// with the prefix.
+        #[test]
+        fn prefix_range_admits_exactly_the_prefixs_keys(
+            prefix in proptest::collection::vec(any::<u8>(), 0..6),
+            key in proptest::collection::vec(any::<u8>(), 0..10),
+        ) {
+            use std::ops::RangeBounds;
+
+            let range = prefix_range(&prefix);
+            prop_assert_eq!(range.contains(&key), key.starts_with(&prefix));
         }
     }
 

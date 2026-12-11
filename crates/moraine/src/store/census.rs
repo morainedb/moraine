@@ -7,7 +7,7 @@ use futures::StreamExt;
 use object_store::{ObjectStore, path::Path};
 use slatedb::{
     admin::AdminBuilder,
-    manifest::{SortedRun, SsTableView, VersionedManifest},
+    manifest::{SortedRun, SsTableId, SsTableView, VersionedManifest},
 };
 use tracing::warn;
 
@@ -271,6 +271,25 @@ fn census_of_manifest(manifest: &VersionedManifest) -> ManifestCensus {
         segments,
         objects: None,
     }
+}
+
+/// Every SST the manifest lists under `prefix`: its L0 tables, then the
+/// tables of each compacted sorted run.
+pub(crate) fn segment_ssts(manifest: &VersionedManifest, prefix: &[u8]) -> Vec<SsTableId> {
+    manifest
+        .segments()
+        .iter()
+        .filter(|segment| segment.prefix() == prefix)
+        .flat_map(|segment| {
+            segment.l0().iter().chain(
+                segment
+                    .compacted()
+                    .iter()
+                    .flat_map(|run| run.sst_views().iter()),
+            )
+        })
+        .map(|view| view.sst.id)
+        .collect()
 }
 
 fn tree_size(prefix: Vec<u8>, l0: &VecDeque<SsTableView>, compacted: &[SortedRun]) -> SegmentSize {

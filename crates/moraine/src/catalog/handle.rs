@@ -118,6 +118,24 @@ pub(crate) enum Store {
 }
 
 impl Store {
+    /// The block cache a warm populates.
+    pub(crate) fn block_cache(&self) -> &(dyn slatedb::DbCacheManagerOps + Sync) {
+        match self {
+            Self::Writer { db, .. } => db,
+            Self::Reader(reader) | Self::Committer { reader, .. } => reader.as_ref(),
+        }
+    }
+
+    /// The manifest the store follows.
+    pub(crate) fn manifest(&self) -> slatedb::VersionedManifest {
+        match self {
+            Self::Writer { db, .. } => db.status().current_manifest,
+            Self::Reader(reader) | Self::Committer { reader, .. } => {
+                reader.status().current_manifest
+            }
+        }
+    }
+
     /// A read side over the store itself, each read atomic on its own.
     pub(crate) fn read_handle(&self) -> ReadHandle<'_> {
         match self {

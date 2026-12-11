@@ -357,19 +357,23 @@ suffix. A writer polls the manifest every five seconds. These are
 implementation constants with no attach option.
 
 **Warming.** Every open validates the store and primes what its first statement
-reads in one concurrent batch, in retaining shape: the format stamp and
-migration marker in `system`, the recorded log store in `current`, the newest
-snapshot record, and one entry of every other segment the manifest lists, so
-each written subspace's SST index and filter are resident before the first
-statement opens it and, through the disk tier, for every later process. A
-segment of a megabyte or less is brought in whole; a larger one is one seek, its
-SST metadata and one block, so an open never waits on a catalog's bulk. The
-batch runs inside the open, alongside the reads it does anyway, rather than as a
-warm racing the first statement, and is not configurable.
-`ReadOnlyCatalog::warm_tables` reads, in `seek().retain()` shape, the first
-entry of each named table's index and inline ranges, eight ranges at a time
-process-wide; the extension runs it after a commit for the tables the commit
-wrote.
+reads in one concurrent batch: the format stamp and migration marker in
+`system`, the recorded log store in `current`, the newest snapshot record, and
+every other segment the manifest lists, so each written subspace's SST index
+and filter are resident before the first statement opens it and, through the
+disk tier, for every later process. A segment of a megabyte or less is brought
+in whole, one wide retaining request that reads it up to its first entry; a
+larger one has the index and filters of each of its SSTs warmed side by side,
+and no data block, so an open never waits on a catalog's bulk. Reading such a
+segment's first entry instead would read every block of tombstones ahead of it,
+which after `expire_snapshots` is the whole snapshot subspace. The batch runs
+inside the open, alongside the reads it does anyway, rather than as a warm
+racing the first statement, and is not configurable.
+`ReadOnlyCatalog::warm_tables` warms the blocks each named table's index and
+inline ranges cover, and the index that plans them, in every SST of their
+segments, eight ranges at a time process-wide; a range whose entries are all
+tombstoned costs the blocks it covers and no more. The extension runs it after
+a commit for the tables the commit wrote.
 
 **The catalog cache.** One foyer cache holds every decoded result a statement
 looks up again: a table's row and inline directories, index probes, located

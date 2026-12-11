@@ -8,12 +8,13 @@
 
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
-use futures::{StreamExt, stream};
+use futures::{StreamExt, future, stream};
 use object_store::ObjectStore;
 use slatedb::{
-    BlockCachePolicy, CacheTarget, Db, DbReader, DbReaderMode,
+    BlockCachePolicy, CacheTarget, Db, DbCacheManagerOps, DbReader, DbReaderMode,
     admin::AdminBuilder,
     config::{CheckpointOptions, CheckpointScope, DbReaderOptions, Settings, SstBlockSize},
+    manifest::VersionedManifest,
 };
 use uuid::Uuid;
 
@@ -581,38 +582,62 @@ impl<'a> StoreBuilder<'a> {
     }
 }
 
-/// The largest segment an open brings in whole. One request either way;
-/// below this the request carries the segment, above it the SST metadata
-/// and one block, so an open never waits on a catalog's bulk.
+/// The largest segment an open brings in whole, in one wide request that
+/// carries it. A larger segment has only its SST metadata warmed, so an open
+/// never waits on a catalog's bulk.
 pub(crate) const WARM_WHOLE_SEGMENT_BYTES: u64 = 1024 * 1024;
 
-/// The shape that reaches one entry of a segment holding `bytes`: wide when
-/// the segment fits [`WARM_WHOLE_SEGMENT_BYTES`], so the one request brings
-/// it in and admits it; seek otherwise.
-pub(crate) fn warm_shape(bytes: u64) -> ScanShape {
-    if bytes <= WARM_WHOLE_SEGMENT_BYTES {
-        ScanShape::wide().retain()
-    } else {
-        ScanShape::seek().retain()
-    }
+/// What an open warms of each SST of a segment it does not bring in whole.
+const WARM_METADATA: &[CacheTarget] = &[CacheTarget::Index, CacheTarget::Filters];
+
+/// Whether an open brings a segment holding `bytes` in whole.
+pub(crate) fn warms_whole(bytes: u64) -> bool {
+    bytes <= WARM_WHOLE_SEGMENT_BYTES
 }
 
-/// Reads one entry of every segment the manifest lists, so each written
-/// subspace's SST metadata is resident before the first statement opens it.
-/// Best-effort; returns how many segments warmed and how many failed.
+/// Warms every segment the manifest lists, so each written subspace's SST
+/// metadata is resident before the first statement opens it. A segment that
+/// [`warms_whole`] is read up to its first entry in one wide request. A
+/// larger one has the index and filters of each of its SSTs warmed
+/// rather than read: reaching its first live entry would also read every
+/// block of tombstones ahead of it, which after `expire_snapshots` is the
+/// whole snapshot subspace. Best-effort; returns how many segments warmed
+/// and how many failed.
 pub(crate) async fn warm_written_segments(
     handle: ReadHandle<'_>,
+    cache: &(dyn DbCacheManagerOps + Sync),
+    manifest: &VersionedManifest,
     segments: &[census::SegmentSize],
 ) -> (usize, usize) {
-    let written: Vec<(Vec<u8>, ScanShape)> = segments
+    // Owned before the stream, so the warm futures borrow nothing of the
+    // manifest: `None` brings the segment in whole, `Some` names its SSTs.
+    let written: Vec<(Vec<u8>, Option<Vec<_>>)> = segments
         .iter()
         .filter(|segment| !segment.prefix.is_empty())
-        .map(|segment| (segment.prefix.clone(), warm_shape(segment.bytes)))
+        .map(|segment| {
+            let ssts = (!warms_whole(segment.bytes))
+                .then(|| census::segment_ssts(manifest, &segment.prefix));
+            (segment.prefix.clone(), ssts)
+        })
         .collect();
 
-    let (warmed, failed) = stream::iter(written.into_iter().map(|(prefix, shape)| async move {
-        let mut iterator = handle.scan_prefix(&prefix, .., shape).await?;
-        iterator.next().await?;
+    let (warmed, failed) = stream::iter(written.into_iter().map(|(prefix, ssts)| async move {
+        match ssts {
+            None => {
+                let mut iterator = handle
+                    .scan_prefix(&prefix, .., ScanShape::wide().retain())
+                    .await?;
+                iterator.next().await?;
+            }
+            Some(ssts) => {
+                // Side by side, as a seek opens every SST of the segment.
+                future::try_join_all(
+                    ssts.into_iter()
+                        .map(|sst| cache.warm_sst(sst, WARM_METADATA)),
+                )
+                .await?;
+            }
+        }
         Ok::<(), Error>(())
     }))
     .buffer_unordered(key::Subspace::ALL.len())
@@ -677,7 +702,8 @@ mod tests {
             .open_reader()
             .await
             .unwrap();
-        let segments = census::manifest_bytes(&reader.status().current_manifest).segments;
+        let manifest = reader.status().current_manifest;
+        let segments = census::manifest_bytes(&manifest).segments;
         for subspace in [key::Subspace::Inline, key::Subspace::SchemaVersion] {
             let prefix = key::subspace_prefix(subspace);
             assert!(
@@ -686,7 +712,7 @@ mod tests {
             );
         }
         assert_eq!(
-            warm_written_segments(ReadHandle::Reader(&reader), &segments).await,
+            warm_written_segments(ReadHandle::Reader(&reader), &reader, &manifest, &segments).await,
             (segments.len(), 0)
         );
 
@@ -702,19 +728,88 @@ mod tests {
         reader.close().await.unwrap();
     }
 
-    /// A segment within the whole-segment budget warms in wide shape, which
-    /// brings it in for one request; a larger one warms in seek shape.
+    /// A segment within the whole-segment budget is brought in whole; a
+    /// larger one has its SST metadata warmed.
     #[test]
-    fn the_warm_shape_follows_the_segments_size() {
-        assert_eq!(warm_shape(4 * 1024), ScanShape::wide().retain());
+    fn a_segment_warms_whole_within_the_budget() {
+        assert!(warms_whole(4 * 1024));
+        assert!(warms_whole(WARM_WHOLE_SEGMENT_BYTES));
+        assert!(!warms_whole(WARM_WHOLE_SEGMENT_BYTES + 1));
+    }
+
+    /// The tombstones ahead of a large segment's first live key, which
+    /// `expire_snapshots` leaves in the snapshot subspace, cost the warm no
+    /// reads: it warms each SST's metadata rather than reading up to that key.
+    #[tokio::test]
+    async fn the_warm_reads_no_tombstones_of_a_large_segment() {
+        let store = memory_store();
+        let (db, _) = StoreBuilder::new("warm/tombstones", Arc::clone(&store))
+            .open_writer()
+            .await
+            .unwrap();
+        let snapshots = 8_000_u64;
+        let value = vec![7_u8; 256];
+        let mut batch = WriteBatch::new();
+        for snapshot_id in 0..snapshots {
+            batch.put(Key::Snapshot { snapshot_id }.encode(), value.as_slice());
+        }
+        db.write(batch).await.unwrap();
+        db.flush_with_options(FlushOptions {
+            flush_type: FlushType::MemTable,
+        })
+        .await
+        .unwrap();
+        let mut batch = WriteBatch::new();
+        for snapshot_id in 0..snapshots - 1 {
+            batch.delete(Key::Snapshot { snapshot_id }.encode());
+        }
+        db.write(batch).await.unwrap();
+        db.flush_with_options(FlushOptions {
+            flush_type: FlushType::MemTable,
+        })
+        .await
+        .unwrap();
+        db.close().await.unwrap();
+
+        let (reader, counters) = StoreBuilder::new("warm/tombstones", store)
+            .open_reader()
+            .await
+            .unwrap();
+        let manifest = reader.status().current_manifest;
+        let segments = census::manifest_bytes(&manifest).segments;
+        let snapshot_segment = segments
+            .iter()
+            .find(|segment| segment.prefix == key::subspace_prefix(key::Subspace::Snapshot))
+            .unwrap();
+        assert!(!warms_whole(snapshot_segment.bytes));
+        // Reading up to the live key reads every block of the segment; the
+        // reader's own background reads can land in the window too, so the
+        // bound is a small fraction of the blocks rather than an exact count.
+        let blocks = snapshot_segment.bytes / SST_BLOCK_SIZE.as_bytes() as u64;
+
+        let before = counters.object_store_tally().main_gets;
         assert_eq!(
-            warm_shape(WARM_WHOLE_SEGMENT_BYTES),
-            ScanShape::wide().retain()
+            warm_written_segments(ReadHandle::Reader(&reader), &reader, &manifest, &segments).await,
+            (segments.len(), 0)
         );
-        assert_eq!(
-            warm_shape(WARM_WHOLE_SEGMENT_BYTES + 1),
-            ScanShape::seek().retain()
+        let gets = counters.object_store_tally().main_gets - before;
+        assert!(
+            gets * 10 < blocks,
+            "the warm issued {gets} GETs for a segment of {blocks} blocks; it read the tombstones"
         );
+
+        let newest = Key::Snapshot {
+            snapshot_id: snapshots - 1,
+        }
+        .encode();
+        assert!(
+            ReadHandle::Reader(&reader)
+                .get(&newest)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        reader.close().await.unwrap();
     }
 
     #[test]
