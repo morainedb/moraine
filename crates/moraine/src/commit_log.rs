@@ -264,8 +264,26 @@ pub struct CatalogHooks {
     pub inspect: Inspect,
     /// The store's path, as it was opened: where the manifests are.
     pub path: String,
-    /// The store's object store, as it was opened.
+    /// The store's object store, under the transports this open wraps it in.
     pub object_store: Arc<dyn ObjectStore>,
+    /// Names the store this catalog was opened over, for a library holding
+    /// state per store.
+    pub store_identity: StoreIdentity,
+}
+
+/// Names the object store a catalog was opened over. Equal for every open of
+/// one process over one handle, whatever transports an open wraps it in;
+/// handles built separately over one bucket are separate stores. Valid while
+/// the hooks that carry it hold the store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct StoreIdentity(usize);
+
+impl StoreIdentity {
+    /// Names the store `handle` addresses.
+    #[must_use]
+    pub fn of(handle: &Arc<dyn ObjectStore>) -> Self {
+        Self(Arc::as_ptr(handle).cast::<()>() as usize)
+    }
 }
 
 impl fmt::Debug for CatalogHooks {

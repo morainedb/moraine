@@ -244,6 +244,8 @@ pub(crate) struct TestProvider {
     external_compaction: bool,
     /// The row sequences one slot reserves.
     stride: u64,
+    /// The store each set of hooks named, in the order they arrived.
+    named_stores: Arc<std::sync::Mutex<Vec<crate::StoreIdentity>>>,
 }
 
 impl Default for TestProvider {
@@ -253,6 +255,7 @@ impl Default for TestProvider {
             cursor: Arc::default(),
             external_compaction: false,
             stride: SEQUENCE_STRIDE,
+            named_stores: Arc::default(),
         }
     }
 }
@@ -274,6 +277,7 @@ impl TestProvider {
             cursor: Arc::new(Cursor::default()),
             external_compaction: self.external_compaction,
             stride: self.stride,
+            named_stores: Arc::default(),
         }
     }
 
@@ -310,6 +314,21 @@ impl TestProvider {
         tokio::time::timeout(timeout, served.wait_for(|reached| *reached >= sequence))
             .await
             .is_ok_and(|waited| waited.is_ok())
+    }
+
+    /// The store every set of hooks has named so far.
+    pub(crate) fn named_stores(&self) -> Vec<crate::StoreIdentity> {
+        self.named_stores
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn name_store(&self, hooks: &CatalogHooks) {
+        self.named_stores
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(hooks.store_identity);
     }
 
     fn session(&self) -> Arc<TestSession> {
@@ -349,6 +368,7 @@ impl CommitLogProvider for TestProvider {
         hooks: CatalogHooks,
     ) -> Arc<dyn CommitStore> {
         let session = own_session(session.as_any());
+        self.name_store(&hooks);
         TestStore::new(Side::Holder(db), session, hooks)
     }
 
@@ -359,6 +379,7 @@ impl CommitLogProvider for TestProvider {
         hooks: CatalogHooks,
     ) -> Arc<dyn CommitStore> {
         let session = own_session(session.as_any());
+        self.name_store(&hooks);
         TestStore::new(Side::Follower(reader), session, hooks)
     }
 
