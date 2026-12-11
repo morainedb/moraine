@@ -13,10 +13,13 @@ use super::{
 };
 use crate::{
     Error, MemoryReservation, Result,
-    catalog::file_bounds::{BoundSide, stats_bound},
+    catalog::file_bounds::{BoundKey, BoundSide, stats_bound},
     store::{
         StagedBytes,
-        key::{CurrentKey, EntityKey, EntityKind, FileBoundKind, Key, current_entity_kind_prefix},
+        key::{
+            CurrentKey, EntityKey, EntityKind, FileBoundKind, Key, UnkeyedSide,
+            current_entity_kind_prefix, file_bound_unkeyed_key,
+        },
         proto::{ColumnValue, FileColumnStatsValue},
         read, value,
     },
@@ -42,13 +45,23 @@ pub(super) fn entries(
     }
 
     Ok([
-        (FileBoundKind::Low, BoundSide::Low),
-        (FileBoundKind::High, BoundSide::High),
+        (FileBoundKind::Low, BoundSide::Low, UnkeyedSide::Low),
+        (FileBoundKind::High, BoundSide::High, UnkeyedSide::High),
     ]
-    .map(|(kind, side)| {
-        stats_bound(&row, column_type, side)
-            .map(|bound| kind.key(table_id, column_id, bound, data_file_id))
-    }))
+    .map(
+        |(kind, side, unkeyed)| match stats_bound(&row, column_type, side) {
+            BoundKey::Ordered(bound) => Some(kind.key(table_id, column_id, bound, data_file_id)),
+            // A column that keys any file keys every one of them, so a bound
+            // with no order of its own still keys the file.
+            BoundKey::Unkeyed => Some(file_bound_unkeyed_key(
+                unkeyed,
+                table_id,
+                column_id,
+                data_file_id,
+            )),
+            BoundKey::NoEncoding => None,
+        },
+    ))
 }
 
 /// One commit's view of the column types a bound is keyed under: the type
@@ -206,14 +219,14 @@ mod tests {
     use crate::{
         Catalog, CatalogOptions,
         catalog::{DataFileId, file_bounds::encode_bound},
-        store::read::file_bounds::{ColumnBounds, exclude_files},
+        store::read::file_bounds::{ColumnBounds, pruned_files},
         transaction::fixtures::seed_column_ranges,
     };
 
     /// One `BIGINT` column's range as a predicate carries it.
     fn range(column_id: u64, lower: Option<i64>, upper: Option<i64>) -> Vec<ColumnBounds> {
         let encode = |value: Option<i64>, side| {
-            value.and_then(|value| encode_bound("BIGINT", side, &value.to_string(), None))
+            value.and_then(|value| encode_bound("BIGINT", side, &value.to_string(), None).ordered())
         };
         vec![ColumnBounds {
             column_id,
@@ -232,10 +245,10 @@ mod tests {
         )
     }
 
-    /// A commit's bound entries exclude every file whose range misses the
-    /// predicate, and no file whose range meets it.
+    /// A commit's bound entries read every file whose range meets the
+    /// predicate, and no file whose range misses it.
     #[tokio::test]
-    async fn a_predicate_excludes_only_the_files_it_cannot_meet() {
+    async fn a_predicate_reads_only_the_files_it_can_meet() {
         let catalog = Catalog::open(Arc::new(InMemory::new()), CatalogOptions::default())
             .await
             .unwrap();
@@ -251,14 +264,14 @@ mod tests {
             (None, None),
             (Some(9), Some(40)),
         ] {
-            let excluded = exclude_files(session.handle(), table, &range(column, lower, upper))
+            let pruned = pruned_files(session.handle(), table, &range(column, lower, upper))
                 .await
                 .unwrap();
             for (file, (low, high)) in files.iter().zip(ranges) {
                 let meets = lower.is_none_or(|lower| high >= lower)
                     && upper.is_none_or(|upper| low <= upper);
                 assert_eq!(
-                    excluded.holds(*file),
+                    pruned.skips(*file),
                     !meets,
                     "file {low}..{high} against {lower:?}..{upper:?}"
                 );
@@ -278,10 +291,10 @@ mod tests {
         let (table, column, files) = seed_ranges(&catalog, &[(0, 9)]).await;
 
         let session = catalog.begin_read().await.unwrap();
-        let before = exclude_files(session.handle(), table, &range(column, Some(20), Some(30)))
+        let before = pruned_files(session.handle(), table, &range(column, Some(20), Some(30)))
             .await
             .unwrap();
-        assert!(before.holds(files[0]));
+        assert!(before.skips(files[0]));
         session.finish();
 
         catalog
@@ -299,11 +312,39 @@ mod tests {
             .await
             .unwrap();
 
+        // The entries now key the same text in the new type's order: the keys
+        // the old type wrote are gone, and a range in the new type reaches
+        // the file. Comparing a range of one type against entries of another
+        // is meaningless by construction, so the old keys are checked for
+        // directly rather than probed with a range.
         let session = catalog.begin_read().await.unwrap();
-        let after = exclude_files(session.handle(), table, &range(column, Some(20), Some(30)))
-            .await
-            .unwrap();
-        assert_eq!(after.len(), 0);
+        for (kind, side, value) in [
+            (FileBoundKind::Low, BoundSide::Low, "0"),
+            (FileBoundKind::High, BoundSide::High, "9"),
+        ] {
+            let bound = encode_bound("BIGINT", side, value, Some(true))
+                .ordered()
+                .unwrap();
+            let key = kind.key(table, column, bound, files[0]).encode();
+            assert!(
+                session.handle().get(key).await.unwrap().is_none(),
+                "the {value} entry of the old type stands"
+            );
+        }
+
+        let text = |value: &str, side| encode_bound("VARCHAR", side, value, Some(true)).ordered();
+        let retyped = pruned_files(
+            session.handle(),
+            table,
+            &[ColumnBounds {
+                column_id: column,
+                lower: text("0", BoundSide::Low),
+                upper: text("9", BoundSide::High),
+            }],
+        )
+        .await
+        .unwrap();
+        assert!(!retyped.skips(files[0]));
         session.finish();
         catalog.close().await.unwrap();
     }
@@ -340,19 +381,19 @@ mod tests {
             .unwrap();
 
         let session = catalog.begin_read().await.unwrap();
-        let by_old_range = exclude_files(session.handle(), table, &range(column, Some(0), Some(9)))
+        let by_old_range = pruned_files(session.handle(), table, &range(column, Some(0), Some(9)))
             .await
             .unwrap();
-        assert!(by_old_range.holds(file), "the moved file is out of 0..9");
+        assert!(by_old_range.skips(file), "the moved file is out of 0..9");
 
-        let by_new_range = exclude_files(
+        let by_new_range = pruned_files(
             session.handle(),
             table,
             &range(column, Some(100), Some(109)),
         )
         .await
         .unwrap();
-        assert_eq!(by_new_range.len(), 0);
+        assert!(!by_new_range.skips(file), "the moved file is in 100..109");
         session.finish();
         catalog.close().await.unwrap();
     }

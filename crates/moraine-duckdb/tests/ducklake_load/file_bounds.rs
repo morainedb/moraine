@@ -3,62 +3,70 @@
 //! Every fixture turns data inlining off: bounds are recorded per data
 //! file, so a table whose rows are inlined has none to prune by.
 //!
-//! The excluded counts are exact and doubled, because reading one table's
+//! The admitted counts are exact and doubled, because reading one table's
 //! file list opens two pruned scans — the data file records and the
-//! statistics rows the filters name.
+//! statistics rows the filters name — and each admits the same files. A
+//! filter that narrows nothing at all admits none rather than every file:
+//! there is no range to read, so no scan is narrowed to count.
 
 use crate::helpers::*;
 
-/// A filter one file's bounds hold excludes the files that cannot match it,
-/// and the query still answers with every row that does.
+/// A filter one file's bounds hold reads that file alone, and the query
+/// still answers with every row that matches.
 #[test]
 #[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
-fn a_selective_filter_excludes_the_files_its_bounds_rule_out() {
+fn a_selective_filter_reads_only_the_files_its_bounds_admit() {
     let output = pruning_session(
         "selective-filter",
         "SELECT 'rows', count(*), sum(a) FROM lake.main.t WHERE a BETWEEN 22 AND 24;
-         SELECT 'pruned', excluded();",
+         SELECT 'pruned', admitted();",
     );
 
     assert!(
         has_line(&output, "rows,3,69"),
         "the matching rows are every one of them:\n{output}"
     );
-    // Two files lie below the range and one above it.
+    // Only the 20..29 file can hold a row between 22 and 24.
     assert!(
-        has_line(&output, "pruned,6"),
+        has_line(&output, "pruned,2"),
         "the files the bounds rule out were still read:\n{output}"
     );
 }
 
-/// A filter every file's bounds overlap excludes none of them.
+/// A filter every file's bounds overlap admits all of them. The bound is
+/// inside the lowest file rather than at its floor: a range the table's own
+/// statistics prove total is elided before any filter is pushed down.
 #[test]
 #[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
-fn a_range_no_file_falls_outside_excludes_nothing() {
+fn a_range_no_file_falls_outside_admits_every_file() {
     let output = pruning_session(
         "unpruned-filter",
-        "SELECT 'rows', count(*) FROM lake.main.t WHERE a >= 0;
-         SELECT 'kept', excluded();",
+        "SELECT 'rows', count(*) FROM lake.main.t WHERE a >= 5;
+         SELECT 'kept', admitted();",
     );
 
-    assert!(has_line(&output, "rows,40"), "every row is read:\n{output}");
     assert!(
-        has_line(&output, "kept,0"),
-        "a range nothing falls outside excluded a file:\n{output}"
+        has_line(&output, "rows,35"),
+        "every matching row is read:\n{output}"
+    );
+    assert!(
+        has_line(&output, "kept,8"),
+        "a range nothing falls outside ruled a file out:\n{output}"
     );
 }
 
-/// A filter the derivation cannot read, and one spanning an `IN` list's
-/// constants, exclude no file — and both answer with every matching row.
+/// A filter the derivation cannot read narrows nothing at all, and one
+/// spanning an `IN` list's constants admits every file — and both answer
+/// with every matching row.
 #[test]
 #[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
-fn a_filter_the_bounds_cannot_read_excludes_no_file() {
+fn a_filter_the_bounds_cannot_read_prunes_no_file() {
     let output = pruning_session(
         "unreadable-filter",
         "SELECT 'modulo', count(*) FROM lake.main.t WHERE a % 10 = 5;
-         SELECT 'modulo-kept', excluded();
+         SELECT 'modulo-kept', admitted();
          SELECT 'in', count(*) FROM lake.main.t WHERE a IN (5, 35);
-         SELECT 'in-kept', excluded();",
+         SELECT 'in-kept', admitted();",
     );
 
     assert!(
@@ -67,7 +75,7 @@ fn a_filter_the_bounds_cannot_read_excludes_no_file() {
     );
     assert!(
         has_line(&output, "modulo-kept,0"),
-        "a predicate the bounds cannot express excluded a file:\n{output}"
+        "a predicate the bounds cannot express narrowed a scan:\n{output}"
     );
     assert!(
         has_line(&output, "in,2"),
@@ -75,22 +83,22 @@ fn a_filter_the_bounds_cannot_read_excludes_no_file() {
     );
     // The range spans 5 to 35, which every file's bounds meet.
     assert!(
-        has_line(&output, "in-kept,0"),
-        "an IN list excluded a file between its constants:\n{output}"
+        has_line(&output, "in-kept,8"),
+        "an IN list ruled out a file between its constants:\n{output}"
     );
 }
 
-/// Two columns' ranges hold together: what the second excludes adds to what
-/// the first left, and the rows both admit are still read.
+/// Two columns' ranges hold together: the second narrows what the first
+/// left, and the rows both admit are still read.
 #[test]
 #[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
 fn two_columns_ranges_hold_together() {
     let output = pruning_session(
         "two-column-ranges",
         "SELECT 'first', count(*) FROM lake.main.t WHERE a > 15;
-         SELECT 'first-pruned', excluded();
+         SELECT 'first-pruned', admitted();
          SELECT 'both', count(*) FROM lake.main.t WHERE a > 15 AND b < 5;
-         SELECT 'both-pruned', excluded();",
+         SELECT 'both-pruned', admitted();",
     );
 
     // Only the first file lies below `a > 15`, while `b` is `a % 20`, so the
@@ -100,30 +108,32 @@ fn two_columns_ranges_hold_together() {
         "one column's filter dropped a row:\n{output}"
     );
     assert!(
-        has_line(&output, "first-pruned,2"),
-        "one column's range excluded the wrong files:\n{output}"
+        has_line(&output, "first-pruned,6"),
+        "one column's range admitted the wrong files:\n{output}"
     );
     assert!(
         has_line(&output, "both,5"),
         "the rows both ranges admit were dropped:\n{output}"
     );
     assert!(
-        has_line(&output, "both-pruned,6"),
-        "the second column's range excluded no further file:\n{output}"
+        has_line(&output, "both-pruned,2"),
+        "the second column's range narrowed no further:\n{output}"
     );
 }
 
 /// Text bounds prune like any other: DuckLake records them exact, so a
-/// range over them keys and the files outside it are excluded.
+/// range over them keys and only the files it admits are read. The bounds
+/// order lexically, so `row35` sits inside `row0`..`row9` as well as
+/// `row30`..`row39`.
 #[test]
 #[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
 fn a_text_filter_prunes_on_its_recorded_bounds() {
     let output = pruning_session(
         "text-filter",
         "SELECT 'one', count(*) FROM lake.main.t WHERE label = 'row35';
-         SELECT 'one-pruned', excluded();
+         SELECT 'one-pruned', admitted();
          SELECT 'range', count(*) FROM lake.main.t WHERE label >= 'row35' AND label < 'row4';
-         SELECT 'range-pruned', excluded();",
+         SELECT 'range-pruned', admitted();",
     );
 
     assert!(
@@ -132,7 +142,7 @@ fn a_text_filter_prunes_on_its_recorded_bounds() {
     );
     assert!(
         has_line(&output, "one-pruned,4"),
-        "a text equality excluded the wrong files:\n{output}"
+        "a text equality admitted the wrong files:\n{output}"
     );
     // 'row35' through 'row39' sort below 'row4'.
     assert!(
@@ -141,7 +151,7 @@ fn a_text_filter_prunes_on_its_recorded_bounds() {
     );
     assert!(
         has_line(&output, "range-pruned,4"),
-        "a text range excluded the wrong files:\n{output}"
+        "a text range admitted the wrong files:\n{output}"
     );
 }
 
@@ -182,7 +192,7 @@ fn a_historical_scan_prunes_only_the_files_its_snapshot_held() {
 /// lands its own bounds: `a` spans `0..=9`, `10..=19`, `20..=29` and
 /// `30..=39`, `b` is `a % 20`, and `label` is `a` as text.
 ///
-/// `excluded()` is a macro for the files excluded since the statement
+/// `admitted()` is a macro for the files admitted since the statement
 /// before it, so each case reads its own pruning rather than a running
 /// total.
 fn pruning_session(name: &str, sql: &str) -> String {
@@ -198,9 +208,9 @@ fn pruning_session(name: &str, sql: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let tally = "(SELECT files_excluded FROM moraine_cache_tally('lake'))";
+    let tally = "(SELECT files_admitted FROM moraine_cache_tally('lake'))";
     let sql = sql.replace(
-        "excluded();",
+        "admitted();",
         &format!("{tally} - getvariable('seen');\nSET VARIABLE seen = {tally};"),
     );
     run_ducklake_sql_with_options(

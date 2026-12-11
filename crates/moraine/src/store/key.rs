@@ -21,6 +21,7 @@ mod names;
 pub(crate) use delete_targets::delete_target_prefix;
 pub(crate) use file_bounds::{
     FileBoundKind, file_bound_column_prefix, file_bound_file_id, file_bound_suffix,
+    file_bound_unkeyed_key, file_bound_unkeyed_prefix,
 };
 pub(crate) use names::{NameKey, NameKind, name_prefix};
 
@@ -131,6 +132,28 @@ pub(crate) enum FileBoundKey {
         /// The file the bound belongs to.
         data_file_id: u64,
     },
+    /// A file whose bound of one side has no canonical encoding, so a scan
+    /// reading the files a predicate admits reads this one too. Appended
+    /// last: the discriminant is part of every standing key's bytes.
+    Unkeyed {
+        /// Owning table.
+        table_id: u64,
+        /// The column the absent bound belongs to.
+        column_id: u64,
+        /// The side with no keyable bound.
+        side: UnkeyedSide,
+        /// The file the absent bound belongs to.
+        data_file_id: u64,
+    },
+}
+
+/// The side of a column's range a file records no keyable bound for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Encode, Decode)]
+pub(crate) enum UnkeyedSide {
+    /// No keyable lowest value.
+    Low,
+    /// No keyable highest value.
+    High,
 }
 
 /// An equality-index entry key. The unique kind keys on the value alone,

@@ -2289,7 +2289,7 @@ int32_t moraine_catalog_cache_tally_tiers(struct MoraineCatalogHandle *handle,
 // call.
 int32_t moraine_cache_tally_file_lists(uint64_t *out_hits,
                                        uint64_t *out_misses,
-                                       uint64_t *out_files_excluded);
+                                       uint64_t *out_files_admitted);
 
 // As [`moraine_cache_tally_file_lists`], for one attach.
 //
@@ -2300,7 +2300,7 @@ int32_t moraine_cache_tally_file_lists(uint64_t *out_hits,
 int32_t moraine_catalog_cache_tally_file_lists(struct MoraineCatalogHandle *handle,
                                                uint64_t *out_hits,
                                                uint64_t *out_misses,
-                                               uint64_t *out_files_excluded);
+                                               uint64_t *out_files_admitted);
 
 // The counts [`moraine_cache_tally`] reports, narrowed to what the
 // catalog `handle` names has spent since it attached.

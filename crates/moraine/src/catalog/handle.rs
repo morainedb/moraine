@@ -52,6 +52,7 @@ use crate::CatalogSnapshot;
 use crate::{
     cache::{
         CacheCounters, CacheTally, MemoryTally, ObjectStoreTally, cache_status, metadata_shortfall,
+        shared::Shared,
     },
     catalog::{
         RecentRow, SnapshotId, StoreCheckpoint, TableId, Timestamp, folded_head::FoldedHeadState,
@@ -63,6 +64,7 @@ use crate::{
         census,
         handle::{ReadHandle, ReadSession},
         open::{self, StoreBuilder},
+        read::file_bounds::{ColumnBounds, PrunedFiles, probe_bytes},
     },
     transaction::{
         MigrationReport, Transaction, commit, commit::MIN_FORMAT_VERSION, migration,
@@ -853,17 +855,47 @@ impl ReadOnlyCatalog {
         self.cache.tally()
     }
 
-    /// Counts the data files one scan's pushed-down ranges excluded before
-    /// it read them.
-    pub(crate) fn record_files_excluded(&self, files: u64) {
-        self.cache.record_files_excluded(files);
+    /// The set a former scan over `probe` left, where one still stands at
+    /// `revision`.
+    pub(crate) fn held_pruning(
+        &self,
+        revision: u64,
+        table: TableId,
+        probe: &Arc<Vec<ColumnBounds>>,
+    ) -> Option<Shared<PrunedFiles>> {
+        self.retained.pruned_files(revision, table, probe)
+    }
+
+    /// Holds what `probe` admits at `revision`, charging the cache for the
+    /// set and the probe keying it rather than working memory.
+    pub(crate) fn install_pruning(
+        &self,
+        revision: u64,
+        table: TableId,
+        probe: Arc<Vec<ColumnBounds>>,
+        mut pruned: PrunedFiles,
+    ) -> Shared<PrunedFiles> {
+        let bytes = usize::try_from(pruned.estimated_bytes().saturating_add(probe_bytes(&probe)))
+            .unwrap_or(usize::MAX)
+            .saturating_add(Shared::<PrunedFiles>::overhead());
+        pruned.release_charge();
+        let shared = Shared::new(pruned);
+        self.retained
+            .put_pruned_files(revision, table, probe, shared.clone(), bytes);
+        shared
+    }
+
+    /// Counts the data files one scan's pushed-down ranges admitted, of
+    /// every file its table holds.
+    pub(crate) fn record_files_admitted(&self, files: u64) {
+        self.cache.record_files_admitted(files);
     }
 
     /// Bytes this catalog's entries hold in the shared lookup cache: its row
     /// and inline directories, index probes, located rows, positioned files,
-    /// inlined deletions, and its tables' file lists. A value a reader still
-    /// holds after its entry was evicted is not counted. Catalog descriptors
-    /// are operation-owned.
+    /// inlined deletions, its tables' file lists, and the files its
+    /// predicates admitted. A value a reader still holds after its entry was
+    /// evicted is not counted. Catalog descriptors are operation-owned.
     #[must_use]
     pub fn projection_bytes(&self) -> u64 {
         self.retained.retained_bytes()
@@ -927,6 +959,19 @@ impl ReadOnlyCatalog {
     #[cfg(test)]
     pub(crate) fn full_entity_scans(&self) -> u64 {
         self.reads.current_scans()
+    }
+
+    /// Records that one scan's ranges were resolved against the bound
+    /// entries in the store rather than a held set.
+    #[cfg(test)]
+    pub(crate) fn tally_bound_index_scan(&self) {
+        self.reads.note_bound_index_scan();
+    }
+
+    /// The number of times a scan's ranges were resolved from the store.
+    #[cfg(test)]
+    pub(crate) fn bound_index_scans(&self) -> u64 {
+        self.reads.bound_index_scans()
     }
 
     /// Records that a read resolved the head from the store.

@@ -154,8 +154,10 @@ allowance — does not read the unnamed columns at all: statistics are keyed
 column-major, so one column of one table is a contiguous range, and the scan
 opens a range per column it names rather than the kind's whole range. Either
 way its cost is proportional to the columns the query filters on rather than
-to the table's width. A scan reading a subset of the table's files holds no
-list either way, since the files it read are not the table's.
+to the table's width. A scan narrowed to a subset of the table's files fills
+the list the same way, dropping those files above the fill as it drops the
+unnamed columns, so what it publishes is the table's own list rather than its
+own reading of it.
 
 Which of the two a table takes is the allowance, not the table's shape. A
 statistics record costs a few hundred bytes resident, so a list outgrows the
@@ -377,12 +379,13 @@ a commit for the tables the commit wrote.
 
 **The catalog cache.** One foyer cache holds every decoded result a statement
 looks up again: a table's row and inline directories, index probes, located
-rows, positioned files, a table's inlined deletions, and a table's file list.
-It takes the lookup allowance as its capacity and evicts by least recent use
-across all seven kinds, so an idle kind's bytes are available to a busy one.
-Every entry but a directory and a file list is keyed by the store revision it
-was read at, so a commit retires it, and every entry is keyed by the catalog
-that put it, so two handles on one store never read each other's results.
+rows, positioned files, a table's inlined deletions, a table's file list, and
+the files a predicate admits. It takes the lookup allowance as its capacity
+and evicts by least recent use across all eight kinds, so an idle kind's bytes
+are available to a busy one. Every entry but a directory and a file list is
+keyed by the store revision it was read at, so a commit retires it, and every
+entry is keyed by the catalog that put it, so two handles on one store never
+read each other's results.
 
 **A table's file list.** One entry per table and record kind — data files,
 delete files, file column stats — holding every record of that kind the table
@@ -411,8 +414,9 @@ equal values, and neither sees a wrong one.
 
 A value heavier than its kind allows is served to its query and not retained:
 64 MiB for a directory or a file list, 32 MiB for a deletion ledger, 8 MiB for
-a probe, located rows, or positioned files, and in every case no more than the
-whole allowance, which a small budget puts below all three. A scan filling a
+a probe, located rows, positioned files, or an admitted file set, and in every
+case no more than the whole allowance, which a small budget puts below all
+three. A scan filling a
 list stops collecting once it passes that bound and reads the store out as it
 would have anyway, and what it holds instead is the finding that the table has
 more records than fit: a later scan reads the store out without paying to
@@ -576,32 +580,77 @@ process running it.
 
 ## Pruning files by recorded bounds
 
-`exclude_files(table_id, columns)` returns the data file ids the `file_bound`
-entries of [the storage format](0001-storage-format.md) rule out for a set of
-per-column ranges: per column, a scan of `bound/high` below the range's lower
-bound and a scan of `bound/low` above its upper bound, each side skipped when
-that side of the predicate is open. Predicates hold together, so one column
-excluding a file is enough and their union is the answer. The bounds arrive as
-canonical bytes, so each scan is a byte comparison against stored bytes and
-nothing is interpreted at read time. The excluded set holds its file ids under
-working memory.
+`pruned_files(table_id, columns)` returns the data file ids a scan skips, from
+the `file_bound` entries of [the storage format](0001-storage-format.md) and a
+set of per-column ranges. The bounds arrive as canonical bytes, so every scan
+is a byte comparison against stored bytes and nothing is interpreted at read
+time.
 
-The entries answer which files cannot match rather than which can. Both
-framings read the same keys, but only exclusion is safe while the index is
-incomplete: a file it never recorded is never in the excluded set, where a
-selection scan would have to know that every live file carries a key. A file
-with no key for a column is never excluded on it, so an absent, unparseable,
-or unsupported bound costs pruning rather than correctness, and no
-completeness state is kept.
+It reads the predicate's own range: a prefix of `bound/low` at or below the
+upper bound, or a suffix of `bound/high` at or above the lower bound, together
+with the whole `bound/unkeyed` range for that side. Either side alone names a
+superset of the files that can match, so it reads one and keeps what that side
+admits rather than intersecting both — and it reads the cheaper, interleaving
+the two scans and stopping when the shorter ends, which bounds the work at
+twice the smaller side. Predicates hold together, so a scan skips a file that
+any column's range leaves out.
 
-A metadata cursor opened with a set of per-column ranges computes that set
-once and then skips the records of excluded files by key, before reserving
-memory for a value or decoding one. Only the file-keyed kinds narrow — the
-data file list and the file statistics — and a record of any other kind passes
-through. A scan served from a held file list applies the same exclusion on
+A column added after a file was written has no entry for that file, since
+DuckLake wrote it no statistics row to key from. Every row of such a file
+reads the column's `initial_default`, so the reader prunes on the column only
+where it can rule that value out of the range: an absent or NULL default
+matches no comparison and leaves selection sound, a default outside the range
+rules those files out with the rest, and a default inside it means they can
+match, so the column narrows nothing. A column present when the file was
+written always has a statistics row to key from.
+
+Only a column whose type has a canonical encoding carries entries, and it
+carries one per side for every live file written under it. A column whose type
+has none carries no entry at all, so the reader passes over it: with nothing
+recorded there is
+no range to read, and treating an empty range as the files that can match
+would skip every one of them. That check is the same one that rejects a range
+whose type is not the one the catalog records.
+
+There is no second framing to fall back to. The store format a binary accepts
+is the one whose entries are total, so the reader has no incomplete index to
+allow for; a store that predates the invariant is migrated to it rather than
+read around.
+
+Reading the predicate's range rather than its complement is what makes the
+cost proportional to the surviving files instead of to the table. The
+complement of a selective predicate is nearly every file in the table, so
+naming it costs one entry per file however few survive; a clustered point
+predicate over 20,000 files reads 8 entries one way and 19,992 the other.
+
+The set holds its file ids under working memory while it is built, and is held
+in the catalog cache against the read revision, table, and canonical ranges
+that produced it, charged for those ranges as well as the ids it kept: a bound
+runs to the canonical key limit, and a predicate names as many columns as the
+scan filters on. Reading one table's file list
+opens a scan for the records and one for the statistics, and a repeated query
+opens the same pair again; all of them share one set, so the entries behind a
+range are read once. A commit moves the revision, which retires the set rather
+than invalidating it.
+
+A predicate that narrows nothing is held nowhere. Every column it names was
+passed over, so it read no entry to narrow from and the next scan reaches the
+same finding without one; an entry for it would hold an answer that costs
+nothing to reach.
+
+A metadata cursor opened with a set of per-column ranges skips the records of
+those files by key, before reserving memory for a value or decoding one. Only
+the file-keyed kinds narrow — the data file list and the file statistics — and
+a record of any other kind passes
+through. A scan served from a held file list applies the same pruning on
 replay, so what it yields does not depend on where it read from. A pruned
-scan reading the store holds no list of what it read: it read a subset, and
-holding it would answer a later scan without the records its ranges dropped.
+scan reading the store fills that list in full: the records its ranges drop
+are collected before they are dropped, as the unnamed columns are, so the
+list answers a later scan however that one's own ranges narrow. Pruning by
+key is what the scan filling a list gives up, not the list, and the division
+falls where it should: a table whose list fits is read out once and pruned in
+memory from then on, while one past the allowance fills nothing and so prunes
+by key on every scan it takes.
 
 The extension derives each column's range from the scan's pushed-down
 filters, the same information it evaluates against the statistics afterwards.
@@ -614,7 +663,7 @@ statistics the surviving files return still decide the result, so the entries
 can only make a scan read less. Both scans of a file list take the ranges:
 the data file records and the statistics rows the filters name.
 
-A range carries the type the scan read the column as, and excludes nothing
+A range carries the type the scan read the column as, and prunes nothing
 where the catalog records another. The entries are keyed in the recorded
 type's order; a scan whose schema has since been retyped would otherwise
 compare its bounds in an order the keys are not in. Two types refuse the

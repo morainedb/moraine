@@ -3,7 +3,7 @@ use crate::{
     catalog::file_bounds::{BoundSide, encode_bound},
     store::{
         proto::{ColumnValue, FileColumnStatsValue},
-        read::file_bounds::{ColumnBounds, exclude_files},
+        read::file_bounds::{ColumnBounds, pruned_files},
     },
 };
 
@@ -14,7 +14,8 @@ const RANGES: [(u64, u64); 3] = [(0, 9), (20, 29), (40, 49)];
 
 /// The column's range as a predicate carries it.
 fn range(lower: u64, upper: u64) -> Vec<ColumnBounds> {
-    let encode = |value: u64, side| encode_bound("BIGINT", side, &value.to_string(), None);
+    let encode =
+        |value: u64, side| encode_bound("BIGINT", side, &value.to_string(), None).ordered();
     vec![ColumnBounds {
         column_id: COLUMN,
         lower: encode(lower, BoundSide::Low),
@@ -82,10 +83,10 @@ async fn legacy_store() -> Arc<InMemory> {
     objects
 }
 
-/// The backfill keys every standing statistics row, so a predicate excludes
+/// The backfill keys every standing statistics row, so a predicate prunes
 /// the files of a store that predates the entries.
 #[tokio::test]
-async fn backfilled_bounds_exclude_the_files_of_a_legacy_store() {
+async fn backfilled_bounds_prune_the_files_of_a_legacy_store() {
     let objects = legacy_store().await;
     let report = Catalog::migrate(
         objects.clone(),
@@ -107,12 +108,12 @@ async fn backfilled_bounds_exclude_the_files_of_a_legacy_store() {
         .await
         .unwrap();
     let session = catalog.begin_read().await.unwrap();
-    let excluded = exclude_files(session.handle(), TABLE, &range(25, 30))
+    let pruned = pruned_files(session.handle(), TABLE, &range(25, 30))
         .await
         .unwrap();
-    assert!(excluded.holds(0), "0..9 is below the predicate");
-    assert!(excluded.holds(2), "40..49 is above the predicate");
-    assert!(!excluded.holds(1), "20..29 meets the predicate");
+    assert!(pruned.skips(0), "0..9 is below the predicate");
+    assert!(pruned.skips(2), "40..49 is above the predicate");
+    assert!(!pruned.skips(1), "20..29 meets the predicate");
     session.finish();
     catalog.close().await.unwrap();
 }
