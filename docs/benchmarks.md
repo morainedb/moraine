@@ -5,7 +5,8 @@ no database to run, and anything with bucket credentials attaches. These
 harnesses measure what that costs — a commit, an attach, and what a
 statement reads outside of Parquet.
 
-The numbers are from a `c6i.2xlarge` runner in us-east-1 against AWS S3, an
+The numbers are from an eight-vCPU cloud VM<!-- site:omit --> (a
+`c6i.2xlarge` runner in us-east-1)<!-- /site:omit --> against AWS S3, an
 S3 Express directory bucket, RDS Postgres and a Quack server in the same
 zone. A commit is durable once its write-ahead-log object lands, so the
 round trip to the store under the log is the floor; moraine's log sits on
@@ -71,7 +72,7 @@ MORAINE_S3_BUCKET=... MORAINE_S3_PREFIX=... AWS_REGION=... \
 ```
 <!-- /site:omit -->
 
-AWS S3 in us-east-1 from the benchmark runner<!-- site:omit -->,
+AWS S3 in the same region<!-- site:omit --> from the benchmark runner,
 2026-12-11 at `4852f5e`<!-- /site:omit -->, medians of seven commits:
 
 | files | commit | DuckLake metadata | moraine core | durable wait | requests |
@@ -369,9 +370,12 @@ cargo xtask benchmarks
 <!-- /site:omit -->
 
 <!-- site:omit -->2026-12-11 at `4852f5e`.<!-- /site:omit -->
-A `c6i.2xlarge` runner in us-east-1 `us-east-1c`,
-with the standard bucket, the directory bucket, RDS Postgres 16
-(`db.t4g.small`) and a `t4g.large` Quack server in that same zone.
+An eight-vCPU cloud VM<!-- site:omit --> (a `c6i.2xlarge` runner in
+us-east-1 `us-east-1c`)<!-- /site:omit -->,
+with the standard bucket, the directory bucket, RDS Postgres
+16<!-- site:omit --> (`db.t4g.small`)<!-- /site:omit --> and a Quack
+server<!-- site:omit --> on a `t4g.large`<!-- /site:omit --> in that same
+zone.
 Measured TCP connects: 0.51 ms to S3, 0.18 ms to RDS, 0.20 ms to Quack.
 Parquet is local, the DuckDB file catalog is local and is the control.
 Three repeats. Each workload seeds in one process and measures in
@@ -400,8 +404,7 @@ Serial phases, medians:
   the file and under 200 for the servers, paid once per process. A
   long-lived writer pays it once; a process that attaches per invocation
   pays it every time. The log on Express attaches in 227 ms, inside the
-  servers' range, where the previous stamp had it slowest of all at
-  811 ms.
+  servers' range.
 - Serially the ranking is requests per commit, not the network: the round
   trips above are sub-millisecond. With the log on Express, twenty
   repeated deletes land in 326 ms against 479 for the file and 553 for
@@ -522,7 +525,7 @@ MORAINE_S3_BUCKET=... [MORAINE_S3_ENDPOINT=...] \
 `--deletes` gives that share of files a delete file.
 <!-- /site:omit -->
 
-AWS S3 in us-east-1 from the benchmark runner<!-- site:omit -->,
+AWS S3 in the same region<!-- site:omit --> from the benchmark runner,
 2026-12-11 at `4852f5e`<!-- /site:omit -->, one table, no delete files,
 five cold processes per size sharing a cache directory:
 
@@ -815,7 +818,7 @@ map a row id to the files that hold it, so a lookup opens the files that
 hold the row rather than every file of the table.
 
 <!-- site:omit -->2026-12-11 at `4852f5e`.<!-- /site:omit -->
-On the benchmark runner, 16 files × 2,000 rows over AWS S3: 166,520
+16 files × 2,000 rows over AWS S3: 166,520
 summary bytes, a cold lookup of 88 ms and a warm one of 1.9 ms. After
 six update batches, each of which wrote a file whose row-id range spans the
 table, the located join still reads 1 file.
@@ -864,7 +867,7 @@ reuses an earlier run's data. Output is CSV.
 
 `measure_staged_build_peak_heap` profiles one `create_index_staged` call
 with dhat's allocator, 1,024-byte string values, 8 MiB cache. A local
-filesystem store on the `c6i.2xlarge` benchmark runner<!-- site:omit -->,
+filesystem store<!-- site:omit --> on the `c6i.2xlarge` benchmark runner,
 2026-12-11 at `4852f5e`<!-- /site:omit -->:
 
 | chunks × rows | step entries | peak heap | retained at return | time |
