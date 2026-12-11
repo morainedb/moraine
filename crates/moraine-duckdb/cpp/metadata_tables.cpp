@@ -63,7 +63,7 @@ OwnedMetadataCursor OpenMetadataCursor(MoraineCatalogHandle *handle, const Metad
                                        uint64_t live_bound, duckdb::ClientContext &context) {
 	MoraineMetadataCursor *cursor = nullptr;
 	MoraineError err {};
-	auto code = moraine_metadata_cursor_open(handle, spec.table_kind, scope, live_bound, &cursor,
+	auto code = moraine_metadata_cursor_open(handle, spec.table_kind, scope, live_bound, nullptr, 0, &cursor,
 	                                         moraine_shim_is_interrupted, &context, &err);
 	if (code != MORAINE_OK) {
 		ThrowMoraineError(err);

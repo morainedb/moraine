@@ -14,7 +14,7 @@ mod cursor;
 pub(crate) mod file_bounds;
 pub(crate) mod files;
 pub(crate) mod schema_versions;
-pub(crate) use cursor::{EntityCursor, OwnedEntityCursor, OwnedSnapshotCursor};
+pub(crate) use cursor::{ColumnScope, EntityCursor, OwnedEntityCursor, OwnedSnapshotCursor};
 
 use crate::{
     error::{Error, Result},
@@ -102,6 +102,17 @@ impl EntityRecord {
         match self {
             Self::File(value) => Some(value.data_file_id),
             Self::FileColumnStats(value) => Some(value.data_file_id),
+            _ => None,
+        }
+    }
+
+    /// The column this record's statistics belong to, for the kinds a column
+    /// scope may drop. Mirrors the keys [`ColumnScope`](cursor::ColumnScope)
+    /// drops, so a replayed record is dropped exactly where a store read
+    /// drops its key.
+    pub(crate) fn column(&self) -> Option<u64> {
+        match self {
+            Self::FileColumnStats(value) => Some(value.column_id),
             _ => None,
         }
     }

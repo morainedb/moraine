@@ -18,7 +18,8 @@ use crate::{
     store::{
         handle::OwnedReadHandle,
         read::{
-            self, EntityRecord, EntityRecordKind, OwnedEntityCursor, OwnedSnapshotCursor,
+            self, ColumnScope, EntityRecord, EntityRecordKind, OwnedEntityCursor,
+            OwnedSnapshotCursor,
             file_bounds::{ColumnBounds, ExcludedFiles, exclude_files},
         },
     },
@@ -71,6 +72,11 @@ pub struct MetadataCursor {
     live_bound: Option<u64>,
     selected_snapshot: Option<u64>,
     base_finished: bool,
+    columns: ColumnScope,
+    /// Whether the source drops the columns outside [`Self::columns`] by
+    /// key. A scan that holds what it reads drops them above the source,
+    /// so the list it holds is every column's.
+    source_scoped: bool,
     source: MetadataSource,
     pending: Option<Box<dyn Any + Send>>,
     filling: Option<Fill>,
@@ -152,6 +158,7 @@ impl MetadataSource {
         table: TableKind,
         table_id: Option<u64>,
         live_bound: Option<u64>,
+        columns: &ColumnScope,
     ) -> Result<Self> {
         if table == TableKind::SchemaVersions {
             return Ok(Self::SchemaVersions(Box::new(
@@ -199,7 +206,9 @@ impl MetadataSource {
             crate::read_policy::CacheAdmission::ReuseOnly
         };
         Ok(Self::Entities(
-            OwnedEntityCursor::open(handle, kind, versions, table_id, admission).await?,
+            OwnedEntityCursor::open(handle, kind, versions, table_id, admission)
+                .await?
+                .for_columns(columns.clone()),
         ))
     }
 }
@@ -236,19 +245,22 @@ fn entity_kind(table: TableKind) -> Result<EntityRecordKind> {
 }
 
 /// The source a scan reads from, and the state to fill a list with when
-/// it reads the store.
+/// it reads the store. `may_fill` is false for a scan that reads a subset
+/// of the table's files, which is no list of them.
 async fn open_source(
     scope: &ReadOnlyCatalog,
     handle: OwnedReadHandle,
     table: TableKind,
     table_id: Option<u64>,
     live_bound: Option<u64>,
+    columns: &ColumnScope,
+    may_fill: bool,
 ) -> Result<(MetadataSource, Option<Fill>)> {
+    let as_named = |handle| async move {
+        MetadataSource::open(handle, table, table_id, live_bound, columns).await
+    };
     let Some((held_table, kind)) = held_list_scope(table, table_id, live_bound) else {
-        return Ok((
-            MetadataSource::open(handle, table, table_id, live_bound).await?,
-            None,
-        ));
+        return Ok((as_named(handle).await?, None));
     };
 
     let head =
@@ -262,22 +274,30 @@ async fn open_source(
         }
         // Known to outgrow the allowance, so read the store out and
         // collect nothing.
-        return Ok((
-            MetadataSource::open(handle, table, table_id, live_bound).await?,
-            None,
-        ));
+        return Ok((as_named(handle).await?, None));
     }
 
-    let source = MetadataSource::open(handle, table, table_id, live_bound).await?;
-    let fill = MemoryReservation::reserve(0).ok().map(|memory| Fill {
-        table: held_table,
-        kind,
-        built_at: head,
-        allowance: scope.file_records_allowance(),
-        bytes: 0,
-        memory,
-        records: Vec::new(),
-    });
+    let fill = may_fill
+        .then(|| MemoryReservation::reserve(0).ok())
+        .flatten()
+        .map(|memory| Fill {
+            table: held_table,
+            kind,
+            built_at: head,
+            allowance: scope.file_records_allowance(),
+            bytes: 0,
+            memory,
+            records: Vec::new(),
+        });
+
+    // A scan that fills a list reads every column: the list answers a later
+    // scan whichever columns that one names, so a scope narrows what this
+    // scan hands back rather than what it reads.
+    let source = if fill.is_some() {
+        MetadataSource::open(handle, table, table_id, live_bound, &ColumnScope::new(&[])).await?
+    } else {
+        as_named(handle).await?
+    };
     Ok((source, fill))
 }
 
@@ -318,7 +338,15 @@ impl MetadataCursor {
         table_id: Option<u64>,
         live_bound: Option<u64>,
     ) -> Result<Self> {
-        Self::open_excluding(catalog, table, table_id, live_bound, None).await
+        Self::open_narrowed(
+            catalog,
+            table,
+            table_id,
+            live_bound,
+            None,
+            ColumnScope::default(),
+        )
+        .await
     }
 
     /// As [`open`](Self::open), skipping the data files whose recorded column
@@ -337,32 +365,82 @@ impl MetadataCursor {
     ) -> Result<Self> {
         let scope = catalog.index_read_scope().await?.reads().clone();
         let excluded = excluded_files(&scope.owned_read_handle(), table_id, ranges).await?;
-        Self::open_excluding(&scope, table, Some(table_id), live_bound, excluded).await
+        Self::open_narrowed(
+            &scope,
+            table,
+            Some(table_id),
+            live_bound,
+            excluded,
+            ColumnScope::default(),
+        )
+        .await
     }
 
-    async fn open_excluding(
+    /// As [`open`](Self::open), yielding the statistics of `columns` only.
+    /// An empty slice reads every column; any other scope is refused for a
+    /// kind whose records carry no column.
+    ///
+    /// # Errors
+    /// Returns an error for unsupported kinds or an unavailable read scope.
+    pub async fn open_for_columns(
+        catalog: &ReadOnlyCatalog,
+        table: TableKind,
+        table_id: Option<u64>,
+        live_bound: Option<u64>,
+        columns: &[u64],
+    ) -> Result<Self> {
+        Self::open_narrowed(
+            catalog,
+            table,
+            table_id,
+            live_bound,
+            None,
+            ColumnScope::new(columns),
+        )
+        .await
+    }
+
+    async fn open_narrowed(
         catalog: &ReadOnlyCatalog,
         table: TableKind,
         table_id: Option<u64>,
         live_bound: Option<u64>,
         excluded: Option<Arc<ExcludedFiles>>,
+        columns: ColumnScope,
     ) -> Result<Self> {
+        if !columns.is_empty()
+            && !matches!(
+                table,
+                TableKind::FileColumnStats | TableKind::FileVariantStats
+            )
+        {
+            return Err(Error::Constraint(format!(
+                "{table:?} does not have a column scope"
+            )));
+        }
         let scope = catalog.index_read_scope().await?.reads().clone();
-        let (mut source, mut filling) = open_source(
+        // What a scan reading a subset of the table's files reads is no list
+        // of them: holding it would answer a later scan without the records
+        // this one dropped.
+        let (mut source, filling) = open_source(
             &scope,
             scope.owned_read_handle(),
             table,
             table_id,
             live_bound,
+            &columns,
+            excluded.is_none(),
         )
         .await?;
+        // A fill reads every column and a replay holds decoded records
+        // rather than the keys they came under, so both narrow to the
+        // named columns above the source instead of in it.
+        let source_scoped = filling.is_none() && matches!(source, MetadataSource::Entities(_));
         if let Some(excluded) = &excluded {
             source = source.exclude(Arc::clone(excluded));
-            // What a narrowed scan reads is not the table's list: holding it
-            // would answer a later scan without the records this range drops.
-            filling = None;
         }
         Ok(Self {
+            source_scoped,
             table,
             scope,
             table_id,
@@ -370,6 +448,7 @@ impl MetadataCursor {
             live_bound,
             selected_snapshot: None,
             base_finished: false,
+            columns,
             source,
             pending: None,
             filling,
@@ -381,12 +460,13 @@ impl MetadataCursor {
     /// # Errors
     /// Returns an error if the retained read point can no longer be read.
     pub async fn fork(&self) -> Result<Self> {
-        let mut cursor = Self::open_excluding(
+        let mut cursor = Self::open_narrowed(
             &self.scope,
             self.table,
             self.table_id,
             self.live_bound,
             self.excluded.clone(),
+            self.columns.clone(),
         )
         .await?;
         cursor.selected_snapshot = self.selected_snapshot;
@@ -455,12 +535,13 @@ impl MetadataCursor {
                 "snapshot selection requires an entity cursor".into(),
             ));
         }
-        let mut cursor = Self::open_excluding(
+        let mut cursor = Self::open_narrowed(
             &self.scope,
             self.table,
             self.table_id,
             Some(snapshot),
             self.excluded.clone(),
+            self.columns.clone(),
         )
         .await?;
         cursor.selected_snapshot = Some(snapshot);
@@ -484,13 +565,23 @@ impl MetadataCursor {
     async fn next_unfiltered_entity(
         &mut self,
     ) -> Result<Option<(EntityRecord, MemoryReservation)>> {
-        let next = self.next_source_entity().await?;
-        if let Some((record, memory)) = &next {
-            self.collect(record, memory.bytes());
-        } else {
-            self.publish();
+        loop {
+            let Some((record, memory)) = self.next_source_entity().await? else {
+                self.publish();
+                return Ok(None);
+            };
+            self.collect(&record, memory.bytes());
+            // The list being filled takes the record before the scope
+            // drops it, so what is held is every column's.
+            if !self.source_scoped
+                && record
+                    .column()
+                    .is_some_and(|column_id| self.columns.drops_column(column_id))
+            {
+                continue;
+            }
+            return Ok(Some((record, memory)));
         }
-        Ok(next)
     }
 
     /// The next record a held list or the store yields, before the fill
@@ -501,18 +592,21 @@ impl MetadataCursor {
         }
 
         let excluded = self.excluded.as_deref();
+        // A replay drops the files a store read drops by key; the set names
+        // files, so a replay without one drops nothing.
+        let drops = |record: &EntityRecord| {
+            record
+                .data_file()
+                .is_some_and(|data_file_id| excluded.is_some_and(|set| set.holds(data_file_id)))
+        };
+
         let next = match &mut self.source {
             MetadataSource::Replayed { records, next } => loop {
                 let Some(record) = records.records().and_then(|held| held.get(*next)) else {
                     break None;
                 };
                 *next += 1;
-                // The set names files, so a replay drops the same records a
-                // store read drops by key; a scan without one drops nothing.
-                if record
-                    .data_file()
-                    .is_some_and(|data_file_id| excluded.is_some_and(|set| set.holds(data_file_id)))
-                {
+                if drops(record) {
                     continue;
                 }
                 // A page shares a replayed record rather than copying it,
@@ -1191,6 +1285,261 @@ mod tests {
                 .await
                 .is_err()
         );
+        catalog.close().await.unwrap();
+    }
+
+    /// A bounded column-scoped scan drops the columns it does not name on
+    /// their keys, never reaching their values.
+    #[tokio::test]
+    async fn a_column_scoped_stats_cursor_reads_only_the_columns_it_names() {
+        let catalog = Catalog::open(
+            Arc::new(object_store::memory::InMemory::new()),
+            CatalogOptions::default(),
+        )
+        .await
+        .unwrap();
+        let write = catalog.begin_write_tx().unwrap();
+        for table_id in 1..=2 {
+            for data_file_id in 1..=2 {
+                for column_id in 1..=4 {
+                    write
+                        .put(
+                            Key::current(EntityKey::FileColumnStats {
+                                table_id,
+                                data_file_id,
+                                column_id,
+                            })
+                            .encode(),
+                            crate::store::value::encode_value(&FileColumnStatsRecord {
+                                table_id,
+                                data_file_id,
+                                column_id,
+                                ..Default::default()
+                            }),
+                        )
+                        .unwrap();
+                }
+            }
+        }
+        catalog.commit_write_tx(write).await.unwrap();
+
+        let write = catalog.begin_write_tx().unwrap();
+        write
+            .put(
+                Key::current(EntityKey::FileColumnStats {
+                    table_id: 2,
+                    data_file_id: 1,
+                    column_id: 3,
+                })
+                .encode(),
+                [0xff],
+            )
+            .unwrap();
+        catalog.commit_write_tx(write).await.unwrap();
+
+        let reads = &catalog;
+        // A scan that would hold a list reads every column to hold one, so
+        // the scope reaches the keys only on a scan that holds none.
+        let scoped = |table_id: u64, columns: &'static [u64]| async move {
+            let mut cursor = MetadataCursor::open_for_columns(
+                reads,
+                TableKind::FileColumnStats,
+                Some(table_id),
+                Some(0),
+                columns,
+            )
+            .await
+            .unwrap();
+            let mut seen = Vec::new();
+            loop {
+                let page = cursor.file_column_stats().await.unwrap();
+                if page.records.is_empty() {
+                    return (seen, cursor);
+                }
+                seen.extend(
+                    page.records
+                        .iter()
+                        .map(|row| (row.data_file_id, row.column_id)),
+                );
+            }
+        };
+
+        // An undecodable value outside the scope is never decoded: the scan
+        // drops the record on its key, where the scan naming every column
+        // reads it out and fails.
+        let (named, _) = scoped(2, &[2, 4]).await;
+        assert_eq!(named, vec![(1, 2), (1, 4), (2, 2), (2, 4)]);
+        assert!(matches!(
+            MetadataCursor::open(&catalog, TableKind::FileColumnStats, Some(2), Some(0))
+                .await
+                .unwrap()
+                .file_column_stats()
+                .await,
+            Err(Error::Corruption(_))
+        ));
+
+        let (named, cursor) = scoped(1, &[4, 2, 2]).await;
+        assert_eq!(named, vec![(1, 2), (1, 4), (2, 2), (2, 4)]);
+        let (every, _) = scoped(1, &[]).await;
+        assert_eq!(every.len(), 8);
+
+        let mut forked = cursor.fork().await.unwrap();
+        let page = forked.file_column_stats().await.unwrap();
+        assert_eq!(
+            page.records
+                .iter()
+                .map(|row| row.column_id)
+                .collect::<Vec<_>>(),
+            vec![2, 4, 2, 4],
+            "a fork keeps the scope it was opened with"
+        );
+
+        assert!(matches!(
+            MetadataCursor::open_for_columns(&catalog, TableKind::DataFile, Some(1), None, &[2])
+                .await,
+            Err(Error::Constraint(_))
+        ));
+        catalog.close().await.unwrap();
+    }
+
+    /// A column-scoped scan holds a list of every column, so a later scan
+    /// naming others replays it rather than reading the store again.
+    #[tokio::test]
+    async fn a_column_scoped_scan_holds_a_list_of_every_column() {
+        let catalog = Catalog::open(
+            Arc::new(object_store::memory::InMemory::new()),
+            CatalogOptions::default(),
+        )
+        .await
+        .unwrap();
+        let write = catalog.begin_write_tx().unwrap();
+        for data_file_id in 1..=2 {
+            for column_id in 1..=4 {
+                write
+                    .put(
+                        Key::current(EntityKey::FileColumnStats {
+                            table_id: 1,
+                            data_file_id,
+                            column_id,
+                        })
+                        .encode(),
+                        crate::store::value::encode_value(&FileColumnStatsRecord {
+                            table_id: 1,
+                            data_file_id,
+                            column_id,
+                            ..Default::default()
+                        }),
+                    )
+                    .unwrap();
+            }
+        }
+        catalog.commit_write_tx(write).await.unwrap();
+
+        let named = |columns: &'static [u64]| async {
+            let mut cursor = MetadataCursor::open_for_columns(
+                &catalog,
+                TableKind::FileColumnStats,
+                Some(1),
+                None,
+                columns,
+            )
+            .await
+            .unwrap();
+            let mut seen = Vec::new();
+            loop {
+                let page = cursor.file_column_stats().await.unwrap();
+                if page.records.is_empty() {
+                    return seen;
+                }
+                seen.extend(
+                    page.records
+                        .iter()
+                        .map(|row| (row.data_file_id, row.column_id)),
+                );
+            }
+        };
+
+        let before = catalog.cache_tally();
+        assert_eq!(named(&[2]).await, vec![(1, 2), (2, 2)]);
+        assert_eq!(catalog.cache_tally().since(before).file_list_misses, 1);
+
+        let before = catalog.cache_tally();
+        assert_eq!(named(&[4]).await, vec![(1, 4), (2, 4)]);
+        assert_eq!(catalog.cache_tally().since(before).file_list_hits, 1);
+        catalog.close().await.unwrap();
+    }
+
+    /// A column-scoped scan served from a held list yields the columns it
+    /// names only: the list carries every column, so the scope is applied on
+    /// replay rather than by the cursor it replaces.
+    #[tokio::test]
+    async fn a_replayed_column_scoped_cursor_reads_only_the_columns_it_names() {
+        let catalog = Catalog::open(
+            Arc::new(object_store::memory::InMemory::new()),
+            CatalogOptions::default(),
+        )
+        .await
+        .unwrap();
+        let write = catalog.begin_write_tx().unwrap();
+        for data_file_id in 1..=2 {
+            for column_id in 1..=4 {
+                write
+                    .put(
+                        Key::current(EntityKey::FileColumnStats {
+                            table_id: 1,
+                            data_file_id,
+                            column_id,
+                        })
+                        .encode(),
+                        crate::store::value::encode_value(&FileColumnStatsRecord {
+                            table_id: 1,
+                            data_file_id,
+                            column_id,
+                            ..Default::default()
+                        }),
+                    )
+                    .unwrap();
+            }
+        }
+        catalog.commit_write_tx(write).await.unwrap();
+
+        // Only a scan that reads to the end at the head fills a list, so read
+        // one out before the scoped scan replays it.
+        let mut warm = MetadataCursor::open(&catalog, TableKind::FileColumnStats, Some(1), None)
+            .await
+            .unwrap();
+        loop {
+            if warm.file_column_stats().await.unwrap().records.is_empty() {
+                break;
+            }
+        }
+
+        let mut cursor = MetadataCursor::open_for_columns(
+            &catalog,
+            TableKind::FileColumnStats,
+            Some(1),
+            None,
+            &[2, 4],
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(cursor.source, MetadataSource::Replayed { .. }),
+            "the warmed list should serve the scoped scan"
+        );
+        let mut read = Vec::new();
+        loop {
+            let page = cursor.file_column_stats().await.unwrap();
+            if page.records.is_empty() {
+                break;
+            }
+            read.extend(
+                page.records
+                    .iter()
+                    .map(|row| (row.data_file_id, row.column_id)),
+            );
+        }
+        assert_eq!(read, vec![(1, 2), (1, 4), (2, 2), (2, 4)]);
         catalog.close().await.unwrap();
     }
 

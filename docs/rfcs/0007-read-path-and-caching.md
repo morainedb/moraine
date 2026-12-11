@@ -135,6 +135,24 @@ cursor. Every DuckDB metadata table streams through this cursor, so two scans
 of one table inside one transaction agree even when another connection commits
 between them.
 
+A file-column-statistics cursor opens with a column scope, the field ids the
+shim collects from the scan's pushed-down filters, orderings, and runtime
+filters. A record of any other column is dropped before its value crosses the
+ABI or becomes a DuckDB value, so a scan of a wide table consumes the
+statistics of the columns it filters on rather than of every column. An empty
+scope reads every column, and a scan whose records carry no column refuses a
+scope. The shim consumes nothing outside that set: it evaluates the filters
+and fills DuckLake's runtime bounds from the same columns.
+
+Where the scope drops a record depends on what the scan holds. A scan that is
+filling the table's list reads every column and drops the unnamed ones above
+the source, so the list it publishes answers a later scan whichever columns
+that one names; a scan served from that list likewise drops them on the
+decoded record. A scan that holds no list — one bounded by a snapshot, or one
+whose table outgrew the list allowance — drops them on their keys instead,
+before the value is decoded at all. A scan reading a subset of the table's
+files holds no list either way, since the files it read are not the table's.
+
 A cursor over the two snapshot tables opens at a floor, the first snapshot id
 it reads, which the shim pushes from a `snapshot_id` comparison against a
 constant. DuckLake's commit-time conflict check bounds both of its arms by the
@@ -940,6 +958,11 @@ dedicated harnesses. Measurement commands and results belong in
   every file it may match. A scan replaying a held list excludes the files a
   store read excludes, and a pruned scan over the store leaves no list
   behind, so a later full scan still reads every file.
+- A column-scoped statistics cursor yields the columns it names and no other,
+  over a store read and a replayed list alike, and one holding no list never
+  decodes a value outside its scope.
+- A column-scoped scan holds a list of every column, so a later scan naming
+  others replays it rather than reading the store again.
 - A rewritten statistics row retires the bound entry it replaces, so the stale
   range excludes nothing, and a retyped column keeps no entry of the old
   type.

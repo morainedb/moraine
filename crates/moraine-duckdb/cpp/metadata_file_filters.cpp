@@ -122,8 +122,8 @@ MetadataFileFilters::MetadataFileFilters(const duckdb::FilterPushdownInfo *filte
 	}
 }
 
-bool MetadataFileFilters::NeedsColumn(duckdb::idx_t column) const {
-	return columns.count(column) != 0;
+std::vector<uint64_t> MetadataFileFilters::NeededColumns() const {
+	return {columns.begin(), columns.end()};
 }
 
 bool MetadataFileFilters::Matches(duckdb::ClientContext &context, const Statistics &statistics) const {

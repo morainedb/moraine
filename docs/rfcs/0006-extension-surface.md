@@ -334,8 +334,12 @@ caller requests them. User time travel validates retention before returning
 rows. Internal schema reconstruction may read definitions from an expired
 snapshot to decode surviving files; that exception never admits expired data
 snapshots. File-list filters are conservative pruning hints; DuckDB retains the
-predicate needed to evaluate the query. Projection preserves field identities,
-including nested fields and renamed columns.
+predicate needed to evaluate the query. The shim passes the columns those
+filters name to the statistics cursor, which then reads no other column's
+rows; the shim derives that set from the same pushdown information it later
+evaluates, so narrowing the read cannot narrow what a scan returns.
+Projection preserves field identities, including nested fields and renamed
+columns.
 
 Results cross the existing bounded cursor and Arrow interfaces. A typed method
 must not replace a scoped cursor with a whole-catalog dump. Cache entries retain
