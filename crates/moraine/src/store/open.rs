@@ -785,7 +785,7 @@ mod tests {
         // Reading up to the live key reads every block of the segment; the
         // reader's own background reads can land in the window too, so the
         // bound is a small fraction of the blocks rather than an exact count.
-        let blocks = snapshot_segment.bytes / 4096;
+        let blocks = snapshot_segment.bytes / SST_BLOCK_SIZE.as_bytes() as u64;
 
         let before = counters.object_store_tally().main_gets;
         assert_eq!(
