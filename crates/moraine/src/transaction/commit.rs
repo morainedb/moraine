@@ -266,9 +266,9 @@ pub(crate) async fn recorded_wal_store(tx: ReadHandle<'_>) -> Result<Option<Stri
 /// Validates the store an open found and primes what its first statement
 /// reads, in one batch: the format stamp and migration marker, the
 /// recorded log store, the newest snapshot record, and every other segment
-/// `manifest` lists, warmed through `cache`. Each sits in a different subspace, so one
-/// round of table opens serves them all. Returns the format, or `None` for
-/// a store no writer has initialized.
+/// `manifest` lists, warmed through `cache`. Each sits in a different subspace,
+/// so one round of table opens serves them all. Returns the format, or `None`
+/// for a store no writer has initialized.
 pub(crate) async fn validate_and_prime(
     tx: ReadHandle<'_>,
     cache: &(dyn slatedb::DbCacheManagerOps + Sync),

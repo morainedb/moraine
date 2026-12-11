@@ -795,10 +795,10 @@ mod tests {
             .find(|segment| segment.prefix == key::subspace_prefix(key::Subspace::Snapshot))
             .unwrap();
         assert!(!warms_whole(snapshot_segment.bytes));
-        let ssts: u64 = segments
-            .iter()
-            .map(|segment| u64::from(segment.l0_ssts + segment.sorted_run_ssts))
-            .sum();
+        // Reading up to the live key reads every block of the segment; the
+        // reader's own background reads can land in the window too, so the
+        // bound is a small fraction of the blocks rather than an exact count.
+        let blocks = snapshot_segment.bytes / 4096;
 
         let before = counters.object_store_tally().main_gets;
         assert_eq!(
@@ -807,8 +807,8 @@ mod tests {
         );
         let gets = counters.object_store_tally().main_gets - before;
         assert!(
-            gets <= 2 * ssts,
-            "the warm issued {gets} GETs for {ssts} SSTs; it read the tombstones"
+            gets * 10 < blocks,
+            "the warm issued {gets} GETs for a segment of {blocks} blocks; it read the tombstones"
         );
 
         let newest = Key::Snapshot {
