@@ -265,12 +265,13 @@ pub(crate) async fn recorded_wal_store(tx: ReadHandle<'_>) -> Result<Option<Stri
 
 /// Validates the store an open found and primes what its first statement
 /// reads, in one batch: the format stamp and migration marker, the
-/// recorded log store, the newest snapshot record, and one entry of every
-/// other segment `manifest` lists. Each sits in a different subspace, so one
+/// recorded log store, the newest snapshot record, and every other segment
+/// `manifest` lists, warmed through `cache`. Each sits in a different subspace, so one
 /// round of table opens serves them all. Returns the format, or `None` for
 /// a store no writer has initialized.
 pub(crate) async fn validate_and_prime(
     tx: ReadHandle<'_>,
+    cache: &(dyn slatedb::DbCacheManagerOps + Sync),
     wal_path: Option<&str>,
     log_resident: bool,
     manifest: &slatedb::VersionedManifest,
@@ -280,7 +281,7 @@ pub(crate) async fn validate_and_prime(
         validate_format(tx, log_resident),
         recorded_wal_store(tx),
         prime_newest_snapshot(tx),
-        warm_written_segments(tx, &segments),
+        warm_written_segments(tx, cache, manifest, &segments),
     )?;
     let Some(format) = format else {
         return Ok(None);
@@ -311,13 +312,15 @@ async fn prime_newest_snapshot(tx: ReadHandle<'_>) -> Result<()> {
     Ok(())
 }
 
-/// Reads one entry of every written segment, best-effort, so the first
-/// statement's reads of any subspace find their SST metadata resident.
+/// Warms every written segment, best-effort, so the first statement's
+/// reads of any subspace find their SST metadata resident.
 async fn warm_written_segments(
     tx: ReadHandle<'_>,
+    cache: &(dyn slatedb::DbCacheManagerOps + Sync),
+    manifest: &slatedb::VersionedManifest,
     segments: &[crate::store::census::SegmentSize],
 ) -> Result<()> {
-    let _ = crate::store::open::warm_written_segments(tx, segments).await;
+    let _ = crate::store::open::warm_written_segments(tx, cache, manifest, segments).await;
     Ok(())
 }
 
@@ -582,7 +585,7 @@ async fn open_attempt(
     let tx = begin_snapshot(&db)?;
 
     let manifest = db.status().current_manifest;
-    match validate_and_prime(ReadHandle::Tx(&tx), wal_path, log_resident, &manifest).await {
+    match validate_and_prime(ReadHandle::Tx(&tx), &db, wal_path, log_resident, &manifest).await {
         Ok(Some(format)) => {
             tx.rollback();
             // A commit log folds its own tail on its own schedule; only a
@@ -629,7 +632,8 @@ async fn open_attempt(
             let tx = begin_snapshot(&db)?;
             let manifest = db.status().current_manifest;
             let validated =
-                validate_and_prime(ReadHandle::Tx(&tx), wal_path, log_resident, &manifest).await;
+                validate_and_prime(ReadHandle::Tx(&tx), &db, wal_path, log_resident, &manifest)
+                    .await;
             tx.rollback();
             match validated {
                 Ok(Some(format)) => Ok((db, counters, format.format_version, pacer)),
@@ -839,6 +843,7 @@ pub(crate) async fn validate_reader(
     let manifest = reader.status().current_manifest;
     match validate_and_prime(
         ReadHandle::Reader(reader),
+        reader,
         wal_path,
         log_resident,
         &manifest,
