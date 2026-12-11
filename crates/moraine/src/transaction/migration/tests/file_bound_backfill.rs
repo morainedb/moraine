@@ -24,7 +24,9 @@ fn range(lower: u64, upper: u64) -> Vec<ColumnBounds> {
 }
 
 /// A store at the format before file bounds, holding one `BIGINT` column
-/// whose files carry [`RANGES`] and no bound entries at all.
+/// whose files carry [`RANGES`] and no bound entries. Its statistics are
+/// keyed file-major, and its column id differs from every file id so an
+/// order read the wrong way round does not pass for the right one.
 async fn legacy_store() -> Arc<InMemory> {
     let objects = Arc::new(InMemory::new());
     let catalog = Catalog::open(objects.clone(), CatalogOptions::default())
@@ -61,12 +63,7 @@ async fn legacy_store() -> Arc<InMemory> {
         let data_file_id = data_file_id as u64;
         write
             .put(
-                Key::current(EntityKey::FileColumnStats {
-                    table_id: TABLE,
-                    data_file_id,
-                    column_id: COLUMN,
-                })
-                .encode(),
+                file_major_stats_key(TABLE, data_file_id, COLUMN, None),
                 value::encode_value(&FileColumnStatsValue {
                     table_id: TABLE,
                     data_file_id,
