@@ -33,8 +33,11 @@ void RegisterMoraineSettings(duckdb::DBConfig &config) {
 	for (auto &setting : kByteSettings) {
 		config.AddExtensionOption(setting.name, setting.description, duckdb::LogicalType::VARCHAR, duckdb::Value(""));
 	}
-	config.AddExtensionOption("moraine_cache_auxiliary_percent",
+	config.AddExtensionOption("moraine_cache_parquet_percent",
 	                          "Share of moraine_cache_memory for parsed Parquet metadata, capped at 50",
+	                          duckdb::LogicalType::UBIGINT, duckdb::Value::UBIGINT(0));
+	config.AddExtensionOption("moraine_cache_auxiliary_percent",
+	                          "Deprecated name for moraine_cache_parquet_percent, which wins when both are set",
 	                          duckdb::LogicalType::UBIGINT, duckdb::Value::UBIGINT(0));
 }
 

@@ -644,7 +644,7 @@ pub(super) struct CacheArguments<'a> {
     pub(super) dir: Option<&'a str>,
     pub(super) size_bytes: u64,
     pub(super) memory_bytes: u64,
-    pub(super) auxiliary_percent: u32,
+    pub(super) parquet_percent: u32,
     pub(super) puts: bool,
     pub(super) compaction_puts: bool,
 }
@@ -654,7 +654,7 @@ pub(super) fn set_cache_options(options: &mut CatalogOptions, arguments: &CacheA
     options.cache_dir = arguments.dir.map(std::path::PathBuf::from);
     options.cache_size = cache_size_option(arguments.size_bytes);
     options.cache_memory = cache_size_option(arguments.memory_bytes);
-    options.cache_auxiliary_percent = percent_option(arguments.auxiliary_percent);
+    options.cache_parquet_percent = percent_option(arguments.parquet_percent);
     options.cache_puts = arguments.puts;
     options.cache_compaction_puts = arguments.compaction_puts;
 }
@@ -777,7 +777,7 @@ pub unsafe extern "C" fn moraine_attach_with_options(
     cache_dir: *const c_char,
     cache_size_bytes: u64,
     cache_memory_bytes: u64,
-    cache_auxiliary_percent: u32,
+    cache_parquet_percent: u32,
     cache_puts: bool,
     cache_compaction_puts: bool,
     data_path: *const c_char,
@@ -857,7 +857,7 @@ pub unsafe extern "C" fn moraine_attach_with_options(
                 dir: cache_dir,
                 size_bytes: cache_size_bytes,
                 memory_bytes: cache_memory_bytes,
-                auxiliary_percent: cache_auxiliary_percent,
+                parquet_percent: cache_parquet_percent,
                 puts: cache_puts,
                 compaction_puts: cache_compaction_puts,
             },
@@ -934,7 +934,7 @@ pub unsafe extern "C" fn moraine_attach_with_wal_store(
     cache_dir: *const c_char,
     cache_size_bytes: u64,
     cache_memory_bytes: u64,
-    cache_auxiliary_percent: u32,
+    cache_parquet_percent: u32,
     cache_puts: bool,
     cache_compaction_puts: bool,
     data_path: *const c_char,
@@ -960,7 +960,7 @@ pub unsafe extern "C" fn moraine_attach_with_wal_store(
             cache_dir,
             cache_size_bytes,
             cache_memory_bytes,
-            cache_auxiliary_percent,
+            cache_parquet_percent,
             cache_puts,
             cache_compaction_puts,
             data_path,

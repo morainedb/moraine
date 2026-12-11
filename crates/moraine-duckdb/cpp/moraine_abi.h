@@ -440,11 +440,11 @@ typedef struct MoraineCacheStatus {
   // Configured disk capacity when `has_block_disk` is true.
   uint64_t block_disk_capacity_bytes;
   // Memory reserved for parsed Parquet metadata.
-  uint64_t auxiliary_metadata_capacity_bytes;
+  uint64_t parquet_metadata_capacity_bytes;
   // Memory currently occupied by parsed Parquet metadata.
-  uint64_t auxiliary_metadata_occupancy_bytes;
+  uint64_t parquet_metadata_occupancy_bytes;
   // Parsed Parquet metadata entries evicted from memory.
-  uint64_t auxiliary_metadata_evictions;
+  uint64_t parquet_metadata_evictions;
 } MoraineCacheStatus;
 
 // Process-wide counts of what published row summaries have done.
@@ -472,7 +472,7 @@ typedef struct MoraineMemoryTally {
   // Process-wide SlateDB data-block cache occupancy.
   uint64_t cache_block_bytes;
   // Process-wide parsed Parquet metadata occupancy.
-  uint64_t auxiliary_metadata_bytes;
+  uint64_t parquet_metadata_bytes;
   // Equality-index entries derived by the last commit.
   uint64_t last_commit_index_entries;
   // Encoded bytes in the last commit's batch.
@@ -1538,7 +1538,7 @@ int32_t moraine_attach_with_options(const char *path,
                                     const char *cache_dir,
                                     uint64_t cache_size_bytes,
                                     uint64_t cache_memory_bytes,
-                                    uint32_t cache_auxiliary_percent,
+                                    uint32_t cache_parquet_percent,
                                     bool cache_puts,
                                     bool cache_compaction_puts,
                                     const char *data_path,
@@ -1566,7 +1566,7 @@ int32_t moraine_attach_with_wal_store(const char *path,
                                       const char *cache_dir,
                                       uint64_t cache_size_bytes,
                                       uint64_t cache_memory_bytes,
-                                      uint32_t cache_auxiliary_percent,
+                                      uint32_t cache_parquet_percent,
                                       bool cache_puts,
                                       bool cache_compaction_puts,
                                       const char *data_path,

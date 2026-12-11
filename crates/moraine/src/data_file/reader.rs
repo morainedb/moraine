@@ -10,7 +10,7 @@ use parquet::{
     file::metadata::{PageIndexPolicy, ParquetMetaData},
 };
 
-use crate::data_file::{ParquetFile, auxiliary_cache};
+use crate::data_file::{ParquetFile, parquet_cache};
 
 /// An [`AsyncFileReader`] over moraine's own object store: the footer and
 /// the projected column chunks arrive as byte-range reads. Not `parquet`'s
@@ -43,7 +43,7 @@ fn footer_prefetch_size(footer_size: u64, file_size: u64) -> Option<usize> {
 impl AsyncFileReader for ObjectStoreReader {
     fn get_bytes(&mut self, range: std::ops::Range<u64>) -> BoxFuture<'_, ParquetResult<Bytes>> {
         let file = self.file.clone();
-        async move { auxiliary_cache::shared().range(&file, range).await }.boxed()
+        async move { parquet_cache::shared().range(&file, range).await }.boxed()
     }
 
     fn get_byte_ranges(
@@ -53,7 +53,7 @@ impl AsyncFileReader for ObjectStoreReader {
         let file = self.file.clone();
         // Ranges already resident are served from the cache; the rest go
         // out as one request, so the store can coalesce adjacent chunks.
-        async move { auxiliary_cache::shared().ranges(&file, ranges).await }.boxed()
+        async move { parquet_cache::shared().ranges(&file, ranges).await }.boxed()
     }
 
     fn get_metadata<'a>(
@@ -65,7 +65,7 @@ impl AsyncFileReader for ObjectStoreReader {
             let mut memory =
                 crate::MemoryReservation::reserve(self.file.footer_size.saturating_mul(8))
                     .map_err(|error| parquet::errors::ParquetError::General(error.to_string()))?;
-            let metadata = auxiliary_cache::shared().metadata(self, prefetch).await?;
+            let metadata = parquet_cache::shared().metadata(self, prefetch).await?;
             memory
                 .resize(memory.bytes().max(metadata.memory_size() as u64))
                 .map_err(|error| parquet::errors::ParquetError::General(error.to_string()))?;

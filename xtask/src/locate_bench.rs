@@ -183,7 +183,7 @@ fn cold_lookup(cli: &Path, preamble: &str, key: usize) -> anyhow::Result<(f64, u
     let mut script = preamble.to_owned();
     let _ = writeln!(
         script,
-        "SELECT 'cache', (SELECT auxiliary_metadata_occupancy_bytes FROM moraine_cache_status());"
+        "SELECT 'cache', (SELECT parquet_metadata_occupancy_bytes FROM moraine_cache_status());"
     );
     let _ = writeln!(
         script,
@@ -191,7 +191,7 @@ fn cold_lookup(cli: &Path, preamble: &str, key: usize) -> anyhow::Result<(f64, u
     );
     let _ = writeln!(
         script,
-        "SELECT 'cache_after', (SELECT auxiliary_metadata_occupancy_bytes FROM \
+        "SELECT 'cache_after', (SELECT parquet_metadata_occupancy_bytes FROM \
          moraine_cache_status());"
     );
     let started = Instant::now();

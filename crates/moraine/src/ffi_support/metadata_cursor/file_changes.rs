@@ -71,7 +71,7 @@ pub struct FileChangeCursor {
     deletes: DeleteRecords,
     rewrites: BTreeSet<u64>,
     inline: InlineRecords,
-    _auxiliary_memory: MemoryReservation,
+    _parquet_memory: MemoryReservation,
     pending: Option<PendingData>,
 }
 
@@ -153,7 +153,7 @@ impl FileChangeCursor {
             deletes,
             rewrites,
             inline,
-            _auxiliary_memory: memory,
+            _parquet_memory: memory,
             pending: None,
         })
     }

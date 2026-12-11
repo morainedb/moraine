@@ -138,7 +138,7 @@ impl ReaderScopes {
         .cache_identity(self.options.cache_identity)
         .cache_size(self.options.cache_size)
         .cache_memory(self.options.cache_memory)
-        .cache_auxiliary_percent(self.options.cache_auxiliary_percent)
+        .cache_parquet_percent(self.options.cache_parquet_percent)
         .cache_puts(self.options.cache_puts)
         .cache_compaction_puts(self.options.cache_compaction_puts);
         (builder.reader_session(self.session().cloned()), opening)

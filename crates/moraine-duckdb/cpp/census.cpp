@@ -295,18 +295,13 @@ duckdb::unique_ptr<duckdb::FunctionData> CacheStatusBind(duckdb::ClientContext &
                                                          duckdb::vector<duckdb::LogicalType> &return_types,
                                                          duckdb::vector<duckdb::Identifier> &names) {
 	using duckdb::LogicalType;
-	names = {"metadata_capacity_bytes",
-	         "metadata_occupancy_bytes",
-	         "metadata_evictions",
-	         "block_capacity_bytes",
-	         "block_occupancy_bytes",
-	         "block_evictions",
-	         "block_disk_capacity_bytes",
-	         "auxiliary_metadata_capacity_bytes",
-	         "auxiliary_metadata_occupancy_bytes",
-	         "auxiliary_metadata_evictions",
-	         "lookup_capacity_bytes",
-	         "lookup_occupancy_bytes"};
+	names = {"metadata_capacity_bytes", "metadata_occupancy_bytes", "metadata_evictions", "block_capacity_bytes",
+	         "block_occupancy_bytes", "block_evictions", "block_disk_capacity_bytes", "parquet_metadata_capacity_bytes",
+	         "parquet_metadata_occupancy_bytes", "parquet_metadata_evictions", "lookup_capacity_bytes",
+	         "lookup_occupancy_bytes",
+	         // The Parquet share's former names, kept serving the same
+	         // values for a query written against them.
+	         "auxiliary_metadata_capacity_bytes", "auxiliary_metadata_occupancy_bytes", "auxiliary_metadata_evictions"};
 	return_types.assign(names.size(), LogicalType::UBIGINT);
 	return nullptr;
 }
@@ -331,15 +326,18 @@ void CacheStatusImpl(duckdb::ClientContext &, duckdb::TableFunctionInput &data, 
 	output.SetValue(6, 0,
 	                status.has_block_disk ? duckdb::Value::UBIGINT(status.block_disk_capacity_bytes)
 	                                      : duckdb::Value(duckdb::LogicalType::UBIGINT));
-	output.SetValue(7, 0, duckdb::Value::UBIGINT(status.auxiliary_metadata_capacity_bytes));
-	output.SetValue(8, 0, duckdb::Value::UBIGINT(status.auxiliary_metadata_occupancy_bytes));
-	output.SetValue(9, 0, duckdb::Value::UBIGINT(status.auxiliary_metadata_evictions));
+	output.SetValue(7, 0, duckdb::Value::UBIGINT(status.parquet_metadata_capacity_bytes));
+	output.SetValue(8, 0, duckdb::Value::UBIGINT(status.parquet_metadata_occupancy_bytes));
+	output.SetValue(9, 0, duckdb::Value::UBIGINT(status.parquet_metadata_evictions));
 	uint64_t lookup_capacity = 0, lookup_occupancy = 0;
 	if (moraine_lookup_cache_status(&lookup_capacity, &lookup_occupancy) != MORAINE_OK) {
 		throw duckdb::InternalException("moraine_lookup_cache_status: could not read lookup sizing");
 	}
 	output.SetValue(10, 0, duckdb::Value::UBIGINT(lookup_capacity));
 	output.SetValue(11, 0, duckdb::Value::UBIGINT(lookup_occupancy));
+	output.SetValue(12, 0, duckdb::Value::UBIGINT(status.parquet_metadata_capacity_bytes));
+	output.SetValue(13, 0, duckdb::Value::UBIGINT(status.parquet_metadata_occupancy_bytes));
+	output.SetValue(14, 0, duckdb::Value::UBIGINT(status.parquet_metadata_evictions));
 	output.SetChildCardinality(1);
 }
 
@@ -351,9 +349,10 @@ duckdb::unique_ptr<duckdb::FunctionData> MemoryTallyBind(duckdb::ClientContext &
 	}
 	auto bind_data = duckdb::make_uniq<TallyBindData>();
 	bind_data->catalog_name = input.inputs[0].GetValue<std::string>();
-	names = {"slatedb_unflushed_bytes",  "projection_bytes",         "cache_metadata_bytes",
-	         "cache_block_bytes",        "auxiliary_metadata_bytes", "last_commit_index_entries",
-	         "last_commit_staged_bytes", "held_metadata_bytes"};
+	names = {"slatedb_unflushed_bytes", "projection_bytes", "cache_metadata_bytes", "cache_block_bytes",
+	         "parquet_metadata_bytes", "last_commit_index_entries", "last_commit_staged_bytes", "held_metadata_bytes",
+	         // The Parquet share's former name, kept serving the same value.
+	         "auxiliary_metadata_bytes"};
 	return_types.assign(names.size(), duckdb::LogicalType::UBIGINT);
 	return bind_data;
 }
@@ -377,11 +376,12 @@ void MemoryTallyImpl(duckdb::ClientContext &context, duckdb::TableFunctionInput 
 	output.SetValue(1, 0, duckdb::Value::UBIGINT(tally.projection_bytes));
 	output.SetValue(2, 0, duckdb::Value::UBIGINT(tally.cache_metadata_bytes));
 	output.SetValue(3, 0, duckdb::Value::UBIGINT(tally.cache_block_bytes));
-	output.SetValue(4, 0, duckdb::Value::UBIGINT(tally.auxiliary_metadata_bytes));
+	output.SetValue(4, 0, duckdb::Value::UBIGINT(tally.parquet_metadata_bytes));
 	output.SetValue(5, 0, duckdb::Value::UBIGINT(tally.last_commit_index_entries));
 	output.SetValue(6, 0, duckdb::Value::UBIGINT(tally.last_commit_staged_bytes));
 	// Retained for SQL compatibility; attaches no longer cache decoded rows.
 	output.SetValue(7, 0, duckdb::Value::UBIGINT(0));
+	output.SetValue(8, 0, duckdb::Value::UBIGINT(tally.parquet_metadata_bytes));
 	output.SetChildCardinality(1);
 }
 

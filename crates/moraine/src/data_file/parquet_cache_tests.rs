@@ -3,7 +3,7 @@ use std::sync::Arc;
 use object_store::{ObjectStore, memory::InMemory, path::Path};
 use parquet::file::metadata::ParquetMetaData;
 
-use super::auxiliary_cache::{AuxiliaryCache, FileSummaryKey};
+use super::parquet_cache::{FileSummaryKey, ParquetCache};
 use crate::data_file::{
     DataStore,
     row_set::{FileRowSet, FileRowSetKind, PositionedRowSet, RowOrder},
@@ -45,7 +45,7 @@ fn key(path: &Path) -> FileSummaryKey<'_> {
 
 #[tokio::test]
 async fn membership_hits_share_storage_and_survive_eviction() {
-    let cache = AuxiliaryCache::new(1 << 20);
+    let cache = ParquetCache::new(1 << 20);
     let store = DataStore::new(Arc::new(InMemory::new()));
     let path = Path::from("shared-membership.parquet");
     let positioned = fragmented(4096);
@@ -72,7 +72,7 @@ async fn membership_hits_share_storage_and_survive_eviction() {
 /// Two stores holding the same path keep separate entries.
 #[tokio::test]
 async fn one_path_in_two_stores_is_two_entries() {
-    let cache = AuxiliaryCache::new(1 << 20);
+    let cache = ParquetCache::new(1 << 20);
     let first = DataStore::new(Arc::new(InMemory::new()));
     let second = DataStore::new(Arc::new(InMemory::new()));
     let path = Path::from("shared-name.parquet");
@@ -87,7 +87,7 @@ async fn one_path_in_two_stores_is_two_entries() {
 /// admitted and immediately evicted.
 #[tokio::test]
 async fn a_summary_larger_than_the_cache_is_not_admitted() {
-    let cache = AuxiliaryCache::new(4 * 1024);
+    let cache = ParquetCache::new(4 * 1024);
     let store = DataStore::new(Arc::new(InMemory::new()));
     let path = Path::from("oversized.parquet");
 
@@ -102,7 +102,7 @@ async fn a_summary_larger_than_the_cache_is_not_admitted() {
 /// below the default does to a cache a read already warmed.
 #[test]
 fn resizing_down_evicts_to_the_new_capacity() {
-    let cache = AuxiliaryCache::new(1 << 20);
+    let cache = ParquetCache::new(1 << 20);
     let store = DataStore::new(Arc::new(InMemory::new()));
     let paths: Vec<Path> = (0..16)
         .map(|index| Path::from(format!("resize-{index}.parquet")))
@@ -126,7 +126,7 @@ fn resizing_down_evicts_to_the_new_capacity() {
 /// Settling to a larger allowance keeps what is already resident.
 #[tokio::test]
 async fn resizing_up_keeps_resident_entries() {
-    let cache = AuxiliaryCache::new(64 * 1024);
+    let cache = ParquetCache::new(64 * 1024);
     let store = DataStore::new(Arc::new(InMemory::new()));
     let path = Path::from("kept.parquet");
     cache.insert_summary(&store, &key(&path), &fragmented(512));
@@ -141,7 +141,7 @@ async fn resizing_up_keeps_resident_entries() {
 /// summaries: a footer entry contributes nothing.
 #[test]
 fn row_summary_occupancy_counts_each_shape_and_its_bytes() {
-    let cache = AuxiliaryCache::new(1 << 20);
+    let cache = ParquetCache::new(1 << 20);
     let store = DataStore::new(Arc::new(InMemory::new()));
     let range = summary((0..100).collect());
     let roaring = summary((0..2_000).map(|row| row * 3).collect());
@@ -200,7 +200,7 @@ fn values_round_trip_through_their_disk_form() {
         },
     };
 
-    use super::auxiliary_cache::{AuxiliaryValue, Weighed};
+    use super::parquet_cache::{ParquetValue, Weighed};
 
     let batch =
         RecordBatch::try_from_iter([("id", Arc::new((0..1_000).collect::<Int64Array>()) as _)])
@@ -223,18 +223,18 @@ fn values_round_trip_through_their_disk_form() {
             .is_some()
     );
 
-    let round_trip = |value: AuxiliaryValue| {
+    let round_trip = |value: ParquetValue| {
         let weighed = Weighed::from(value);
         let mut encoded = Vec::new();
         weighed.encode(&mut encoded).unwrap();
         Weighed::decode(&mut encoded.as_slice()).unwrap()
     };
 
-    let footer = round_trip(AuxiliaryValue::Metadata {
+    let footer = round_trip(ParquetValue::Metadata {
         metadata: Arc::new(metadata.clone()),
         page_index: true,
     });
-    let AuxiliaryValue::Metadata {
+    let ParquetValue::Metadata {
         metadata: decoded,
         page_index,
     } = &footer.value
@@ -260,8 +260,8 @@ fn values_round_trip_through_their_disk_form() {
         summary((0..2_000).map(|row| row * 3).collect()),
         fragmented(8),
     ] {
-        let decoded = round_trip(AuxiliaryValue::Summary(Arc::clone(&rows)));
-        let AuxiliaryValue::Summary(decoded) = &decoded.value else {
+        let decoded = round_trip(ParquetValue::Summary(Arc::clone(&rows)));
+        let ParquetValue::Summary(decoded) = &decoded.value else {
             panic!("a summary decoded as a footer");
         };
         assert_eq!(decoded.rows.kind(), rows.rows.kind());
@@ -287,7 +287,7 @@ fn a_footer_without_its_page_index_round_trips_through_its_disk_form() {
         },
     };
 
-    use super::auxiliary_cache::{AuxiliaryValue, Weighed};
+    use super::parquet_cache::{ParquetValue, Weighed};
 
     let batch =
         RecordBatch::try_from_iter([("id", Arc::new((0..1_000).collect::<Int64Array>()) as _)])
@@ -310,7 +310,7 @@ fn a_footer_without_its_page_index_round_trips_through_its_disk_form() {
             .is_none()
     );
 
-    let weighed = Weighed::from(AuxiliaryValue::Metadata {
+    let weighed = Weighed::from(ParquetValue::Metadata {
         metadata: Arc::new(metadata),
         page_index: false,
     });
@@ -318,7 +318,7 @@ fn a_footer_without_its_page_index_round_trips_through_its_disk_form() {
     weighed.encode(&mut encoded).unwrap();
     let decoded = Weighed::decode(&mut encoded.as_slice()).unwrap();
 
-    let AuxiliaryValue::Metadata {
+    let ParquetValue::Metadata {
         metadata: decoded,
         page_index,
     } = &decoded.value
@@ -348,7 +348,7 @@ fn a_footer_without_its_page_index_round_trips_through_its_disk_form() {
 fn a_permuted_summary_round_trips_through_its_disk_form() {
     use foyer::Code;
 
-    use super::auxiliary_cache::{AuxiliaryValue, Weighed};
+    use super::parquet_cache::{ParquetValue, Weighed};
 
     for file_order in [
         // Sorted-shaped: fragmented ids out of file order.
@@ -364,11 +364,11 @@ fn a_permuted_summary_round_trips_through_its_disk_form() {
         assert!(matches!(positioned.order, RowOrder::Permuted(_)));
         let expected_positions = positioned.positions_of(&file_order);
 
-        let weighed = Weighed::from(AuxiliaryValue::Summary(Arc::new(positioned)));
+        let weighed = Weighed::from(ParquetValue::Summary(Arc::new(positioned)));
         let mut encoded = Vec::new();
         weighed.encode(&mut encoded).unwrap();
         let decoded = Weighed::decode(&mut encoded.as_slice()).unwrap();
-        let AuxiliaryValue::Summary(decoded) = &decoded.value else {
+        let ParquetValue::Summary(decoded) = &decoded.value else {
             panic!("a summary decoded as something else");
         };
 
@@ -385,7 +385,7 @@ fn a_permuted_summary_round_trips_through_its_disk_form() {
 fn a_contiguous_permuted_summary_keeps_its_permutation_across_a_round_trip() {
     use foyer::Code;
 
-    use super::auxiliary_cache::{AuxiliaryValue, Weighed};
+    use super::parquet_cache::{ParquetValue, Weighed};
 
     // ids 100..110, filed as two ascending runs: [105..110, 100..105].
     let file_order: Vec<u64> = (105..110).chain(100..105).collect();
@@ -393,11 +393,11 @@ fn a_contiguous_permuted_summary_keeps_its_permutation_across_a_round_trip() {
     assert!(matches!(positioned.order, RowOrder::Permuted(_)));
     let expected_positions = positioned.positions_of(&[100, 105]);
 
-    let weighed = Weighed::from(AuxiliaryValue::Summary(Arc::new(positioned)));
+    let weighed = Weighed::from(ParquetValue::Summary(Arc::new(positioned)));
     let mut encoded = Vec::new();
     weighed.encode(&mut encoded).unwrap();
     let decoded = Weighed::decode(&mut encoded.as_slice()).unwrap();
-    let AuxiliaryValue::Summary(decoded) = &decoded.value else {
+    let ParquetValue::Summary(decoded) = &decoded.value else {
         panic!("a summary decoded as something else");
     };
 
@@ -412,7 +412,7 @@ fn a_contiguous_permuted_summary_keeps_its_permutation_across_a_round_trip() {
 fn a_legacy_summary_tag_fails_to_decode() {
     use foyer::Code;
 
-    use super::auxiliary_cache::Weighed;
+    use super::parquet_cache::Weighed;
 
     for legacy_tag in [2_u8, 3_u8] {
         let encoded = vec![legacy_tag];
@@ -441,12 +441,12 @@ fn a_legacy_summary_tag_fails_to_decode() {
 fn a_range_ascending_summary_round_trips_through_its_disk_form() {
     use foyer::Code;
 
-    use super::auxiliary_cache::{AuxiliaryValue, Weighed};
+    use super::parquet_cache::{ParquetValue, Weighed};
 
     let positioned = summary((0..1_000).collect());
     assert_eq!(positioned.rows.kind(), FileRowSetKind::Range);
 
-    let weighed = Weighed::from(AuxiliaryValue::Summary(Arc::clone(&positioned)));
+    let weighed = Weighed::from(ParquetValue::Summary(Arc::clone(&positioned)));
     let mut encoded = Vec::new();
     weighed.encode(&mut encoded).unwrap();
     assert_eq!(
@@ -456,7 +456,7 @@ fn a_range_ascending_summary_round_trips_through_its_disk_form() {
     );
 
     let decoded = Weighed::decode(&mut encoded.as_slice()).unwrap();
-    let AuxiliaryValue::Summary(decoded) = &decoded.value else {
+    let ParquetValue::Summary(decoded) = &decoded.value else {
         panic!("a summary decoded as something else");
     };
     assert_eq!(decoded.rows.kind(), FileRowSetKind::Range);
@@ -469,7 +469,7 @@ fn a_range_ascending_summary_round_trips_through_its_disk_form() {
 fn delete_position_tags_still_decode() {
     use foyer::Code;
 
-    use super::auxiliary_cache::{AuxiliaryValue, Weighed};
+    use super::parquet_cache::{ParquetValue, Weighed};
 
     for (positions, expected_kind) in [
         (
@@ -489,11 +489,11 @@ fn delete_position_tags_still_decode() {
         let requested: Vec<u64> = (0..20_000).collect();
         let expected = positions.matching(&requested);
 
-        let weighed = Weighed::from(AuxiliaryValue::DeletePositions(Arc::new(positions)));
+        let weighed = Weighed::from(ParquetValue::DeletePositions(Arc::new(positions)));
         let mut encoded = Vec::new();
         weighed.encode(&mut encoded).unwrap();
         let decoded = Weighed::decode(&mut encoded.as_slice()).unwrap();
-        let AuxiliaryValue::DeletePositions(decoded) = &decoded.value else {
+        let ParquetValue::DeletePositions(decoded) = &decoded.value else {
             panic!("delete positions decoded as something else");
         };
 
@@ -508,7 +508,7 @@ mod proptests {
     use proptest::prelude::*;
 
     use super::{Arc, PositionedRowSet, RowOrder};
-    use crate::data_file::auxiliary_cache::{AuxiliaryValue, Weighed};
+    use crate::data_file::parquet_cache::{ParquetValue, Weighed};
 
     /// Deduplicates while keeping each id's first-seen position, so the
     /// result is a valid (possibly unsorted) file order.
@@ -560,11 +560,11 @@ mod proptests {
             }).collect::<Vec<_>>();
             let expected_positions = all_positions(&positioned);
 
-            let weighed = Weighed::from(AuxiliaryValue::Summary(Arc::new(positioned)));
+            let weighed = Weighed::from(ParquetValue::Summary(Arc::new(positioned)));
             let mut encoded = Vec::new();
             weighed.encode(&mut encoded).unwrap();
             let decoded = Weighed::decode(&mut encoded.as_slice()).unwrap();
-            let AuxiliaryValue::Summary(decoded) = &decoded.value else {
+            let ParquetValue::Summary(decoded) = &decoded.value else {
                 panic!("a summary decoded as something else");
             };
 
@@ -580,14 +580,14 @@ mod proptests {
 fn positions_pack_to_the_width_the_row_count_needs() {
     use foyer::Code;
 
-    use super::auxiliary_cache::{AuxiliaryValue, Weighed};
+    use super::parquet_cache::{ParquetValue, Weighed};
 
     let summary = PositionedRowSet {
         rows: FileRowSet::Sorted(vec![10, 20, 30, 40, 50]).into(),
         order: RowOrder::Permuted(vec![4, 0, 3, 1, 2]),
     };
     let mut encoded = Vec::new();
-    Weighed::from(AuxiliaryValue::Summary(Arc::new(summary)))
+    Weighed::from(ParquetValue::Summary(Arc::new(summary)))
         .encode(&mut encoded)
         .unwrap();
 
@@ -603,7 +603,7 @@ fn positions_pack_to_the_width_the_row_count_needs() {
 fn positions_beyond_the_row_count_are_refused() {
     use foyer::Code;
 
-    use super::auxiliary_cache::{AuxiliaryValue, Weighed};
+    use super::parquet_cache::{ParquetValue, Weighed};
 
     let permuted = PositionedRowSet {
         rows: FileRowSet::Sorted(vec![10, 20]).into(),
@@ -619,7 +619,7 @@ fn positions_beyond_the_row_count_are_refused() {
     for summary in [permuted, repeated] {
         let mut encoded = Vec::new();
         assert!(
-            Weighed::from(AuxiliaryValue::Summary(Arc::new(summary)))
+            Weighed::from(ParquetValue::Summary(Arc::new(summary)))
                 .encode(&mut encoded)
                 .is_err()
         );
@@ -632,7 +632,7 @@ fn positions_beyond_the_row_count_are_refused() {
 fn a_repeated_summary_claiming_impossible_positions_is_refused() {
     use foyer::Code;
 
-    use super::auxiliary_cache::Weighed;
+    use super::parquet_cache::Weighed;
 
     // Tag 18 is the packed roaring-repeated form. The physical count that
     // follows the membership sets both the packing width and the length
@@ -652,7 +652,7 @@ fn a_repeated_summary_claiming_impossible_positions_is_refused() {
 fn unpacked_positions_from_an_older_writer_still_decode() {
     use foyer::Code;
 
-    use super::auxiliary_cache::{AuxiliaryValue, Weighed};
+    use super::parquet_cache::{ParquetValue, Weighed};
 
     // Tag 11 is the retired sorted-permuted form: a sorted membership run
     // followed by one `u32` a position.
@@ -665,7 +665,7 @@ fn unpacked_positions_from_an_older_writer_still_decode() {
     encoded.extend_from_slice(&0_u32.to_le_bytes());
 
     let decoded = Weighed::decode(&mut encoded.as_slice()).unwrap();
-    let AuxiliaryValue::Summary(summary) = &decoded.value else {
+    let ParquetValue::Summary(summary) = &decoded.value else {
         panic!("a summary decoded as something else");
     };
     let mut positions = Vec::new();
@@ -680,7 +680,7 @@ fn unpacked_positions_from_an_older_writer_still_decode() {
 fn repeated_summary_disk_form_rejects_invalid_positions() {
     use foyer::Code;
 
-    use super::auxiliary_cache::{AuxiliaryValue, Weighed};
+    use super::parquet_cache::{ParquetValue, Weighed};
 
     for (members, offsets, positions) in [
         (vec![10, 30], vec![1, 2, 3], vec![0, 1, 2]),
@@ -693,7 +693,7 @@ fn repeated_summary_disk_form_rejects_invalid_positions() {
             order: RowOrder::Repeated { offsets, positions },
         };
         let mut encoded = Vec::new();
-        Weighed::from(AuxiliaryValue::Summary(Arc::new(summary)))
+        Weighed::from(ParquetValue::Summary(Arc::new(summary)))
             .encode(&mut encoded)
             .unwrap();
         assert!(Weighed::decode(&mut encoded.as_slice()).is_err());
@@ -705,7 +705,7 @@ mod blocks {
     use object_store::{ObjectStoreExt, PutPayload};
 
     use super::{Arc, InMemory, ObjectStore, Path};
-    use crate::data_file::{DataStore, ParquetFile, auxiliary_cache::AuxiliaryCache};
+    use crate::data_file::{DataStore, ParquetFile, parquet_cache::ParquetCache};
 
     /// A file of `size` bytes whose contents are their own offsets, so an
     /// assembled range is checkable against what was asked for.
@@ -731,7 +731,7 @@ mod blocks {
     #[tokio::test]
     async fn a_repeated_range_is_served_without_a_second_fetch() {
         let (store, path, bytes) = seeded(300_000).await;
-        let cache = AuxiliaryCache::new(4 << 20);
+        let cache = ParquetCache::new(4 << 20);
         let file = file(&store, &path, bytes.len());
 
         let first = cache.range(&file, 1_000..5_000).await.unwrap();
@@ -753,7 +753,7 @@ mod blocks {
     #[tokio::test]
     async fn a_small_files_ranges_are_cut_from_one_whole_object_fetch() {
         let (store, path, bytes) = seeded(300_000).await;
-        let cache = AuxiliaryCache::new(4 << 20);
+        let cache = ParquetCache::new(4 << 20);
         let file = file(&store, &path, bytes.len());
 
         let first = cache.range(&file, 1_000..5_000).await.unwrap();
@@ -780,7 +780,7 @@ mod blocks {
     #[tokio::test]
     async fn a_single_touch_read_of_a_small_file_fetches_only_its_ranges() {
         let (store, path, bytes) = seeded(300_000).await;
-        let cache = AuxiliaryCache::new(4 << 20);
+        let cache = ParquetCache::new(4 << 20);
         let file = file(&store, &path, bytes.len())
             .with_range_admission(crate::read_policy::CacheAdmission::ReuseOnly);
 
@@ -797,7 +797,7 @@ mod blocks {
     #[tokio::test]
     async fn a_range_past_a_small_files_recorded_size_is_refused() {
         let (store, path, bytes) = seeded(300_000).await;
-        let cache = AuxiliaryCache::new(4 << 20);
+        let cache = ParquetCache::new(4 << 20);
         let file = file(&store, &path, bytes.len());
 
         assert!(cache.range(&file, 299_000..300_100).await.is_err());
@@ -808,7 +808,7 @@ mod blocks {
     #[tokio::test]
     async fn a_multi_range_read_fetches_only_what_missed() {
         let (store, path, bytes) = seeded(2 << 20).await;
-        let cache = AuxiliaryCache::new(4 << 20);
+        let cache = ParquetCache::new(4 << 20);
         let file = file(&store, &path, bytes.len());
 
         cache.range(&file, 1_000..2_000).await.unwrap();
@@ -833,7 +833,7 @@ mod blocks {
     #[tokio::test]
     async fn large_ranges_and_the_file_tail_come_back_exactly() {
         let (store, path, bytes) = seeded(300_000).await;
-        let cache = AuxiliaryCache::new(4 << 20);
+        let cache = ParquetCache::new(4 << 20);
         let file = file(&store, &path, bytes.len());
 
         let spanning = cache.range(&file, 100..290_000).await.unwrap();
@@ -848,7 +848,7 @@ mod blocks {
     #[tokio::test]
     async fn blocks_are_evicted_before_summaries() {
         let (store, path, bytes) = seeded(2 << 20).await;
-        let cache = AuxiliaryCache::new(512 * 1024);
+        let cache = ParquetCache::new(512 * 1024);
         let file = file(&store, &path, bytes.len());
         let summary_key = super::key(&path);
         cache.insert_summary(&store, &summary_key, &super::fragmented(1_024));
@@ -883,7 +883,7 @@ fn durable_stores_are_named_by_location() {
 
 /// Polls until the disk tier's write counter stops moving, so a later
 /// sample is not racing the flusher finishing earlier work.
-async fn settled_disk_writes(cache: &AuxiliaryCache) -> usize {
+async fn settled_disk_writes(cache: &ParquetCache) -> usize {
     let mut stable = 0;
     let mut last = cache.disk_write_bytes().unwrap();
     for _ in 0..200 {
@@ -908,8 +908,8 @@ async fn settled_disk_writes(cache: &AuxiliaryCache) -> usize {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn summaries_served_from_memory_never_rewrite_the_disk_tier() {
     let directory =
-        std::env::temp_dir().join(format!("moraine-auxiliary-disk-{}", uuid::Uuid::new_v4()));
-    let cache = AuxiliaryCache::hybrid(8 << 20, &directory, 64 * 1024 * 1024)
+        std::env::temp_dir().join(format!("moraine-parquet-disk-{}", uuid::Uuid::new_v4()));
+    let cache = ParquetCache::hybrid(8 << 20, &directory, 64 * 1024 * 1024)
         .await
         .unwrap();
     let store = DataStore::new(Arc::new(InMemory::new()));
@@ -945,7 +945,7 @@ async fn summaries_served_from_memory_never_rewrite_the_disk_tier() {
 #[tokio::test]
 async fn full_summaries_replace_redundant_membership_entries() {
     for fetched in [false, true] {
-        let cache = AuxiliaryCache::new(1 << 20);
+        let cache = ParquetCache::new(1 << 20);
         let store = DataStore::new(Arc::new(InMemory::new()));
         let path = Path::from("promoted.parquet");
         let positioned = fragmented(4096);
@@ -972,7 +972,7 @@ async fn full_summaries_replace_redundant_membership_entries() {
 
 #[tokio::test]
 async fn membership_fill_does_not_keep_a_duplicate_of_a_full_summary_it_built() {
-    let cache = Arc::new(AuxiliaryCache::new(1 << 20));
+    let cache = Arc::new(ParquetCache::new(1 << 20));
     let store = DataStore::new(Arc::new(InMemory::new()));
     let path = Path::from("promoted-during-fill.parquet");
     let filling = Arc::clone(&cache);

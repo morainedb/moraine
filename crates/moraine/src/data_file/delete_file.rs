@@ -15,7 +15,7 @@ use parquet::{
 
 use crate::{
     data_file::{
-        ParquetFile, auxiliary_cache, corrupt, reader::ObjectStoreReader, row_set::FileRowSet,
+        ParquetFile, corrupt, parquet_cache, reader::ObjectStoreReader, row_set::FileRowSet,
         values::row_id_value,
     },
     error::{Error, Result},
@@ -68,7 +68,7 @@ pub(crate) async fn delete_file_positions_at(
     file: ParquetFile,
     visible_at: u64,
 ) -> Result<Vec<u64>> {
-    let positions = auxiliary_cache::shared()
+    let positions = parquet_cache::shared()
         .delete_positions_at(&file, visible_at, || {
             decode_delete_file_positions_at(file.clone(), visible_at)
         })
@@ -143,7 +143,7 @@ async fn decode_delete_file_positions_at(
 /// delete against its target reads it again to subtract what was already
 /// dead.
 pub(crate) async fn delete_file_positions(file: ParquetFile) -> Result<Vec<u64>> {
-    let positions = auxiliary_cache::shared()
+    let positions = parquet_cache::shared()
         .delete_positions(&file, || decode_delete_file_positions(file.clone()))
         .await?;
     Ok(positions.to_sorted_vec())

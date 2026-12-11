@@ -61,18 +61,18 @@ pub struct CacheStatus {
     /// Disk capacity configured for data blocks, or `None` without a disk tier.
     pub block_disk_capacity_bytes: Option<u64>,
     /// Memory reserved for parsed Parquet metadata.
-    pub auxiliary_metadata_capacity_bytes: u64,
+    pub parquet_metadata_capacity_bytes: u64,
     /// Memory currently occupied by parsed Parquet metadata.
-    pub auxiliary_metadata_occupancy_bytes: u64,
+    pub parquet_metadata_occupancy_bytes: u64,
     /// Parsed Parquet metadata entries evicted since the cache was built.
-    pub auxiliary_metadata_evictions: u64,
+    pub parquet_metadata_evictions: u64,
     /// Memory reserved for process-wide lookup directories and revision
     /// results.
     pub lookup_capacity_bytes: u64,
     /// Estimated retained lookup bytes, including containers and admitted
     /// values still held by readers after eviction.
     pub lookup_occupancy_bytes: u64,
-    /// The row summaries resident within the auxiliary allowance, by shape.
+    /// The row summaries resident within the Parquet allowance, by shape.
     pub row_summaries: RowSummaryOccupancy,
 }
 
@@ -91,7 +91,7 @@ pub struct MemoryTally {
     /// Process-wide SlateDB data-block cache occupancy.
     pub cache_block_bytes: u64,
     /// Process-wide parsed Parquet metadata occupancy.
-    pub auxiliary_metadata_bytes: u64,
+    pub parquet_metadata_bytes: u64,
     /// Equality-index entries derived by the last commit.
     pub last_commit_index_entries: u64,
     /// Encoded key and value bytes in the last commit's batch.
@@ -99,7 +99,7 @@ pub struct MemoryTally {
 }
 
 /// Resident file row-id summaries by shape, and their bytes together; the
-/// summary share of `auxiliary_metadata_occupancy_bytes`.
+/// summary share of `parquet_metadata_occupancy_bytes`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct RowSummaryOccupancy {

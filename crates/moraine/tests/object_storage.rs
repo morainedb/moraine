@@ -1360,7 +1360,7 @@ async fn measure_located_lookup_latency_against_the_endpoint() {
     println!(
         "# publish_row_summaries considered {} files and built {} summaries; the cold locate added \
          {range} range, {roaring} roaring, and {sorted} sorted row summaries ({bytes} bytes) to \
-         the auxiliary cache\n",
+         the parquet cache\n",
         warmth.files_considered, warmth.summaries_built,
     );
     println!(

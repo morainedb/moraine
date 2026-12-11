@@ -820,7 +820,7 @@ duckdb::unique_ptr<duckdb::Catalog> MoraineCatalog::Attach(duckdb::optional_ptr<
 	std::string cache_dir;
 	uint64_t cache_size_bytes = 0;
 	uint64_t cache_memory_bytes = 0;
-	uint64_t cache_auxiliary_percent = 0;
+	uint64_t cache_parquet_percent = 0;
 	bool cache_puts = true;
 	bool cache_compaction_puts = true;
 	std::string checkpoint;
@@ -875,8 +875,15 @@ duckdb::unique_ptr<duckdb::Catalog> MoraineCatalog::Attach(duckdb::optional_ptr<
 			cache_size_bytes = option.second.GetValue<uint64_t>();
 		} else if (name == "cache_memory") {
 			cache_memory_bytes = option.second.GetValue<uint64_t>();
+		} else if (name == "cache_parquet_percent") {
+			cache_parquet_percent = option.second.GetValue<uint64_t>();
 		} else if (name == "cache_auxiliary_percent") {
-			cache_auxiliary_percent = option.second.GetValue<uint64_t>();
+			// The share's former name, kept working for an attach written
+			// against it. The current name wins when both are given, in
+			// whichever order the options arrive.
+			if (cache_parquet_percent == 0) {
+				cache_parquet_percent = option.second.GetValue<uint64_t>();
+			}
 		} else if (name == "cache_puts") {
 			cache_puts = option.second.GetValue<bool>();
 		} else if (name == "cache_compaction_puts") {
@@ -912,8 +919,11 @@ duckdb::unique_ptr<duckdb::Catalog> MoraineCatalog::Attach(duckdb::optional_ptr<
 	if (cache_memory_bytes == 0) {
 		cache_memory_bytes = SettingBytes(context, "moraine_cache_memory").value_or(0);
 	}
-	if (cache_auxiliary_percent == 0) {
-		cache_auxiliary_percent = SettingUnsigned(context, "moraine_cache_auxiliary_percent");
+	if (cache_parquet_percent == 0) {
+		cache_parquet_percent = SettingUnsigned(context, "moraine_cache_parquet_percent");
+	}
+	if (cache_parquet_percent == 0) {
+		cache_parquet_percent = SettingUnsigned(context, "moraine_cache_auxiliary_percent");
 	}
 	auto budgets = MemoryBudgetSettings(context);
 	if (moraine_configure_memory(&budgets, &err) != MORAINE_OK) {
@@ -931,7 +941,7 @@ duckdb::unique_ptr<duckdb::Catalog> MoraineCatalog::Attach(duckdb::optional_ptr<
 	auto code = moraine_attach_with_options(
 	    info.path.c_str(), is_s3 ? &s3 : nullptr, read_only, encrypted, flush_interval_ms, flush_on_commit,
 	    reader_poll_interval_ms, cache_dir.empty() ? nullptr : cache_dir.c_str(), cache_size_bytes, cache_memory_bytes,
-	    static_cast<uint32_t>(cache_auxiliary_percent), cache_puts, cache_compaction_puts,
+	    static_cast<uint32_t>(cache_parquet_percent), cache_puts, cache_compaction_puts,
 	    data_path.empty() ? nullptr : data_path.c_str(), wal_path.empty() ? nullptr : &wal,
 	    checkpoint.empty() ? nullptr : checkpoint.c_str(), host_threads, storage_timeout_ms,
 	    moraine_shim_is_interrupted, &context, &handle, &err);

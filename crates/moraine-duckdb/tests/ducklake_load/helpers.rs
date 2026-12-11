@@ -561,6 +561,32 @@ pub fn run_ducklake_sql_with_options(
     assert_session_ok(output, "duckdb CLI", sql)
 }
 
+/// As [`run_ducklake_sql`], with `settings` run before the attach — for
+/// settings the first attach reads once and cannot revisit.
+pub fn run_ducklake_sql_with_settings(
+    store_dir: &Path,
+    data_path: &Path,
+    settings: &str,
+    sql: &str,
+) -> String {
+    let output = cli_command()
+        .arg("-c")
+        .arg(load_statement())
+        .arg("-c")
+        .arg(settings)
+        .arg("-c")
+        .arg(format!(
+            "ATTACH 'ducklake:moraine:{}' AS lake (DATA_PATH '{}');",
+            store_dir.display(),
+            data_path.display(),
+        ))
+        .arg("-c")
+        .arg(sql)
+        .output()
+        .expect("failed to spawn duckdb CLI");
+    assert_session_ok(output, "duckdb CLI", sql)
+}
+
 /// As [`run_ducklake_sql`], but against a stock DuckLake catalog — see
 /// [`Attach::Reference`].
 pub fn run_reference_ducklake_sql(meta_dir: &Path, data_path: &Path, sql: &str) -> String {

@@ -91,7 +91,7 @@ live with the owning document.
 | `READER_POLL_INTERVAL_MS` | `CatalogOptions::reader_poll_interval` | 10000 |
 | `STORAGE_TIMEOUT_MS` | the handle's `StorageWatch`, see [the read path](0007-read-path-and-caching.md#the-statements-storage-timeout); zero waits without bound | 120000 |
 | `CHECKPOINT` | `CatalogOptions::checkpoint`, read-only attach only | unset |
-| `CACHE_DIR`, `CACHE_SIZE`, `CACHE_MEMORY`, `CACHE_AUXILIARY_PERCENT` | the cache settings below, which these stand in for on the first attach; accepted for existing attaches | the settings |
+| `CACHE_DIR`, `CACHE_SIZE`, `CACHE_MEMORY`, `CACHE_PARQUET_PERCENT` | the cache settings below, which these stand in for on the first attach; accepted for existing attaches | the settings |
 | `CACHE_PUTS` | `CatalogOptions::cache_puts` | `true` |
 | `CACHE_COMPACTION_PUTS` | `CatalogOptions::cache_compaction_puts` | `true` |
 | `MAINTENANCE_INTERVAL`, `MAINTENANCE_BATCH_SIZE`, `MAINTENANCE_TABLE_BATCHES`, `MAINTENANCE_PROGRESS`, `MAINTENANCE_SWEEP_INDEXES` | shim `MaintenanceConfig`, see [maintenance](0010-maintenance.md) | pass disabled |
@@ -150,10 +150,17 @@ when given.
 | `moraine_cache_dir` | `CatalogOptions::cache_dir`, see [the read path](0007-read-path-and-caching.md) | unset |
 | `moraine_cache_size` | `CatalogOptions::cache_size` | 16 GiB |
 | `moraine_cache_memory` | `CatalogOptions::cache_memory` | 640 MiB |
-| `moraine_cache_auxiliary_percent` | `CatalogOptions::cache_auxiliary_percent`, capped at 50 | one eightieth of the budget |
+| `moraine_cache_parquet_percent` | `CatalogOptions::cache_parquet_percent`, capped at 50 | one eightieth of the budget |
 | `moraine_working_memory`, `moraine_staging_memory`, `moraine_commit_memory`, `moraine_store_memory`, `moraine_summary_memory`, `moraine_host_memory`, `moraine_host_headroom` | `moraine_configure_memory` → `configure_memory(MemoryBudgets)`, once per process, before the host check | the read path's defaults |
 
 `moraine_summary_scan_threads` is read per statement rather than at attach.
+
+The Parquet metadata share was once called the auxiliary share. Its former
+names stay accepted: the `moraine_cache_auxiliary_percent` setting and the
+`CACHE_AUXILIARY_PERCENT` attach option both set the same share, with the
+`parquet` name winning when a caller gives both, and `moraine_cache_status`
+and `moraine_memory_tally` serve `auxiliary_metadata_*` columns alongside the
+`parquet_metadata_*` ones they duplicate.
 
 ## Catalog tables
 

@@ -499,7 +499,7 @@ fn ducklake_attach_reports_attributed_memory() {
          SELECT last_commit_staged_bytes > 0, last_commit_index_entries = 0, \
                 slatedb_unflushed_bytes >= 0, projection_bytes >= 0, \
                 cache_metadata_bytes >= 0, cache_block_bytes >= 0, \
-                auxiliary_metadata_bytes >= 0 \
+                parquet_metadata_bytes >= 0 \
          FROM moraine_memory_tally('lake');",
     ));
     assert_eq!(rows.last(), Some(&vec!["true".to_string(); 7]));
@@ -512,7 +512,7 @@ fn ducklake_attach_reports_attributed_memory() {
          SELECT count(*) FROM moraine_index_lookup('lake', 'main', 't', 'by_id', 1); \
          SELECT lookup_capacity_bytes = 2097152, lookup_occupancy_bytes > 0, \
                 lookup_occupancy_bytes <= lookup_capacity_bytes, \
-                block_capacity_bytes + auxiliary_metadata_capacity_bytes + lookup_capacity_bytes = 16777216 \
+                block_capacity_bytes + parquet_metadata_capacity_bytes + lookup_capacity_bytes = 16777216 \
          FROM moraine_cache_status();",
     ));
     assert_eq!(rows.last(), Some(&vec!["true".to_string(); 4]));
@@ -738,4 +738,95 @@ fn inline_scan_memory_refusal_does_not_return_a_partial_result() {
         )),
         vec![vec!["4192256".to_owned()]]
     );
+}
+
+/// The Parquet metadata share is sized by `moraine_cache_parquet_percent`
+/// and, for callers written against the older name, by
+/// `moraine_cache_auxiliary_percent`.
+#[test]
+#[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
+fn ducklake_sizes_the_parquet_share_from_either_setting_name() {
+    for setting in [
+        "moraine_cache_parquet_percent",
+        "moraine_cache_auxiliary_percent",
+    ] {
+        let dir = TempDir::new("parquet-share-store");
+        let data_dir = TempDir::new("parquet-share-data");
+        let rows = csv_rows(&run_ducklake_sql_with_settings(
+            dir.path(),
+            data_dir.path(),
+            &format!("SET moraine_cache_memory = '16MiB'; SET {setting} = 25;"),
+            "SELECT parquet_metadata_capacity_bytes = 4194304 FROM moraine_cache_status();",
+        ));
+        assert_eq!(
+            rows.last(),
+            Some(&vec!["true".to_string()]),
+            "`{setting}` did not size the Parquet metadata share"
+        );
+    }
+}
+
+/// The attach option carries the same share under either name.
+#[test]
+#[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
+fn ducklake_sizes_the_parquet_share_from_either_attach_option() {
+    for option in ["CACHE_PARQUET_PERCENT", "CACHE_AUXILIARY_PERCENT"] {
+        let dir = TempDir::new("parquet-option-store");
+        let data_dir = TempDir::new("parquet-option-data");
+        let rows = csv_rows(&run_ducklake_sql_with_options(
+            dir.path(),
+            data_dir.path(),
+            &format!(", META_CACHE_MEMORY 16777216, META_{option} 25"),
+            "SELECT parquet_metadata_capacity_bytes = 4194304 FROM moraine_cache_status();",
+        ));
+        assert_eq!(
+            rows.last(),
+            Some(&vec!["true".to_string()]),
+            "`META_{option}` did not size the Parquet metadata share"
+        );
+    }
+
+    // Given both, the current name wins whichever order they arrive in.
+    for options in [
+        ", META_CACHE_PARQUET_PERCENT 25, META_CACHE_AUXILIARY_PERCENT 50",
+        ", META_CACHE_AUXILIARY_PERCENT 50, META_CACHE_PARQUET_PERCENT 25",
+    ] {
+        let dir = TempDir::new("parquet-both-store");
+        let data_dir = TempDir::new("parquet-both-data");
+        let rows = csv_rows(&run_ducklake_sql_with_options(
+            dir.path(),
+            data_dir.path(),
+            &format!(", META_CACHE_MEMORY 16777216{options}"),
+            "SELECT parquet_metadata_capacity_bytes = 4194304 FROM moraine_cache_status();",
+        ));
+        assert_eq!(
+            rows.last(),
+            Some(&vec!["true".to_string()]),
+            "the former name won over `META_CACHE_PARQUET_PERCENT` given `{options}`"
+        );
+    }
+}
+
+/// The status and tally functions name the Parquet metadata share
+/// `parquet_metadata_*`, and keep the `auxiliary_metadata_*` columns
+/// serving the same values for callers written against them.
+#[test]
+#[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
+fn ducklake_serves_the_parquet_metadata_columns_under_both_names() {
+    let dir = TempDir::new("parquet-columns-store");
+    let data_dir = TempDir::new("parquet-columns-data");
+    let rows = csv_rows(&run_ducklake_sql(
+        dir.path(),
+        data_dir.path(),
+        "CREATE TABLE lake.main.t(id BIGINT); \
+         SELECT status.parquet_metadata_capacity_bytes \
+                  = status.auxiliary_metadata_capacity_bytes, \
+                status.parquet_metadata_occupancy_bytes \
+                  = status.auxiliary_metadata_occupancy_bytes, \
+                status.parquet_metadata_evictions = status.auxiliary_metadata_evictions, \
+                status.parquet_metadata_capacity_bytes > 0, \
+                tally.parquet_metadata_bytes = tally.auxiliary_metadata_bytes \
+         FROM moraine_cache_status() status, moraine_memory_tally('lake') tally;",
+    ));
+    assert_eq!(rows.last(), Some(&vec!["true".to_string(); 5]));
 }

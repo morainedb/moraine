@@ -27,7 +27,7 @@ ATTACH 'ducklake:moraine:s3://bucket/prefix' AS lake (READ_WRITE);
 | `moraine_cache_dir` | Unset | Local directory for the block cache's disk tier. |
 | `moraine_cache_size` | 16 GiB | Byte cap on the disk tier. |
 | `moraine_cache_memory` | 640 MiB | Byte cap on the in-memory block cache, shared by every attached store. |
-| `moraine_cache_auxiliary_percent` | 1.25% | Share of the memory budget for parsed Parquet metadata (capped at 50%). |
+| `moraine_cache_parquet_percent` | 1.25% | Share of the memory budget for parsed Parquet metadata (capped at 50%). Formerly `moraine_cache_auxiliary_percent`, still accepted. |
 | `moraine_working_memory` | 1 GiB | Live working allocations. An operation that would exceed it fails instead of growing. |
 | `moraine_staging_memory` | 256 MiB | Rows staged by one transaction. |
 | `moraine_commit_memory` | 256 MiB | One commit's batch. |
