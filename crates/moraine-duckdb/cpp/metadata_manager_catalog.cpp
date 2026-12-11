@@ -45,18 +45,30 @@ duckdb::DuckLakeColumnInfo &ColumnAt(duckdb::vector<duckdb::DuckLakeColumnInfo> 
 
 void MoraineMetadataManager::VisitMetadata(const char *name, duckdb::optional_idx snapshot, uint64_t scope,
                                            const std::function<void(const Row &)> &visit, bool schema_history,
-                                           const std::vector<uint64_t> *columns) {
+                                           const std::vector<uint64_t> *columns,
+                                           const std::vector<MetadataColumnRange> *ranges) {
 	RecordDrivingContext();
 	auto &context = *transaction.GetConnection().context;
 	auto &catalog = ResolveMoraineCatalog(context, transaction.GetCatalog().MetadataDatabaseName());
 	auto &metadata_transaction = catalog.GetCatalogTransaction(context).transaction->Cast<MoraineTransaction>();
 	const auto &spec = MetadataSpec(name);
 	auto bound = snapshot.IsValid() ? snapshot.GetIndex() : kEveryVersion;
+	// The bound strings stay owned by `ranges` for the duration of the open.
+	std::vector<MoraineColumnRange> pushed;
+	if (ranges) {
+		pushed.reserve(ranges->size());
+		for (const auto &range : *ranges) {
+			pushed.push_back({range.column_id, range.column_type.c_str(),
+			                  range.has_lower ? range.lower.c_str() : nullptr,
+			                  range.has_upper ? range.upper.c_str() : nullptr});
+		}
+	}
 	MoraineMetadataCursor *cursor = nullptr;
 	MoraineError error {};
 	auto code = moraine_metadata_cursor_open(metadata_transaction.ReadHandle(), spec.table_kind, scope, bound,
 	                                         columns ? columns->data() : nullptr, columns ? columns->size() : 0,
-	                                         &cursor, moraine_shim_is_interrupted, &context, &error);
+	                                         pushed.empty() ? nullptr : pushed.data(), pushed.size(), &cursor,
+	                                         moraine_shim_is_interrupted, &context, &error);
 	if (code != MORAINE_OK) {
 		ThrowMoraineError(error);
 	}

@@ -734,6 +734,8 @@ fn snapshot_ids(handle: *mut MoraineCatalogHandle) -> Vec<u64> {
             u64::MAX,
             ptr::null(),
             0,
+            ptr::null(),
+            0,
             &raw mut cursor,
             None,
             ptr::null_mut(),

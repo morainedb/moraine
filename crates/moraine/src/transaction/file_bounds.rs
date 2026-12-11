@@ -2,7 +2,7 @@
 //!
 //! An entry is keyed on the bound itself, so a changed bound retires one
 //! entry and lands another. A bound that cannot be keyed — an unsupported
-//! type, a possibly truncated highest value, a column holding NaN — keys
+//! type, a possibly truncated highest value, a float that may hold NaN — keys
 //! nothing, and the file is then never excluded on that column.
 
 use std::collections::BTreeMap;

@@ -432,8 +432,8 @@ deployment drains readers across the flip or accepts the unavailability.
   `Error::Migration`.
 - A bound's statistics string, written the way DuckLake writes it, encodes to
   bytes that order as its column type orders, per encodable type, and a bound
-  that is absent, unparseable at its type, non-finite, or marked as holding
-  NaN writes no key.
+  that is absent, unparseable at its type, non-finite, or on a floating column
+  not ruled free of NaN writes no key.
 - The `14 → 15` migration keys every standing `file_column_stats` row of a
   store that predates the subspace, and a store at the previous format version
   excludes nothing.

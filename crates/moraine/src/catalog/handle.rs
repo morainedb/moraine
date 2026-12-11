@@ -835,6 +835,12 @@ impl ReadOnlyCatalog {
         self.cache.tally()
     }
 
+    /// Counts the data files one scan's pushed-down ranges excluded before
+    /// it read them.
+    pub(crate) fn record_files_excluded(&self, files: u64) {
+        self.cache.record_files_excluded(files);
+    }
+
     /// Bytes this catalog's entries hold in the shared lookup cache: its row
     /// and inline directories, index probes, located rows, positioned files,
     /// inlined deletions, and its tables' file lists. A value a reader still

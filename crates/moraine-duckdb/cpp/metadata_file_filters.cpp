@@ -1,6 +1,8 @@
 #include "metadata_file_filters.hpp"
 
+#include "common/ducklake_types.hpp"
 #include "storage/ducklake_stats.hpp"
+#include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
 
 #include "duckdb/planner/filter/table_filter_functions.hpp"
@@ -88,6 +90,151 @@ bool MatchesNode(duckdb::ClientContext &context, const duckdb::DuckLakeFilterNod
 	}
 }
 
+//! The interval holding every value a filter can match. `matches` false is
+//! the empty interval, which an OR starts from; an unset side is unbounded.
+struct ValueRange {
+	bool matches = true;
+	bool has_lower = false;
+	bool has_upper = false;
+	duckdb::Value lower;
+	duckdb::Value upper;
+
+	static ValueRange None() {
+		ValueRange range;
+		range.matches = false;
+		return range;
+	}
+};
+
+//! Every value both intervals hold.
+ValueRange Intersect(const ValueRange &left, const ValueRange &right) {
+	if (!left.matches || !right.matches) {
+		return ValueRange::None();
+	}
+	auto result = left;
+	if (right.has_lower && (!result.has_lower || result.lower < right.lower)) {
+		result.has_lower = true;
+		result.lower = right.lower;
+	}
+	if (right.has_upper && (!result.has_upper || right.upper < result.upper)) {
+		result.has_upper = true;
+		result.upper = right.upper;
+	}
+	return result;
+}
+
+//! The smallest interval holding both, which is wider than their union
+//! where they do not meet - a range only has to hold what may match.
+ValueRange Union(const ValueRange &left, const ValueRange &right) {
+	if (!left.matches) {
+		return right;
+	}
+	if (!right.matches) {
+		return left;
+	}
+	ValueRange result;
+	if (left.has_lower && right.has_lower) {
+		result.has_lower = true;
+		result.lower = left.lower < right.lower ? left.lower : right.lower;
+	}
+	if (left.has_upper && right.has_upper) {
+		result.has_upper = true;
+		result.upper = left.upper < right.upper ? right.upper : left.upper;
+	}
+	return result;
+}
+
+//! The values one comparison against `constant` can match. A comparison
+//! the bounds cannot express holds every value.
+ValueRange RangeFromComparison(duckdb::ExpressionType comparison, const duckdb::Value &constant,
+                               const duckdb::LogicalType &type) {
+	ValueRange range;
+	if (constant.IsNull()) {
+		return range;
+	}
+	// NaN orders above every float, and a file's recorded bounds do not show
+	// it, so a floating comparison bounds nothing.
+	if (type.IsFloating()) {
+		return range;
+	}
+	auto cast = constant.DefaultTryCastAs(type);
+	if (!cast || cast->IsNull()) {
+		return range;
+	}
+	switch (comparison) {
+	case duckdb::ExpressionType::COMPARE_EQUAL:
+		range.has_lower = range.has_upper = true;
+		range.lower = range.upper = *cast;
+		return range;
+	case duckdb::ExpressionType::COMPARE_GREATERTHAN:
+	case duckdb::ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+		range.has_lower = true;
+		range.lower = *cast;
+		return range;
+	case duckdb::ExpressionType::COMPARE_LESSTHAN:
+	case duckdb::ExpressionType::COMPARE_LESSTHANOREQUALTO:
+		range.has_upper = true;
+		range.upper = *cast;
+		return range;
+	default:
+		return range;
+	}
+}
+
+ValueRange RangeFromExpression(const duckdb::Expression &expr, const duckdb::LogicalType &type);
+
+//! `x IN (...)` matches one of its constants, so its range spans them. A
+//! child that is not a constant leaves the column unbounded.
+ValueRange RangeFromIn(const duckdb::BoundOperatorExpression &expr, const duckdb::LogicalType &type) {
+	const auto &children = expr.GetChildren();
+	if (children.size() < 2 || !duckdb::ExpressionFilter::IsSimpleFilterColumnRef(*children[0])) {
+		return ValueRange();
+	}
+	auto range = ValueRange::None();
+	for (duckdb::idx_t i = 1; i < children.size(); i++) {
+		const auto &child = *children[i];
+		if (child.GetExpressionClass() != duckdb::ExpressionClass::BOUND_CONSTANT) {
+			return ValueRange();
+		}
+		range = Union(range, RangeFromComparison(duckdb::ExpressionType::COMPARE_EQUAL,
+		                                         child.Cast<duckdb::BoundConstantExpression>().GetValue(), type));
+	}
+	return range;
+}
+
+ValueRange RangeFromExpression(const duckdb::Expression &expr, const duckdb::LogicalType &type) {
+	if (duckdb::BoundComparisonExpression::IsComparison(expr)) {
+		auto &comparison = expr.Cast<duckdb::BoundFunctionExpression>();
+		duckdb::ExpressionType comparison_type;
+		auto constant = duckdb::ExpressionFilter::TryGetColumnConstantComparison(comparison, comparison_type);
+		return constant ? RangeFromComparison(comparison_type, constant->GetValue(), type) : ValueRange();
+	}
+	switch (expr.GetExpressionClass()) {
+	case duckdb::ExpressionClass::BOUND_OPERATOR: {
+		// A null check matches rows no bound stands for, so only IN bounds.
+		auto &op_expr = expr.Cast<duckdb::BoundOperatorExpression>();
+		return expr.GetExpressionType() == duckdb::ExpressionType::COMPARE_IN ? RangeFromIn(op_expr, type)
+		                                                                      : ValueRange();
+	}
+	case duckdb::ExpressionClass::BOUND_CONJUNCTION: {
+		auto &conjunction = expr.Cast<duckdb::BoundConjunctionExpression>();
+		const bool all = expr.GetExpressionType() == duckdb::ExpressionType::CONJUNCTION_AND;
+		auto range = all ? ValueRange() : ValueRange::None();
+		for (const auto &child : conjunction.GetChildren()) {
+			auto child_range = RangeFromExpression(*child, type);
+			range = all ? Intersect(range, child_range) : Union(range, child_range);
+		}
+		return range;
+	}
+	case duckdb::ExpressionClass::BOUND_FUNCTION: {
+		auto optional_child = duckdb::ExpressionFilter::GetOptionalFilterChild(expr);
+		return optional_child ? RangeFromExpression(*optional_child, type) : ValueRange();
+	}
+	default:
+		return ValueRange();
+	}
+}
+
 } // namespace
 
 MetadataFileFilters::MetadataFileFilters(const duckdb::FilterPushdownInfo *filters_p) : filters(filters_p) {
@@ -124,6 +271,45 @@ MetadataFileFilters::MetadataFileFilters(const duckdb::FilterPushdownInfo *filte
 
 std::vector<uint64_t> MetadataFileFilters::NeededColumns() const {
 	return {columns.begin(), columns.end()};
+}
+
+std::vector<MetadataColumnRange> MetadataFileFilters::ColumnRanges() const {
+	std::vector<MetadataColumnRange> ranges;
+	if (!filters) {
+		return ranges;
+	}
+	// The filter trees hold alongside these, so leaving them out only
+	// widens what a column bounds. Ordered by field index so the ranges a
+	// scan pushes down do not depend on hash iteration order.
+	for (auto column : columns) {
+		auto entry = filters->column_filters.find(column);
+		if (entry == filters->column_filters.end() || !entry->second.table_filter ||
+		    !entry->second.table_filter->expr) {
+			continue;
+		}
+		const auto &filter = entry->second;
+		auto range = RangeFromExpression(*filter.table_filter->expr, filter.column_type);
+		// An empty interval is one no row satisfies, which the per-file
+		// check already resolves; the bounds carry no way to say it.
+		if (!range.matches || (!range.has_lower && !range.has_upper)) {
+			continue;
+		}
+		MetadataColumnRange pushed;
+		pushed.column_id = filter.column_field_index;
+		pushed.has_lower = range.has_lower;
+		pushed.has_upper = range.has_upper;
+		// The catalog records a column's type under DuckLake's own name for
+		// it, which is what the bound entries are keyed under.
+		pushed.column_type = duckdb::DuckLakeTypes::ToString(filter.column_type);
+		if (range.has_lower) {
+			pushed.lower = range.lower.ToString();
+		}
+		if (range.has_upper) {
+			pushed.upper = range.upper.ToString();
+		}
+		ranges.push_back(std::move(pushed));
+	}
+	return ranges;
 }
 
 bool MetadataFileFilters::Matches(duckdb::ClientContext &context, const Statistics &statistics) const {
