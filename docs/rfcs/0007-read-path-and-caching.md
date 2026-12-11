@@ -149,9 +149,13 @@ filling the table's list reads every column and drops the unnamed ones above
 the source, so the list it publishes answers a later scan whichever columns
 that one names; a scan served from that list likewise drops them on the
 decoded record. A scan that holds no list — one bounded by a snapshot, or one
-whose table outgrew the list allowance — drops them on their keys instead,
-before the value is decoded at all. A scan reading a subset of the table's
-files holds no list either way, since the files it read are not the table's.
+whose table outgrew the list allowance — does not read the unnamed columns at
+all: statistics are keyed column-major, so one column of one table is a
+contiguous range, and the scan opens a range per column it names rather than
+the kind's whole range. Its cost is then proportional to the columns the query
+filters on rather than to the table's width. A scan reading a subset of the
+table's files holds no list either way, since the files it read are not the
+table's.
 
 A cursor over the two snapshot tables opens at a floor, the first snapshot id
 it reads, which the shim pushes from a `snapshot_id` comparison against a
@@ -959,8 +963,9 @@ dedicated harnesses. Measurement commands and results belong in
   store read excludes, and a pruned scan over the store leaves no list
   behind, so a later full scan still reads every file.
 - A column-scoped statistics cursor yields the columns it names and no other,
-  over a store read and a replayed list alike, and one holding no list never
-  decodes a value outside its scope.
+  over a store read and a replayed list alike. One holding no list reads a
+  range per column it names: a key no decoder accepts, in a column outside the
+  scope, is never read, where the scan over the kind's whole range meets it.
 - A column-scoped scan holds a list of every column, so a later scan naming
   others replays it rather than reading the store again.
 - A rewritten statistics row retires the bound entry it replaces, so the stale

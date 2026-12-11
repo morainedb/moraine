@@ -1255,6 +1255,33 @@ pub(crate) fn history_table_prefix(kind: TableScopedKind, table_id: u64) -> Vec<
     )
 }
 
+/// Byte prefix of every live statistics key of one column of `table_id`.
+pub(crate) fn current_stats_column_prefix(table_id: u64, column_id: u64) -> Vec<u8> {
+    prefix_of(
+        &Key::current(EntityKey::FileColumnStats {
+            table_id,
+            column_id,
+            data_file_id: 0,
+        }),
+        CUR_KIND_PREFIX_LEN + 2 * size_of::<u64>(),
+    )
+}
+
+/// Byte prefix of every ended statistics key of one column of `table_id`.
+pub(crate) fn history_stats_column_prefix(table_id: u64, column_id: u64) -> Vec<u8> {
+    prefix_of(
+        &Key::history(
+            EntityKey::FileColumnStats {
+                table_id,
+                column_id,
+                data_file_id: 0,
+            },
+            0,
+        ),
+        HISTORY_KIND_PREFIX_LEN + 2 * size_of::<u64>(),
+    )
+}
+
 /// Byte prefix of every live entity of `kind`.
 pub(crate) fn current_entity_kind_prefix(kind: EntityKind) -> Vec<u8> {
     prefix_of(&Key::current(kind.sample()), CUR_KIND_PREFIX_LEN)
