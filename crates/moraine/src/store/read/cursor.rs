@@ -1,6 +1,6 @@
 //! Incremental entity reads at a caller-owned read point.
 
-use std::sync::Arc;
+use std::{collections::VecDeque, sync::Arc};
 
 use super::{
     EntityRecord, EntityRecordKind, Versions, decode_current_record, decode_history_record,
@@ -12,8 +12,8 @@ use crate::{
         handle::{OwnedReadHandle, ReadHandle, ScanIterator, ScanOrder, ScanShape},
         key::{
             CurrentKey, EntityKey, Key, current_entity_kind_prefix, current_gc_file_prefix,
-            current_table_prefix, history_entity_kind_prefix, history_entity_prefix,
-            history_table_prefix,
+            current_stats_column_prefix, current_table_prefix, history_entity_kind_prefix,
+            history_entity_prefix, history_stats_column_prefix, history_table_prefix,
         },
     },
 };
@@ -33,6 +33,11 @@ impl ColumnScope {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    /// The columns this scope names, ascending.
+    fn named(&self) -> &[u64] {
+        &self.0
     }
 
     /// Whether `key` names a column this scope drops. Only a file-column-stats
@@ -62,7 +67,9 @@ pub(crate) struct EntityCursor<'a> {
 struct CursorState {
     iterator: ScanIterator,
     excluded: Option<Arc<ExcludedFiles>>,
-    history: Option<Vec<u8>>,
+    /// The ranges left to scan once the open one ends, each with whether
+    /// its keys are ended versions.
+    remaining: VecDeque<(Vec<u8>, bool)>,
     historical: bool,
     shape: ScanShape,
     visited: usize,
@@ -109,10 +116,22 @@ impl OwnedEntityCursor {
     }
 
     /// Restricts this scan to one column scope, dropping the records of
-    /// every other column before they are decoded.
-    pub(crate) fn for_columns(mut self, columns: ColumnScope) -> Self {
-        self.state.columns = columns;
-        self
+    /// every other column before they are decoded. A scan of one table's
+    /// statistics reads a range per column it names rather than the
+    /// table's whole range.
+    ///
+    /// # Errors
+    /// Returns an error if a narrowed range cannot be opened.
+    pub(crate) async fn for_columns(
+        mut self,
+        kind: EntityRecordKind,
+        table: Option<u64>,
+        columns: ColumnScope,
+    ) -> Result<Self> {
+        self.state
+            .narrow_to_columns(self.handle.borrow(), kind, table, columns)
+            .await?;
+        Ok(self)
     }
 
     /// Reads one entity's current record and optional history range.
@@ -134,8 +153,10 @@ impl OwnedEntityCursor {
             state: CursorState {
                 iterator,
                 excluded: None,
-                history: (versions == Versions::LiveAndEnded)
-                    .then(|| history_entity_prefix(entity)),
+                remaining: (versions == Versions::LiveAndEnded)
+                    .then(|| (history_entity_prefix(entity), true))
+                    .into_iter()
+                    .collect(),
                 historical: false,
                 shape: ScanShape::bounded().retain(),
                 visited: 0,
@@ -174,7 +195,7 @@ impl OwnedEntityCursor {
             state: CursorState {
                 iterator,
                 excluded: None,
-                history: None,
+                remaining: VecDeque::new(),
                 historical: true,
                 shape: ScanShape::bounded().reuse_only(),
                 visited: 0,
@@ -309,7 +330,7 @@ impl CursorState {
         Ok(Self {
             iterator,
             excluded: None,
-            history,
+            remaining: history.map(|history| (history, true)).into_iter().collect(),
             historical: false,
             shape,
             visited: 0,
@@ -317,6 +338,53 @@ impl CursorState {
             previous_history_entity: None,
             columns: ColumnScope::default(),
         })
+    }
+
+    /// Reads the named columns as a range apiece, which the column-major
+    /// key order makes contiguous. Only one table's statistics are keyed
+    /// that way; every other scan keeps its one range and drops the
+    /// columns it does not name as the records come off it.
+    async fn narrow_to_columns(
+        &mut self,
+        handle: ReadHandle<'_>,
+        kind: EntityRecordKind,
+        table: Option<u64>,
+        columns: ColumnScope,
+    ) -> Result<()> {
+        self.columns = columns;
+        let (Some(table), EntityRecordKind::FileColumnStats) = (table, kind) else {
+            return Ok(());
+        };
+        if self.columns.is_empty() {
+            return Ok(());
+        }
+
+        // The queue holds the kind's ended range, and only that, when the
+        // scan reads ended versions at all.
+        let wants_ended = !self.remaining.is_empty();
+        let mut ranges: VecDeque<(Vec<u8>, bool)> = self
+            .columns
+            .named()
+            .iter()
+            .map(|column_id| (current_stats_column_prefix(table, *column_id), false))
+            .collect();
+        if wants_ended {
+            ranges.extend(
+                self.columns
+                    .named()
+                    .iter()
+                    .map(|column_id| (history_stats_column_prefix(table, *column_id), true)),
+            );
+        }
+
+        // The scope names at least one column, so there is a first range.
+        let Some((prefix, historical)) = ranges.pop_front() else {
+            return Ok(());
+        };
+        self.iterator = handle.scan_prefix(prefix, .., self.shape).await?;
+        self.historical = historical;
+        self.remaining = ranges;
+        Ok(())
     }
 
     /// Whether `key` belongs to a file a predicate excluded or to a column
@@ -396,11 +464,11 @@ impl CursorState {
                 };
                 return Ok(Some(crate::memory::Reserved::new(record, memory)));
             }
-            let Some(history) = self.history.take() else {
+            let Some((prefix, historical)) = self.remaining.pop_front() else {
                 return Ok(None);
             };
-            self.iterator = handle.scan_prefix(history, .., self.shape).await?;
-            self.historical = true;
+            self.iterator = handle.scan_prefix(prefix, .., self.shape).await?;
+            self.historical = historical;
         }
     }
 }

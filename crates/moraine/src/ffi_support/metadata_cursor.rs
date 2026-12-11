@@ -208,7 +208,8 @@ impl MetadataSource {
         Ok(Self::Entities(
             OwnedEntityCursor::open(handle, kind, versions, table_id, admission)
                 .await?
-                .for_columns(columns.clone()),
+                .for_columns(kind, table_id, columns.clone())
+                .await?,
         ))
     }
 }
@@ -1398,6 +1399,84 @@ mod tests {
             MetadataCursor::open_for_columns(&catalog, TableKind::DataFile, Some(1), None, &[2])
                 .await,
             Err(Error::Constraint(_))
+        ));
+        catalog.close().await.unwrap();
+    }
+
+    /// A bounded column-scoped scan reads one range per column it names,
+    /// so a key in a column outside the scope is never read at all.
+    #[tokio::test]
+    async fn a_column_scoped_stats_scan_reads_a_range_per_column() {
+        let catalog = Catalog::open(
+            Arc::new(object_store::memory::InMemory::new()),
+            CatalogOptions::default(),
+        )
+        .await
+        .unwrap();
+        let write = catalog.begin_write_tx().unwrap();
+        for data_file_id in 1..=2 {
+            for column_id in 1..=4 {
+                write
+                    .put(
+                        Key::current(EntityKey::FileColumnStats {
+                            table_id: 1,
+                            column_id,
+                            data_file_id,
+                        })
+                        .encode(),
+                        crate::store::value::encode_value(&FileColumnStatsRecord {
+                            table_id: 1,
+                            column_id,
+                            data_file_id,
+                            ..Default::default()
+                        }),
+                    )
+                    .unwrap();
+            }
+        }
+        // A key no decoder accepts, inside the range of column 3.
+        let mut undecodable = crate::store::key::current_stats_column_prefix(1, 3);
+        undecodable.push(0xff);
+        write.put(undecodable, []).unwrap();
+        catalog.commit_write_tx(write).await.unwrap();
+
+        let reads = &catalog;
+        let scoped = |columns: &'static [u64]| async move {
+            let mut cursor = MetadataCursor::open_for_columns(
+                reads,
+                TableKind::FileColumnStats,
+                Some(1),
+                Some(0),
+                columns,
+            )
+            .await
+            .unwrap();
+            let mut seen = Vec::new();
+            loop {
+                let page = cursor.file_column_stats().await?;
+                if page.records.is_empty() {
+                    return Ok::<_, Error>(seen);
+                }
+                seen.extend(
+                    page.records
+                        .iter()
+                        .map(|row| (row.data_file_id, row.column_id)),
+                );
+            }
+        };
+
+        assert_eq!(
+            scoped(&[2, 4]).await.unwrap(),
+            vec![(1, 2), (2, 2), (1, 4), (2, 4)]
+        );
+        assert!(matches!(scoped(&[3]).await, Err(Error::Corruption(_))));
+        assert!(matches!(
+            MetadataCursor::open(&catalog, TableKind::FileColumnStats, Some(1), Some(0))
+                .await
+                .unwrap()
+                .file_column_stats()
+                .await,
+            Err(Error::Corruption(_))
         ));
         catalog.close().await.unwrap();
     }
