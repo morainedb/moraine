@@ -615,21 +615,8 @@ pub(crate) async fn warm_written_segments(
         .iter()
         .filter(|segment| !segment.prefix.is_empty())
         .map(|segment| {
-            let ssts = (!warms_whole(segment.bytes)).then(|| {
-                manifest
-                    .segments()
-                    .iter()
-                    .filter(|tree| tree.prefix() == segment.prefix.as_slice())
-                    .flat_map(|tree| {
-                        tree.l0().iter().chain(
-                            tree.compacted()
-                                .iter()
-                                .flat_map(|run| run.sst_views().iter()),
-                        )
-                    })
-                    .map(|view| view.sst.id)
-                    .collect()
-            });
+            let ssts = (!warms_whole(segment.bytes))
+                .then(|| census::segment_ssts(manifest, &segment.prefix));
             (segment.prefix.clone(), ssts)
         })
         .collect();

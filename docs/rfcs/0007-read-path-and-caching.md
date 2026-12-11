@@ -369,10 +369,11 @@ segment's first entry instead would read every block of tombstones ahead of it,
 which after `expire_snapshots` is the whole snapshot subspace. The batch runs
 inside the open, alongside the reads it does anyway, rather than as a warm
 racing the first statement, and is not configurable.
-`ReadOnlyCatalog::warm_tables` reads, in `seek().retain()` shape, the first
-entry of each named table's index and inline ranges, eight ranges at a time
-process-wide; the extension runs it after a commit for the tables the commit
-wrote.
+`ReadOnlyCatalog::warm_tables` warms the blocks each named table's index and
+inline ranges cover, and the index that plans them, in every SST of their
+segments, eight ranges at a time process-wide; a range whose entries are all
+tombstoned costs the blocks it covers and no more. The extension runs it after
+a commit for the tables the commit wrote.
 
 **The catalog cache.** One foyer cache holds every decoded result a statement
 looks up again: a table's row and inline directories, index probes, located
