@@ -1013,21 +1013,24 @@ pub unsafe extern "C" fn moraine_catalog_cache_tally_tiers(
 }
 
 /// Table-scoped metadata scans that replayed a decoded file list the
-/// catalog cache held, and those that walked the store instead.
+/// catalog cache held, those that walked the store instead, and the data
+/// files a pushed-down range excluded before a scan read them, summed
+/// over scans.
 /// Process-wide; [`moraine_catalog_cache_tally_file_lists`] narrows to
 /// one attach.
 ///
 /// # Safety
 ///
-/// Both out-pointers must be valid and writable for the duration of the
+/// Every out-pointer must be valid and writable for the duration of the
 /// call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn moraine_cache_tally_file_lists(
     out_hits: *mut u64,
     out_misses: *mut u64,
+    out_files_excluded: *mut u64,
 ) -> i32 {
     let attempt = || {
-        if out_hits.is_null() || out_misses.is_null() {
+        if out_hits.is_null() || out_misses.is_null() || out_files_excluded.is_null() {
             return codes::INVALID_ARGUMENT;
         }
         let tally = moraine::cache_tally();
@@ -1035,6 +1038,7 @@ pub unsafe extern "C" fn moraine_cache_tally_file_lists(
         unsafe {
             *out_hits = tally.file_list_hits;
             *out_misses = tally.file_list_misses;
+            *out_files_excluded = tally.files_excluded;
         }
         codes::OK
     };
@@ -1045,16 +1049,21 @@ pub unsafe extern "C" fn moraine_cache_tally_file_lists(
 ///
 /// # Safety
 ///
-/// `handle` must be a live catalog handle and both out-pointers valid and
+/// `handle` must be a live catalog handle and every out-pointer valid and
 /// writable for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn moraine_catalog_cache_tally_file_lists(
     handle: *mut MoraineCatalogHandle,
     out_hits: *mut u64,
     out_misses: *mut u64,
+    out_files_excluded: *mut u64,
 ) -> i32 {
     let attempt = || {
-        if handle.is_null() || out_hits.is_null() || out_misses.is_null() {
+        if handle.is_null()
+            || out_hits.is_null()
+            || out_misses.is_null()
+            || out_files_excluded.is_null()
+        {
             return codes::INVALID_ARGUMENT;
         }
         // SAFETY: caller contract for `handle`.
@@ -1063,6 +1072,7 @@ pub unsafe extern "C" fn moraine_catalog_cache_tally_file_lists(
         unsafe {
             *out_hits = tally.file_list_hits;
             *out_misses = tally.file_list_misses;
+            *out_files_excluded = tally.files_excluded;
         }
         codes::OK
     };

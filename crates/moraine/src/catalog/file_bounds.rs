@@ -24,13 +24,15 @@ pub(crate) enum BoundSide {
 }
 
 /// The bound of `side` a statistics row keys its entry on, or `None` where
-/// it keys none: a column holding NaN has no bound an order can place.
+/// it keys none: a column holding NaN has no bound an order can place, and
+/// on a floating column an unrecorded flag is one that may hold it.
 pub(crate) fn stats_bound(
     stats: &FileColumnStatsValue,
     column_type: &str,
     side: BoundSide,
 ) -> Option<CanonicalKey> {
-    if stats.contains_nan == Some(true) {
+    let holds_no_nan = stats.contains_nan == Some(false);
+    if stats.contains_nan == Some(true) || (!holds_no_nan && is_floating(column_type)) {
         return None;
     }
     let (bound, is_exact) = match side {
@@ -112,6 +114,15 @@ fn unsigned(text: &str, width: IntWidth) -> Option<IndexKeyValue> {
 /// column holding one is better left unpruned.
 fn finite<T: Into<f64> + Copy>(value: T) -> Option<T> {
     value.into().is_finite().then_some(value)
+}
+
+/// Whether the type orders NaN above every value it can hold, so a bound
+/// stands for the column only once NaN is ruled out.
+fn is_floating(column_type: &str) -> bool {
+    matches!(
+        ducklake_base_type(column_type).as_str(),
+        "FLOAT" | "FLOAT32" | "REAL" | "DOUBLE" | "FLOAT64"
+    )
 }
 
 fn boolean(text: &str) -> Option<bool> {
@@ -224,6 +235,26 @@ mod tests {
 
         let absent = FileColumnStatsValue::default();
         assert_eq!(stats_bound(&absent, "INTEGER", BoundSide::Low), None);
+    }
+
+    /// NaN orders above every float, so a file is keyed on its bounds only
+    /// where the statistics say it holds none. An unrecorded flag is not a
+    /// denial, and a non-floating column has no NaN to rule out.
+    #[test]
+    fn a_floating_bound_is_keyed_only_where_nan_is_ruled_out() {
+        let unknown = stats("1.0", "9.0");
+        assert_eq!(stats_bound(&unknown, "DOUBLE", BoundSide::Low), None);
+        assert_eq!(stats_bound(&unknown, "FLOAT", BoundSide::High), None);
+        assert!(stats_bound(&stats("1", "9"), "INTEGER", BoundSide::Low).is_some());
+
+        let ruled_out = FileColumnStatsValue {
+            contains_nan: Some(false),
+            ..stats("1.0", "9.0")
+        };
+        assert_eq!(
+            stats_bound(&ruled_out, "DOUBLE", BoundSide::Low),
+            low("DOUBLE", "1.0")
+        );
     }
 
     #[test]

@@ -51,7 +51,6 @@ impl ExcludedFiles {
     }
 
     /// How many files are excluded.
-    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.files.len()
     }

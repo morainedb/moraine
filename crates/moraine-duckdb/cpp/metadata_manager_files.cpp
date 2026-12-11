@@ -33,12 +33,14 @@ void MoraineMetadataManager::VisitFiles(duckdb::DuckLakeTableEntry &table, duckd
 	MetadataFileFilters selection(filters);
 	duckdb::unordered_map<duckdb::idx_t, duckdb::unordered_map<duckdb::idx_t, Row>> statistics;
 	// The scan reads only the columns the filters name, so the rows of every
-	// other column are never decoded or built.
+	// other column are never decoded or built, and skips the files the
+	// catalog's own bounds already place outside the filters.
 	auto needed = selection.NeededColumns();
+	auto ranges = selection.ColumnRanges();
 	if (filters && !needed.empty()) {
 		VisitMetadata(
 		    "ducklake_file_column_stats", duckdb::optional_idx(), table_id,
-		    [&](const Row &row) { statistics[Number(row, 0)].emplace(Number(row, 2), row); }, false, &needed);
+		    [&](const Row &row) { statistics[Number(row, 0)].emplace(Number(row, 2), row); }, false, &needed, &ranges);
 	}
 	MetadataBucketFilters buckets(*transaction.GetConnection().context, table, filters);
 	duckdb::unordered_map<duckdb::idx_t, duckdb::map<duckdb::idx_t, duckdb::Value>> partitions;
@@ -49,21 +51,24 @@ void MoraineMetadataManager::VisitFiles(duckdb::DuckLakeTableEntry &table, duckd
 	const duckdb::map<duckdb::idx_t, duckdb::Value> no_partitions;
 	const Row absent;
 	const duckdb::unordered_map<duckdb::idx_t, Row> no_statistics;
-	VisitMetadata("ducklake_data_file", snapshot.snapshot_id, table_id, [&](const Row &row) {
-		auto id = Number(row, 0);
-		auto partition = partitions.find(id);
-		if (!buckets.Matches(OptionalNumber(row, 12),
-		                     partition == partitions.end() ? no_partitions : partition->second)) {
-			return;
-		}
-		auto stats = statistics.find(id);
-		const auto &columns = stats == statistics.end() ? no_statistics : stats->second;
-		if (!selection.Matches(*transaction.GetConnection().context, columns)) {
-			return;
-		}
-		auto deletion = deletions.find(id);
-		visit(row, deletion == deletions.end() ? absent : deletion->second, selection.RuntimeBounds(columns));
-	});
+	VisitMetadata(
+	    "ducklake_data_file", snapshot.snapshot_id, table_id,
+	    [&](const Row &row) {
+		    auto id = Number(row, 0);
+		    auto partition = partitions.find(id);
+		    if (!buckets.Matches(OptionalNumber(row, 12),
+		                         partition == partitions.end() ? no_partitions : partition->second)) {
+			    return;
+		    }
+		    auto stats = statistics.find(id);
+		    const auto &columns = stats == statistics.end() ? no_statistics : stats->second;
+		    if (!selection.Matches(*transaction.GetConnection().context, columns)) {
+			    return;
+		    }
+		    auto deletion = deletions.find(id);
+		    visit(row, deletion == deletions.end() ? absent : deletion->second, selection.RuntimeBounds(columns));
+	    },
+	    false, nullptr, &ranges);
 }
 
 duckdb::DuckLakeFileData MoraineMetadataManager::FileData(duckdb::DuckLakeTableEntry &table, const Row &row,

@@ -183,13 +183,13 @@ struct TallyBindData : public duckdb::FunctionData {
 duckdb::unique_ptr<duckdb::FunctionData> TallyBind(duckdb::ClientContext &, duckdb::TableFunctionBindInput &input,
                                                    duckdb::vector<duckdb::LogicalType> &return_types,
                                                    duckdb::vector<duckdb::Identifier> &names) {
-	names = {"metadata_hits",   "metadata_misses", "metadata_hit_rate",  "block_hits",      "block_misses",
-	         "block_hit_rate",  "errors",          "metadata_disk_hits", "block_disk_hits", "file_list_hits",
-	         "file_list_misses"};
+	names = {"metadata_hits",    "metadata_misses", "metadata_hit_rate",  "block_hits",      "block_misses",
+	         "block_hit_rate",   "errors",          "metadata_disk_hits", "block_disk_hits", "file_list_hits",
+	         "file_list_misses", "files_excluded"};
 	return_types = {duckdb::LogicalType::UBIGINT, duckdb::LogicalType::UBIGINT, duckdb::LogicalType::DOUBLE,
 	                duckdb::LogicalType::UBIGINT, duckdb::LogicalType::UBIGINT, duckdb::LogicalType::DOUBLE,
 	                duckdb::LogicalType::UBIGINT, duckdb::LogicalType::UBIGINT, duckdb::LogicalType::UBIGINT,
-	                duckdb::LogicalType::UBIGINT, duckdb::LogicalType::UBIGINT};
+	                duckdb::LogicalType::UBIGINT, duckdb::LogicalType::UBIGINT, duckdb::LogicalType::UBIGINT};
 
 	auto bind_data = duckdb::make_uniq<TallyBindData>();
 	if (!input.inputs.empty()) {
@@ -243,10 +243,11 @@ void TallyImpl(duckdb::ClientContext &context, duckdb::TableFunctionInput &data,
 	}
 	uint64_t file_list_hits = 0;
 	uint64_t file_list_misses = 0;
+	uint64_t files_excluded = 0;
 	code = bind_data.catalog_name.empty()
-	           ? moraine_cache_tally_file_lists(&file_list_hits, &file_list_misses)
+	           ? moraine_cache_tally_file_lists(&file_list_hits, &file_list_misses, &files_excluded)
 	           : moraine_catalog_cache_tally_file_lists(ResolveMoraineCatalog(context, bind_data.catalog_name).Handle(),
-	                                                    &file_list_hits, &file_list_misses);
+	                                                    &file_list_hits, &file_list_misses, &files_excluded);
 	if (code != MORAINE_OK) {
 		throw duckdb::InternalException("moraine_cache_tally: could not read the file-list counters");
 	}
@@ -271,6 +272,7 @@ void TallyImpl(duckdb::ClientContext &context, duckdb::TableFunctionInput &data,
 	output.SetValue(8, 0, duckdb::Value::UBIGINT(block_disk_hits));
 	output.SetValue(9, 0, duckdb::Value::UBIGINT(file_list_hits));
 	output.SetValue(10, 0, duckdb::Value::UBIGINT(file_list_misses));
+	output.SetValue(11, 0, duckdb::Value::UBIGINT(files_excluded));
 	output.SetChildCardinality(1);
 }
 

@@ -600,11 +600,30 @@ scan reading the store holds no list of what it read: it read a subset, and
 holding it would answer a later scan without the records its ranges dropped.
 
 The extension derives each column's range from the scan's pushed-down
-filters, the same information it evaluates against the statistics afterwards,
-and only from a filter it can express as a closed or half-open range on one
-column; everything else contributes no bound. The statistics the surviving
-files return still decide the result, so the entries can only make a scan read
-less.
+filters, the same information it evaluates against the statistics afterwards.
+It reads a filter as the smallest interval holding every value that filter can
+match: a comparison against a constant, an `IN` list spanning its constants,
+an `AND` intersecting its children and an `OR` holding both of theirs. Every
+other filter — a function of the column, an inequality, a null check — bounds
+nothing, and a range with neither side is not pushed down at all. The
+statistics the surviving files return still decide the result, so the entries
+can only make a scan read less. Both scans of a file list take the ranges:
+the data file records and the statistics rows the filters name.
+
+A range carries the type the scan read the column as, and excludes nothing
+where the catalog records another. The entries are keyed in the recorded
+type's order; a scan whose schema has since been retyped would otherwise
+compare its bounds in an order the keys are not in. Two types refuse the
+derivation outright: a floating column, because NaN orders above every value
+and a file that holds one may record bounds that do not show it, and a type
+the canonical encoding does not cover.
+
+`moraine_cache_tally` counts the files the ranges excluded, so a query can
+observe that the index pruned rather than infer it from a duration. The count
+sums over scans, and reading one table's file list opens two of them, so it
+measures work avoided rather than files named. A predicate the table's global
+statistics already answer never reaches the entries, because DuckLake drops
+the scan before asking for a file list.
 
 ## Working memory
 
@@ -983,6 +1002,20 @@ dedicated harnesses. Measurement commands and results belong in
 - A rewritten statistics row retires the bound entry it replaces, so the stale
   range excludes nothing, and a retyped column keeps no entry of the old
   type.
+- A floating column keys no bound until its statistics rule NaN out: an
+  unrecorded flag is one that may hold it.
+- One scan narrows both ways at once, and a range naming a type the catalog
+  does not record excludes nothing.
+- A pruned scan counts the files it excluded, and a range nothing falls
+  outside counts none.
+- Through the extension, over a table whose rows are written to files rather
+  than inlined: a selective filter excludes the files its bounds rule out and
+  the query still reads every matching row; a range nothing falls outside, a
+  filter the derivation cannot read, and an `IN` list spanning its constants
+  each exclude none; two columns' ranges hold together, the second excluding
+  files the first left; a text range prunes on the bounds DuckLake records
+  exact; and a scan at an older snapshot prunes only the files that snapshot
+  held.
 
 ## Alternatives
 

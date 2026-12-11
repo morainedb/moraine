@@ -14,6 +14,7 @@ use crate::{
         FileRecords, ReadPoint,
         file_bounds::{BoundSide, encode_bound},
         holds_decoded_list,
+        index_policy::ducklake_base_type,
     },
     store::{
         handle::OwnedReadHandle,
@@ -57,6 +58,10 @@ impl<T> MetadataPage<T> {
 pub struct ColumnRange {
     /// The column the range applies to.
     pub column_id: u64,
+    /// The type the scan read the column as. A range whose type is not the
+    /// one the catalog records excludes nothing: its bounds are in an
+    /// order the recorded entries are not keyed in.
+    pub column_type: String,
     /// Lowest value the scan can match.
     pub lower: Option<String>,
     /// Highest value the scan can match.
@@ -101,21 +106,29 @@ impl ColumnRange {
 /// The files of `table_id` that no range can match, or `None` when the
 /// ranges exclude nothing and every record is read.
 async fn excluded_files(
-    handle: &OwnedReadHandle,
+    scope: &ReadOnlyCatalog,
     table_id: u64,
     ranges: &[ColumnRange],
 ) -> Result<Option<Arc<ExcludedFiles>>> {
+    let handle = scope.owned_read_handle();
     let mut columns = Vec::with_capacity(ranges.len());
     for range in ranges {
         // A column with no current record has no type its bound text
         // encodes under, so it narrows nothing.
-        if let Some(column) =
-            read::files::column(handle.borrow(), table_id, range.column_id).await?
-        {
-            columns.push(range.canonical(&column.column_type));
+        let Some(column) = read::files::column(handle.borrow(), table_id, range.column_id).await?
+        else {
+            continue;
+        };
+        // The entries are keyed in the recorded type's order, so a range
+        // the scan read at another type compares in an order they are not
+        // keyed in.
+        if ducklake_base_type(&column.column_type) != ducklake_base_type(&range.column_type) {
+            continue;
         }
+        columns.push(range.canonical(&column.column_type));
     }
     let excluded = exclude_files(handle.borrow(), table_id, &columns).await?;
+    scope.record_files_excluded(u64::try_from(excluded.len()).unwrap_or(u64::MAX));
     Ok((!excluded.is_empty()).then(|| Arc::new(excluded)))
 }
 
@@ -354,51 +367,35 @@ impl MetadataCursor {
     }
 
     /// As [`open`](Self::open), skipping the data files whose recorded column
-    /// bounds put them outside `ranges`. Only the file-keyed kinds narrow,
-    /// and a file whose bound was never recorded is always read, so a range
-    /// drops no record a scan would have matched.
+    /// bounds put them outside `ranges` and yielding the statistics of
+    /// `columns` only. Only the file-keyed kinds prune, and a file whose
+    /// bound was never recorded is always read, so a range drops no record
+    /// a scan would have matched. An empty `columns` reads every column;
+    /// any other scope is refused for a kind whose records carry no column.
     ///
     /// # Errors
     /// Returns an error for unsupported kinds or an unavailable read scope.
     pub async fn open_pruned(
         catalog: &ReadOnlyCatalog,
         table: TableKind,
-        table_id: u64,
+        table_id: Option<u64>,
         live_bound: Option<u64>,
         ranges: &[ColumnRange],
+        columns: &[u64],
     ) -> Result<Self> {
         let scope = catalog.index_read_scope().await?.reads().clone();
-        let excluded = excluded_files(&scope.owned_read_handle(), table_id, ranges).await?;
+        let excluded = match table_id {
+            Some(table_id) if !ranges.is_empty() => {
+                excluded_files(&scope, table_id, ranges).await?
+            }
+            _ => None,
+        };
         Self::open_narrowed(
             &scope,
             table,
-            Some(table_id),
-            live_bound,
-            excluded,
-            ColumnScope::default(),
-        )
-        .await
-    }
-
-    /// As [`open`](Self::open), yielding the statistics of `columns` only.
-    /// An empty slice reads every column; any other scope is refused for a
-    /// kind whose records carry no column.
-    ///
-    /// # Errors
-    /// Returns an error for unsupported kinds or an unavailable read scope.
-    pub async fn open_for_columns(
-        catalog: &ReadOnlyCatalog,
-        table: TableKind,
-        table_id: Option<u64>,
-        live_bound: Option<u64>,
-        columns: &[u64],
-    ) -> Result<Self> {
-        Self::open_narrowed(
-            catalog,
-            table,
             table_id,
             live_bound,
-            None,
+            excluded,
             ColumnScope::new(columns),
         )
         .await
@@ -1042,14 +1039,21 @@ mod tests {
             crate::transaction::fixtures::seed_column_ranges(&catalog, &[(0, 9), (20, 29)]).await;
         let ranges = [ColumnRange {
             column_id: column.get(),
+            column_type: "BIGINT".into(),
             lower: Some("20".into()),
             upper: Some("25".into()),
         }];
 
-        let mut cursor =
-            MetadataCursor::open_pruned(&catalog, TableKind::DataFile, table.get(), None, &ranges)
-                .await
-                .unwrap();
+        let mut cursor = MetadataCursor::open_pruned(
+            &catalog,
+            TableKind::DataFile,
+            Some(table.get()),
+            None,
+            &ranges,
+            &[],
+        )
+        .await
+        .unwrap();
         let mut read = Vec::new();
         loop {
             let page = cursor.data_files().await.unwrap();
@@ -1063,9 +1067,10 @@ mod tests {
         let mut cursor = MetadataCursor::open_pruned(
             &catalog,
             TableKind::FileColumnStats,
-            table.get(),
+            Some(table.get()),
             None,
             &ranges,
+            &[],
         )
         .await
         .unwrap();
@@ -1078,6 +1083,202 @@ mod tests {
             read.extend(page.records.iter().map(|row| row.data_file_id));
         }
         assert_eq!(read, vec![files[1].get()]);
+    }
+
+    /// A pruned scan counts the files its ranges excluded, so a query can
+    /// see that the bound index pruned rather than that the scan was fast.
+    #[tokio::test]
+    async fn a_pruned_scan_counts_the_files_it_excluded() {
+        let catalog = Catalog::open(
+            Arc::new(object_store::memory::InMemory::new()),
+            CatalogOptions::default(),
+        )
+        .await
+        .unwrap();
+        let (table, column, _) =
+            crate::transaction::fixtures::seed_column_ranges(&catalog, &[(0, 9), (20, 29)]).await;
+        let before = catalog.cache_tally().files_excluded;
+
+        MetadataCursor::open_pruned(
+            &catalog,
+            TableKind::DataFile,
+            Some(table.get()),
+            None,
+            &[ColumnRange {
+                column_id: column.get(),
+                column_type: "BIGINT".into(),
+                lower: Some("20".into()),
+                upper: Some("25".into()),
+            }],
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(catalog.cache_tally().files_excluded, before + 1);
+
+        // A range nothing falls outside excludes nothing, and so counts
+        // nothing.
+        MetadataCursor::open_pruned(
+            &catalog,
+            TableKind::DataFile,
+            Some(table.get()),
+            None,
+            &[ColumnRange {
+                column_id: column.get(),
+                column_type: "BIGINT".into(),
+                lower: Some("0".into()),
+                upper: Some("29".into()),
+            }],
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(catalog.cache_tally().files_excluded, before + 1);
+        catalog.close().await.unwrap();
+    }
+
+    /// A range names the type its bounds are ordered in, and excludes
+    /// nothing where the catalog records the column as another: the entries
+    /// are keyed in the recorded type's order, not the range's.
+    #[tokio::test]
+    async fn a_range_of_another_type_than_the_column_excludes_nothing() {
+        let catalog = Catalog::open(
+            Arc::new(object_store::memory::InMemory::new()),
+            CatalogOptions::default(),
+        )
+        .await
+        .unwrap();
+        let (table, column, files) =
+            crate::transaction::fixtures::seed_column_ranges(&catalog, &[(0, 9), (20, 29)]).await;
+
+        let mut cursor = MetadataCursor::open_pruned(
+            &catalog,
+            TableKind::DataFile,
+            Some(table.get()),
+            None,
+            &[ColumnRange {
+                column_id: column.get(),
+                column_type: "VARCHAR".into(),
+                lower: Some("20".into()),
+                upper: Some("25".into()),
+            }],
+            &[],
+        )
+        .await
+        .unwrap();
+        let mut read = Vec::new();
+        loop {
+            let page = cursor.data_files().await.unwrap();
+            if page.records.is_empty() {
+                break;
+            }
+            read.extend(page.records.iter().map(|row| row.data_file_id));
+        }
+        assert_eq!(
+            read,
+            files.iter().map(|file| file.get()).collect::<Vec<_>>()
+        );
+        catalog.close().await.unwrap();
+    }
+
+    /// One scan narrows both ways at once: its ranges drop the files they
+    /// exclude and its scope yields the statistics of the named columns.
+    #[tokio::test]
+    async fn a_pruned_scan_also_narrows_to_the_columns_it_names() {
+        let catalog = Catalog::open(
+            Arc::new(object_store::memory::InMemory::new()),
+            CatalogOptions::default(),
+        )
+        .await
+        .unwrap();
+        let (table, columns, files) = seed_two_column_ranges(&catalog).await;
+        let ranges = [ColumnRange {
+            column_id: columns[0],
+            column_type: "BIGINT".into(),
+            lower: Some("20".into()),
+            upper: Some("25".into()),
+        }];
+
+        let mut cursor = MetadataCursor::open_pruned(
+            &catalog,
+            TableKind::FileColumnStats,
+            Some(table.get()),
+            Some(0),
+            &ranges,
+            &[columns[1]],
+        )
+        .await
+        .unwrap();
+        let mut read = Vec::new();
+        loop {
+            let page = cursor.file_column_stats().await.unwrap();
+            if page.records.is_empty() {
+                break;
+            }
+            read.extend(
+                page.records
+                    .iter()
+                    .map(|row| (row.data_file_id, row.column_id)),
+            );
+        }
+        assert_eq!(read, vec![(files[1], columns[1])]);
+        catalog.close().await.unwrap();
+    }
+
+    /// Table `t` with two `BIGINT` columns, and two files whose first
+    /// column ranges over `0..=9` and `20..=29`. Returns the table, its
+    /// column ids, and its file ids.
+    async fn seed_two_column_ranges(
+        catalog: &Catalog,
+    ) -> (crate::catalog::TableId, [u64; 2], [u64; 2]) {
+        use crate::transaction::fixtures::{ParquetSize, bigint_column, parquet_file};
+
+        let seeded = std::sync::Mutex::new(None);
+        catalog
+            .commit(async |tx| {
+                let table = tx
+                    .create_table(
+                        crate::catalog::SchemaId::new(0),
+                        "t",
+                        &[bigint_column("a"), bigint_column("b")],
+                    )
+                    .await?;
+                let columns = tx.columns_of(table).await?;
+                let (first, second) = (columns[0].id, columns[1].id);
+                let mut files = Vec::new();
+                for (index, (low, high)) in [(0, 9), (20, 29)].into_iter().enumerate() {
+                    let mut file = parquet_file(
+                        &format!("data{index}.parquet"),
+                        10,
+                        ParquetSize::recorded(1024, 64),
+                    );
+                    for (column_id, (low, high)) in [(first, (low, high)), (second, (100, 200))] {
+                        file.column_stats.push(crate::catalog::FileColumnStats {
+                            column_id,
+                            column_size_bytes: 64,
+                            value_count: Some(10),
+                            null_count: Some(0),
+                            min_value: Some(low.to_string()),
+                            max_value: Some(high.to_string()),
+                            contains_nan: None,
+                            extra_stats: None,
+                            min_is_exact: None,
+                            max_is_exact: None,
+                            variant_stats: Vec::new(),
+                        });
+                    }
+                    files.push(tx.register_data_file(table, file).await?);
+                }
+                *seeded.lock().unwrap() = Some((
+                    table,
+                    [first.get(), second.get()],
+                    [files[0].get(), files[1].get()],
+                ));
+                Ok(())
+            })
+            .await
+            .unwrap();
+        seeded.into_inner().unwrap().unwrap()
     }
 
     /// A pruned scan served from a held list drops the files a store read
@@ -1107,13 +1308,20 @@ mod tests {
 
         let ranges = [ColumnRange {
             column_id: column.get(),
+            column_type: "BIGINT".into(),
             lower: Some("20".into()),
             upper: Some("25".into()),
         }];
-        let mut cursor =
-            MetadataCursor::open_pruned(&catalog, TableKind::DataFile, table.get(), None, &ranges)
-                .await
-                .unwrap();
+        let mut cursor = MetadataCursor::open_pruned(
+            &catalog,
+            TableKind::DataFile,
+            Some(table.get()),
+            None,
+            &ranges,
+            &[],
+        )
+        .await
+        .unwrap();
         assert!(
             matches!(cursor.source, MetadataSource::Replayed { .. }),
             "the warmed list should serve the pruned scan"
@@ -1143,14 +1351,21 @@ mod tests {
             crate::transaction::fixtures::seed_column_ranges(&catalog, &[(0, 9), (20, 29)]).await;
         let ranges = [ColumnRange {
             column_id: column.get(),
+            column_type: "BIGINT".into(),
             lower: Some("20".into()),
             upper: Some("25".into()),
         }];
 
-        let mut pruned =
-            MetadataCursor::open_pruned(&catalog, TableKind::DataFile, table.get(), None, &ranges)
-                .await
-                .unwrap();
+        let mut pruned = MetadataCursor::open_pruned(
+            &catalog,
+            TableKind::DataFile,
+            Some(table.get()),
+            None,
+            &ranges,
+            &[],
+        )
+        .await
+        .unwrap();
         assert!(
             matches!(pruned.source, MetadataSource::Entities(_)),
             "a cold pruned scan reads the store"
@@ -1351,11 +1566,12 @@ mod tests {
         // A scan that would hold a list reads every column to hold one, so
         // the scope reaches the keys only on a scan that holds none.
         let scoped = |table_id: u64, columns: &'static [u64]| async move {
-            let mut cursor = MetadataCursor::open_for_columns(
+            let mut cursor = MetadataCursor::open_pruned(
                 reads,
                 TableKind::FileColumnStats,
                 Some(table_id),
                 Some(0),
+                &[],
                 columns,
             )
             .await
@@ -1405,7 +1621,7 @@ mod tests {
         );
 
         assert!(matches!(
-            MetadataCursor::open_for_columns(&catalog, TableKind::DataFile, Some(1), None, &[2])
+            MetadataCursor::open_pruned(&catalog, TableKind::DataFile, Some(1), None, &[], &[2])
                 .await,
             Err(Error::Constraint(_))
         ));
@@ -1452,11 +1668,12 @@ mod tests {
         catalog.commit_write_tx(write).await.unwrap();
 
         let count = |columns: &'static [u64]| async {
-            let mut cursor = MetadataCursor::open_for_columns(
+            let mut cursor = MetadataCursor::open_pruned(
                 &catalog,
                 TableKind::FileColumnStats,
                 Some(1),
                 None,
+                &[],
                 columns,
             )
             .await
@@ -1528,11 +1745,12 @@ mod tests {
 
         let reads = &catalog;
         let scoped = |columns: &'static [u64]| async move {
-            let mut cursor = MetadataCursor::open_for_columns(
+            let mut cursor = MetadataCursor::open_pruned(
                 reads,
                 TableKind::FileColumnStats,
                 Some(1),
                 Some(0),
+                &[],
                 columns,
             )
             .await
@@ -1601,11 +1819,12 @@ mod tests {
         catalog.commit_write_tx(write).await.unwrap();
 
         let named = |columns: &'static [u64]| async {
-            let mut cursor = MetadataCursor::open_for_columns(
+            let mut cursor = MetadataCursor::open_pruned(
                 &catalog,
                 TableKind::FileColumnStats,
                 Some(1),
                 None,
+                &[],
                 columns,
             )
             .await
@@ -1679,11 +1898,12 @@ mod tests {
             }
         }
 
-        let mut cursor = MetadataCursor::open_for_columns(
+        let mut cursor = MetadataCursor::open_pruned(
             &catalog,
             TableKind::FileColumnStats,
             Some(1),
             None,
+            &[],
             &[2, 4],
         )
         .await

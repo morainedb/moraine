@@ -33,6 +33,7 @@ mod crash;
 mod ddl;
 #[cfg(unix)]
 mod deletes;
+mod file_bounds;
 mod index;
 mod inline;
 mod maintenance;

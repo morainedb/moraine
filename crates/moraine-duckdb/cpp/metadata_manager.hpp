@@ -1,5 +1,6 @@
 #pragma once
 
+#include "metadata_file_filters.hpp"
 #include "storage/ducklake_metadata_manager.hpp"
 #include "storage/ducklake_transaction_changes.hpp"
 
@@ -276,7 +277,8 @@ private:
 	const MetadataTableSpec &MetadataSpec(const char *name);
 	void VisitMetadata(const char *name, duckdb::optional_idx snapshot, uint64_t scope,
 	                   const std::function<void(const std::vector<duckdb::Value> &)> &visit,
-	                   bool schema_history = false, const std::vector<uint64_t> *columns = nullptr);
+	                   bool schema_history = false, const std::vector<uint64_t> *columns = nullptr,
+	                   const std::vector<MetadataColumnRange> *ranges = nullptr);
 	void VisitCatalogMetadata(const char *name, duckdb::idx_t snapshot, uint64_t scope,
 	                          const std::function<void(const std::vector<duckdb::Value> &)> &visit);
 	void
