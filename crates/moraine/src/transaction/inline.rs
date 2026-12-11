@@ -12,7 +12,7 @@ use writes::{
 };
 
 use crate::{
-    catalog::projection::ProjectionCache,
+    catalog::folded_head::FoldedHeadState,
     data_file::inline_batch,
     error::{Error, Result},
     store::{
@@ -107,7 +107,7 @@ async fn recorded_schemas(
 /// concurrently.
 async fn translated_flushes(
     db_tx: &CommitSession,
-    projections: &std::sync::RwLock<ProjectionCache>,
+    folded_head: &std::sync::RwLock<FoldedHeadState>,
     ops: &[InlineStage],
 ) -> Result<Vec<(Vec<StagedWrite>, HashSet<u64>)>> {
     let flushes: Vec<(u64, u64, u64)> = ops
@@ -127,7 +127,7 @@ async fn translated_flushes(
             let mut writes = Vec::new();
             let drained: HashSet<u64> = translate_inline_flush_delete(
                 db_tx,
-                projections,
+                folded_head,
                 table_id,
                 schema_version,
                 flush_snapshot,
@@ -351,7 +351,7 @@ fn refuse_tombstones_of_drained_rows(
 /// before this commit.
 pub(crate) async fn stage_inline_writes(
     db_tx: &CommitSession,
-    projections: &std::sync::RwLock<ProjectionCache>,
+    folded_head: &std::sync::RwLock<FoldedHeadState>,
     ops: &[InlineStage],
 ) -> Result<Vec<StagedWrite>> {
     let mut writes = Vec::new();
@@ -376,7 +376,7 @@ pub(crate) async fn stage_inline_writes(
         .collect();
     let (recorded, flushes, file_delete_flushes, file_delete_removals) = futures::try_join!(
         recorded_schemas(db_tx, ops),
-        translated_flushes(db_tx, projections, ops),
+        translated_flushes(db_tx, folded_head, ops),
         translated_file_delete_flushes(db_tx, ops),
         writes::translate_pruned_file_delete_cascade(db_tx, &removed_files),
     )?;
@@ -500,8 +500,8 @@ mod tests {
         ];
 
         let tx = CommitSession::folder(db.begin(IsolationLevel::Snapshot).unwrap());
-        let projections = std::sync::RwLock::new(ProjectionCache::empty());
-        let writes = stage_inline_writes(&tx, &projections, &ops).await.unwrap();
+        let folded_head = std::sync::RwLock::new(FoldedHeadState::empty());
+        let writes = stage_inline_writes(&tx, &folded_head, &ops).await.unwrap();
         assert_eq!(
             writes,
             vec![
@@ -513,7 +513,7 @@ mod tests {
             ]
         );
 
-        let conflicting = stage_inline_writes(&tx, &projections, &[schema(1, b"other")]).await;
+        let conflicting = stage_inline_writes(&tx, &folded_head, &[schema(1, b"other")]).await;
         assert!(matches!(conflicting, Err(Error::Constraint(_))));
 
         tx.rollback();
@@ -579,10 +579,10 @@ mod tests {
             arrow_schema,
         };
         let tx = CommitSession::folder(db.begin(IsolationLevel::Snapshot).unwrap());
-        let projections = std::sync::RwLock::new(ProjectionCache::empty());
+        let folded_head = std::sync::RwLock::new(FoldedHeadState::empty());
 
         let other_zone = inline_schema_ipc(&zoned("America/New_York"));
-        let writes = stage_inline_writes(&tx, &projections, &[schema(other_zone)])
+        let writes = stage_inline_writes(&tx, &folded_head, &[schema(other_zone)])
             .await
             .unwrap();
         assert_eq!(writes, vec![inline_schema_undrop_write(7, 1)]);
@@ -592,7 +592,7 @@ mod tests {
             Field::new("occurred", DataType::Utf8, true),
             zoned("UTC").field(2).clone(),
         ]));
-        let conflicting = stage_inline_writes(&tx, &projections, &[schema(other_type)]).await;
+        let conflicting = stage_inline_writes(&tx, &folded_head, &[schema(other_type)]).await;
         assert!(matches!(conflicting, Err(Error::Constraint(_))));
 
         tx.rollback();

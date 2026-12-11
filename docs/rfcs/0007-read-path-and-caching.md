@@ -197,7 +197,7 @@ nothing wider.
 
 **Store facts that survive invalidation.** Decoded head state is keyed by the
 head stamp and replaced when the stamp moves. Three facts in
-`crates/moraine/src/catalog/projection.rs` instead describe the store and
+`crates/moraine/src/catalog/folded_head.rs` instead describe the store and
 persist across invalidation, each resting on a monotonicity the store
 enforces.
 

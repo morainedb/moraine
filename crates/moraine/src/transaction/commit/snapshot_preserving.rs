@@ -15,7 +15,7 @@ use crate::{
     cache::CacheCounters,
     catalog::{
         CatalogSnapshot, Store,
-        projection::{ProjectionCache, invalidate_head_view},
+        folded_head::{FoldedHeadState, invalidate_head_view},
     },
     error::{Error, Result},
     store::StagedBytes,
@@ -69,7 +69,7 @@ impl Default for SnapshotPreservingOptions {
 /// [`Error::CommitOutcomeUnknown`].
 pub(crate) async fn commit_snapshot_preserving<F>(
     store: &Store,
-    projections: &Arc<std::sync::RwLock<ProjectionCache>>,
+    folded_head: &Arc<std::sync::RwLock<FoldedHeadState>>,
     memory: &CacheCounters,
     commits: &Arc<Coalescer>,
     mut plan: F,
@@ -79,7 +79,7 @@ where
 {
     submit_snapshot_preserving(
         store,
-        projections,
+        folded_head,
         memory,
         commits,
         SnapshotPreservingOptions::default(),
@@ -101,7 +101,7 @@ where
 /// As [`commit_snapshot_preserving`].
 pub(crate) async fn submit_snapshot_preserving<F>(
     store: &Store,
-    projections: &Arc<std::sync::RwLock<ProjectionCache>>,
+    folded_head: &Arc<std::sync::RwLock<FoldedHeadState>>,
     memory: &CacheCounters,
     commits: &Arc<Coalescer>,
     options: SnapshotPreservingOptions,
@@ -171,7 +171,7 @@ where
                     staged_bytes,
                 },
                 OwnedLanding {
-                    projections: Arc::clone(projections),
+                    folded_head: Arc::clone(folded_head),
                     log: log.clone(),
                 },
                 durability.clone(),
@@ -191,7 +191,7 @@ where
                     plan_ms = milliseconds(plan_elapsed),
                     land_ms = milliseconds(phase_started.elapsed()),
                     durable_ms = milliseconds(timings.durable),
-                    projection_ms = milliseconds(timings.projection),
+                    fold_ms = milliseconds(timings.fold),
                     elapsed_ms = milliseconds(started.elapsed()),
                     "snapshot-preserving commit landed"
                 );
@@ -241,7 +241,7 @@ async fn land_off_task(
         staged_bytes,
     } = batch;
     // Kept for the outer error path; the task uses `landing`'s own clone.
-    let projections = Arc::clone(&landing.projections);
+    let folded_head = Arc::clone(&landing.folded_head);
     let task = tokio::spawn(async move {
         let heads = HeadTransition {
             before: head,
@@ -256,13 +256,13 @@ async fn land_off_task(
             Submission::Rejected(reason) => Err(Error::Constraint(reason)),
             Submission::LostRace => Ok(Landed::LostRace),
             Submission::Submitted(submitted) if await_durable => {
-                await_submitted(submitted, &landing.projections, &durability, 1).await
+                await_submitted(submitted, &landing.folded_head, &durability, 1).await
             }
             Submission::Submitted(submitted) => {
-                let Submitted { projection, .. } = submitted;
+                let Submitted { fold, .. } = submitted;
                 Ok(Landed::Committed(super::CommitTimings {
                     durable: std::time::Duration::ZERO,
-                    projection,
+                    fold,
                 }))
             }
         }
@@ -272,7 +272,7 @@ async fn land_off_task(
         Ok(landed) => landed,
         Err(err) => {
             // The task may have died between the durable write and the fold.
-            invalidate_head_view(&projections);
+            invalidate_head_view(&folded_head);
             warn!(error = %err, "the durable write did not report back; its outcome is unknown");
             Err(Error::CommitOutcomeUnknown(format!(
                 "the durable write did not report back ({err}); it may or may not have \

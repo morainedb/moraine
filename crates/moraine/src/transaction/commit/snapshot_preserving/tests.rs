@@ -56,7 +56,7 @@ async fn a_writer_cannot_overtake_a_snapshot_preserving_commit() {
     let counters = catalog.cache_counters();
     let expiry = commit_snapshot_preserving(
         &store,
-        catalog.projections(),
+        catalog.folded_head(),
         &counters,
         catalog.commits(),
         async |_| {
@@ -192,13 +192,13 @@ async fn a_planners_scan_events_and_its_landed_commit_share_one_transaction_id()
     let transaction_id = Mutex::new(None);
     commit_snapshot_preserving(
         &catalog.store(),
-        catalog.projections(),
+        catalog.folded_head(),
         &catalog.cache_counters(),
         catalog.commits(),
         async |attempt| {
             *transaction_id.lock().unwrap() = Some(attempt.transaction_id);
             let (writes, _) =
-                plan_expiry(attempt, catalog.projections(), &[seed.created.get()]).await?;
+                plan_expiry(attempt, catalog.folded_head(), &[seed.created.get()]).await?;
             Ok(writes)
         },
     )
@@ -221,13 +221,7 @@ async fn a_planners_scan_events_and_its_landed_commit_share_one_transaction_id()
         commit.get("snapshot"),
         Some(&seed.dropped.get().to_string())
     );
-    for phase in [
-        "plan_ms",
-        "land_ms",
-        "durable_ms",
-        "projection_ms",
-        "elapsed_ms",
-    ] {
+    for phase in ["plan_ms", "land_ms", "durable_ms", "fold_ms", "elapsed_ms"] {
         let value = commit
             .get(phase)
             .unwrap_or_else(|| panic!("missing {phase}: {commit:?}"));
@@ -257,7 +251,7 @@ async fn an_expiry_keeps_its_plan_while_a_writer_keeps_committing() {
         !planner
             .land_next(
                 &store,
-                catalog.projections(),
+                catalog.folded_head(),
                 &catalog.cache_counters(),
                 catalog.commits(),
             )
@@ -271,7 +265,7 @@ async fn an_expiry_keeps_its_plan_while_a_writer_keeps_committing() {
     planner
         .land(
             &store,
-            catalog.projections(),
+            catalog.folded_head(),
             &catalog.cache_counters(),
             catalog.commits(),
         )
@@ -322,7 +316,7 @@ async fn a_grouped_commit_cannot_hide_intervening_maintenance() {
         !planner
             .land_next(
                 &store,
-                catalog.projections(),
+                catalog.folded_head(),
                 &catalog.cache_counters(),
                 catalog.commits(),
             )
@@ -343,7 +337,7 @@ async fn a_grouped_commit_cannot_hide_intervening_maintenance() {
     catalog.commit_group(&[append, append]).await.unwrap();
     commit_snapshot_preserving(
         &catalog.store(),
-        catalog.projections(),
+        catalog.folded_head(),
         &catalog.cache_counters(),
         catalog.commits(),
         async |_| Ok(vec![scheduled(88)]),
@@ -354,7 +348,7 @@ async fn a_grouped_commit_cannot_hide_intervening_maintenance() {
     planner
         .land(
             &store,
-            catalog.projections(),
+            catalog.folded_head(),
             &catalog.cache_counters(),
             catalog.commits(),
         )
@@ -387,7 +381,7 @@ async fn an_expiry_keeps_its_plan_while_a_writer_deletes() {
         !planner
             .land_next(
                 &store,
-                catalog.projections(),
+                catalog.folded_head(),
                 &catalog.cache_counters(),
                 catalog.commits(),
             )
@@ -421,7 +415,7 @@ async fn an_expiry_keeps_its_plan_while_a_writer_deletes() {
     planner
         .land(
             &store,
-            catalog.projections(),
+            catalog.folded_head(),
             &catalog.cache_counters(),
             catalog.commits(),
         )
@@ -514,7 +508,7 @@ async fn an_expiry_above_the_commit_size_lands_in_several_commits_from_one_scan(
     planner
         .land(
             &catalog.store(),
-            catalog.projections(),
+            catalog.folded_head(),
             &catalog.cache_counters(),
             catalog.commits(),
         )
@@ -560,7 +554,7 @@ async fn a_schema_change_between_expiry_commits_replans_the_remainder() {
         !planner
             .land_next(
                 &store,
-                catalog.projections(),
+                catalog.folded_head(),
                 &catalog.cache_counters(),
                 catalog.commits(),
             )
@@ -572,7 +566,7 @@ async fn a_schema_change_between_expiry_commits_replans_the_remainder() {
         !planner
             .land_next(
                 &store,
-                catalog.projections(),
+                catalog.folded_head(),
                 &catalog.cache_counters(),
                 catalog.commits(),
             )
@@ -588,7 +582,7 @@ async fn a_schema_change_between_expiry_commits_replans_the_remainder() {
     planner
         .land(
             &store,
-            catalog.projections(),
+            catalog.folded_head(),
             &catalog.cache_counters(),
             catalog.commits(),
         )
@@ -626,7 +620,7 @@ async fn an_unheld_plan_above_the_commit_size_lands_in_several_commits() {
     planner
         .land(
             &catalog.store(),
-            catalog.projections(),
+            catalog.folded_head(),
             &catalog.cache_counters(),
             catalog.commits(),
         )

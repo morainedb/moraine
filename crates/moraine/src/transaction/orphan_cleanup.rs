@@ -103,7 +103,7 @@ impl Catalog {
 
         commit::submit_snapshot_preserving(
             &store,
-            self.projections(),
+            self.folded_head(),
             &counters,
             self.commits(),
             commit::SnapshotPreservingOptions::default(),

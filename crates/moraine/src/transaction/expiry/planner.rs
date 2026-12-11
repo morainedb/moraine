@@ -10,7 +10,7 @@ use super::{
 use crate::{
     MemoryReservation,
     cache::CacheCounters,
-    catalog::{Store, projection::ProjectionCache},
+    catalog::{Store, folded_head::FoldedHeadState},
     error::Result,
     store::{
         key::{CurrentKey, Key},
@@ -94,11 +94,11 @@ impl Planner {
     pub(crate) async fn land(
         &mut self,
         store: &Store,
-        projections: &Arc<std::sync::RwLock<ProjectionCache>>,
+        folded_head: &Arc<std::sync::RwLock<FoldedHeadState>>,
         memory: &CacheCounters,
         commits: &Arc<commit::Coalescer>,
     ) -> Result<ExpiryReport> {
-        while !self.land_next(store, projections, memory, commits).await? {}
+        while !self.land_next(store, folded_head, memory, commits).await? {}
         Ok(self.report.clone())
     }
 
@@ -106,12 +106,12 @@ impl Planner {
     pub(crate) async fn land_next(
         &mut self,
         store: &Store,
-        projections: &Arc<std::sync::RwLock<ProjectionCache>>,
+        folded_head: &Arc<std::sync::RwLock<FoldedHeadState>>,
         memory: &CacheCounters,
         commits: &Arc<commit::Coalescer>,
     ) -> Result<bool> {
-        commit::commit_snapshot_preserving(store, projections, memory, commits, async |attempt| {
-            self.slice(attempt, projections).await
+        commit::commit_snapshot_preserving(store, folded_head, memory, commits, async |attempt| {
+            self.slice(attempt, folded_head).await
         })
         .await?;
         match (self.landing.take(), self.plan.as_mut()) {
@@ -131,7 +131,7 @@ impl Planner {
     pub(crate) fn slice<'a>(
         &'a mut self,
         attempt: &'a SnapshotPreservingAttempt<'a>,
-        projections: &'a std::sync::RwLock<ProjectionCache>,
+        folded_head: &'a std::sync::RwLock<FoldedHeadState>,
     ) -> impl Future<Output = Result<Vec<StagedWrite>>> + 'a {
         Box::pin(async move {
             #[cfg(test)]
@@ -148,7 +148,7 @@ impl Planner {
                 let (mut writes, report) = if self.snapshots.is_empty() {
                     (Vec::new(), ExpiryReport::default())
                 } else {
-                    plan_expiry(attempt, projections, &self.snapshots).await?
+                    plan_expiry(attempt, folded_head, &self.snapshots).await?
                 };
                 writes.extend(schedule_removal(&self.files));
                 self.report.removed_mappings.extend(report.removed_mappings);

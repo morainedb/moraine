@@ -3867,14 +3867,14 @@ async fn the_migration_marker_refuses_a_commit_with_a_warm_cache() {
 #[tokio::test]
 async fn the_migration_check_is_skipped_at_a_head_already_found_clear() {
     let (catalog, _) = seeded_catalog(1).await;
-    let projections = catalog.projections();
+    let folded_head = catalog.folded_head();
 
     let db_tx = catalog.begin_write_tx().unwrap();
     let head = read_head_value(ReadHandle::Tx(&db_tx)).await.unwrap();
-    refuse_mid_migration_at(ReadHandle::Tx(&db_tx), projections, &head)
+    refuse_mid_migration_at(ReadHandle::Tx(&db_tx), folded_head, &head)
         .await
         .unwrap();
-    assert!(migration_clear_at(projections, &head));
+    assert!(migration_clear_at(folded_head, &head));
     drop(db_tx);
 
     // Planted behind the stamp's back: same head, marker present.
@@ -3891,7 +3891,7 @@ async fn the_migration_check_is_skipped_at_a_head_already_found_clear() {
     catalog.commit_write_tx(tx).await.unwrap();
 
     let db_tx = catalog.begin_write_tx().unwrap();
-    let served = refuse_mid_migration_at(ReadHandle::Tx(&db_tx), projections, &head).await;
+    let served = refuse_mid_migration_at(ReadHandle::Tx(&db_tx), folded_head, &head).await;
     assert!(served.is_ok(), "the stamp answered without reading");
 
     // The same handle at any other head reads, and finds it.
@@ -3899,7 +3899,7 @@ async fn the_migration_check_is_skipped_at_a_head_already_found_clear() {
         snapshot_id: head.snapshot_id,
         batch_seq: head.batch_seq + 1,
     };
-    let err = refuse_mid_migration_at(ReadHandle::Tx(&db_tx), projections, &moved)
+    let err = refuse_mid_migration_at(ReadHandle::Tx(&db_tx), folded_head, &moved)
         .await
         .err()
         .unwrap();
@@ -3973,7 +3973,7 @@ async fn a_migration_start_moves_the_head() {
 #[tokio::test]
 async fn a_landed_commit_stamps_its_own_head_clear() {
     let (catalog, _) = seeded_catalog(1).await;
-    let projections = catalog.projections();
+    let folded_head = catalog.folded_head();
 
     catalog
         .commit_materialized(|tx| tx.create_schema("after").map(|_| ()))
@@ -3985,7 +3985,7 @@ async fn a_landed_commit_stamps_its_own_head_clear() {
     drop(db_tx);
 
     assert!(
-        migration_clear_at(projections, &head),
+        migration_clear_at(folded_head, &head),
         "the commit's own head should need no re-read"
     );
     catalog.close().await.unwrap();
@@ -4613,7 +4613,7 @@ async fn a_commit_landing_after_an_attempts_materialization_is_always_detected()
 
     // The attempt opens and reads its premises.
     let attempt = catalog.begin_write_tx().unwrap();
-    let base = head_view_for(ReadHandle::Tx(&attempt), catalog.projections())
+    let base = head_view_for(ReadHandle::Tx(&attempt), catalog.folded_head())
         .await
         .unwrap();
     let head_before = base.snapshot.snapshot_id;
@@ -4629,7 +4629,7 @@ async fn a_commit_landing_after_an_attempts_materialization_is_always_detected()
         .await
         .unwrap();
 
-    let reread = head_view_for(ReadHandle::Tx(&attempt), catalog.projections())
+    let reread = head_view_for(ReadHandle::Tx(&attempt), catalog.folded_head())
         .await
         .unwrap();
     assert_eq!(
@@ -4657,7 +4657,7 @@ async fn a_commit_landing_after_an_attempts_materialization_is_always_detected()
         &staged,
         staged_bytes,
         Landing {
-            projections: catalog.projections(),
+            folded_head: catalog.folded_head(),
             log: None,
         },
         &CommitDurability::OnFlushInterval,
@@ -4674,7 +4674,7 @@ async fn a_commit_landing_after_an_attempts_materialization_is_always_detected()
     // And a fresh attempt does see it, so the loss is the only outcome the
     // interleaving admits — not a permanent wedge.
     let retry = catalog.begin_write_tx().unwrap();
-    let fresh = head_view_for(ReadHandle::Tx(&retry), catalog.projections())
+    let fresh = head_view_for(ReadHandle::Tx(&retry), catalog.folded_head())
         .await
         .unwrap();
     assert_eq!(fresh.snapshot.snapshot_id, head_before + 1);
@@ -4851,7 +4851,7 @@ async fn a_read_only_pass_that_straddles_a_commit_is_discarded_and_re_run() {
 async fn catalog_with_a_reclaimed_snapshot() -> (
     Store,
     Db,
-    Arc<std::sync::RwLock<ProjectionCache>>,
+    Arc<std::sync::RwLock<FoldedHeadState>>,
     Arc<Coalescer>,
 ) {
     let object_store: Arc<InMemory> = Arc::new(InMemory::new());
@@ -4865,9 +4865,9 @@ async fn catalog_with_a_reclaimed_snapshot() -> (
     )
     .await
     .unwrap();
-    let projections = Arc::new(std::sync::RwLock::new(ProjectionCache::empty()));
+    let folded_head = Arc::new(std::sync::RwLock::new(FoldedHeadState::empty()));
     let coalescer = Arc::new(Coalescer::new(
-        Arc::clone(&projections),
+        Arc::clone(&folded_head),
         CommitDurability::OnFlushInterval,
         None,
     ));
@@ -4892,7 +4892,7 @@ async fn catalog_with_a_reclaimed_snapshot() -> (
         .unwrap();
     tx.commit().await.unwrap();
 
-    (store, db, projections, coalescer)
+    (store, db, folded_head, coalescer)
 }
 
 /// A retry whose base predates a concurrent expiry classifies against a
@@ -4903,7 +4903,7 @@ async fn catalog_with_a_reclaimed_snapshot() -> (
 /// damaged store.
 #[tokio::test]
 async fn a_retry_across_a_reclaimed_snapshot_conflicts_rather_than_corrupting() {
-    let (store, db, _projections, _coalescer) = catalog_with_a_reclaimed_snapshot().await;
+    let (store, db, _folded_head, _coalescer) = catalog_with_a_reclaimed_snapshot().await;
 
     // What a losing attempt that read head 1 classifies: everything that
     // landed above it, reclaimed record included.
@@ -4987,8 +4987,8 @@ async fn a_mixed_delete_commit_classifies_at_table_grain_from_its_record() {
 /// materialization resolves head, and head is not what expiry reclaimed.
 #[tokio::test]
 async fn a_verb_commit_rematerializes_over_a_reclaimed_snapshot() {
-    let (store, db, projections, coalescer) = catalog_with_a_reclaimed_snapshot().await;
-    invalidate_head_view(&projections);
+    let (store, db, folded_head, coalescer) = catalog_with_a_reclaimed_snapshot().await;
+    invalidate_head_view(&folded_head);
 
     commit_cycle(
         &store,
@@ -5119,7 +5119,7 @@ async fn a_staged_batch_reports_the_bytes_it_holds() {
     let db_tx = Arc::new(CommitSession::folder(catalog.begin_write_tx().unwrap()));
     let prepared = prepare_and_stage(
         &db_tx,
-        catalog.projections(),
+        catalog.folded_head(),
         &|tx: &mut Transaction| tx.create_index(table, &def, &entries).map(|_| ()),
         &base,
     )

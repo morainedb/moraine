@@ -17,11 +17,11 @@ async fn expire(catalog: &Catalog, snapshots: &[SnapshotId]) -> Result<ExpiryRep
     let report = Mutex::new(ExpiryReport::default());
     commit::commit_snapshot_preserving(
         &catalog.store(),
-        catalog.projections(),
+        catalog.folded_head(),
         &catalog.cache_counters(),
         catalog.commits(),
         async |attempt| {
-            let (writes, planned) = plan_expiry(attempt, catalog.projections(), &ids).await?;
+            let (writes, planned) = plan_expiry(attempt, catalog.folded_head(), &ids).await?;
             *report.lock().unwrap() = planned;
             Ok(writes)
         },
@@ -35,7 +35,7 @@ async fn expire(catalog: &Catalog, snapshots: &[SnapshotId]) -> Result<ExpiryRep
 async fn land(catalog: &Catalog, writes: Vec<StagedWrite>) -> SnapshotId {
     commit::commit_snapshot_preserving(
         &catalog.store(),
-        catalog.projections(),
+        catalog.folded_head(),
         &catalog.cache_counters(),
         catalog.commits(),
         async |_| Ok(writes.clone()),

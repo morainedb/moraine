@@ -44,7 +44,7 @@ Ranges may overlap. A point lookup collects every chunk whose range holds
 the target and does not stop at the first match. Coverage is judged by
 chunk identity, never by the set of range ends. The walk is bounded by the
 widest chunk the table is known to hold: a chunk holding row `t` ends at or
-before `t + W`. `W` is memoized per table in the projection cache
+before `t + W`. `W` is memoized per table in the folded head state
 (`inline_chunk_width`), raised when a chunk is staged and again by any walk
 that verifies the directory, and never lowered. An unknown `W` bounds
 nothing and the walk runs to the end of the directory.

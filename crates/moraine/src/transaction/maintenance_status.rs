@@ -133,7 +133,7 @@ pub(crate) async fn record(catalog: &Catalog, mut pass: MaintenanceStatusPass) -
 
     commit::submit_snapshot_preserving(
         &store,
-        catalog.projections(),
+        catalog.folded_head(),
         &counters,
         catalog.commits(),
         commit::SnapshotPreservingOptions::default(),

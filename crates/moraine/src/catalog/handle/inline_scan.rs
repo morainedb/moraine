@@ -13,12 +13,11 @@ use futures::{StreamExt, TryStreamExt, stream};
 use super::{ReadOnlyCatalog, backfill};
 use crate::{
     catalog::{
-        RecentRow, SnapshotId, TableId,
+        RecentRow, SnapshotId, TableId, folded_head,
         inline::{
             InlineBodies, InlineRow, InlineScanKind, materialize_inline_rows,
             materialize_locator_rows,
         },
-        projection,
     },
     error::{Error, Result},
     store::{
@@ -203,7 +202,7 @@ impl ReadOnlyCatalog {
         handle: ReadHandle<'_>,
         table: TableId,
     ) -> Result<(InlineRowSource, Vec<InlineRow>)> {
-        if projection::inline_directory_complete(&self.projections, table.get()) {
+        if folded_head::inline_directory_complete(&self.folded_head, table.get()) {
             let (locators, tombstones) = futures::try_join!(
                 store_inline::scan_inline_chunk_locators(handle, table.get()),
                 store_inline::scan_inline_deletes(handle, table.get()),
@@ -237,7 +236,7 @@ impl ReadOnlyCatalog {
         handle: ReadHandle<'_>,
         table: TableId,
     ) -> Result<Vec<store_inline::InlineChunkLocator>> {
-        if projection::inline_directory_complete(&self.projections, table.get()) {
+        if folded_head::inline_directory_complete(&self.folded_head, table.get()) {
             return store_inline::scan_inline_chunk_locators(handle, table.get()).await;
         }
 
@@ -454,11 +453,11 @@ impl ReadOnlyCatalog {
             .map(|locator| locator.row_id_end() - locator.row_id_start())
             .max()
         {
-            projection::note_inline_chunk_width(&self.projections, table.get(), widest);
+            folded_head::note_inline_chunk_width(&self.folded_head, table.get(), widest);
         }
 
         if !handle.is_isolated()
-            || projection::format_floor(&self.projections)
+            || folded_head::format_floor(&self.folded_head)
                 < commit::FORMAT_WITH_INLINE_CHUNK_DIRECTORY
         {
             return Ok(());
@@ -475,7 +474,7 @@ impl ReadOnlyCatalog {
         let walked: BTreeSet<InlineOperation> =
             chunks.iter().map(|locator| locator.operation()).collect();
         if walked == directory {
-            projection::note_inline_directory_complete(&self.projections, table.get());
+            folded_head::note_inline_directory_complete(&self.folded_head, table.get());
         }
 
         Ok(())

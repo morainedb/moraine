@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use object_store::memory::InMemory;
 
 use crate::{
-    catalog::{Catalog, CatalogOptions, ColumnDef, InlineChunk, TableId, projection},
+    catalog::{Catalog, CatalogOptions, ColumnDef, InlineChunk, TableId, folded_head},
     store::{
         key::{InlineKey, InlineOperation, Key},
         proto, value,
@@ -125,7 +125,7 @@ async fn recent_rows_serves_from_a_directory_verified_complete() {
     let rows = catalog.recent_rows(table).await.unwrap();
     assert_eq!(rows.len(), 2);
     assert!(
-        projection::inline_directory_complete(catalog.projections(), table.get()),
+        folded_head::inline_directory_complete(catalog.folded_head(), table.get()),
         "the first walk must verify and remember a complete directory"
     );
 
@@ -219,7 +219,7 @@ async fn two_chunks_ending_at_one_row_id_keep_both_locators() {
     // named, so the directory is complete rather than merely declining to
     // claim completeness.
     assert!(
-        projection::inline_directory_complete(catalog.projections(), table.get()),
+        folded_head::inline_directory_complete(catalog.folded_head(), table.get()),
         "both chunks must keep their own locator"
     );
 
@@ -261,7 +261,7 @@ async fn recent_rows_reads_only_the_chunks_live_rows_reference() {
     let rows = catalog.recent_rows(table).await.unwrap();
     assert_eq!(rows.len(), 2, "chunk-a's rows are tombstoned");
     assert!(
-        projection::inline_directory_complete(catalog.projections(), table.get()),
+        folded_head::inline_directory_complete(catalog.folded_head(), table.get()),
         "the first walk must verify and remember a complete directory"
     );
 
@@ -335,7 +335,7 @@ async fn index_queries_observe_later_commits_without_retaining_views() {
     catalog.commit_write_tx(transaction).await.unwrap();
 
     for operation in 0..4 {
-        projection::invalidate_current_state(catalog.projections());
+        folded_head::invalidate_current_state(catalog.folded_head());
         for _ in 0..2 {
             let rows = match operation {
                 0 => catalog
@@ -382,7 +382,7 @@ async fn index_queries_observe_later_commits_without_retaining_views() {
 #[tokio::test]
 async fn a_late_read_view_cannot_replace_a_committed_view() {
     let catalog = open().await;
-    let epoch = projection::cache_epoch(catalog.projections());
+    let epoch = folded_head::epoch(catalog.folded_head());
     let session = catalog.begin_read().await.unwrap();
     let old = catalog.load_head_view(session.handle()).await.unwrap();
 

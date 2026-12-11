@@ -1,5 +1,5 @@
-//! Small format and inline-directory state. Catalog records are
-//! operation-owned.
+//! What a handle has folded forward with the head: small format and
+//! inline-directory state. Catalog records are operation-owned.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -135,14 +135,14 @@ pub(crate) fn view_head(view: &CatalogSnapshot) -> HeadValue {
     }
 }
 
-/// Folds a just-committed batch into the shared cache. A poisoned lock is
+/// Folds a just-committed batch into the state. A poisoned lock is
 /// recovered: the fold cannot panic, so its state is never half-applied.
 pub(crate) fn fold_committed_batch(
-    cache: &std::sync::RwLock<ProjectionCache>,
+    folded_head: &std::sync::RwLock<FoldedHeadState>,
     writes: &[StagedWrite],
     new_head: u64,
 ) {
-    cache
+    folded_head
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .apply_batch(writes, new_head);
@@ -150,24 +150,24 @@ pub(crate) fn fold_committed_batch(
 
 /// The install epoch to capture before reading the store.
 #[cfg(test)]
-pub(crate) fn cache_epoch(cache: &std::sync::RwLock<ProjectionCache>) -> u64 {
-    cache
+pub(crate) fn epoch(folded_head: &std::sync::RwLock<FoldedHeadState>) -> u64 {
+    folded_head
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .epoch()
 }
 
 /// The highest store format version this handle has observed.
-pub(crate) fn format_floor(cache: &std::sync::RwLock<ProjectionCache>) -> u64 {
-    cache
+pub(crate) fn format_floor(folded_head: &std::sync::RwLock<FoldedHeadState>) -> u64 {
+    folded_head
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .format_floor()
 }
 
 /// Records a format version read from the store.
-pub(crate) fn raise_format_floor(cache: &std::sync::RwLock<ProjectionCache>, observed: u64) {
-    cache
+pub(crate) fn raise_format_floor(folded_head: &std::sync::RwLock<FoldedHeadState>, observed: u64) {
+    folded_head
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .raise_format_floor(observed);
@@ -175,18 +175,21 @@ pub(crate) fn raise_format_floor(cache: &std::sync::RwLock<ProjectionCache>, obs
 
 /// Whether the migration marker was already found absent at `head`.
 pub(crate) fn migration_clear_at(
-    cache: &std::sync::RwLock<ProjectionCache>,
+    folded_head: &std::sync::RwLock<FoldedHeadState>,
     head: &HeadValue,
 ) -> bool {
-    cache
+    folded_head
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .migration_clear_at(head)
 }
 
 /// Records the migration marker as absent at `head`.
-pub(crate) fn note_migration_clear(cache: &std::sync::RwLock<ProjectionCache>, head: HeadValue) {
-    cache
+pub(crate) fn note_migration_clear(
+    folded_head: &std::sync::RwLock<FoldedHeadState>,
+    head: HeadValue,
+) {
+    folded_head
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .note_migration_clear(head);
@@ -199,11 +202,11 @@ pub(crate) fn note_migration_clear(cache: &std::sync::RwLock<ProjectionCache>, h
 /// `table_id`'s live chunk locators, folded forward to `head`, or `None`
 /// when no set stands there and the store has to be scanned.
 pub(crate) fn folded_inline_locators(
-    cache: &std::sync::RwLock<ProjectionCache>,
+    folded_head: &std::sync::RwLock<FoldedHeadState>,
     table_id: u64,
     head: &HeadValue,
 ) -> Option<imbl::OrdMap<InlineOperation, InlineChunkLocator>> {
-    cache
+    folded_head
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .folded_inline_locators(table_id, head)
@@ -211,22 +214,22 @@ pub(crate) fn folded_inline_locators(
 
 /// Holds a scanned locator set so later batches fold it forward.
 pub(crate) fn seed_inline_locators(
-    cache: &std::sync::RwLock<ProjectionCache>,
+    folded_head: &std::sync::RwLock<FoldedHeadState>,
     table_id: u64,
     head: &HeadValue,
     locators: imbl::OrdMap<InlineOperation, InlineChunkLocator>,
 ) {
-    cache
+    folded_head
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .seed_inline_locators(table_id, head, locators);
 }
 
 pub(crate) fn inline_directory_complete(
-    cache: &std::sync::RwLock<ProjectionCache>,
+    folded_head: &std::sync::RwLock<FoldedHeadState>,
     table_id: u64,
 ) -> bool {
-    cache
+    folded_head
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .inline_directory_complete(table_id)
@@ -236,10 +239,10 @@ pub(crate) fn inline_directory_complete(
 /// on `row_id_end - row_id_start`. `None` means unknown, which bounds
 /// nothing.
 pub(crate) fn inline_chunk_width(
-    cache: &std::sync::RwLock<ProjectionCache>,
+    folded_head: &std::sync::RwLock<FoldedHeadState>,
     table_id: u64,
 ) -> Option<u64> {
-    cache
+    folded_head
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .inline_chunk_width(table_id)
@@ -247,11 +250,11 @@ pub(crate) fn inline_chunk_width(
 
 /// Raises `table_id`'s known widest chunk to at least `width`.
 pub(crate) fn note_inline_chunk_width(
-    cache: &std::sync::RwLock<ProjectionCache>,
+    folded_head: &std::sync::RwLock<FoldedHeadState>,
     table_id: u64,
     width: u64,
 ) {
-    cache
+    folded_head
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .note_inline_chunk_width(table_id, width);
@@ -259,26 +262,26 @@ pub(crate) fn note_inline_chunk_width(
 
 /// Records `table_id`'s inline chunk-range directory as verified complete.
 pub(crate) fn note_inline_directory_complete(
-    cache: &std::sync::RwLock<ProjectionCache>,
+    folded_head: &std::sync::RwLock<FoldedHeadState>,
     table_id: u64,
 ) {
-    cache
+    folded_head
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .note_inline_directory_complete(table_id);
 }
 
-pub(crate) fn invalidate_head_view(cache: &std::sync::RwLock<ProjectionCache>) {
-    cache
+pub(crate) fn invalidate_head_view(folded_head: &std::sync::RwLock<FoldedHeadState>) {
+    folded_head
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clear_head_view();
 }
 
-/// Drops every projection over the `current` half, for a write that removed
+/// Drops what is folded over the `current` half, for a write that removed
 /// records without going through the commit protocol.
-pub(crate) fn invalidate_current_state(cache: &std::sync::RwLock<ProjectionCache>) {
-    cache
+pub(crate) fn invalidate_current_state(folded_head: &std::sync::RwLock<FoldedHeadState>) {
+    folded_head
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clear_current_state();
@@ -286,7 +289,7 @@ pub(crate) fn invalidate_current_state(cache: &std::sync::RwLock<ProjectionCache
 
 /// Format observations and inline lookup bounds shared by a handle.
 #[derive(Default)]
-pub(crate) struct ProjectionCache {
+pub(crate) struct FoldedHeadState {
     folded_head: Option<HeadValue>,
     format_floor: u64,
     migration_clear: Option<HeadValue>,
@@ -295,7 +298,7 @@ pub(crate) struct ProjectionCache {
     inline_chunk_width: BTreeMap<u64, u64>,
     epoch: u64,
 }
-impl ProjectionCache {
+impl FoldedHeadState {
     pub(crate) fn empty() -> Self {
         Self::default()
     }
