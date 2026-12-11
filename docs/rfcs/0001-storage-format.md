@@ -506,3 +506,15 @@ deployment drains readers across the flip or accepts the unavailability.
   maintained too, and leaves correctness resting on two counters agreeing
   across registration, expiry, and maintenance, where a sentinel key rests on
   the write that creates it.
+- **A presence tag inside the ordered key instead of its own kind.** One
+  reserved leading byte per bound, as `gluesql_core`'s key codec spends on
+  `VALUE`/`NONE`, would place an unkeyable bound inside the range a side
+  already scans, saving an iterator per side. It cannot be one value: the low
+  side needs an absent bound to sort first and the high side needs it to sort
+  last, so the same fact is written one way under `bound/low` and the opposite
+  under `bound/high`. A write that takes the wrong polarity lands the entry
+  outside the range meant to pick it up, which is the silent row loss the
+  totality invariant exists to prevent, and the key bytes look valid either
+  way. A separate kind has no polarity to get wrong, and the decoder rejects
+  an unkeyed key read as an ordered bound where a tag would yield a plausible
+  value.
