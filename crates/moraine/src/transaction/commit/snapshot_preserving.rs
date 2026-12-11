@@ -12,12 +12,13 @@ use super::{
     stage_writes_on, submit_batch,
 };
 use crate::{
+    cache::CacheCounters,
     catalog::{
         CatalogSnapshot, Store,
         projection::{ProjectionCache, invalidate_head_view},
     },
     error::{Error, Result},
-    store::{StagedBytes, cache::CacheCounters},
+    store::StagedBytes,
     telemetry::{milliseconds, reporting_phase},
     transaction::session::CommitSession,
 };

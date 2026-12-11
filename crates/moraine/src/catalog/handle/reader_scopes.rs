@@ -12,8 +12,8 @@ use tokio::{sync::Mutex, time::Instant};
 use super::{CatalogOptions, commit_log_provider};
 use crate::{
     Error, Result,
+    cache::CacheCounters,
     store::{
-        cache::CacheCounters,
         checkpoint::CheckpointReader,
         open::{READ_WINDOW, StoreBuilder},
         retry,

@@ -20,7 +20,7 @@ pub(super) mod inline;
 
 use directories::{Directories, Directory};
 
-use crate::store::cache::retention::Shared;
+use crate::cache::budget::Shared;
 
 #[cfg_attr(test, derive(Default))]
 pub(super) struct RowLookupCache {

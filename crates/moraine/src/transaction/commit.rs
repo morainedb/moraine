@@ -23,6 +23,7 @@ mod pacer;
 pub(crate) use pacer::FlushPacer;
 
 use crate::{
+    cache::CacheCounters,
     catalog::{
         CatalogSnapshot, SnapshotId, Store, Timestamp,
         projection::{
@@ -37,7 +38,6 @@ use crate::{
     error::{Error, Result},
     store::{
         StagedBytes,
-        cache::CacheCounters,
         handle::{ReadHandle, ScanOrder, ScanShape},
         key::{self, EntityKey, Key, SysKey},
         open::StoreBuilder,
@@ -1378,7 +1378,7 @@ where
 /// its index entries.
 pub(crate) struct RequestContext {
     /// Receives the landed commit's size.
-    pub(crate) counters: Arc<crate::store::cache::CacheCounters>,
+    pub(crate) counters: Arc<crate::cache::CacheCounters>,
     /// Derives index entries and collects deferred indexes for the receipt.
     pub(crate) derive: DeriveContext,
 }

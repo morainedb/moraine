@@ -11,7 +11,7 @@ use lru_slab::LruSlab;
 
 use crate::{
     TableId,
-    store::cache::retention::{Budget, Charge, Shared},
+    cache::budget::{Budget, Charge, Shared},
 };
 
 struct Entry<K, V> {
@@ -73,7 +73,7 @@ impl<K: Eq + Hash, V> RevisionMemo<K, V> {
     }
 
     pub(super) fn shared(capacity: usize, max_entries: usize) -> Self {
-        Self::with_budget(capacity, max_entries, crate::store::cache::lookup_budget())
+        Self::with_budget(capacity, max_entries, crate::cache::lookup_budget())
     }
 
     pub(super) fn with_budget(capacity: usize, max_entries: usize, budget: Arc<Budget>) -> Self {

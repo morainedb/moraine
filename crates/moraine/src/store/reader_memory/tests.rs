@@ -8,7 +8,7 @@ use slatedb::{
 };
 
 use super::*;
-use crate::{MemoryReservation, store::cache::retention::Budget};
+use crate::{MemoryReservation, cache::budget::Budget};
 
 #[tokio::test]
 async fn overlapping_wal_readers_share_admission_and_release_it_with_rows() {

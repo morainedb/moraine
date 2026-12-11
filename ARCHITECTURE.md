@@ -50,7 +50,8 @@ consumer of it.
 | `lib.rs` | Crate docs and re-exports. No logic. |
 | `error.rs` | One `Error` enum, one variant per failure domain. |
 | `catalog` | The DuckLake domain: snapshots, schemas, tables, data-file metadata, read scopes, maintenance verbs. Holds the store handle but knows no keys or values. |
-| `store` | The SlateDB layer: key layout, value codecs, opening, caching, checkpoints. Knows nothing about DuckLake. |
+| `store` | The SlateDB layer: key layout, value codecs, opening, the per-store block cache, checkpoints. Knows nothing about DuckLake. |
+| `cache` | What every cache shares: the process memory budget, its shares, the sizing the first attach settles, and the tallies read back. |
 | `transaction` | The commit protocol. Turns a catalog transaction into one atomic SlateDB write. Bridges `catalog` and `store`. |
 | `data_file` | The only module that reads Parquet: scoped reads of registered files. |
 | `commit_log` | The boundary an external commit log plugs into. |

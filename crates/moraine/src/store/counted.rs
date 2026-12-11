@@ -11,7 +11,7 @@ use object_store::{
     PutMultipartOptions, PutOptions, PutPayload, PutResult, path::Path,
 };
 
-use super::cache::{CacheCounters, RequestOp, RequestStore};
+use crate::cache::{CacheCounters, RequestOp, RequestStore};
 
 /// Wraps a store so every request is tallied, with its duration, under
 /// `store`'s columns, exactly as SlateDB tallies the requests it makes
@@ -170,7 +170,7 @@ mod tests {
     use object_store::{ObjectStoreExt, memory::InMemory};
 
     use super::*;
-    use crate::store::cache::store_counters;
+    use crate::cache::store_counters;
 
     /// Every request kind lands in the column SlateDB would put it in,
     /// misses included, and listings carry no duration.

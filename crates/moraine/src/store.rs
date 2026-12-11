@@ -3,7 +3,7 @@
 //! Knows nothing about DuckLake semantics.
 
 pub(crate) mod batch;
-pub(crate) mod cache;
+pub(crate) mod block_cache;
 pub(crate) mod cache_identity;
 pub(crate) mod census;
 pub(crate) mod checkpoint;

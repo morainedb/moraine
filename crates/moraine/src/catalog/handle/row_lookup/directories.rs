@@ -9,8 +9,8 @@ use std::{
 };
 
 use crate::{
+    cache::budget::{Budget, Charge, Shared, hash_bytes},
     catalog::TableId,
-    store::cache::retention::{Budget, Charge, Shared, hash_bytes},
 };
 
 /// Table directories kept per source kind.
@@ -51,7 +51,7 @@ impl<T: Directory> Directories<T> {
     }
 
     pub(super) fn shared() -> Self {
-        Self::with_budget(DIRECTORY_BYTES, crate::store::cache::lookup_budget())
+        Self::with_budget(DIRECTORY_BYTES, crate::cache::lookup_budget())
     }
 
     fn with_budget(capacity: u64, budget: Arc<Budget>) -> Self {
@@ -147,8 +147,8 @@ mod tests {
         DIRECTORY_CAPACITY, Directories,
     };
     use crate::{
+        cache::budget::{Budget, Shared},
         catalog::TableId,
-        store::cache::retention::{Budget, Shared},
     };
 
     impl super::Directory for u64 {

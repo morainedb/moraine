@@ -13,7 +13,7 @@ use futures::{StreamExt, stream};
 pub use scan::LocatedRowScan;
 use tracing::debug;
 
-use crate::store::cache::retention::{Shared, hash_bytes};
+use crate::cache::budget::{Shared, hash_bytes};
 
 /// File positions a caller treats as deleted on top of the snapshot's own
 /// delete files, such as a transaction's uncommitted deletions.

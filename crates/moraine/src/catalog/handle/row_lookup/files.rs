@@ -15,16 +15,14 @@ use tracing::{debug, warn};
 
 use super::{FileDirectory, Intervals};
 use crate::{
+    cache::budget::Shared,
     catalog::{
         CatalogSnapshot, DataFileId, DataFileInfo, ReadOnlyCatalog, TableId,
         snapshot::data_file_info,
     },
     data_file::{DataStore, FileSummary},
     error::Result,
-    store::{
-        cache::retention::Shared,
-        proto::{DataFileValue, FileColumnStatsValue},
-    },
+    store::proto::{DataFileValue, FileColumnStatsValue},
 };
 
 mod paging;
