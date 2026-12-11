@@ -375,12 +375,13 @@ wrote.
 
 **The catalog cache.** One foyer cache holds every decoded result a statement
 looks up again: a table's row and inline directories, index probes, located
-rows, positioned files, a table's inlined deletions, and a table's file list.
-It takes the lookup allowance as its capacity and evicts by least recent use
-across all seven kinds, so an idle kind's bytes are available to a busy one.
-Every entry but a directory and a file list is keyed by the store revision it
-was read at, so a commit retires it, and every entry is keyed by the catalog
-that put it, so two handles on one store never read each other's results.
+rows, positioned files, a table's inlined deletions, a table's file list, and
+the files a predicate admits. It takes the lookup allowance as its capacity
+and evicts by least recent use across all eight kinds, so an idle kind's bytes
+are available to a busy one. Every entry but a directory and a file list is
+keyed by the store revision it was read at, so a commit retires it, and every
+entry is keyed by the catalog that put it, so two handles on one store never
+read each other's results.
 
 **A table's file list.** One entry per table and record kind — data files,
 delete files, file column stats — holding every record of that kind the table
@@ -409,8 +410,9 @@ equal values, and neither sees a wrong one.
 
 A value heavier than its kind allows is served to its query and not retained:
 64 MiB for a directory or a file list, 32 MiB for a deletion ledger, 8 MiB for
-a probe, located rows, or positioned files, and in every case no more than the
-whole allowance, which a small budget puts below all three. A scan filling a
+a probe, located rows, positioned files, or an admitted file set, and in every
+case no more than the whole allowance, which a small budget puts below all
+three. A scan filling a
 list stops collecting once it passes that bound and reads the store out as it
 would have anyway, and what it holds instead is the finding that the table has
 more records than fit: a later scan reads the store out without paying to
@@ -619,10 +621,18 @@ predicate over 20,000 files reads 8 entries one way and 19,992 the other.
 
 The set holds its file ids under working memory while it is built, and is held
 in the catalog cache against the read revision, table, and canonical ranges
-that produced it. Reading one table's file list opens a scan for the records
-and one for the statistics, and a repeated query opens the same pair again;
-all of them share one set, so the entries behind a range are read once. A
-commit moves the revision, which retires the set rather than invalidating it.
+that produced it, charged for those ranges as well as the ids it kept: a bound
+runs to the canonical key limit, and a predicate names as many columns as the
+scan filters on. Reading one table's file list
+opens a scan for the records and one for the statistics, and a repeated query
+opens the same pair again; all of them share one set, so the entries behind a
+range are read once. A commit moves the revision, which retires the set rather
+than invalidating it.
+
+A predicate that narrows nothing is held nowhere. Every column it names was
+passed over, so it read no entry to narrow from and the next scan reaches the
+same finding without one; an entry for it would hold an answer that costs
+nothing to reach.
 
 A metadata cursor opened with a set of per-column ranges skips the records of
 those files by key, before reserving memory for a value or decoding one. Only

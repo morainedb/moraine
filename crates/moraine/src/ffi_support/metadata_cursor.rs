@@ -175,11 +175,14 @@ async fn admitted_files(
         let pruned = pruned_files(handle.borrow(), table_id, &probe).await?;
         #[cfg(test)]
         scope.tally_bound_index_scan();
+        // A predicate that narrowed nothing read no bound entry to narrow
+        // from, so an entry holding that finding would cost the cache a
+        // slot for an answer the next scan reaches without a read.
+        if !pruned.prunes() {
+            return Ok(None);
+        }
         scope.install_pruning(revision, table, probe, pruned)
     };
-    if !pruned.prunes() {
-        return Ok(None);
-    }
     scope.record_files_admitted(u64::try_from(pruned.admitted()).unwrap_or(u64::MAX));
     Ok(Some(pruned))
 }
@@ -1229,6 +1232,89 @@ mod tests {
         assert_eq!(catalog.bound_index_scans(), scans + 1);
         assert_eq!(catalog.cache_tally().files_admitted, admitted + 2);
         catalog.close().await.unwrap();
+    }
+
+    /// A held pruning is charged for the probe keying it, not for the file
+    /// set alone: a long bound holds bytes the set does not measure.
+    #[tokio::test]
+    async fn a_held_pruning_is_charged_for_the_probe_keying_it() {
+        /// Under the canonical key limit, which refuses a longer bound and
+        /// leaves that side unbounded.
+        const BOUND_BYTES: usize = 512;
+
+        let catalog = Catalog::open(
+            Arc::new(object_store::memory::InMemory::new()),
+            CatalogOptions::default(),
+        )
+        .await
+        .unwrap();
+        let (table, column, file) = seed_typed_column(&catalog, "VARCHAR", "a", "z").await;
+        let range = |lower: String| ColumnRange {
+            column_id: column,
+            column_type: "VARCHAR".into(),
+            lower: Some(lower),
+            upper: Some("c".into()),
+        };
+
+        // Both scans admit the one file, so the sets they hold weigh the
+        // same and the difference is the probe.
+        assert_eq!(files_read(&catalog, table, range("b".into())).await, [file]);
+        let short = catalog.projection_bytes();
+        assert_eq!(
+            files_read(&catalog, table, range("b".repeat(BOUND_BYTES))).await,
+            [file]
+        );
+
+        assert!(
+            catalog.projection_bytes() >= short + BOUND_BYTES as u64,
+            "a probe's bounds are charged to the entry they key"
+        );
+        catalog.close().await.unwrap();
+    }
+
+    /// A predicate that narrows nothing is held nowhere: it read no bound
+    /// entry to narrow from, and a later scan reaches the same finding
+    /// without one.
+    #[tokio::test]
+    async fn a_predicate_that_narrows_nothing_is_not_held() {
+        let catalog = Catalog::open(
+            Arc::new(object_store::memory::InMemory::new()),
+            CatalogOptions::default(),
+        )
+        .await
+        .unwrap();
+        let (table, column, _) =
+            crate::transaction::fixtures::seed_column_ranges(&catalog, &[(0, 9), (20, 29)]).await;
+        // No record keys this column, so the range it names narrows nothing.
+        let range = ColumnRange {
+            column_id: column.get() + 100,
+            column_type: "BIGINT".into(),
+            lower: Some("20".into()),
+            upper: Some("25".into()),
+        };
+
+        // Fill the table's list first, so the pruned scan replays it and
+        // what it holds afterwards is the pruning alone.
+        drain_files(&catalog, table).await;
+        let retained = catalog.projection_bytes();
+        assert_eq!(files_read(&catalog, table, range).await.len(), 2);
+
+        assert_eq!(
+            catalog.projection_bytes(),
+            retained,
+            "a predicate admitting every file left an entry behind"
+        );
+        catalog.close().await.unwrap();
+    }
+
+    /// Reads one table's data file records out to the end, which is what
+    /// fills the list a later scan replays.
+    async fn drain_files(catalog: &Catalog, table: crate::catalog::TableId) {
+        let mut cursor =
+            MetadataCursor::open(catalog, TableKind::DataFile, Some(table.get()), None)
+                .await
+                .unwrap();
+        while !cursor.data_files().await.unwrap().records.is_empty() {}
     }
 
     /// A replay drops the files its own ranges rule out, so a second pruned

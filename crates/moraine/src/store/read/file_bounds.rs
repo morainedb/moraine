@@ -108,6 +108,21 @@ pub(crate) struct ColumnBounds {
     pub(crate) upper: Option<CanonicalKey>,
 }
 
+/// Bytes a probe of `columns` holds, which a cache keyed by one is charged
+/// for alongside the set it admitted: a bound runs to the canonical key
+/// limit, and a predicate names as many columns as the scan filters on.
+pub(crate) fn probe_bytes(columns: &[ColumnBounds]) -> u64 {
+    let bound =
+        |side: &Option<CanonicalKey>| side.as_ref().map_or(0, CanonicalKey::retained_bytes) as u64;
+
+    columns.iter().fold(0, |total, column| {
+        total
+            .saturating_add(size_of::<ColumnBounds>() as u64)
+            .saturating_add(bound(&column.lower))
+            .saturating_add(bound(&column.upper))
+    })
+}
+
 /// Every file of `table_id` that some `columns` predicate can match: one
 /// whose lowest value does not exceed that column's upper bound, or whose
 /// highest value reaches its lower bound. A file with no keyable bound of

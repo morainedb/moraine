@@ -1,6 +1,7 @@
 //! One cache for the decoded results a statement looks up more than once:
 //! row and inline directories, index probes, located rows, positioned files,
-//! a table's inlined deletions, and a table's file list.
+//! a table's inlined deletions, a table's file list, and the files a
+//! predicate admits.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -44,8 +45,10 @@ const DIRECTORY_CEILING: usize = 64 * 1024 * 1024;
 const LEDGER_CEILING: usize = 32 * 1024 * 1024;
 const RESULT_CEILING: usize = 8 * 1024 * 1024;
 
-/// The lookup a retained result answers. Every variant but a directory is
-/// pinned to the store revision it was read at, so a commit retires it.
+/// The lookup a retained result answers. Every variant but a directory and
+/// a file list is pinned to the store revision it was read at, so a commit
+/// retires it; those two carry what they were built from and are checked
+/// against it instead.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) enum Key {
     FileDirectory(Tenant, TableId),
