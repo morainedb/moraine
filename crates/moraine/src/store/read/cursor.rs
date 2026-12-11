@@ -1,13 +1,14 @@
 //! Incremental entity reads at a caller-owned read point.
 
-use std::{collections::VecDeque, sync::Arc};
+use std::collections::VecDeque;
 
 use super::{
     EntityRecord, EntityRecordKind, Versions, decode_current_record, decode_history_record,
-    file_bounds::ExcludedFiles,
+    file_bounds::PrunedFiles,
 };
 use crate::{
     Error, MemoryReservation, Result,
+    cache::shared::Shared,
     store::{
         handle::{OwnedReadHandle, ReadHandle, ScanIterator, ScanOrder, ScanShape},
         key::{
@@ -66,7 +67,7 @@ pub(crate) struct EntityCursor<'a> {
 
 struct CursorState {
     iterator: ScanIterator,
-    excluded: Option<Arc<ExcludedFiles>>,
+    pruned: Option<Shared<PrunedFiles>>,
     /// The ranges left to scan once the open one ends, each with whether
     /// its keys are ended versions.
     remaining: VecDeque<(Vec<u8>, bool)>,
@@ -152,7 +153,7 @@ impl OwnedEntityCursor {
             handle,
             state: CursorState {
                 iterator,
-                excluded: None,
+                pruned: None,
                 remaining: (versions == Versions::LiveAndEnded)
                     .then(|| (history_entity_prefix(entity), true))
                     .into_iter()
@@ -194,7 +195,7 @@ impl OwnedEntityCursor {
             handle,
             state: CursorState {
                 iterator,
-                excluded: None,
+                pruned: None,
                 remaining: VecDeque::new(),
                 historical: true,
                 shape: ScanShape::bounded().reuse_only(),
@@ -224,10 +225,10 @@ impl OwnedEntityCursor {
         Ok(cursor)
     }
 
-    /// Skips the records of data files a predicate excluded. Records of
-    /// other kinds are unaffected.
-    pub(crate) fn excluding(mut self, files: Arc<ExcludedFiles>) -> Self {
-        self.state.excluded = Some(files);
+    /// Skips the records of data files a predicate's ranges rule out. Records
+    /// of other kinds are unaffected.
+    pub(crate) fn pruned_to(mut self, files: Shared<PrunedFiles>) -> Self {
+        self.state.pruned = Some(files);
         self
     }
 
@@ -329,7 +330,7 @@ impl CursorState {
         let iterator = handle.scan_prefix(current, .., shape).await?;
         Ok(Self {
             iterator,
-            excluded: None,
+            pruned: None,
             remaining: history.map(|history| (history, true)).into_iter().collect(),
             historical: false,
             shape,
@@ -387,14 +388,15 @@ impl CursorState {
         Ok(())
     }
 
-    /// Whether `key` belongs to a file a predicate excluded or to a column
-    /// outside the scan's scope. The set names files, so a record of another
-    /// kind is never dropped by it; a scan without either drops nothing.
+    /// Whether `key` belongs to a file a predicate's ranges rule out or to a
+    /// column outside the scan's scope. The set names files, so a record of
+    /// another kind is never dropped by it; a scan without either drops
+    /// nothing.
     fn drops(&self, key: &Key) -> bool {
         if self.columns.drops(key) {
             return true;
         }
-        let Some(excluded) = &self.excluded else {
+        let Some(pruned) = &self.pruned else {
             return false;
         };
         let entity = match key {
@@ -404,7 +406,7 @@ impl CursorState {
         };
         entity
             .data_file()
-            .is_some_and(|data_file_id| excluded.holds(data_file_id))
+            .is_some_and(|data_file_id| pruned.skips(data_file_id))
     }
 
     /// Decodes one record, retaining its estimated working allowance.

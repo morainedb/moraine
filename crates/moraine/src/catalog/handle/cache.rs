@@ -20,7 +20,10 @@ use crate::{
     IndexId, TableId,
     cache::{CacheConfig, eviction_config, shared::Shared},
     catalog::FileRowCandidate,
-    store::read::EntityRecordKind,
+    store::read::{
+        EntityRecordKind,
+        file_bounds::{ColumnBounds, PrunedFiles},
+    },
 };
 
 /// A catalog's entries, told apart from every other open catalog's so two
@@ -52,6 +55,7 @@ pub(super) enum Key {
     LocatedRows(Tenant, u64, TableId, Vec<u64>),
     InlinedDeletes(Tenant, u64, TableId, u64),
     FileRecords(Tenant, TableId, EntityRecordKind),
+    PrunedFiles(Tenant, u64, TableId, Arc<Vec<ColumnBounds>>),
 }
 
 impl Key {
@@ -61,9 +65,10 @@ impl Key {
                 DIRECTORY_CEILING
             }
             Self::InlinedDeletes(..) => LEDGER_CEILING,
-            Self::IndexProbe(..) | Self::PositionedFiles(..) | Self::LocatedRows(..) => {
-                RESULT_CEILING
-            }
+            Self::IndexProbe(..)
+            | Self::PositionedFiles(..)
+            | Self::LocatedRows(..)
+            | Self::PrunedFiles(..) => RESULT_CEILING,
         }
     }
 }
@@ -79,6 +84,7 @@ enum Held {
     LocatedRows(Shared<Vec<FileRowCandidate>>),
     InlinedDeletes(Shared<HashMap<u64, HashSet<u64>>>),
     FileRecords(Shared<FileRecords>),
+    PrunedFiles(Shared<PrunedFiles>),
 }
 
 /// A value, what it weighs, and the tally its bytes count against until it
@@ -371,6 +377,34 @@ impl CatalogCache {
             Held::PositionedFiles(files) => Some(files),
             _ => None,
         }
+    }
+
+    pub(super) fn pruned_files(
+        &self,
+        revision: u64,
+        table: TableId,
+        probe: &Arc<Vec<ColumnBounds>>,
+    ) -> Option<Shared<PrunedFiles>> {
+        let key = Key::PrunedFiles(self.tenant, revision, table, Arc::clone(probe));
+        match self.entries.get(&key)? {
+            Held::PrunedFiles(files) => Some(files),
+            _ => None,
+        }
+    }
+
+    pub(super) fn put_pruned_files(
+        &self,
+        revision: u64,
+        table: TableId,
+        probe: Arc<Vec<ColumnBounds>>,
+        files: Shared<PrunedFiles>,
+        bytes: usize,
+    ) {
+        self.put(
+            Key::PrunedFiles(self.tenant, revision, table, probe),
+            Held::PrunedFiles(files),
+            bytes,
+        );
     }
 
     pub(super) fn put_positioned_files(

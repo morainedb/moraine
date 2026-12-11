@@ -39,11 +39,11 @@ pub struct CacheTally {
     /// Table-scoped metadata scans that walked the store because no
     /// decoded file list stood for them.
     pub file_list_misses: u64,
-    /// Data files a scan skipped because one column's recorded bounds put
-    /// them outside a pushed-down range, summed over scans: reading a
-    /// table's file list opens one scan for the files and one for the
-    /// statistics, and each skips the same files.
-    pub files_excluded: u64,
+    /// Data files a scan read because one column's recorded bounds put them
+    /// inside a pushed-down range, summed over scans: reading a table's file
+    /// list opens one scan for the files and one for the statistics, and
+    /// each admits the same files. A range that narrows nothing counts none.
+    pub files_admitted: u64,
     /// Lookups the cache itself failed, which read through rather than
     /// failing the caller.
     pub errors: u64,
@@ -196,7 +196,7 @@ impl CacheTally {
             file_list_misses: self
                 .file_list_misses
                 .saturating_sub(before.file_list_misses),
-            files_excluded: self.files_excluded.saturating_sub(before.files_excluded),
+            files_admitted: self.files_admitted.saturating_sub(before.files_admitted),
             errors: self.errors.saturating_sub(before.errors),
         }
     }
@@ -283,7 +283,7 @@ pub(crate) struct CacheCounters {
     block_disk_hits: AtomicU64,
     file_list_hits: AtomicU64,
     file_list_misses: AtomicU64,
-    files_excluded: AtomicU64,
+    files_admitted: AtomicU64,
     errors: AtomicU64,
     main_gets: AtomicU64,
     main_get_nanoseconds: AtomicU64,
@@ -349,11 +349,11 @@ impl CacheCounters {
         }
     }
 
-    /// Counts the data files one scan skipped on its pushed-down ranges,
-    /// for this store and the process.
-    pub(crate) fn record_files_excluded(&self, files: u64) {
+    /// Counts the data files one scan's pushed-down ranges admitted, for
+    /// this store and the process.
+    pub(crate) fn record_files_admitted(&self, files: u64) {
         for counters in [self, COUNTERS.as_ref()] {
-            counters.files_excluded.fetch_add(files, Ordering::Relaxed);
+            counters.files_admitted.fetch_add(files, Ordering::Relaxed);
         }
     }
 
@@ -367,7 +367,7 @@ impl CacheCounters {
             block_disk_hits: self.block_disk_hits.load(Ordering::Relaxed),
             file_list_hits: self.file_list_hits.load(Ordering::Relaxed),
             file_list_misses: self.file_list_misses.load(Ordering::Relaxed),
-            files_excluded: self.files_excluded.load(Ordering::Relaxed),
+            files_admitted: self.files_admitted.load(Ordering::Relaxed),
             errors: self.errors.load(Ordering::Relaxed),
         }
     }

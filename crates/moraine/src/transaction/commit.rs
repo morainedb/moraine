@@ -69,7 +69,9 @@ pub(crate) const FORMAT_WITH_ORPHAN_DELETION: u64 = 13;
 /// Every snapshot schema change has a dedicated schema-version record.
 pub(crate) const FORMAT_WITH_COMPLETE_SCHEMA_VERSIONS: u64 = 14;
 /// A data file's lowest and highest value of a column are keyed in their
-/// own order, for scans that exclude files without reading statistics.
+/// own order, every live file of an encodable column carrying one key per
+/// side, so a scan reads the files a predicate admits without reading
+/// statistics.
 pub(crate) const FORMAT_WITH_FILE_BOUNDS: u64 = 15;
 /// File column statistics are keyed column-major, so a scan reads the
 /// columns its filters name as a range apiece.

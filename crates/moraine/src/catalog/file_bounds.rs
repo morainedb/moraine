@@ -23,57 +23,145 @@ pub(crate) enum BoundSide {
     High,
 }
 
-/// The bound of `side` a statistics row keys its entry on, or `None` where
-/// it keys none: a column holding NaN has no bound an order can place, and
-/// on a floating column an unrecorded flag is one that may hold it.
+/// What one side of one file's bounds keys.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BoundKey {
+    /// The canonical bytes an ordered entry keys on.
+    Ordered(CanonicalKey),
+    /// The type has an encoding but this bound has none, so the file keys
+    /// the unkeyed entry and every scan of the column reads it.
+    Unkeyed,
+    /// The type has no encoding, so the column keys nothing at all and no
+    /// scan prunes on it.
+    NoEncoding,
+}
+
+impl BoundKey {
+    /// The ordered key, where this bound has one. A bound that keys the
+    /// unkeyed entry or nothing at all has none, which leaves a probe's
+    /// side unbounded and only widens the scan.
+    pub(crate) fn ordered(self) -> Option<CanonicalKey> {
+        match self {
+            Self::Ordered(key) => Some(key),
+            Self::Unkeyed | Self::NoEncoding => None,
+        }
+    }
+}
+
+/// Whether a column of `column_type` keys bound entries at all. A column
+/// that keys any file keys every one of them, so a scan may read the files
+/// its predicate admits rather than those it rules out.
+pub(crate) fn column_keys_bounds(column_type: &str) -> bool {
+    encoding_of(&ducklake_base_type(column_type)).is_some()
+}
+
+/// What `side` of a statistics row keys: a column holding NaN has no bound
+/// an order can place, and on a floating column an unrecorded flag is one
+/// that may hold it.
 pub(crate) fn stats_bound(
     stats: &FileColumnStatsValue,
     column_type: &str,
     side: BoundSide,
-) -> Option<CanonicalKey> {
+) -> BoundKey {
+    if !column_keys_bounds(column_type) {
+        return BoundKey::NoEncoding;
+    }
     let holds_no_nan = stats.contains_nan == Some(false);
     if stats.contains_nan == Some(true) || (!holds_no_nan && is_floating(column_type)) {
-        return None;
+        return BoundKey::Unkeyed;
     }
-    let (bound, is_exact) = match side {
-        BoundSide::Low => (stats.min_value.as_deref()?, stats.min_is_exact),
-        BoundSide::High => (stats.max_value.as_deref()?, stats.max_is_exact),
+    let bound = match side {
+        BoundSide::Low => stats.min_value.as_deref(),
+        BoundSide::High => stats.max_value.as_deref(),
     };
-    encode_bound(column_type, side, bound, is_exact)
+    let is_exact = match side {
+        BoundSide::Low => stats.min_is_exact,
+        BoundSide::High => stats.max_is_exact,
+    };
+    match bound {
+        Some(bound) => encode_bound(column_type, side, bound, is_exact),
+        None => BoundKey::Unkeyed,
+    }
 }
 
-/// The canonical bytes for `bound` on a column of `column_type`, or `None`
-/// where no entry may be keyed on it. `is_exact` is DuckLake's exactness
-/// flag for this side, absent on rows written before it existed; it is
-/// consulted only for the types DuckLake may truncate.
+/// The canonical bytes for `bound` on a column of `column_type`. `is_exact`
+/// is DuckLake's exactness flag for this side, absent on rows written before
+/// it existed; it is consulted only for the types DuckLake may truncate.
 pub(crate) fn encode_bound(
     column_type: &str,
     side: BoundSide,
     bound: &str,
     is_exact: Option<bool>,
-) -> Option<CanonicalKey> {
+) -> BoundKey {
     let base = ducklake_base_type(column_type);
-    let text = bound.trim();
+    let Some(encoding) = encoding_of(&base) else {
+        return BoundKey::NoEncoding;
+    };
+    match encode_with(encoding, side, bound.trim(), is_exact) {
+        Some(key) => BoundKey::Ordered(key),
+        None => BoundKey::Unkeyed,
+    }
+}
 
-    let value = match base.as_str() {
-        "TINYINT" | "INT8" => signed(text, IntWidth::I8)?,
-        "SMALLINT" | "INT16" => signed(text, IntWidth::I16)?,
-        "INTEGER" | "INT32" => signed(text, IntWidth::I32)?,
-        "BIGINT" | "INT64" => signed(text, IntWidth::I64)?,
-        "HUGEINT" | "INT128" => signed(text, IntWidth::I128)?,
-        "UTINYINT" | "UINT8" => unsigned(text, IntWidth::I8)?,
-        "USMALLINT" | "UINT16" => unsigned(text, IntWidth::I16)?,
-        "UINTEGER" | "UINT32" => unsigned(text, IntWidth::I32)?,
-        "UBIGINT" | "UINT64" => unsigned(text, IntWidth::I64)?,
-        "UHUGEINT" | "UINT128" => unsigned(text, IntWidth::I128)?,
-        "FLOAT" | "FLOAT32" | "REAL" => IndexKeyValue::F32(finite(text.parse::<f32>().ok()?)?),
-        "DOUBLE" | "FLOAT64" => IndexKeyValue::F64(finite(text.parse::<f64>().ok()?)?),
-        "BOOLEAN" => IndexKeyValue::Bool(boolean(text)?),
+/// The encoding a DuckLake base type's bounds take, or `None` for a type
+/// whose values no canonical key orders.
+fn encoding_of(base: &str) -> Option<Encoding> {
+    let encoding = match base {
+        "TINYINT" | "INT8" => Encoding::Signed(IntWidth::I8),
+        "SMALLINT" | "INT16" => Encoding::Signed(IntWidth::I16),
+        "INTEGER" | "INT32" => Encoding::Signed(IntWidth::I32),
+        "BIGINT" | "INT64" => Encoding::Signed(IntWidth::I64),
+        "HUGEINT" | "INT128" => Encoding::Signed(IntWidth::I128),
+        "UTINYINT" | "UINT8" => Encoding::Unsigned(IntWidth::I8),
+        "USMALLINT" | "UINT16" => Encoding::Unsigned(IntWidth::I16),
+        "UINTEGER" | "UINT32" => Encoding::Unsigned(IntWidth::I32),
+        "UBIGINT" | "UINT64" => Encoding::Unsigned(IntWidth::I64),
+        "UHUGEINT" | "UINT128" => Encoding::Unsigned(IntWidth::I128),
+        "FLOAT" | "FLOAT32" | "REAL" => Encoding::Float32,
+        "DOUBLE" | "FLOAT64" => Encoding::Float64,
+        "BOOLEAN" => Encoding::Boolean,
+        "VARCHAR" | "TEXT" | "JSON" => Encoding::Text,
+        "DATE" => Encoding::Temporal(Shape::Date),
+        "TIMESTAMP" | "TIMESTAMP_S" | "TIMESTAMP_MS" | "TIMESTAMP_US" | "TIMESTAMP_NS" => {
+            Encoding::Temporal(Shape::Timestamp)
+        }
+        "TIMESTAMPTZ" | "TIMESTAMP WITH TIME ZONE" => Encoding::Temporal(Shape::TimestampUtc),
+        _ => return None,
+    };
+    Some(encoding)
+}
+
+/// How one column type's bound text becomes an ordered key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Encoding {
+    Signed(IntWidth),
+    Unsigned(IntWidth),
+    Float32,
+    Float64,
+    Boolean,
+    Text,
+    Temporal(Shape),
+}
+
+/// The ordered key `text` takes under `encoding`, or `None` where this
+/// bound has none though the type does.
+fn encode_with(
+    encoding: Encoding,
+    side: BoundSide,
+    text: &str,
+    is_exact: Option<bool>,
+) -> Option<CanonicalKey> {
+    let value = match encoding {
+        Encoding::Signed(width) => signed(text, width)?,
+        Encoding::Unsigned(width) => unsigned(text, width)?,
+        Encoding::Float32 => IndexKeyValue::F32(finite(text.parse::<f32>().ok()?)?),
+        Encoding::Float64 => IndexKeyValue::F64(finite(text.parse::<f64>().ok()?)?),
+        Encoding::Boolean => IndexKeyValue::Bool(boolean(text)?),
         // A string is its own canonical form, and the one kind of bound
         // DuckLake truncates: a truncated value is a prefix, at or below
         // what it stands for, so it holds as a lowest value and not as a
         // highest one.
-        "VARCHAR" | "TEXT" | "JSON" => {
+        Encoding::Text => {
             if side == BoundSide::High && is_exact != Some(true) {
                 return None;
             }
@@ -82,14 +170,9 @@ pub(crate) fn encode_bound(
         // A temporal bound is exact, and orders as text while it keeps the
         // zero-padded shape DuckDB writes. Anything else is refused rather
         // than compared in an order that is not the type's.
-        "DATE" => IndexKeyValue::Str(canonical_temporal(text, Shape::Date)?.to_owned()),
-        "TIMESTAMP" | "TIMESTAMP_S" | "TIMESTAMP_MS" | "TIMESTAMP_US" | "TIMESTAMP_NS" => {
-            IndexKeyValue::Str(canonical_temporal(text, Shape::Timestamp)?.to_owned())
+        Encoding::Temporal(shape) => {
+            IndexKeyValue::Str(canonical_temporal(text, shape)?.to_owned())
         }
-        "TIMESTAMPTZ" | "TIMESTAMP WITH TIME ZONE" => {
-            IndexKeyValue::Str(canonical_temporal(text, Shape::TimestampUtc)?.to_owned())
-        }
-        _ => return None,
     };
 
     encode_ordered_values(&[Some(value)], &[], &[]).ok()
@@ -201,7 +284,16 @@ mod tests {
     /// The bytes DuckLake's text for `value` on a column of `column_type`
     /// keys on, as a lowest bound.
     fn low(column_type: &str, value: &str) -> Option<CanonicalKey> {
-        encode_bound(column_type, BoundSide::Low, value, Some(true))
+        encode_bound(column_type, BoundSide::Low, value, Some(true)).ordered()
+    }
+
+    /// The ordered bytes a statistics row keys on, where it keys any.
+    fn ordered(
+        stats: &FileColumnStatsValue,
+        column_type: &str,
+        side: BoundSide,
+    ) -> Option<CanonicalKey> {
+        stats_bound(stats, column_type, side).ordered()
     }
 
     fn stats(min: &str, max: &str) -> FileColumnStatsValue {
@@ -218,11 +310,11 @@ mod tests {
     fn a_row_keys_both_of_its_bounds_but_none_where_a_nan_sits() {
         let row = stats("1", "9");
         assert_eq!(
-            stats_bound(&row, "INTEGER", BoundSide::Low),
+            ordered(&row, "INTEGER", BoundSide::Low),
             low("INTEGER", "1")
         );
         assert_eq!(
-            stats_bound(&row, "INTEGER", BoundSide::High),
+            ordered(&row, "INTEGER", BoundSide::High),
             low("INTEGER", "9")
         );
 
@@ -230,11 +322,20 @@ mod tests {
             contains_nan: Some(true),
             ..stats("1.0", "9.0")
         };
-        assert_eq!(stats_bound(&nan, "DOUBLE", BoundSide::Low), None);
-        assert_eq!(stats_bound(&nan, "DOUBLE", BoundSide::High), None);
+        assert_eq!(
+            stats_bound(&nan, "DOUBLE", BoundSide::Low),
+            BoundKey::Unkeyed
+        );
+        assert_eq!(
+            stats_bound(&nan, "DOUBLE", BoundSide::High),
+            BoundKey::Unkeyed
+        );
 
         let absent = FileColumnStatsValue::default();
-        assert_eq!(stats_bound(&absent, "INTEGER", BoundSide::Low), None);
+        assert_eq!(
+            stats_bound(&absent, "INTEGER", BoundSide::Low),
+            BoundKey::Unkeyed
+        );
     }
 
     /// NaN orders above every float, so a file is keyed on its bounds only
@@ -243,16 +344,22 @@ mod tests {
     #[test]
     fn a_floating_bound_is_keyed_only_where_nan_is_ruled_out() {
         let unknown = stats("1.0", "9.0");
-        assert_eq!(stats_bound(&unknown, "DOUBLE", BoundSide::Low), None);
-        assert_eq!(stats_bound(&unknown, "FLOAT", BoundSide::High), None);
-        assert!(stats_bound(&stats("1", "9"), "INTEGER", BoundSide::Low).is_some());
+        assert_eq!(
+            stats_bound(&unknown, "DOUBLE", BoundSide::Low),
+            BoundKey::Unkeyed
+        );
+        assert_eq!(
+            stats_bound(&unknown, "FLOAT", BoundSide::High),
+            BoundKey::Unkeyed
+        );
+        assert!(ordered(&stats("1", "9"), "INTEGER", BoundSide::Low).is_some());
 
         let ruled_out = FileColumnStatsValue {
             contains_nan: Some(false),
             ..stats("1.0", "9.0")
         };
         assert_eq!(
-            stats_bound(&ruled_out, "DOUBLE", BoundSide::Low),
+            ordered(&ruled_out, "DOUBLE", BoundSide::Low),
             low("DOUBLE", "1.0")
         );
     }
@@ -281,13 +388,24 @@ mod tests {
 
     #[test]
     fn a_high_text_bound_is_kept_only_where_ducklake_calls_it_exact() {
-        assert!(encode_bound("VARCHAR", BoundSide::High, "zed", Some(true)).is_some());
+        assert!(
+            encode_bound("VARCHAR", BoundSide::High, "zed", Some(true))
+                .ordered()
+                .is_some()
+        );
         assert_eq!(
             encode_bound("VARCHAR", BoundSide::High, "zed", Some(false)),
-            None
+            BoundKey::Unkeyed
         );
-        assert_eq!(encode_bound("VARCHAR", BoundSide::High, "zed", None), None);
-        assert!(encode_bound("VARCHAR", BoundSide::Low, "zed", None).is_some());
+        assert_eq!(
+            encode_bound("VARCHAR", BoundSide::High, "zed", None),
+            BoundKey::Unkeyed
+        );
+        assert!(
+            encode_bound("VARCHAR", BoundSide::Low, "zed", None)
+                .ordered()
+                .is_some()
+        );
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! File bound entry prefixes and the suffixes an exclusion scan bounds
 //! against.
 
-use super::{CanonicalKey, FileBoundKey, Key, TAG_PREFIX_LEN, prefix_of};
+use super::{CanonicalKey, FileBoundKey, Key, TAG_PREFIX_LEN, UnkeyedSide, prefix_of};
 
 /// Which bound of a column an entry carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +37,33 @@ impl FileBoundKind {
         };
         Key::FileBound(key)
     }
+}
+
+/// The entry one file takes where its `side` has no keyable bound.
+pub(crate) fn file_bound_unkeyed_key(
+    side: UnkeyedSide,
+    table_id: u64,
+    column_id: u64,
+    data_file_id: u64,
+) -> Key {
+    Key::FileBound(FileBoundKey::Unkeyed {
+        table_id,
+        column_id,
+        side,
+        data_file_id,
+    })
+}
+
+/// Byte prefix of every unkeyed entry of one side for one column: the whole
+/// range a selecting scan reads beside the one its predicate names.
+pub(crate) fn file_bound_unkeyed_prefix(
+    side: UnkeyedSide,
+    table_id: u64,
+    column_id: u64,
+) -> Vec<u8> {
+    let key = file_bound_unkeyed_key(side, table_id, column_id, 0);
+    let len = key.encode().len() - size_of::<u64>();
+    prefix_of(&key, len)
 }
 
 /// Discriminant bytes preceding an entry's components: the subspace byte
@@ -137,6 +164,41 @@ mod tests {
                 prop_assert!(bytes[prefix.len()..].starts_with(&suffix));
                 prop_assert_eq!(&bytes[prefix.len() + suffix.len()..], &file.to_be_bytes());
                 prop_assert_eq!(file_bound_file_id(&bytes), Some(file));
+            }
+        }
+
+        #[test]
+        fn unkeyed_entries_roundtrip_and_isolate_a_column_and_side(
+            table in any::<u64>(),
+            column in any::<u64>(),
+            file in any::<u64>(),
+        ) {
+            for side in [UnkeyedSide::Low, UnkeyedSide::High] {
+                let key = file_bound_unkeyed_key(side, table, column, file);
+                let bytes = key.encode();
+                prop_assert_eq!(Key::decode(&bytes).unwrap(), key);
+
+                let prefix = file_bound_unkeyed_prefix(side, table, column);
+                prop_assert!(bytes.starts_with(&prefix));
+                prop_assert_eq!(&bytes[prefix.len()..], &file.to_be_bytes());
+                prop_assert_eq!(file_bound_file_id(&bytes), Some(file));
+
+                let other = match side {
+                    UnkeyedSide::Low => UnkeyedSide::High,
+                    UnkeyedSide::High => UnkeyedSide::Low,
+                };
+                prop_assert!(!bytes.starts_with(&file_bound_unkeyed_prefix(other, table, column)));
+                prop_assert!(!bytes.starts_with(&file_bound_unkeyed_prefix(
+                    side,
+                    table,
+                    column.wrapping_add(1)
+                )));
+
+                // An unkeyed entry shares no prefix with an ordered one, so
+                // neither range reads the other's keys.
+                for kind in [FileBoundKind::Low, FileBoundKind::High] {
+                    prop_assert!(!bytes.starts_with(&file_bound_column_prefix(kind, table, column)));
+                }
             }
         }
 

@@ -19,6 +19,8 @@ pub(super) struct ReadTally {
     materialize_micros: AtomicU64,
     #[cfg(test)]
     current_scans: AtomicU64,
+    #[cfg(test)]
+    bound_index_scans: AtomicU64,
 }
 
 impl ReadTally {
@@ -46,6 +48,17 @@ impl ReadTally {
     #[cfg(test)]
     pub(super) fn current_scans(&self) -> u64 {
         self.current_scans.load(Ordering::Relaxed)
+    }
+
+    /// Records a scan of the file bound entries behind one scan's ranges.
+    #[cfg(test)]
+    pub(super) fn note_bound_index_scan(&self) {
+        self.bound_index_scans.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(super) fn bound_index_scans(&self) -> u64 {
+        self.bound_index_scans.load(Ordering::Relaxed)
     }
 
     /// Records a full rebuild and reports it, with the running totals that

@@ -1027,10 +1027,10 @@ pub unsafe extern "C" fn moraine_catalog_cache_tally_tiers(
 pub unsafe extern "C" fn moraine_cache_tally_file_lists(
     out_hits: *mut u64,
     out_misses: *mut u64,
-    out_files_excluded: *mut u64,
+    out_files_admitted: *mut u64,
 ) -> i32 {
     let attempt = || {
-        if out_hits.is_null() || out_misses.is_null() || out_files_excluded.is_null() {
+        if out_hits.is_null() || out_misses.is_null() || out_files_admitted.is_null() {
             return codes::INVALID_ARGUMENT;
         }
         let tally = moraine::cache_tally();
@@ -1038,7 +1038,7 @@ pub unsafe extern "C" fn moraine_cache_tally_file_lists(
         unsafe {
             *out_hits = tally.file_list_hits;
             *out_misses = tally.file_list_misses;
-            *out_files_excluded = tally.files_excluded;
+            *out_files_admitted = tally.files_admitted;
         }
         codes::OK
     };
@@ -1056,13 +1056,13 @@ pub unsafe extern "C" fn moraine_catalog_cache_tally_file_lists(
     handle: *mut MoraineCatalogHandle,
     out_hits: *mut u64,
     out_misses: *mut u64,
-    out_files_excluded: *mut u64,
+    out_files_admitted: *mut u64,
 ) -> i32 {
     let attempt = || {
         if handle.is_null()
             || out_hits.is_null()
             || out_misses.is_null()
-            || out_files_excluded.is_null()
+            || out_files_admitted.is_null()
         {
             return codes::INVALID_ARGUMENT;
         }
@@ -1072,7 +1072,7 @@ pub unsafe extern "C" fn moraine_catalog_cache_tally_file_lists(
         unsafe {
             *out_hits = tally.file_list_hits;
             *out_misses = tally.file_list_misses;
-            *out_files_excluded = tally.files_excluded;
+            *out_files_admitted = tally.files_admitted;
         }
         codes::OK
     };
