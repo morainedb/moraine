@@ -226,8 +226,6 @@ impl EventListener for EvictionCounter {
 /// capacity.
 struct BlockCache {
     store: Arc<StoreCache>,
-    /// The opening store's counters, so a disk-tier hit is attributed
-    /// where SlateDB's own hit and miss counts land.
     counters: Arc<CacheCounters>,
 }
 
@@ -342,7 +340,14 @@ impl BlockCache {
         })
     }
 
-    async fn read(&self, key: &CachedKey) -> Result<Option<CachedEntry>, slatedb::Error> {
+    /// `metadata` says which of SlateDB's getters this serves: the ledger
+    /// cannot say, because a key that reaches the disk tier left the ledger
+    /// when it left memory.
+    async fn read(
+        &self,
+        key: &CachedKey,
+        metadata: bool,
+    ) -> Result<Option<CachedEntry>, slatedb::Error> {
         match self.tier() {
             Tier::Memory(cache) => Ok(cache.get(key).map(|entry| entry.value().clone())),
             Tier::Hybrid(cache) => {
@@ -355,8 +360,13 @@ impl BlockCache {
                     .await
                     .map(|entry| entry.map(|entry| entry.value().clone()))
                     .map_err(fill_failed)?;
-                if !resident && entry.is_some() {
-                    self.record_disk_hit(metadata_left(key));
+                if !resident && let Some(entry) = entry.as_ref() {
+                    self.record_disk_hit(metadata);
+                    // The read promoted it back into memory, so the ledger
+                    // counts it again.
+                    if metadata {
+                        metadata_admitted(key, as_bytes(entry.size()));
+                    }
                 }
                 Ok(entry)
             }
@@ -367,19 +377,19 @@ impl BlockCache {
 #[async_trait]
 impl DbCache for BlockCache {
     async fn get_block(&self, key: &CachedKey) -> Result<Option<CachedEntry>, slatedb::Error> {
-        self.read(key).await
+        self.read(key, false).await
     }
 
     async fn get_index(&self, key: &CachedKey) -> Result<Option<CachedEntry>, slatedb::Error> {
-        self.read(key).await
+        self.read(key, true).await
     }
 
     async fn get_filter(&self, key: &CachedKey) -> Result<Option<CachedEntry>, slatedb::Error> {
-        self.read(key).await
+        self.read(key, true).await
     }
 
     async fn get_stats(&self, key: &CachedKey) -> Result<Option<CachedEntry>, slatedb::Error> {
-        self.read(key).await
+        self.read(key, true).await
     }
 
     /// SlateDB does not say what this admits, so everything arriving here

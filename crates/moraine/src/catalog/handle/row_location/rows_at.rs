@@ -13,7 +13,7 @@ use futures::{StreamExt, stream};
 pub use scan::LocatedRowScan;
 use tracing::debug;
 
-use crate::cache::budget::{Shared, hash_bytes};
+use crate::cache::shared::{Shared, hash_bytes};
 
 /// File positions a caller treats as deleted on top of the snapshot's own
 /// delete files, such as a transaction's uncommitted deletions.
@@ -181,7 +181,7 @@ impl ReadOnlyCatalog {
         // read — asks for the same ledger at the same revision and snapshot.
         let revision = self.pinned_revision();
         if let Some(revision) = revision
-            && let Some(by_file) = self.inlined_file_deletes.get(revision, table, &visible_at)
+            && let Some(by_file) = self.retained.inlined_deletes(revision, table, visible_at)
         {
             return Ok(by_file);
         }
@@ -214,12 +214,11 @@ impl ReadOnlyCatalog {
                     hash_bytes::<(u64, HashSet<u64>)>(by_file.capacity()),
                     u64::saturating_add,
                 );
-            self.inlined_file_deletes.put(
+            self.retained.put_inlined_deletes(
                 revision,
                 table,
                 visible_at,
                 by_file.clone(),
-                0,
                 usize::try_from(bytes).unwrap_or(usize::MAX),
             );
         }

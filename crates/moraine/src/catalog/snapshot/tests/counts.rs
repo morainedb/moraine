@@ -142,7 +142,7 @@ fn table_cascades_keep_historical_mapping_and_file_statistics_counts() {
 fn held_snapshot_delays_admission_for_a_new_generation() {
     use std::sync::Arc;
 
-    use crate::{MemoryReservation, cache::budget::Budget};
+    use crate::{MemoryReservation, memory::budget::Budget};
     let initial =
         CatalogSnapshot::default().estimated_bytes() * 4 + size_of::<CatalogSnapshot>() as u64;
     let budget = Budget::new(initial * 2 + 7);

@@ -16,6 +16,7 @@ pub use rows_at::{ExcludedPositions, LocatedRowScan};
 
 use super::{ReadOnlyCatalog, SUMMARY_READ_CONCURRENCY};
 use crate::{
+    cache::shared::Shared,
     catalog::{
         CatalogSnapshot, DataFileId, DataFileInfo, DeleteFileInfo, FileRowCandidate, SnapshotId,
         TableId, resolve_data_path,
@@ -344,7 +345,7 @@ impl ReadOnlyCatalog {
         // has not moved, and the probe behind it was already reused.
         let revision = self.pinned_revision();
         if let Some(revision) = revision
-            && let Some(located) = self.located_rows.get(revision, table, &row_ids)
+            && let Some(located) = self.retained.located_rows(revision, table, &row_ids)
         {
             debug!(
                 table_id = table.get(),
@@ -416,14 +417,16 @@ impl ReadOnlyCatalog {
         );
 
         if let Some(revision) = revision {
-            let key_bytes = row_ids.capacity().saturating_mul(size_of::<u64>());
-            self.located_rows.put_cloned(
+            let bytes = row_ids
+                .capacity()
+                .saturating_mul(size_of::<u64>())
+                .saturating_add(size_of_val(located.as_slice()));
+            self.retained.put_located_rows(
                 revision,
                 table,
                 row_ids,
-                &located,
-                key_bytes,
-                size_of_val(located.as_slice()),
+                Shared::new(located.clone()),
+                bytes,
             );
         }
 
@@ -538,7 +541,7 @@ impl ReadOnlyCatalog {
         let visible_at = scope.snapshot.current_snapshot().id.get();
         let key = positioning_key(visible_at, missing, &by_file);
         if let Some(revision) = revision
-            && let Some(positioned) = self.positioned_files.get(revision, scope.table, &key)
+            && let Some(positioned) = self.retained.positioned_files(revision, scope.table, &key)
         {
             debug!(
                 table_id = scope.table.get(),
@@ -598,13 +601,12 @@ impl ReadOnlyCatalog {
                         .saturating_mul(size_of::<(DataFileId, Vec<u64>)>()),
                     usize::saturating_add,
                 );
-            self.positioned_files.put_cloned(
+            self.retained.put_positioned_files(
                 revision,
                 scope.table,
                 key,
-                &located,
-                key_bytes,
-                value_bytes,
+                Shared::new(located.clone()),
+                key_bytes.saturating_add(value_bytes),
             );
         }
 

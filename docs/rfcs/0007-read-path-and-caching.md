@@ -104,7 +104,7 @@ reader-sharing rules below apply to single-writer catalogs.
 | A read scope | its `DbSnapshot` or its own checkpoint reader |
 | One operation | its decoded records and output page |
 | DuckDB | native catalog entries and query execution state |
-| Lookup facilities | bounded row directories and probe memos under the lookup allowance |
+| The catalog cache | decoded directories, probes, and located rows under the lookup allowance |
 
 Acquiring a reader works as follows.
 
@@ -233,7 +233,7 @@ sized by what is settled.
 
 | Share | Size | Default at 640 MiB |
 |---|---|---|
-| Lookup retention | one eighth of the budget | 80 MiB |
+| The catalog cache | one eighth of the budget | 80 MiB |
 | Parquet metadata | one eightieth, or `moraine_cache_parquet_percent` up to 50 | 8 MiB |
 | Blocks and SST metadata | the remainder, shared elastically by stores | 552 MiB |
 
@@ -394,17 +394,34 @@ entry of each named table's index and inline ranges, eight ranges at a time
 process-wide. The extension runs it after a commit for the tables the commit
 wrote.
 
-**Lookup retention.** Row-lookup directories and revision-keyed probe memos
-share the lookup allowance. Directories additionally keep local ceilings of
-`DIRECTORY_CAPACITY` tables, 256, and `DIRECTORY_BYTES`, 64 MiB, per source
-kind and catalog, and the index probe memo holds 8 MiB. Charges cover retained
-summaries, file metadata, path strings, entry headers, keys, and container
-capacity. They are estimates, and shared allocations are charged
-conservatively. A failed reservation bypasses retention and cannot fail a
-query. An oversized directory serves its query and is not retained. An active
-reader keeps a value and its charge until its query finishes, after eviction.
-`ReadOnlyCatalog::projection_bytes` reports the estimated bytes these
-facilities hold.
+**The catalog cache.** One foyer cache holds every decoded result a statement
+looks up again: a table's row and inline directories, index probes, located
+rows, positioned files, and a table's inlined deletions. It takes the lookup
+allowance as its capacity and evicts by least recent use across all six kinds,
+so an idle kind's bytes are available to a busy one. Every entry but a
+directory is keyed by the store revision it was read at, so a commit retires
+it, and every entry is keyed by the catalog that put it, so two handles on one
+store never read each other's results.
+
+A value heavier than its kind allows is served to its query and not retained:
+64 MiB for a directory, 32 MiB for a deletion ledger, 8 MiB for a probe,
+located rows, or positioned files, and in every case no more than the whole
+allowance, which a small budget puts below all three. Weights are estimates
+covering retained summaries, file metadata, path strings, keys, and container
+capacity, and shared allocations are weighed conservatively. A refused value
+displaces whatever its key already held, that being the older read of the
+same result.
+
+Occupancy is the cache's own. A reader keeps reading the value it took after
+that value's entry has been evicted, but those bytes stop counting the moment
+the entry leaves, so the allowance bounds what the cache holds rather than what
+the process holds. `moraine_cache_status` reports the capacity and occupancy;
+`ReadOnlyCatalog::projection_bytes` reports one catalog's share of it.
+
+A closed catalog's entries are not reusable and are not removed either: no
+later lookup names its key, so they age out by recency like any other entry.
+A process that opens and closes many catalogs therefore holds some dead
+weight until eviction reclaims it.
 
 **Configuration.** `moraine_cache_dir`, `moraine_cache_size`,
 `moraine_cache_memory`, and `moraine_cache_parquet_percent` are settings,
