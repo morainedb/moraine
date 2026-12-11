@@ -17,6 +17,7 @@ use super::session::CommitSession;
 mod column_major_stats;
 mod delete_targets;
 mod file_bounds;
+mod file_major;
 mod inline_tombstones;
 mod names;
 mod orphan_deletion;

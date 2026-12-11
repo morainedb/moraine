@@ -8,7 +8,7 @@ use std::ops::Bound;
 
 use futures::{FutureExt, future::BoxFuture};
 
-use super::{MigrationUnit, StepOutcome, StepProgress};
+use super::{MigrationUnit, StepOutcome, StepProgress, file_major};
 use crate::{
     Error, MemoryReservation, Result,
     store::{
@@ -92,33 +92,12 @@ fn cursor_of(phase: Phase, inner: &[u8]) -> Vec<u8> {
     bytes
 }
 
-/// The ids an old file-major key carries, in the order it stored them.
-fn file_major_ids(suffix: &[u8]) -> Result<(u64, u64, u64, Option<u64>)> {
-    let ids: Vec<u64> = suffix
-        .chunks_exact(size_of::<u64>())
-        .map(|chunk| {
-            let mut bytes = [0_u8; size_of::<u64>()];
-            bytes.copy_from_slice(chunk);
-            u64::from_be_bytes(bytes)
-        })
-        .collect();
-    match ids.as_slice() {
-        [table_id, data_file_id, column_id] => Ok((*table_id, *data_file_id, *column_id, None)),
-        [table_id, data_file_id, column_id, end_snapshot] => {
-            Ok((*table_id, *data_file_id, *column_id, Some(*end_snapshot)))
-        }
-        _ => Err(Error::Corruption(
-            "file column statistics key of unexpected width".into(),
-        )),
-    }
-}
-
 /// The column-major key for the row an old key names.
 fn column_major(prefix: &[u8], key: &[u8]) -> Result<Key> {
     let suffix = key
         .get(prefix.len()..)
         .ok_or_else(|| Error::Corruption("file column statistics key too short".into()))?;
-    let (table_id, data_file_id, column_id, end_snapshot) = file_major_ids(suffix)?;
+    let (table_id, data_file_id, column_id, end_snapshot) = file_major::ids(suffix)?;
     let entity = EntityKey::FileColumnStats {
         table_id,
         column_id,

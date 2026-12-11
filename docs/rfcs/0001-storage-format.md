@@ -165,7 +165,9 @@ older writer would leave an entry standing for a bound it had replaced. The
 migration keys every row of an encodable column, the ones with no ordered
 bound included, which is what makes the entries total; the accepted format is
 16, so no reader ever sees a partial index and none carries a second way to
-read one.
+read one. It runs below format 16, so it reads each source key's ids in the
+file-major order that store holds them in, not the order the current decoder
+assumes.
 
 Format 16 moves `file_column_stats` from file-major to column-major. Both
 orders are the same three trailing ids, so a key carries no record of which

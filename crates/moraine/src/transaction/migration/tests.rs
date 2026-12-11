@@ -22,6 +22,30 @@ use crate::{
     transaction::commit::{FORMAT_VERSION, MAX_FORMAT_VERSION, MIN_FORMAT_VERSION},
 };
 
+/// A statistics row as a file-major writer keyed it: the ids in the order
+/// that writer stored them, under the same prefix the column-major order
+/// uses. Every store below the rekey holds them this way.
+fn file_major_stats_key(
+    table_id: u64,
+    data_file_id: u64,
+    column_id: u64,
+    end_snapshot: Option<u64>,
+) -> Vec<u8> {
+    use crate::store::key::{EntityKind, current_entity_kind_prefix, history_entity_kind_prefix};
+
+    let mut key = match end_snapshot {
+        Some(_) => history_entity_kind_prefix(EntityKind::FileColumnStats),
+        None => current_entity_kind_prefix(EntityKind::FileColumnStats),
+    };
+    for id in [table_id, data_file_id, column_id] {
+        key.extend_from_slice(&id.to_be_bytes());
+    }
+    if let Some(end_snapshot) = end_snapshot {
+        key.extend_from_slice(&end_snapshot.to_be_bytes());
+    }
+    key
+}
+
 /// The format the rewriting synthetic unit lands on: the newest this binary
 /// reads, so a store it migrated still attaches.
 const REWRITTEN_FORMAT: u64 = MAX_FORMAT_VERSION;

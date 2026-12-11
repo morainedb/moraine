@@ -1,4 +1,4 @@
-use super::*;
+use super::{file_major_stats_key as file_major, *};
 use crate::{
     store::{
         handle::ScanShape,
@@ -7,27 +7,6 @@ use crate::{
     },
     transaction::migration::legacy,
 };
-
-/// A row as a file-major writer keyed it: the ids in the order that writer
-/// stored them, under the same prefix the column-major order uses.
-fn file_major(
-    table_id: u64,
-    data_file_id: u64,
-    column_id: u64,
-    end_snapshot: Option<u64>,
-) -> Vec<u8> {
-    let mut key = match end_snapshot {
-        Some(_) => history_entity_kind_prefix(EntityKind::FileColumnStats),
-        None => current_entity_kind_prefix(EntityKind::FileColumnStats),
-    };
-    for id in [table_id, data_file_id, column_id] {
-        key.extend_from_slice(&id.to_be_bytes());
-    }
-    if let Some(end_snapshot) = end_snapshot {
-        key.extend_from_slice(&end_snapshot.to_be_bytes());
-    }
-    key
-}
 
 fn stats(table_id: u64, data_file_id: u64, column_id: u64) -> Vec<u8> {
     value::encode_value(&FileColumnStatsValue {

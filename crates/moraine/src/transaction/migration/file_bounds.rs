@@ -4,13 +4,13 @@ use std::ops::Bound;
 
 use futures::{FutureExt, future::BoxFuture};
 
-use super::{MigrationUnit, StepOutcome, StepProgress};
+use super::{MigrationUnit, StepOutcome, StepProgress, file_major};
 use crate::{
     Error, MemoryReservation, Result,
     store::{
         StagedBytes,
         handle::ScanShape,
-        key::{CurrentKey, EntityKey, EntityKind, Key, current_entity_kind_prefix},
+        key::{EntityKey, EntityKind, current_entity_kind_prefix},
     },
     transaction::{
         file_bounds::{self, ColumnTypes},
@@ -27,24 +27,19 @@ pub(super) const MIGRATION: MigrationUnit = MigrationUnit {
 
 fn step<'a>(session: &'a CommitSession, cursor: &'a [u8]) -> BoxFuture<'a, Result<StepOutcome>> {
     async move {
-        if !cursor.is_empty()
-            && !matches!(
-                Key::decode(cursor)?,
-                Key::Current(CurrentKey::Entity(EntityKey::FileColumnStats { .. }))
-            )
-        {
+        let prefix = current_entity_kind_prefix(EntityKind::FileColumnStats);
+        if !cursor.is_empty() && !cursor.starts_with(&prefix) {
             return Err(Error::Corruption(
                 "invalid file-bound migration cursor".into(),
             ));
         }
-        let prefix = current_entity_kind_prefix(EntityKind::FileColumnStats);
         let lower = cursor
             .strip_prefix(prefix.as_slice())
             .map_or(Bound::Unbounded, |suffix| Bound::Excluded(suffix.to_vec()));
         let mut rows = session
             .handle()
             .scan_prefix(
-                prefix,
+                prefix.clone(),
                 (lower, Bound::<Vec<u8>>::Unbounded),
                 ScanShape::bounded().reuse_only(),
             )
@@ -55,20 +50,22 @@ fn step<'a>(session: &'a CommitSession, cursor: &'a [u8]) -> BoxFuture<'a, Resul
         let mut last = None;
         for _ in 0..256 {
             let Some(row) = rows.next().await? else { break };
-            let Key::Current(CurrentKey::Entity(entity)) = Key::decode(&row.key)? else {
+            // The source rows predate the column-major rekey, so their ids
+            // read in the order that writer stored them.
+            let Some(suffix) = row.key.strip_prefix(prefix.as_slice()) else {
                 return Err(Error::Corruption(
                     "invalid file-bound migration source".into(),
                 ));
             };
-            let EntityKey::FileColumnStats {
-                table_id,
-                column_id,
-                ..
-            } = entity
-            else {
+            let (table_id, data_file_id, column_id, None) = file_major::ids(suffix)? else {
                 return Err(Error::Corruption(
                     "invalid file-bound migration source".into(),
                 ));
+            };
+            let entity = EntityKey::FileColumnStats {
+                table_id,
+                column_id,
+                data_file_id,
             };
             let _memory = MemoryReservation::reserve(
                 (row.value.len() as u64)
