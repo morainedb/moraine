@@ -53,7 +53,7 @@ duckdb::LogicalType BuildColumnType(const MoraineColumnDesc &column,
 // own Rust verb; only the attach holds the path, and only the shim may name
 // a DuckDB function, so the two halves of the remedy meet here. Frees
 // `err.message` first if non-null.
-[[noreturn]] void ThrowMigrationRefusal(MoraineError &err, const std::string &path);
+[[noreturn]] void ThrowMigrationRefusal(MoraineError &err, const std::string &path, const std::string &wal_path);
 
 // Drains the core's buffered `tracing` events into DuckDB's logger under
 // the `moraine` log type, so they surface in `duckdb_logs`. Events are
