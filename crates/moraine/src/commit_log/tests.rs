@@ -1064,6 +1064,40 @@ async fn a_committer_reading_steadily_sees_a_peers_commit_at_once() {
     second.close().await.unwrap();
 }
 
+/// Acquiring a scope asks a session once whether its view is fresh. The
+/// answer decides which view the scope reads; a view already built is kept
+/// whatever a second answer would say, so a second question is a round trip
+/// for nothing.
+#[tokio::test]
+async fn acquiring_a_scope_asks_about_freshness_once() {
+    let object_store = Arc::new(InMemory::new());
+    bootstrapped(object_store.clone(), "lake").await;
+    let provider = Arc::new(TestProvider::default());
+    let committer = Catalog::open(
+        object_store,
+        CatalogOptions {
+            commit_log: Some(provider.clone()),
+            ..options_at("lake")
+        },
+    )
+    .await
+    .unwrap();
+
+    committer
+        .commit_materialized(|tx| tx.create_schema("landed").map(|_| ()))
+        .await
+        .unwrap();
+    let before = provider.reuse_checks();
+    committer.materialized().await.unwrap();
+    let asked = provider.reuse_checks() - before;
+
+    assert_eq!(
+        asked, 1,
+        "one scope acquisition asked about freshness {asked} times"
+    );
+    committer.close().await.unwrap();
+}
+
 /// A fixed read sees committed state without requesting a live-reader poll.
 #[tokio::test]
 async fn a_read_only_log_scope_does_not_refresh_the_live_reader() {

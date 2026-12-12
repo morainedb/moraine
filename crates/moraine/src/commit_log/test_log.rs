@@ -69,6 +69,9 @@ struct Cursor {
     candidate: AtomicU64,
     /// How many times a reader over this cursor has asked for the log's end.
     polls: AtomicU64,
+    /// How many times a scope acquisition has asked whether a view is still
+    /// fresh.
+    reuse_checks: AtomicU64,
 }
 
 impl std::fmt::Debug for TestLog {
@@ -301,6 +304,12 @@ impl TestProvider {
         self.cursor.polls.load(Ordering::Acquire)
     }
 
+    /// How many times acquiring a scope has asked this session whether a
+    /// view still holds every durable commit.
+    pub(crate) fn reuse_checks(&self) -> u64 {
+        self.cursor.reuse_checks.load(Ordering::Acquire)
+    }
+
     /// Reports `sequence` served before this process's reader has applied
     /// it: the window a real plug opens for a moment, held open.
     pub(crate) fn report_served(&self, sequence: u64) {
@@ -429,6 +438,11 @@ impl WriterSession for TestSession {
 
 #[async_trait]
 impl ReaderSession for TestSession {
+    async fn can_reuse(&self, _reader: &DbReader) -> Result<bool> {
+        self.cursor.reuse_checks.fetch_add(1, Ordering::AcqRel);
+        Ok(false)
+    }
+
     async fn open_fixed_reader(
         &self,
         builder: slatedb::DbReaderBuilder<String>,
