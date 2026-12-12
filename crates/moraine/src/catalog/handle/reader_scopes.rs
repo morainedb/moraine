@@ -258,7 +258,6 @@ impl ReaderScopes {
                 {
                     opening.mark_opened();
                     let successor = CheckpointReader::fixed(successor);
-                    session.can_reuse(successor.reader()).await?;
                     readers.latest = Some(successor.clone());
                     return Ok(successor);
                 }
@@ -281,7 +280,6 @@ impl ReaderScopes {
         let (reader, _) = builder.open_fixed_reader().await?;
         opening.mark_opened();
         let reader = CheckpointReader::fixed(reader);
-        session.can_reuse(reader.reader()).await?;
         readers.latest = Some(reader.clone());
         Ok(reader)
     }
