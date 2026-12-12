@@ -85,3 +85,61 @@ fn migrate_refuses_an_explicit_transaction() {
         "expected the transaction refusal, got: {combined}"
     );
 }
+
+/// A lake whose log lives on its own store is migrated only by a call that
+/// names it, and the refusal names the store the catalog records.
+#[test]
+#[ignore = "needs the built DuckDB CLI and packaged extension"]
+fn migrate_needs_the_log_store_the_catalog_records() {
+    let store = TempDir::new("migrate-wal-store");
+    let data = TempDir::new("migrate-wal-data");
+    let log = TempDir::new("migrate-wal-log");
+
+    run_ducklake_sql(
+        store.path(),
+        data.path(),
+        "CREATE TABLE lake.main.t(a BIGINT);",
+    );
+    let moved = format!(
+        "SELECT moved FROM moraine_move_wal('{}', wal_path => '{}');",
+        store.path().display(),
+        log.path().display()
+    );
+    assert_eq!(
+        csv_rows(&assert_session_ok(
+            run_unattached(&moved),
+            "move_wal",
+            &moved
+        )),
+        vec![vec!["true".to_string()]]
+    );
+
+    let bare = format!(
+        "SELECT to_format FROM moraine_migrate('{}');",
+        store.path().display()
+    );
+    let refused = run_unattached(&bare);
+    assert!(
+        !refused.status.success(),
+        "a migration omitting the log store must be refused"
+    );
+    let text = combined_output(&refused);
+    assert!(
+        text.contains("write-ahead log") && text.contains(&log.path().display().to_string()),
+        "the refusal names the log store the catalog records, got: {text}"
+    );
+
+    let named = format!(
+        "SELECT to_format FROM moraine_migrate('{}', wal_path => '{}');",
+        store.path().display(),
+        log.path().display()
+    );
+    assert_eq!(
+        csv_rows(&assert_session_ok(
+            run_unattached(&named),
+            "migrate naming the log store",
+            &named
+        )),
+        vec![vec!["16".to_string()]]
+    );
+}
