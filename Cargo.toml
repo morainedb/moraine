@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*", "xtask"]
 
 [workspace.package]
-version = "0.10.0"
+version = "0.11.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/morainedb/moraine"
@@ -26,7 +26,7 @@ hashbrown = { version = "0.17.1", default-features = false }
 imbl = "7.0.2"
 log = "0.4"
 lru-slab = "0.1.2"
-moraine = { path = "crates/moraine", version = "0.10.0" }
+moraine = { path = "crates/moraine", version = "0.11.0" }
 object_store = "0.14"
 parquet = { version = "60.0.0", default-features = false, features = ["arrow", "async", "snap", "zstd"] }
 prost = "0.14"
