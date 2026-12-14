@@ -553,11 +553,6 @@ fn encode_lookup_keys(
 
 /// Checks that the point-read definition is ready to serve.
 fn ready_index(info: IndexInfo, index: IndexId) -> Result<IndexInfo> {
-    if !info.derived_only {
-        return Err(Error::Constraint(format!(
-            "index {index} predates catalog-owned entries; drop and rebuild it before use"
-        )));
-    }
     match info.state {
         IndexState::Ready => Ok(info),
         IndexState::Building | IndexState::Maintaining => Err(Error::IndexBuilding(format!(
@@ -781,8 +776,10 @@ mod tests {
         writer.close().await.unwrap();
     }
 
+    /// An index whose provenance marker is absent is served, planned, and
+    /// maintained like one the catalog derived.
     #[tokio::test]
-    async fn legacy_indexes_cannot_be_read_or_written_even_with_a_certificate() {
+    async fn legacy_indexes_are_served_planned_and_written() {
         for derived_only in [None, Some(false)] {
             let catalog = Catalog::open(Arc::new(InMemory::new()), CatalogOptions::default())
                 .await
@@ -792,14 +789,14 @@ mod tests {
                 .commit_materialized(|tx| {
                     let mut value = (*tx.state.indexes[&table.get()][&index.get()]).clone();
                     value.derived_only = derived_only;
-                    value.verified_at_snapshot = Some(tx.current_snapshot().id.get());
                     tx.state.put_index(value);
                     tx.create_schema("legacy")?;
                     Ok(())
                 })
                 .await
                 .unwrap();
-            let error = catalog
+
+            let rows = catalog
                 .index_lookup(
                     table,
                     index,
@@ -809,18 +806,52 @@ mod tests {
                     }],
                 )
                 .await
-                .unwrap_err();
-            assert!(matches!(error, Error::Constraint(_)), "{error}");
-            let before = catalog.read_scope().await.unwrap().current_snapshot().id;
-            let error = catalog
-                .commit(async |tx| tx.inline_delete(table, 0).await)
+                .unwrap();
+            assert_eq!(rows.len(), 2, "both rows holding 7 are served");
+
+            // A write to the indexed table stages maintenance against the
+            // legacy definition instead of being refused.
+            catalog
+                .commit_materialized(|tx| {
+                    tx.inline_insert_fixture(
+                        table,
+                        &InlineChunk {
+                            schema_version: 0,
+                            row_count: 1,
+                            arrow_schema: b"schema".to_vec(),
+                            arrow_body: b"rows".to_vec(),
+                        },
+                        &[FileIndexEntry {
+                            index,
+                            ordinal: 0,
+                            values: vec![Some(IndexKeyValue::Int {
+                                value: 7,
+                                width: IntWidth::I64,
+                            })],
+                        }],
+                    )?;
+                    Ok(())
+                })
                 .await
-                .unwrap_err();
-            assert!(matches!(error, Error::Constraint(_)), "{error}");
+                .unwrap();
+
             assert_eq!(
-                catalog.read_scope().await.unwrap().current_snapshot().id,
-                before
+                catalog
+                    .index_lookup(
+                        table,
+                        index,
+                        &[IndexKeyValue::Int {
+                            value: 7,
+                            width: IntWidth::I64,
+                        }],
+                    )
+                    .await
+                    .unwrap()
+                    .len(),
+                3,
+                "the row the maintained write added is served too"
             );
+
             let scope = catalog.index_read_scope().await.unwrap();
             let reads = scope.reads();
             let snapshot = reads.materialized().await.unwrap();
@@ -840,7 +871,8 @@ mod tests {
                     )
                     .await
                     .unwrap()
-                    .is_none()
+                    .is_some(),
+                "the planner offers a legacy index"
             );
             drop(scope);
             catalog.close().await.unwrap();

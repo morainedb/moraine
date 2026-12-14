@@ -728,9 +728,6 @@ pub struct IndexInfo {
     pub maintenance: IndexMaintenance,
     /// The build lifecycle state.
     pub state: IndexState,
-    /// Whether this definition was built by the catalog. Legacy definitions
-    /// without this marker must be dropped and rebuilt before use.
-    pub(crate) derived_only: bool,
     /// Row-id watermark for manual steps and older builds. Streamed inline
     /// steps leave it unchanged until the inline leg completes, using a
     /// separate source checkpoint. Always `None` on a single-commit index.

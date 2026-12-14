@@ -205,7 +205,7 @@ impl ReadOnlyCatalog {
         let Some(plan) = snapshot
             .indexes_of(table)
             .into_iter()
-            .filter(|index| index.state == IndexState::Ready && index.derived_only)
+            .filter(|index| index.state == IndexState::Ready)
             .filter_map(|index| plan(index, predicates))
             .max_by_key(|plan| plan.used)
         else {
@@ -305,7 +305,7 @@ impl ReadOnlyCatalog {
         let Some(index) = snapshot
             .indexes_of(table)
             .into_iter()
-            .filter(|index| index.state == IndexState::Ready && index.derived_only)
+            .filter(|index| index.state == IndexState::Ready)
             .find(|index| {
                 columns.iter().all(|column| index.columns.contains(column))
                     && index.columns.iter().all(|column| {
@@ -639,21 +639,12 @@ mod tests {
         (table, a, index)
     }
 
-    /// The index's record and whether a full-key probe on `a = 7` is exact.
-    async fn derived_and_exact(
-        catalog: &Catalog,
-        table: TableId,
-        a: ColumnId,
-        index: IndexId,
-    ) -> (bool, bool, usize) {
+    /// Whether a full-key probe on `a = 7` is exact, and how many rows it
+    /// resolves.
+    async fn exact_and_row_count(catalog: &Catalog, table: TableId, a: ColumnId) -> (bool, usize) {
         let scope = catalog.index_read_scope().await.unwrap();
         let reads = scope.reads();
         let snapshot = reads.materialized().await.unwrap();
-        let info = snapshot
-            .indexes_of(table)
-            .into_iter()
-            .find(|info| info.id == index)
-            .unwrap();
         let predicates = [IndexPredicate {
             column: a,
             comparison: Any(vec![number(7)]),
@@ -663,7 +654,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        (info.derived_only, result.exact, result.rows.len())
+        (result.exact, result.rows.len())
     }
 
     /// An index the catalog built from its own reads answers a full-key probe
@@ -673,11 +664,8 @@ mod tests {
         let catalog = Catalog::open(Arc::new(InMemory::new()), CatalogOptions::default())
             .await
             .unwrap();
-        let (table, a, index) = catalog_built_index(&catalog).await;
-        assert_eq!(
-            derived_and_exact(&catalog, table, a, index).await,
-            (true, true, 0)
-        );
+        let (table, a, _) = catalog_built_index(&catalog).await;
+        assert_eq!(exact_and_row_count(&catalog, table, a).await, (true, 0));
         catalog.close().await.unwrap();
     }
 
