@@ -291,7 +291,7 @@ void ThrowMoraineError(MoraineError &err) {
 	}
 }
 
-void ThrowMigrationRefusal(MoraineError &err, const std::string &path) {
+void ThrowMigrationRefusal(MoraineError &err, const std::string &path, const std::string &wal_path) {
 	std::string message = err.message ? std::string(err.message) : std::string("moraine: unknown error");
 	if (err.message != nullptr) {
 		moraine_error_free(err.message);
@@ -300,8 +300,16 @@ void ThrowMigrationRefusal(MoraineError &err, const std::string &path) {
 	// `moraine_migrate` takes a store path precisely because the stores it
 	// repairs are the ones no ATTACH will open, so the refusal and the
 	// remedy are reachable from the same session and the same binary.
-	throw duckdb::IOException("%s. Its SQL surface is moraine_migrate: SELECT * FROM moraine_migrate('%s')", message,
-	                          path);
+	if (wal_path.empty()) {
+		throw duckdb::IOException("%s. Its SQL surface is moraine_migrate: SELECT * FROM moraine_migrate('%s')",
+		                          message, path);
+	}
+	// A migration opens the writer, which cannot reach a catalog whose log
+	// lives on its own store without being told where, so the remedy this
+	// attach prints carries the store this attach named.
+	throw duckdb::IOException(
+	    "%s. Its SQL surface is moraine_migrate: SELECT * FROM moraine_migrate('%s', wal_path => '%s')", message, path,
+	    wal_path);
 }
 
 duckdb::LogicalType MapColumnType(const std::string &ducklake_type) {
@@ -953,7 +961,7 @@ duckdb::unique_ptr<duckdb::Catalog> MoraineCatalog::Attach(duckdb::optional_ptr<
 		// The core names its own verb; only this attach holds the path, and
 		// only the shim may name a SQL function. A store refused here is
 		// exactly one `moraine_migrate` repairs.
-		ThrowMigrationRefusal(err, info.path);
+		ThrowMigrationRefusal(err, info.path, wal_path);
 	}
 	if (code != MORAINE_OK) {
 		ThrowMoraineError(err);
