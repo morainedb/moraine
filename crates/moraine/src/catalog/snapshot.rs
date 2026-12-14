@@ -1345,7 +1345,6 @@ pub(crate) fn index_info(value: &IndexValue) -> IndexInfo {
         },
         state,
         build_cursor: value.build_cursor_row_id,
-        derived_only: value.derived_only == Some(true),
         build_file_cursor: value.build_cursor_file.map(DataFileId::new),
         build_position_cursor: value.build_cursor_position,
     }
