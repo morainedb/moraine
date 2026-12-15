@@ -42,13 +42,6 @@ fn check_imports(imports: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn sql_path(path: &Path) -> String {
-    path.display()
-        .to_string()
-        .replace('\\', "/")
-        .replace('\'', "''")
-}
-
 fn query(cli: &Path, sql: &str) -> anyhow::Result<String> {
     duckdb::command_output(Command::new(cli).args(["-unsigned", "-csv", "-noheader", "-c", sql]))
 }
@@ -62,9 +55,9 @@ fn round_trip(cli: &Path, extension: &Path) -> anyhow::Result<()> {
     fs::create_dir(&root).context("creating the Windows smoke-test directory")?;
     let attach = format!(
         "LOAD '{}'; ATTACH 'ducklake:moraine:{}' AS lake (DATA_PATH '{}');",
-        sql_path(extension),
-        sql_path(&root.join("catalog")),
-        sql_path(&root.join("data")),
+        duckdb::sql_path(extension),
+        duckdb::sql_path(&root.join("catalog")),
+        duckdb::sql_path(&root.join("data")),
     );
     query(
         cli,

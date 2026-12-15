@@ -1,5 +1,6 @@
 name: Extension
-# Build and validate every supported platform, then publish a signed ext-v* release.
+# Build and validate every supported platform, then publish a signed ext-v*
+# release; `dry_run` stops after validation.
 on:
   workflow_dispatch:
     inputs:
@@ -7,6 +8,11 @@ on:
         description: "Extension release tag, e.g. ext-v0.7.0 or ext-v0.7.0-build.2"
         required: true
         type: string
+      dry_run:
+        description: "Build and validate every platform, publishing nothing"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -53,9 +59,9 @@ jobs:
       enable_rust: true
       opt_in_archs: "osx_amd64"
       # moraine's Rust core (tokio, object_store, SlateDB) does not target
-      # WebAssembly, and Windows is unverified; the community build excludes
-      # the same set.
-      exclude_archs: "wasm_mvp;wasm_eh;wasm_threads;windows_amd64;windows_amd64_mingw"
+      # WebAssembly. Windows is MSVC only: the `Windows MSVC` workflow proves
+      # that toolchain's static CRT, and the MinGW build has no such check.
+      exclude_archs: "wasm_mvp;wasm_eh;wasm_threads;windows_amd64_mingw"
       # Point ccache at the directory the Linux container already mounts and
       # caches; without it every build recompiles DuckDB from scratch.
       test_config: '{"test_env_variables": {"CCACHE_DIR": "/ccache_dir"}}'
@@ -71,6 +77,7 @@ jobs:
 
   release:
     needs: [build, validate]
+    if: ${{ !inputs.dry_run }}
     runs-on: ubuntu-latest
     environment: release
     timeout-minutes: 30

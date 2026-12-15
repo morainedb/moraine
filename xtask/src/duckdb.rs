@@ -308,6 +308,19 @@ fn unpack_released_duckdb_cli(
     Ok(())
 }
 
+/// `path` as the content of a DuckDB string literal: forward slashes, which
+/// DuckDB takes on every platform, no `\\?\` verbatim prefix, which it does
+/// not, and quotes doubled.
+pub fn sql_path(path: &Path) -> String {
+    let text = path.display().to_string();
+    let text = text
+        .strip_prefix(r"\\?\UNC\")
+        .map(|rest| format!(r"\\{rest}"))
+        .or_else(|| text.strip_prefix(r"\\?\").map(str::to_owned))
+        .unwrap_or(text);
+    text.replace('\\', "/").replace('\'', "''")
+}
+
 /// The release asset carrying the CLI for `platform`. DuckDB spells its
 /// assets with hyphens where a platform string uses underscores.
 fn cli_asset(platform: &str) -> String {
@@ -474,6 +487,25 @@ mod tests {
     fn a_platform_names_the_published_cli_asset() {
         assert_eq!(cli_asset("linux_arm64"), "duckdb-cli-linux-arm64.tar.gz");
         assert_eq!(cli_asset("osx_amd64"), "duckdb-cli-osx-amd64.tar.gz");
+        assert_eq!(
+            cli_asset("windows_amd64"),
+            "duckdb-cli-windows-amd64.tar.gz"
+        );
+    }
+
+    /// A Windows path reaches SQL without the verbatim prefix and with the
+    /// slashes DuckDB reads everywhere; a quote survives doubled.
+    #[test]
+    fn a_sql_path_drops_the_verbatim_prefix_and_slashes_forward() {
+        assert_eq!(
+            sql_path(Path::new(r"\\?\C:\a\moraine\it's.duckdb_extension")),
+            "C:/a/moraine/it''s.duckdb_extension"
+        );
+        assert_eq!(
+            sql_path(Path::new(r"\\?\UNC\server\share\x")),
+            "//server/share/x"
+        );
+        assert_eq!(sql_path(Path::new("/tmp/plain")), "/tmp/plain");
     }
 
     #[test]

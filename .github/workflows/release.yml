@@ -103,9 +103,9 @@ jobs:
       enable_rust: true
       opt_in_archs: "osx_amd64"
       # moraine's Rust core (tokio, object_store, SlateDB) does not target
-      # WebAssembly, and Windows is unverified; the community build excludes
-      # the same set.
-      exclude_archs: "wasm_mvp;wasm_eh;wasm_threads;windows_amd64;windows_amd64_mingw"
+      # WebAssembly. Windows is MSVC only: the `Windows MSVC` workflow proves
+      # that toolchain's static CRT, and the MinGW build has no such check.
+      exclude_archs: "wasm_mvp;wasm_eh;wasm_threads;windows_amd64_mingw"
       # The Linux builds run in a container with a ccache directory mounted
       # at /ccache_dir and cached between runs, but nothing points ccache at
       # it, so every release recompiles DuckDB from scratch into a cache
