@@ -104,10 +104,10 @@ their rows are inlined in the catalog.
 
 Moraine's competitiveness comes in part from keeping the catalog cache in the
 query process. Postgres and Quack require a network request even when their
-server-side caches are warm. Moraine warms its catalog cache during attach and
-answers cached requests within that process. That means longer attach times
-and more memory used by the query process, but the tradeoff works well for our
-use cases.
+server-side caches are warm. Moraine warms a local catalog cache during attach
+and answers cached requests within that process. That approach trades longer
+attach times and more memory used by the query process for the strong read
+performance you see in the benchmarks.
 
 In the commit workload above, Moraine takes about 600 to 700 ms to attach.
 Keep the process attached across queries to get the most out of Moraine:
