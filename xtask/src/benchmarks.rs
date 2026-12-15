@@ -109,12 +109,12 @@ fn steps(output: &Path, clickbench: Option<&Path>, backends: &str) -> Vec<Step> 
     steps
 }
 
-/// The five-column tables and the moraine-only sections, on whatever
-/// store the environment names.
+/// Primary comparisons use S3 Parquet; the local-data control keeps the
+/// same catalog endpoints.
 fn networked_steps(output: &Path, backends: &str) -> Vec<Step> {
     let cache = output.join("bench-cache").display().to_string();
 
-    vec![
+    let mut steps = vec![
         Step::xtask(
             "catalogs-windowed",
             &[
@@ -195,7 +195,23 @@ fn networked_steps(output: &Path, backends: &str) -> Vec<Step> {
                 "1,2,4,8,16,32,64",
             ],
         ),
-    ]
+    ];
+    for step in &mut steps {
+        step.arguments.push("--data-on-s3".to_owned());
+    }
+    steps.push(Step::xtask(
+        "catalogs-local-data",
+        &[
+            "bench",
+            "--backends",
+            backends,
+            "--seconds",
+            "5",
+            "--concurrency",
+            "1,2,4,8,16",
+        ],
+    ));
+    steps
 }
 
 /// The local-disk table the site publishes.
@@ -464,6 +480,11 @@ pub fn run(arguments: &[String]) -> anyhow::Result<()> {
         backends,
     } = parse_options(arguments)?;
 
+    anyhow::ensure!(
+        std::env::var("MORAINE_S3_BUCKET").is_ok_and(|bucket| !bucket.trim().is_empty()),
+        "benchmark cycles require MORAINE_S3_BUCKET for remote Parquet; use `cargo xtask bench` for a local diagnostic"
+    );
+
     fs::create_dir_all(&output).with_context(|| format!("creating {}", output.display()))?;
     claim(&output)?;
     let xtask = std::env::current_exe().context("finding this xtask binary")?;
@@ -617,6 +638,39 @@ fn signal_group(pid: u32, signal: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn primary_catalog_runs_use_s3_data_and_keep_a_local_control() {
+        let steps = networked_steps(Path::new("/tmp/out"), ALL_BACKENDS);
+        for name in [
+            "catalogs-windowed",
+            "catalogs-counted",
+            "catalogs-warm-attach",
+            "catalogs-cached",
+        ] {
+            let step = steps.iter().find(|step| step.name == name).unwrap();
+            assert!(
+                step.arguments
+                    .iter()
+                    .any(|argument| argument == "--data-on-s3"),
+                "{name} must measure remote Parquet"
+            );
+        }
+        let control = steps
+            .iter()
+            .find(|step| step.name == "catalogs-local-data")
+            .unwrap();
+        assert!(
+            !control
+                .arguments
+                .iter()
+                .any(|argument| argument == "--data-on-s3")
+        );
+        assert!(
+            !control.local_only,
+            "the control keeps the same catalog endpoints"
+        );
+    }
 
     #[cfg(windows)]
     #[test]

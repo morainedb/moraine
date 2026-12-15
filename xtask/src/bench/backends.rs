@@ -102,7 +102,9 @@ pub struct SessionPaths {
     /// Where moraine keeps what it read, when a run asked for one. Shared
     /// across a sweep, so only the first attach pays for a cold store.
     pub cache_dir: Option<PathBuf>,
-    pub data_dir: PathBuf,
+    /// The Parquet `DATA_PATH`: a local directory, or an S3 URI when the
+    /// run puts every backend's data on the bucket.
+    pub data_path: String,
 }
 
 /// The backend's `ATTACH` statement. `remote` must be the matching
@@ -120,7 +122,7 @@ pub fn attach_sql(
     remote: Option<&RemoteCatalog>,
     flush_interval_ms: u64,
 ) -> anyhow::Result<String> {
-    let data = paths.data_dir.display();
+    let data = &paths.data_path;
     Ok(match kind {
         BackendKind::Moraine | BackendKind::MoraineExpress | BackendKind::MoraineWalExpress => {
             format!(
@@ -199,12 +201,50 @@ const QUACK_READY_TIMEOUT: Duration = Duration::from_secs(30);
 /// `quack_serve` speaks TLS to anything but the loopback, so a server on
 /// another host needs its issuer named here. It must be global: DuckLake's
 /// metadata connection does not see a session-local value, and the attach
-/// fails verification.
+/// fails verification. The file replaces DuckDB's trust store, so it must
+/// be a [`trust_bundle`], or `httpfs` stops trusting S3.
 fn ca_cert_setting(ca_cert: Option<&str>) -> String {
     match ca_cert {
         Some(path) => format!("SET GLOBAL ca_cert_file='{path}';\n"),
         None => String::new(),
     }
+}
+
+/// Where a host keeps its root certificates, by distribution.
+const SYSTEM_CA_BUNDLES: [&str; 3] = [
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/ssl/cert.pem",
+];
+
+/// Writes the host's roots followed by `ca_cert` into `work_dir`, so a
+/// global `ca_cert_file` naming the result trusts the Quack server and
+/// S3 both. Without a system bundle the certificate stands alone.
+fn trust_bundle(ca_cert: &Path, work_dir: &Path) -> anyhow::Result<PathBuf> {
+    let system = SYSTEM_CA_BUNDLES
+        .iter()
+        .map(Path::new)
+        .find(|path| path.exists());
+    trust_bundle_from(system, ca_cert, work_dir)
+}
+
+fn trust_bundle_from(
+    system: Option<&Path>,
+    ca_cert: &Path,
+    work_dir: &Path,
+) -> anyhow::Result<PathBuf> {
+    let mut bundle = Vec::new();
+    if let Some(system) = system {
+        bundle = fs::read(system).with_context(|| format!("reading {}", system.display()))?;
+        if !bundle.ends_with(b"\n") {
+            bundle.push(b'\n');
+        }
+    }
+    bundle.extend(fs::read(ca_cert).with_context(|| format!("reading {}", ca_cert.display()))?);
+
+    let path = work_dir.join("quack-trust-bundle.pem");
+    fs::write(&path, bundle).with_context(|| format!("writing {}", path.display()))?;
+    Ok(path)
 }
 
 impl QuackHandle {
@@ -216,7 +256,11 @@ impl QuackHandle {
                 cli: cli.to_owned(),
                 server,
                 token,
-                ca_cert: env::var("MORAINE_BENCH_QUACK_CA_CERT").ok(),
+                ca_cert: env::var("MORAINE_BENCH_QUACK_CA_CERT")
+                    .ok()
+                    .map(|cert| trust_bundle(Path::new(&cert), work_dir))
+                    .transpose()?
+                    .map(|bundle| bundle.display().to_string()),
                 owned: None,
             });
         }
@@ -549,7 +593,7 @@ mod tests {
             moraine_catalog: "/tmp/cat".to_owned(),
             wal_path: None,
             cache_dir: None,
-            data_dir: PathBuf::from("/tmp/data"),
+            data_path: "/tmp/data".to_owned(),
         }
     }
 
@@ -582,7 +626,7 @@ mod tests {
             moraine_catalog: "s3://standard/run".to_owned(),
             wal_path: Some("s3://express--use1-az4--x-s3/run-wal".to_owned()),
             cache_dir: None,
-            data_dir: PathBuf::from("/tmp/data"),
+            data_path: "/tmp/data".to_owned(),
         };
         let wal_express = attach_sql(BackendKind::MoraineWalExpress, &paths, None, 1).unwrap();
         assert!(
@@ -610,7 +654,7 @@ mod tests {
             moraine_catalog: "/tmp/cat".to_owned(),
             wal_path: None,
             cache_dir: Some(PathBuf::from("/tmp/cache")),
-            data_dir: PathBuf::from("/tmp/data"),
+            data_path: "/tmp/data".to_owned(),
         };
         let moraine = attach_sql(BackendKind::Moraine, &paths, None, 1).unwrap();
         assert!(moraine.contains("META_CACHE_DIR '/tmp/cache'"), "{moraine}");
@@ -649,6 +693,30 @@ mod tests {
             "SET GLOBAL ca_cert_file='/tmp/quack-ca.pem';\n"
         );
         assert_eq!(ca_cert_setting(None), "");
+    }
+
+    /// The global setting replaces the trust store, so the file it names
+    /// carries the host's roots ahead of the server's issuer.
+    #[test]
+    fn the_trust_bundle_keeps_the_hosts_roots_ahead_of_the_quack_issuer() {
+        let work = std::env::temp_dir().join(format!("quack-bundle-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&work);
+        fs::create_dir_all(&work).unwrap();
+        let system = work.join("system.crt");
+        let issuer = work.join("quack-ca.pem");
+        fs::write(&system, "ROOT-A\nROOT-B").unwrap();
+        fs::write(&issuer, "QUACK\n").unwrap();
+
+        let bundle = trust_bundle_from(Some(&system), &issuer, &work).unwrap();
+        assert_eq!(
+            fs::read_to_string(&bundle).unwrap(),
+            "ROOT-A\nROOT-B\nQUACK\n"
+        );
+
+        let alone = trust_bundle_from(None, &issuer, &work).unwrap();
+        assert_eq!(fs::read_to_string(&alone).unwrap(), "QUACK\n");
+
+        fs::remove_dir_all(&work).unwrap();
     }
 
     #[test]
