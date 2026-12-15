@@ -3,7 +3,7 @@
 Moraine replaces DuckLake's metadata catalog with one on object storage:
 no database to run, and anything with bucket credentials attaches. These
 harnesses measure what that costs — a commit, an attach, and what a
-statement reads outside of Parquet.
+statement spends in the catalog and reading Parquet.
 
 The numbers are from an eight-vCPU cloud VM<!-- site:omit --> (a
 `c6i.2xlarge` runner in us-east-1)<!-- /site:omit --> against AWS S3, an
@@ -22,7 +22,17 @@ so a lone commit costs about 11 ms there.
 
 `cargo xtask benchmarks` runs every harness below, one at a time, each to
 its own log and report under `target/benchmarks` — the whole set behind a
-restamp.
+restamp. It requires `MORAINE_S3_BUCKET`. The primary cross-catalog runs
+(`catalogs-windowed`, `catalogs-counted`, `catalogs-warm-attach`, and
+`catalogs-cached`) put every backend's Parquet on that bucket. The default
+workloads include `data_reads`: a cold scan, a repeat scan, a pruned scan,
+and a metadata-only count. Reports record the data location in `data`.
+
+`catalogs-local-data` repeats the comparison with local Parquet and the same
+catalog endpoints to isolate catalog overhead. It is a diagnostic control;
+use the S3-data runs for the primary results in each new benchmark cycle.
+The primary five-catalog table uses the December 15 S3-data run. Earlier
+local-data and throughput measurements retain their own stamps below.
 
 A restamp that moves [the five-catalog tables](#five-catalogs-on-aws) ends
 with `cargo xtask headline`, which rewrites the digest `README.md` and the
@@ -35,7 +45,7 @@ runs in CI.
 | commit timing | `cargo xtask commit-bench` | an S3 endpoint in `MORAINE_S3_BUCKET` |
 | core against a real endpoint | `cargo xtask s3` | nothing; it starts a pinned RustFS |
 | allocations on the commit path | `cargo test -p moraine --lib --release -- --exact --ignored --test-threads=1 --nocapture transaction::commit::tests::allocation::<name>` | nothing |
-| moraine against other DuckLake catalogs | `cargo xtask bench` | Postgres on `PATH` or `MORAINE_BENCH_POSTGRES`, else that backend is skipped; `MORAINE_S3_BUCKET` puts moraine's catalog on S3; `MORAINE_BENCH_QUACK` names a Quack server |
+| moraine against other DuckLake catalogs | `cargo xtask bench --data-on-s3` | Postgres on `PATH` or `MORAINE_BENCH_POSTGRES`, else that backend is skipped; `MORAINE_S3_BUCKET` holds the Parquet and moraine's catalog; `MORAINE_BENCH_QUACK` names a Quack server |
 | read path on a published scale | `cargo xtask clickbench run --clickbench <checkout> --machine <type>` | a ClickBench checkout, 40 GB of disk, passwordless `sudo` |
 | cold reader timing | `cargo xtask reader-bench` | an S3 endpoint for round-trip counts |
 | conflict check against retained snapshots | `cargo test -p moraine-duckdb --test ducklake_load -- --include-ignored --nocapture measure_conflict_check_by_retained_snapshots` | `MORAINE_DUCKDB_EXT` and `MORAINE_DUCKDB_CLI` naming a built extension and CLI |
@@ -270,14 +280,16 @@ floor each batch waited a full flush and the 256 case took 20 s.
 <!-- site:omit -->
 `cargo xtask bench` runs identical workloads against moraine, a DuckDB
 file catalog, Postgres, and a DuckDB served over the Quack protocol,
-through the same pinned DuckDB CLI. Data is local Parquet everywhere; only
-the catalog differs.
+through the same pinned DuckDB CLI. `--data-on-s3` puts every backend's
+Parquet on the standard bucket. Without it, Parquet stays local for diagnostic
+runs. `cargo xtask benchmarks` supplies the flag for its primary comparisons.
 
 ```text
 cargo xtask bench [--backends moraine,moraine_express,moraine_wal_express,duckdb,postgres,quack]
                   [--workloads <name>,...] [--scale small|medium|large] [--repeat N]
                   [--concurrency 1,2,4,8] [--commits N | --seconds N]
                   [--indexed] [--shared] [--flush-interval-ms N] [--cache-dir <dir>]
+                  [--data-on-s3]
 ```
 
 Defaults: all backends, all workloads, `small`, three repeats. Postgres
@@ -290,7 +302,7 @@ server on another machine, whose TLS certificate the client must trust;
 each run gets its own metadata schema.
 Moraine's catalog is a local directory unless `MORAINE_S3_BUCKET` (with
 `MORAINE_S3_PREFIX`, `MORAINE_S3_ENDPOINT`, and AWS credentials) names a
-bucket; Parquet stays local either way. `MORAINE_S3_EXPRESS_BUCKET` adds
+bucket; `--data-on-s3` puts Parquet there too. `MORAINE_S3_EXPRESS_BUCKET` adds
 two backends: `moraine_express`, the same catalog on a directory bucket,
 and `moraine_wal_express`, the catalog on the standard bucket with only
 its write-ahead log on the directory one — the durable step of a commit
@@ -357,6 +369,64 @@ file saves); do not compare across pairs. The `indexed` twins add one
 
 ### Five catalogs on AWS
 
+The primary comparison puts Parquet on standard S3 for every catalog.
+Moraine keeps its catalog there too; its Express variant moves only the log.
+The DuckDB-file catalog remains local, and the server catalogs stay in the
+runner's zone.
+
+```sh
+cargo xtask bench --backends moraine,moraine_wal_express,duckdb,postgres,quack \
+  --workloads data_reads,scan,small_commits,warm_attach --data-on-s3 --repeat 3
+```
+
+2026-12-15, v0.11.0 at `e6bf8c56`, with the S3-data benchmark harness.
+A `c6i.2xlarge` (8 vCPUs, 16 GiB) in `us-east-1c`, RDS Postgres 16 on
+`db.t4g.small`, and Quack on `t4g.large`. TCP connects: 0.69 ms to S3,
+0.12 ms to RDS, 0.43 ms to Quack. Medians of three repeats, each seeded
+in one process and measured in another, without a shared cache directory.
+
+Serial phases, medians:
+
+| phase | moraine | log on Express | duckdb | postgres | quack |
+|---|---:|---:|---:|---:|---:|
+| attach | 597 ms | 677 ms | 15 ms | 188 ms | 178 ms |
+| 20 single-row commits | 633 ms | 212 ms | 199 ms | 209 ms | 551 ms |
+| full scan | 69 ms | 58 ms | 89 ms | 98 ms | 127 ms |
+
+The attach row is from the single-row commit workload; the full scan reads
+one Parquet file. The twenty commits run sequentially on one connection.
+Those inserts are inlined, so they do not write Parquet.
+
+The eight-file workload reads disjoint id ranges. Its repeat scan and pruned
+scan run after the cold scan in the same session, using DuckDB's file cache.
+The count uses catalog metadata. `cache_httpfs` is not enabled.
+
+| phase | moraine | log on Express | duckdb | postgres | quack |
+|---|---:|---:|---:|---:|---:|
+| attach, 8-file table | 751 ms | 645 ms | 4 ms | 51 ms | 71 ms |
+| cold scan, 8 files | 97 ms | 99 ms | 105 ms | 131 ms | 142 ms |
+| warm scan, 8 files | 4 ms | 4 ms | 6 ms | 8 ms | 16 ms |
+| pruned scan, 1 of 8 | 4 ms | 4 ms | 9 ms | 13 ms | 25 ms |
+| count, same session | 1 ms | 1 ms | 2 ms | 3 ms | 5 ms |
+
+What a second attach costs: the catalog is attached, detached, and
+attached again in one process, each attach timed.
+
+| phase | moraine | log on Express | duckdb | postgres | quack |
+|---|---:|---:|---:|---:|---:|
+| attach | 636 ms | 584 ms | 4 ms | 52 ms | 71 ms |
+| re-attach | 900 ms | 564 ms | 3 ms | 49 ms | 64 ms |
+| count after it | 3 ms | 4 ms | 26 ms | 39 ms | 63 ms |
+
+Attach times vary across workloads and repeats. The standard-store re-attach
+samples here were 576, 900, and 1,675 ms. Keep attach separate from scan time
+when comparing services that remain connected with short-lived processes.
+
+The throughput and local-data diagnostics below retain their December 11
+stamp; they were not rerun in this S3-data comparison.
+
+#### Local-Parquet diagnostic, December 11
+
 What does each catalog cost on real endpoints, and what does S3 Express
 buy? One run of every backend, so the columns share a machine, a clock
 and a network. Moraine appears twice: on the standard bucket, and with
@@ -381,7 +451,7 @@ Parquet is local, the DuckDB file catalog is local and is the control.
 Three repeats. Each workload seeds in one process and measures in
 another (no cache directory).
 
-Serial phases, medians:
+Local-Parquet serial phases, medians:
 
 | phase | moraine | log on Express | duckdb | postgres | quack |
 |---|---:|---:|---:|---:|---:|
@@ -445,7 +515,7 @@ cuts it to 220 ms.
 <!-- /site:omit -->
 
 What a second attach costs: the catalog is attached, detached, and
-attached again in one process, each attach timed.
+attached again in one process with local Parquet, each attach timed.
 
 | phase | moraine | log on Express | duckdb | postgres | quack |
 |---|---:|---:|---:|---:|---:|

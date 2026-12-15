@@ -2,8 +2,9 @@
 //! SlateDB catalog, a stock DuckDB-file catalog, and a Postgres catalog
 //! through the same pinned DuckDB CLI, and reports per-phase wall-clock
 //! timings side by side. Only the metadata catalog varies — the data
-//! layer is Parquet under a local `DATA_PATH` everywhere — so differences
-//! isolate metadata-path cost.
+//! layer is Parquet under one `DATA_PATH` for every backend, local unless
+//! `--data-on-s3` puts it on the bucket — so differences isolate
+//! metadata-path cost.
 //!
 //! Timing comes from the CLI's `.timer on` output inside one session per
 //! (backend, workload, repeat): process start-up, extension loading, and
@@ -84,6 +85,9 @@ struct Options {
     seconds: Option<u64>,
     /// Where moraine keeps what it read, shared across the whole run.
     cache_dir: Option<PathBuf>,
+    /// Whether every backend's Parquet goes to the S3 store instead of a
+    /// local directory.
+    data_on_s3: bool,
     flush_interval_ms: u64,
     /// Whether the concurrency workloads write to indexed tables.
     indexed: bool,
@@ -114,6 +118,7 @@ fn parse_options(arguments: &[String]) -> anyhow::Result<Options> {
     let mut commits = 128u64;
     let mut seconds: Option<u64> = None;
     let mut cache_dir: Option<PathBuf> = None;
+    let mut data_on_s3 = false;
     // The default spacing, not the pinned one the latency workloads use:
     // coalescing is what the concurrency workloads are there to measure,
     // and a 1 ms spacing leaves nothing to coalesce.
@@ -155,6 +160,7 @@ fn parse_options(arguments: &[String]) -> anyhow::Result<Options> {
                     .with_context(|| "parsing --commits".to_owned())?;
             }
             "--cache-dir" => cache_dir = Some(PathBuf::from(value()?)),
+            "--data-on-s3" => data_on_s3 = true,
             "--seconds" => {
                 seconds = Some(
                     value()?
@@ -171,7 +177,8 @@ fn parse_options(arguments: &[String]) -> anyhow::Result<Options> {
             other => {
                 bail!(
                     "unknown flag `{other}`; valid: --backends, --workloads, --scale, \
-                     --repeat, --concurrency, --commits, --flush-interval-ms"
+                     --repeat, --concurrency, --commits, --seconds, --flush-interval-ms, \
+                     --indexed, --shared, --cache-dir, --data-on-s3"
                 )
             }
         }
@@ -186,6 +193,7 @@ fn parse_options(arguments: &[String]) -> anyhow::Result<Options> {
         commits,
         seconds,
         cache_dir,
+        data_on_s3,
         flush_interval_ms,
         indexed,
         shared,
@@ -202,12 +210,18 @@ struct SessionContext {
     express_store: Option<CatalogTarget>,
     preamble: String,
     cache_dir: Option<PathBuf>,
+    /// Whether every backend's Parquet goes under the standard store.
+    data_on_s3: bool,
 }
 
 impl SessionContext {
     /// Builds and packages the extension, finds the CLI, and reads the
     /// store from the environment; `local_root` holds local catalogs.
-    fn prepare(local_root: PathBuf, cache_dir: Option<PathBuf>) -> anyhow::Result<Self> {
+    fn prepare(
+        local_root: PathBuf,
+        cache_dir: Option<PathBuf>,
+        data_on_s3: bool,
+    ) -> anyhow::Result<Self> {
         let cli::Artifacts {
             cli,
             moraine: extension,
@@ -218,6 +232,13 @@ impl SessionContext {
         let store = CatalogTarget::from_environment(local_root);
         if store.is_remote() {
             println!("ok: moraine catalogs on {}", store.description());
+        }
+        ensure!(
+            !data_on_s3 || store.is_remote(),
+            "--data-on-s3 needs MORAINE_S3_BUCKET to name the bucket the Parquet goes to"
+        );
+        if data_on_s3 {
+            println!("ok: Parquet for every backend on {}", store.description());
         }
         let express_store = CatalogTarget::express_from_environment();
         if let Some(cache_dir) = &cache_dir {
@@ -237,7 +258,30 @@ impl SessionContext {
             express_store,
             preamble,
             cache_dir,
+            data_on_s3,
         })
+    }
+
+    /// Where the Parquet was, for the report: `local`, or the store.
+    fn data_description(&self) -> String {
+        if self.data_on_s3 {
+            self.store.description()
+        } else {
+            "local".to_owned()
+        }
+    }
+
+    /// One run's Parquet `DATA_PATH`: a URI under the standard store when
+    /// the run puts data on S3, for every backend alike, else a `data`
+    /// directory under `run_dir`, created here.
+    fn data_path(&self, run_dir: &std::path::Path, leaf: &str) -> anyhow::Result<String> {
+        if self.data_on_s3 {
+            return self.store.catalog_uri(&format!("{leaf}-data"));
+        }
+        let directory = run_dir.join("data");
+        fs::create_dir_all(&directory)
+            .with_context(|| format!("creating {}", directory.display()))?;
+        Ok(directory.display().to_string())
     }
 
     /// Moraine's catalog location for one run: a URI under the S3 prefix,
@@ -373,12 +417,10 @@ fn run_once(
         catalog_dir,
         wal_path: context.wal_path(backend, &leaf)?,
         cache_dir: context.cache_dir.clone(),
-        data_dir: run_dir.join("data"),
+        data_path: context.data_path(&run_dir, &leaf)?,
     };
     fs::create_dir_all(&paths.catalog_dir)
         .with_context(|| format!("creating {}", paths.catalog_dir.display()))?;
-    fs::create_dir_all(&paths.data_dir)
-        .with_context(|| format!("creating {}", paths.data_dir.display()))?;
 
     let scratch_name = scratch_name(&format!("{}_{repeat}", workload.name));
     let remote = servers.create(backend, &scratch_name)?;
@@ -497,10 +539,10 @@ fn run_burst_once(
         catalog_dir,
         wal_path: context.wal_path(backend, &leaf)?,
         cache_dir: context.cache_dir.clone(),
-        data_dir: run_dir.join("data"),
+        data_path: context.data_path(&run_dir, &leaf)?,
     };
     let scratch = run_dir.join("scratch");
-    for directory in [&paths.catalog_dir, &paths.data_dir, &scratch] {
+    for directory in [&paths.catalog_dir, &scratch] {
         fs::create_dir_all(directory)
             .with_context(|| format!("creating {}", directory.display()))?;
     }
@@ -757,7 +799,11 @@ pub fn bench(arguments: &[String]) -> anyhow::Result<()> {
 
     let work_root = std::env::temp_dir().join(format!("moraine-bench-{}", std::process::id()));
     fs::create_dir_all(&work_root).with_context(|| format!("creating {}", work_root.display()))?;
-    let mut context = SessionContext::prepare(work_root.clone(), options.cache_dir.clone())?;
+    let mut context = SessionContext::prepare(
+        work_root.clone(),
+        options.cache_dir.clone(),
+        options.data_on_s3,
+    )?;
 
     let postgres = if options.backends.contains(&BackendKind::Postgres) {
         let handle = PostgresHandle::provision(&work_root)?;
@@ -831,6 +877,7 @@ pub fn bench(arguments: &[String]) -> anyhow::Result<()> {
     let report = Report {
         scale: options.scale.name.to_owned(),
         repeat: options.repeat,
+        data: context.data_description(),
         endpoints: endpoints::probe(&probe_targets(&context, &servers)),
         rows,
     };
@@ -903,6 +950,16 @@ mod tests {
         assert!(parse_options(&to_arguments(&["--backends", "sqlite"])).is_err());
         assert!(parse_options(&to_arguments(&["--repeat", "0"])).is_err());
         assert!(parse_options(&to_arguments(&["--scale"])).is_err());
+    }
+
+    #[test]
+    fn parquet_stays_local_unless_the_run_puts_it_on_the_bucket() {
+        assert!(!parse_options(&[]).unwrap().data_on_s3);
+        assert!(
+            parse_options(&["--data-on-s3".to_owned()])
+                .unwrap()
+                .data_on_s3
+        );
     }
 
     #[test]
