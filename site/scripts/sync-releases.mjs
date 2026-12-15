@@ -37,7 +37,7 @@ export function parseChangelog(source) {
 }
 
 const releasedTag = /^ext-v(\d+\.\d+\.\d+)$/;
-const platformNames = 'linux_amd64|linux_arm64|osx_amd64|osx_arm64';
+const platformNames = 'linux_amd64|linux_arm64|osx_amd64|osx_arm64|windows_amd64';
 const extensionAsset = new RegExp(
   `^moraine\\.(v[^.]+(?:\\.[^.]+)*)\\.(${platformNames})\\.duckdb_extension$`,
 );
@@ -63,6 +63,7 @@ const platforms = [
   ['linux_arm64', 'Linux arm64'],
   ['osx_amd64', 'macOS x86-64'],
   ['osx_arm64', 'macOS arm64'],
+  ['windows_amd64', 'Windows x86-64'],
 ];
 
 // moraine version -> DuckDB version -> platform -> download URL, from the

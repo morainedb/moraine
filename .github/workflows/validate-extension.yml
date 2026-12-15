@@ -45,6 +45,8 @@ jobs:
             runner: macos-15
           - platform: osx_amd64
             runner: macos-15-intel
+          - platform: windows_amd64
+            runner: windows-2025
     runs-on: ${{ matrix.target.runner }}
     steps:
       - uses: actions/checkout@v7
@@ -61,7 +63,8 @@ jobs:
         with:
           path: target/duckdb-cli
           key: duckdb-cli-${{ matrix.target.platform }}-${{ matrix.duckdb_version }}
-      - run: >-
+      - shell: bash
+        run: >-
           cargo run -q -p xtask -- validate-release-artifact
           ${{ matrix.duckdb_version }} ${{ matrix.target.platform }}
           artifact/moraine.duckdb_extension

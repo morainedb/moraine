@@ -72,9 +72,9 @@ Run `cargo xtask check-windows-extension` in the same terminal. It uses
 `dumpbin` to reject dynamic CRT imports, then loads the extension with
 both the built CLI and the official CLI for the pinned DuckDB version.
 Each writes a local Parquet file and verifies it from a fresh process.
-The `Windows MSVC` workflow also fails on CRT linker conflicts. Windows
-release artifacts remain excluded from publication until this validation
-has passed. Debug CRT builds are not covered by this release-build check.
+The `Windows MSVC` workflow also fails on CRT linker conflicts, and a
+release publishes the `windows_amd64` build only after loading it into the
+stock Windows CLI. Debug CRT builds are not covered by this release-build check.
 
 ## The local gate
 

@@ -17,7 +17,13 @@ const RELEASE_SMOKE: &str = "patches/ducklake/release-smoke.sql";
 /// The platforms the extension workflows publish: extension-ci-tools'
 /// distribution matrix, minus the entries that are opt-in there and the
 /// ones `exclude_archs` names in `extension.yml` and `release.yml`.
-const PUBLISHED_PLATFORMS: [&str; 4] = ["linux_amd64", "linux_arm64", "osx_amd64", "osx_arm64"];
+const PUBLISHED_PLATFORMS: [&str; 5] = [
+    "linux_amd64",
+    "linux_arm64",
+    "osx_amd64",
+    "osx_arm64",
+    "windows_amd64",
+];
 
 /// The workflows that build the extension, each naming what it excludes.
 /// Read only by the test holding `PUBLISHED_PLATFORMS` to them.
@@ -74,14 +80,18 @@ pub fn validate_release_artifact(arguments: &[String]) -> anyhow::Result<()> {
              e.g. `… validate-release-artifact v2.0.0 linux_amd64 artifact/moraine.duckdb_extension`"
         );
     };
-    let artifact = fs::canonicalize(artifact)
+    let artifact = std::path::absolute(artifact)
         .with_context(|| format!("resolving the extension artifact {artifact}"))?;
+    ensure!(
+        artifact.exists(),
+        "no extension artifact at {}",
+        artifact.display()
+    );
     let cli = duckdb::ensure_released_duckdb_cli(version, platform)?;
     let script_path = duckdb::workspace_root().join(RELEASE_SMOKE);
     let script = fs::read_to_string(&script_path)
         .with_context(|| format!("reading {}", script_path.display()))?;
-    let artifact_literal = artifact.display().to_string().replace('\'', "''");
-    let script = format!("LOAD '{artifact_literal}';\n{script}");
+    let script = format!("LOAD '{}';\n{script}", duckdb::sql_path(&artifact));
     let validation = TemporaryDirectory::create()?;
 
     let output = Command::new(&cli)
@@ -303,7 +313,7 @@ mod tests {
     #[test]
     fn a_complete_set_is_accepted_and_a_gap_names_what_is_absent() {
         let complete = expected_assets(&versions());
-        assert_eq!(complete.len(), 8);
+        assert_eq!(complete.len(), 10);
         assert!(missing_assets(&complete, &versions()).is_empty());
 
         // The failure this exists for: one version built for Linux only.

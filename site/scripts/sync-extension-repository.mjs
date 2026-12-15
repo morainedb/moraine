@@ -15,7 +15,7 @@ const repositoryDir = path.resolve(scriptDir, '../public/ext');
 
 const releasedTag = /^ext-v(\d+\.\d+\.\d+)$/;
 const signedAsset =
-  /^moraine\.(v\d+\.\d+\.\d+)\.(linux_amd64|linux_arm64|osx_amd64|osx_arm64)\.duckdb_extension\.gz$/;
+  /^moraine\.(v\d+\.\d+\.\d+)\.(linux_amd64|linux_arm64|osx_amd64|osx_arm64|windows_amd64)\.duckdb_extension\.gz$/;
 
 // Where a signed release asset sits in the repository, or null for any
 // other asset.

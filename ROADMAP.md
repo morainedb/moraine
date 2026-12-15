@@ -13,8 +13,6 @@ work on the current branch.
   staged-mode switch. Build online by default, with an option to block
   writes to the target table while its reads and operations on other tables
   continue.
-- [ ] Windows builds. The extension is built and proven for Linux and macOS
-  on x86-64 and arm64; Windows is unverified.
 
 ## Done
 
@@ -139,3 +137,6 @@ stays complete on the single-writer path without it.
   per-platform extension builds attached to GitHub releases.
 - [x] Community extension listing accepted; release updates prepared by
   `cargo xtask community-pr`, which pins the descriptor to a published tag.
+- [x] Windows builds. The `windows_amd64` extension is built with MSVC,
+  checked for a static CRT, loaded into the stock Windows CLI, and published
+  with every release beside the Linux and macOS builds.
