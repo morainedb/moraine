@@ -66,8 +66,20 @@ aws ssm start-session --region "$(tofu output -raw region)" \
 sudo -iu ec2-user          # a session starts as ssm-user, which owns none of this
 cd moraine                 # cloned at boot, submodules and all
 set -a; . /etc/moraine-bench/bench.env; set +a
-cargo xtask bench --backends moraine,moraine_express,postgres,quack,duckdb \
-  --seconds 5 --concurrency 1,2,4,8,16
+cargo xtask benchmarks
+```
+
+The primary cross-catalog runs put every backend's Parquet on the standard
+S3 bucket. They include cold, warm, and pruned scans plus a metadata-only count.
+`catalogs-local-data` keeps Parquet local as a diagnostic control with the same
+catalog endpoints. Reports record the data location; use the remote-data runs
+for the primary results in each cycle.
+
+To run only the remote-data comparison:
+
+```sh
+cargo xtask bench --backends moraine,moraine_wal_express,duckdb,postgres,quack \
+  --data-on-s3 --seconds 5 --concurrency 1,2,4,8,16
 ```
 
 First boot clones the repository into `~ec2-user/moraine` with its
@@ -95,7 +107,7 @@ scratch, which is the slow part. Snapshot an AMI once that has happened
 and later sweeps start in a minute.
 
 `/etc/moraine-bench/bench.env` names both buckets, so `moraine` and
-`moraine_express` are two columns of one run rather than two runs: they
+`moraine_wal_express` are two columns of one run rather than two runs: they
 then share a machine, a clock and a network, which is what makes the
 comparison between the stores worth anything. The S3 prefix is stamped
 when the file is sourced, so re-source it between runs to keep their

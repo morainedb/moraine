@@ -161,7 +161,11 @@ fn digest(source: &str) -> anyhow::Result<String> {
     let standard = cell(commits, 0)?;
     let express = cell(commits, 1)?;
 
-    Ok([table.join("\n"), paragraph(standard, express)].join("\n\n"))
+    Ok([
+        table.join("\n"),
+        "Serial timings use Parquet on S3. Throughput is from the separately\nstamped local-data sweep.".to_owned(),
+        paragraph(standard, express),
+    ].join("\n\n"))
 }
 
 /// One cell of a row, by position among the published catalogs.
@@ -183,8 +187,9 @@ fn paragraph(standard: &str, express: &str) -> String {
          is slower here than a catalog on a local file or a nearby Postgres, and\n\
          why there is no server to run. Attach is a start-up cost, paid once by a\n\
          process that stays attached. It and the scan are a fresh process with no\n\
-         cache directory, so the scan reads cold; a shared cache directory serves\n\
-         those reads instead. Moraine is single-writer across processes — a second\n\
+         cache directory, so the scan reads cold. A shared Moraine cache directory\n\
+         caches metadata across restarts, not Parquet. Moraine is single-writer\n\
+         across processes — a second\n\
          writer process is fenced — and readers are not limited that way.\n\
          Connections within one process share a flush, so when they overlap,\n\
          throughput rises where the others' falls."
