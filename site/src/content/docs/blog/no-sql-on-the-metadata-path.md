@@ -43,7 +43,8 @@ our Rust core through the extension's C ABI without HTTP. DuckDB still plans
 your SQL and reads and writes Parquet. The
 [extension surface RFC](/rfcs/0006-extension-surface/) describes the interface.
 
-Each transaction reads one consistent view of the catalog, time travel included.
+The new interface preserves the same transaction guarantees. Each transaction
+reads a consistent view of the catalog, time travel included.
 A commit submits the transaction's changes in one request along with the
 snapshot it read. If another transaction commits first, the extension checks for
 conflicts against that original snapshot and retries if the changes are
@@ -101,12 +102,12 @@ follow it in the same session, using DuckDB's file cache with the same settings
 for every backend. The twenty commits run one after another on one connection;
 their rows are inlined in the catalog.
 
-Some of Moraine's performance comes from where the cache lives. Moraine warms
-its catalog cache during attach and answers cached requests inside the query
-process. Postgres and Quack require a network request even when their
-server-side caches are warm. For Moraine, keeping metadata local costs attach
-time and client memory, but makes these reads faster. Removing metadata SQL and
-reducing planning work cut the cost further.
+Moraine's competitiveness comes in part from keeping the catalog cache in the
+query process. Postgres and Quack require a network request even when their
+server-side caches are warm. Moraine warms its catalog cache during attach and
+answers cached requests within that process. That means longer attach times
+and more memory used by the query process, but the tradeoff works well for our
+use cases.
 
 In the commit workload above, Moraine takes about 600 to 700 ms to attach.
 Keep the process attached across queries to get the most out of Moraine:
