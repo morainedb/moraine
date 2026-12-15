@@ -7,7 +7,7 @@ sidebar:
 
 ## Install the extension
 
-Moraine publishes signed builds in its own DuckDB extension repository.
+For Moraine 0.11, use Moraine's signed DuckDB extension repository.
 Register it once, then install and load:
 
 ```sql
@@ -32,11 +32,19 @@ duckdb -unsigned
 ```
 
 ```sql
-LOAD 'path/to/moraine.v2.0.0.osx_arm64.duckdb_extension';
+LOAD 'path/to/moraine.v2.0.1.osx_arm64.duckdb_extension';
 ```
 
-A listing in DuckDB's community repository, which needs neither step, is on
-the [roadmap](/roadmap/).
+Moraine is also listed in DuckDB's community repository:
+
+```sql
+INSTALL moraine FROM community;
+LOAD moraine;
+```
+
+The community descriptor currently pins 0.9.2. The
+[0.11 update](https://github.com/duckdb/community-extensions/pull/3989)
+is awaiting merge; use Moraine's repository above for the current release.
 
 The extension includes DuckLake. You can try it with a local directory
 before configuring object storage.

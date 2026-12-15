@@ -35,6 +35,12 @@ CREATE UNIQUE INDEX events_by_id ON lake.events (id);
 SELECT payload FROM lake.events WHERE id = 2;
 ```
 
+For Moraine 0.11, install from
+[Moraine's signed extension repository](https://morainedb.com/guide/getting-started/#install-the-extension).
+DuckDB's community repository currently pins 0.9.2; the
+[0.11 update](https://github.com/duckdb/community-extensions/pull/3989)
+is awaiting merge.
+
 ## What you get
 
 - **No catalog server:** No catalog server to deploy or monitor. The only
@@ -59,9 +65,6 @@ SELECT payload FROM lake.events WHERE id = 2;
 - **Many independent writer processes.** One process writes; the rest
   attach `READ_ONLY`. See
   [one writer, many readers](https://morainedb.com/guide/getting-started/#one-writer-many-readers).
-- **`INSTALL moraine FROM community`.** The listing is in progress. Until
-  then, signed builds come from Moraine's own extension repository, which
-  takes one `CREATE EXTENSION REPOSITORY` to register.
 
 ## By the numbers
 
