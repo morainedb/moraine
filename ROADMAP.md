@@ -5,9 +5,6 @@ work on the current branch.
 
 ## Next
 
-- [ ] Publish Moraine 0.11 through DuckDB's community repository. The
-  [update PR](https://github.com/duckdb/community-extensions/pull/3989)
-  is open; the upstream descriptor still pins 0.9.2.
 - [ ] Unify index creation around bounded, resumable staged builds,
   retaining per-commit entry and byte protections and removing the explicit
   staged-mode switch. Build online by default, with an option to block
@@ -135,7 +132,8 @@ stays complete on the single-writer path without it.
   recovery.
 - [x] Versioned tags drive the changelog and per-DuckDB-version,
   per-platform extension builds attached to GitHub releases.
-- [x] Community extension listing accepted; release updates prepared by
+- [x] Moraine 0.11 available through DuckDB's community repository;
+  release updates prepared by
   `cargo xtask community-pr`, which pins the descriptor to a published tag.
 - [x] Windows builds. The `windows_amd64` extension is built with MSVC,
   checked for a static CRT, loaded into the stock Windows CLI, and published
