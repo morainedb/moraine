@@ -42,6 +42,8 @@ Rust embedders.
   catalog and flushed to Parquet
 - [Equality and range indexes](0009-equality-indexes.md) — index entries,
   canonical encoding, builds, lookups
+- [Row-level security](0015-row-level-security.md) — trusted host boundary,
+  tenant policies, and query execution enforcement
 
 ### Reads and durability
 
