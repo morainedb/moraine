@@ -21,7 +21,8 @@ the same bucket as the data files. In addition, Moraine is the only DuckLake
 extension that offers DuckDB native indexes for faster querying.
 
 ```sql
-LOAD 'moraine.v2.0.1.linux_amd64.duckdb_extension';
+INSTALL moraine FROM community;
+LOAD moraine;
 
 CREATE SECRET aws_secret (TYPE s3, KEY_ID '…', SECRET '…', REGION 'us-west-2');
 ATTACH 'ducklake:moraine:s3://bucket/lake' AS lake
@@ -35,7 +36,7 @@ CREATE UNIQUE INDEX events_by_id ON lake.events (id);
 SELECT payload FROM lake.events WHERE id = 2;
 ```
 
-Any S3-compatible store works. On AWS, [this stack][template] creates a
+All you need is a S3-compatible store. On AWS, [this stack][template] creates a
 bucket, and an optional [second stack][wal-express] adds an S3 Express
 bucket for the write-ahead log:
 
@@ -70,9 +71,6 @@ bucket for the write-ahead log:
 - **Many independent writer processes.** One process writes; the rest
   attach `READ_ONLY`. See
   [one writer, many readers](https://morainedb.com/guide/getting-started/#one-writer-many-readers).
-- **`INSTALL moraine FROM community`.** The listing is in progress. Until
-  then, signed builds come from Moraine's own extension repository, which
-  takes one `CREATE EXTENSION REPOSITORY` to register.
 
 ## By the numbers
 

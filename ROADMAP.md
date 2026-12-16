@@ -1,13 +1,10 @@
 # Roadmap
 
-Moraine 0.10 targets DuckDB 2.0.1. Completed items below include unreleased
+Moraine 0.11 targets DuckDB 2.0.1. Completed items below include unreleased
 work on the current branch.
 
 ## Next
 
-- [ ] Update the community extension to the current release. The
-  [initial listing](https://github.com/duckdb/community-extensions/pull/3667)
-  is merged, but the upstream descriptor still pins 0.9.2.
 - [ ] Unify index creation around bounded, resumable staged builds,
   retaining per-commit entry and byte protections and removing the explicit
   staged-mode switch. Build online by default, with an option to block
@@ -135,7 +132,8 @@ stays complete on the single-writer path without it.
   recovery.
 - [x] Versioned tags drive the changelog and per-DuckDB-version,
   per-platform extension builds attached to GitHub releases.
-- [x] Community extension listing accepted; release updates prepared by
+- [x] Moraine 0.11 available through DuckDB's community repository;
+  release updates prepared by
   `cargo xtask community-pr`, which pins the descriptor to a published tag.
 - [x] Windows builds. The `windows_amd64` extension is built with MSVC,
   checked for a static CRT, loaded into the stock Windows CLI, and published
