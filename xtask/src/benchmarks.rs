@@ -196,6 +196,7 @@ fn networked_steps(output: &Path, backends: &str) -> Vec<Step> {
             ],
         ),
     ];
+    steps.extend(memory_steps(output, backends));
     for step in &mut steps {
         step.arguments.push("--data-on-s3".to_owned());
     }
@@ -211,6 +212,56 @@ fn networked_steps(output: &Path, backends: &str) -> Vec<Step> {
             "1,2,4,8,16",
         ],
     ));
+    steps
+}
+
+/// Dedicated probes leave the latency comparisons uninstrumented.
+fn memory_steps(output: &Path, backends: &str) -> Vec<Step> {
+    if !cfg!(target_os = "linux") {
+        return Vec::new();
+    }
+    let mut steps = Vec::new();
+    steps.push(Step::xtask(
+        "catalogs-memory",
+        &[
+            "bench",
+            "--backends",
+            backends,
+            "--workloads",
+            "data_reads",
+            "--memory",
+        ],
+    ));
+    for (files, plain, cached) in [
+        ("200", "catalog-memory-200", "catalog-memory-200-disk"),
+        ("2000", "catalog-memory-2000", "catalog-memory-2000-disk"),
+        ("20000", "catalog-memory-20000", "catalog-memory-20000-disk"),
+    ] {
+        for (name, disk) in [(plain, false), (cached, true)] {
+            let mut step = Step::xtask(
+                name,
+                &[
+                    "bench",
+                    "--backends",
+                    "moraine",
+                    "--workloads",
+                    "catalog_pressure",
+                    "--memory",
+                    "--catalog-files",
+                    files,
+                    "--cache-memory-mib",
+                    "8",
+                ],
+            );
+            if disk {
+                step.arguments.extend([
+                    "--cache-dir".to_owned(),
+                    output.join("memory-cache").display().to_string(),
+                ]);
+            }
+            steps.push(step);
+        }
+    }
     steps
 }
 
@@ -677,6 +728,44 @@ mod tests {
     fn windows_refuses_benchmarks_before_parsing_or_starting_a_run() {
         let error = run(&["--unknown".to_owned()]).unwrap_err();
         assert!(error.to_string().contains("requires Unix process groups"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn memory_sweep_pairs_catalog_sizes_with_and_without_disk() {
+        let steps = networked_steps(Path::new("/tmp/out"), "moraine,duckdb");
+        let memory = steps
+            .iter()
+            .filter(|step| step.arguments.iter().any(|arg| arg == "--memory"))
+            .collect::<Vec<_>>();
+        assert_eq!(memory.len(), 7);
+        assert!(
+            memory
+                .iter()
+                .all(|step| step.arguments.iter().any(|arg| arg == "--data-on-s3"))
+        );
+        for files in ["200", "2000", "20000"] {
+            let pair = memory
+                .iter()
+                .filter(|step| {
+                    step.arguments
+                        .windows(2)
+                        .any(|args| args == ["--catalog-files", files])
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(pair.len(), 2);
+            assert_eq!(
+                pair.iter()
+                    .filter(|step| step.arguments.iter().any(|arg| arg == "--cache-dir"))
+                    .count(),
+                1
+            );
+            assert!(pair.iter().all(|step| {
+                step.arguments
+                    .windows(2)
+                    .any(|args| args == ["--cache-memory-mib", "8"])
+            }));
+        }
     }
 
     #[test]

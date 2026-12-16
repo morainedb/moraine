@@ -28,6 +28,11 @@ restamp. It requires `MORAINE_S3_BUCKET`. The primary cross-catalog runs
 workloads include `data_reads`: a cold scan, a repeat scan, a pruned scan,
 and a metadata-only count. Reports record the data location in `data`.
 
+On Linux, `catalogs-memory` repeats `data_reads` with memory probes on every
+backend. Six `catalog-memory-*` steps grow a Moraine catalog through 200, 2,000,
+and 20,000 files with an 8 MiB cache, each with and without disk caching. These
+instrumented steps are separate from the primary latency comparisons.
+
 `catalogs-local-data` repeats the comparison with local Parquet and the same
 catalog endpoints to isolate catalog overhead. It is a diagnostic control;
 use the S3-data runs for the primary results in each new benchmark cycle.
@@ -289,7 +294,7 @@ cargo xtask bench [--backends moraine,moraine_express,moraine_wal_express,duckdb
                   [--workloads <name>,...] [--scale small|medium|large] [--repeat N]
                   [--concurrency 1,2,4,8] [--commits N | --seconds N]
                   [--indexed] [--shared] [--flush-interval-ms N] [--cache-dir <dir>]
-                  [--data-on-s3]
+                  [--data-on-s3] [--memory] [--cache-memory-mib N] [--catalog-files N]
 ```
 
 Defaults: all backends, all workloads, `small`, three repeats. Postgres
@@ -364,6 +369,106 @@ commits cost over one) and `covering` with `partial` (what dropping the
 file saves); do not compare across pairs. The `indexed` twins add one
 `CREATE INDEX`; the other backends have no equality index and skip them.
 `ATTACH` is a timed phase.
+
+### Process memory and cache pressure
+
+How much memory does the query process use, and what happens when the
+catalog's working set outgrows its cache? On Linux, `--memory` records
+process RSS and its lifetime high-water mark before attach, after attach,
+and after each query phase. The baseline includes loaded extensions and
+credentials. These are client-process measurements; they exclude the
+Postgres and Quack servers.
+
+```sh
+cargo xtask bench --backends moraine,moraine_wal_express,duckdb,postgres,quack \
+  --workloads data_reads --data-on-s3 --memory --repeat 3
+
+cargo xtask bench --backends moraine --workloads catalog_pressure \
+  --catalog-files 20000 --cache-memory-mib 8 --data-on-s3 --memory --repeat 3
+```
+
+Repeat the second command with `--cache-dir /tmp/moraine-memory-cache` to
+measure the disk tier. Seeding uses no disk cache in memory mode. Each
+measured repeat gets a fresh cache directory, so its first query starts cold
+and later queries can reuse what that process read. This does not measure a
+disk cache preserved across process restarts.
+
+`catalog_pressure` writes exactly the requested number of Parquet files, twenty
+rows each, with 32 numeric columns plus a partition key. It reads and aggregates
+the table's file-column statistics, then repeats twice in the same session. This
+forces a read of the catalog's statistics without fetching Parquet, separating
+catalog pressure from growth in DuckDB's data cache. It is a catalog enumeration
+workload, not an end-to-end query-planning measurement. The separate
+`data_reads` comparison executes cold and warm scans. The statistics query is
+scoped to the table so its reads retain cache blocks; an unscoped catalog dump
+deliberately bypasses admission. The suite uses 200, 2,000, and 20,000 files
+against a fixed 8 MiB budget to exercise pressure without requiring a
+multi-gigabyte catalog. File count alone does not establish cache pressure:
+check the recorded occupancy, evictions, misses, disk hits, and object-store
+requests.
+
+The report's `memory` array retains every repeat and phase. It includes
+`rss_bytes`, `peak_rss_bytes`, and `catalog_cache_bytes` (retained catalog
+index metadata, blocks, and decoded lookups). Raw diagnostics preserve
+cache capacities and occupancy by component, scoped-Parquet metadata,
+unflushed-write bytes, and DuckDB's configured memory limit. These figures
+are not additive with RSS: cache occupancy is part of process memory, and
+some logical allocation counters overlap. Peak RSS is cumulative since
+process start, not a separate peak for each query.
+
+Probes run with timing disabled between statements. They still allocate
+memory and give background work time to run, so use the uninstrumented
+steps for headline latency. A store census runs after the final sample to
+record catalog size without warming any measured query. The report's
+`memory_settings` records the requested cache budget, file count, and disk
+directory. A null cache budget means the default (640 MiB).
+
+2026-12-16 at `13c5792e`, v0.11.0 with the memory benchmark harness. A
+`c6i.2xlarge` (8 vCPUs, 16 GiB) in `us-east-1c`, RDS Postgres 16 on
+`db.t4g.small`, and Quack on `t4g.large`. Moraine's catalog and every backend's
+Parquet use standard S3; the Express variant moves only Moraine's log. Medians
+of three repeats, each seeded and measured in separate processes.
+
+Client RSS in MiB for the eight-file `data_reads` workload, with Moraine's
+default 640 MiB cache budget and no disk cache:
+
+| catalog | before attach | after attach | after cold scan | after warm scan |
+|---|---:|---:|---:|---:|
+| moraine | 110.5 | 147.4 | 170.9 | 172.7 |
+| log on Express | 110.2 | 148.6 | 171.4 | 173.0 |
+| duckdb file | 110.0 | 121.2 | 154.7 | 156.0 |
+| postgres | 110.1 | 129.5 | 165.3 | 166.5 |
+| quack | 110.7 | 127.0 | 147.1 | 148.1 |
+
+The 640 MiB budget is a limit, not a reservation. This small catalog retains
+about 0.01 MiB of catalog cache after the warm scan. RSS also includes DuckDB,
+loaded extensions, runtime state, data buffers, and allocator overhead; it
+does not measure the catalog cache alone. Server memory is excluded.
+
+Catalog-pressure results with an 8 MiB cache budget. RSS and cache occupancy
+are sampled after the first repeat of the metadata scan (the warm column):
+
+| files | disk cache | cold scan | warm scan | RSS, MiB | catalog cache, MiB |
+|---:|---|---:|---:|---:|---:|
+| 200 | off | 20 ms | 20 ms | 137.4 | 0.86 |
+| 200 | on | 21 ms | 20 ms | 140.7 | 0.86 |
+| 2,000 | off | 329 ms | 179 ms | 141.5 | 4.00 |
+| 2,000 | on | 308 ms | 181 ms | 144.3 | 4.00 |
+| 20,000 | off | 2,643 ms | 2,756 ms | 158.4 | 6.88 |
+| 20,000 | on | 2,672 ms | 1,858 ms | 157.9 | 6.88 |
+
+At 2,000 files the statistics fit: the warm scan adds no store GETs or block
+evictions. At 20,000 files the catalog has about 77 MiB of SSTs, and its
+statistics exceed the cache budget. The warm scan without disk caching adds
+157 store GETs and 9,327 block evictions. With disk caching it records 9,438
+disk block hits, zero additional store GETs, and 8,818 block evictions. Cache
+occupancy stays at about 6.9 MiB in both cases; the disk tier reduces the cost
+of misses. Counter deltas are paired within each repeat before taking the
+median and include background activity between probes.
+
+These tests demonstrate cache pressure at a small configured budget. They
+do not establish a maximum catalog size, a process-memory ceiling, or the
+latency of a production query whose planning reads only selected statistics.
 
 <!-- /site:omit -->
 

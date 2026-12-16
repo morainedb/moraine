@@ -27,6 +27,8 @@ pub struct Report {
     pub data: String,
     pub endpoints: Vec<Endpoint>,
     pub rows: Vec<Row>,
+    pub memory: Vec<super::memory::Run>,
+    pub memory_settings: serde_json::Value,
 }
 
 /// Renders `seconds` with an adaptive unit: µs below a millisecond, ms
@@ -259,12 +261,14 @@ pub fn render_json(report: &Report) -> String {
 
     format!(
         "{{\n  \"scale\": \"{}\",\n  \"repeat\": {},\n  \"data\": \"{}\",\n  \
-         \"endpoints\": [\n{}\n  ],\n  \"results\": [\n{}\n  ]\n}}\n",
+         \"endpoints\": [\n{}\n  ],\n  \"results\": [\n{}\n  ],\n  \"memory_settings\": {},\n  \"memory\": {}\n}}\n",
         json_escape(&report.scale),
         report.repeat,
         json_escape(&report.data),
         endpoints,
-        results
+        results,
+        report.memory_settings,
+        serde_json::json!(report.memory)
     )
 }
 
@@ -289,6 +293,8 @@ mod tests {
                 target: "s3.us-east-1.amazonaws.com:443".to_owned(),
                 seconds: 0.0025,
             }],
+            memory: Vec::new(),
+            memory_settings: serde_json::Value::Null,
             rows: vec![
                 Row {
                     workload: "small_commits".to_owned(),
@@ -341,6 +347,8 @@ mod tests {
             repeat: 1,
             data: "local".to_owned(),
             endpoints: Vec::new(),
+            memory: Vec::new(),
+            memory_settings: serde_json::Value::Null,
             rows: vec![
                 Row {
                     workload: "concurrent_connections".to_owned(),
@@ -394,6 +402,37 @@ mod tests {
         assert_eq!(
             rendered,
             "s3: 2.5ms to s3.us-east-1.amazonaws.com:443, one TCP connect\n"
+        );
+    }
+
+    #[test]
+    fn memory_report_preserves_repeat_phase_and_absent_server_cache() {
+        let mut report = sample_report();
+        report.memory_settings = serde_json::json!({"enabled": true, "cache_memory_mib": 8});
+        report.memory.push(super::super::memory::Run {
+            workload: "data_reads".to_owned(),
+            backend: "postgres".to_owned(),
+            repeat: 2,
+            snapshots: vec![super::super::memory::Snapshot {
+                phase: "before_attach".to_owned(),
+                rss_bytes: 1234,
+                peak_rss_bytes: 5678,
+                catalog_cache_bytes: None,
+                diagnostics: serde_json::json!([{"duckdb_memory_limit": "1 GiB"}]),
+            }],
+            catalog_census: None,
+        });
+        let json: serde_json::Value = serde_json::from_str(&render_json(&report)).unwrap();
+        assert_eq!(json["memory_settings"]["cache_memory_mib"], 8);
+        let memory = &json["memory"][0];
+        assert_eq!(memory["repeat"], 2);
+        assert_eq!(memory["snapshots"][0]["phase"], "before_attach");
+        assert_eq!(memory["snapshots"][0]["rss_bytes"], 1234);
+        assert!(memory["snapshots"][0]["catalog_cache_bytes"].is_null());
+        assert!(memory["catalog_census"].is_null());
+        assert_eq!(
+            json["results"][0]["seconds"],
+            serde_json::json!([0.01, 0.02])
         );
     }
 

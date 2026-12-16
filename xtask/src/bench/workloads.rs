@@ -170,6 +170,53 @@ fn data_reads(scale: &Scale) -> Workload {
     }
 }
 
+/// A wide catalog with an exact file count and twenty rows per file.
+pub fn catalog_pressure(files: u64) -> Workload {
+    let columns = (0..32)
+        .map(|column| format!("c{column} BIGINT"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut seed = vec![
+        "CALL ducklake_set_option('lake', 'data_inlining_row_limit', 0);".to_owned(),
+        format!("CREATE TABLE lake.main.items (k BIGINT, {columns});"),
+        "ALTER TABLE lake.main.items SET PARTITIONED BY (k);".to_owned(),
+    ];
+    for start in (0..files).step_by(1000) {
+        let count = (files - start).min(1000);
+        let values = (0..32)
+            .map(|column| format!("i + {column}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        seed.push(format!(
+            "INSERT INTO lake.main.items SELECT {start} + i // 20, {values} FROM range({}) t(i);",
+            count * 20
+        ));
+    }
+    seed.push(format!("SELECT CASE WHEN count(*) = {files} THEN true ELSE error('unexpected file count') END FROM __ducklake_metadata_lake.ducklake_data_file WHERE end_snapshot IS NULL;"));
+    let scan = format!(
+        "SELECT CASE WHEN count(*) >= {} THEN sum(length(min_value) + length(max_value)) \
+         ELSE error('missing file statistics') END \
+         FROM __ducklake_metadata_lake.ducklake_file_column_stats \
+         WHERE table_id = getvariable('memory_table_id');",
+        files * 32
+    );
+    Workload {
+        name: "catalog_pressure",
+        seed,
+        measured: vec![
+            Statement::setup(
+                "SET VARIABLE memory_table_id = (SELECT table_id \
+                 FROM __ducklake_metadata_lake.ducklake_table WHERE table_name = 'items');",
+            ),
+            Statement::measured("cold_metadata", &scan),
+            Statement::measured("warm_metadata", &scan),
+            Statement::measured("warm_repeat", &scan),
+            Statement::measured("count", "SELECT count(*) FROM lake.main.items;"),
+        ],
+        moraine_only: true,
+    }
+}
+
 fn first_inline_write(scale: &Scale) -> Workload {
     let rows = 1_000;
     Workload {
@@ -448,6 +495,33 @@ mod tests {
 
     fn small() -> Scale {
         Scale::parse("small").unwrap()
+    }
+
+    #[test]
+    fn pressure_seed_keeps_the_partial_batch_and_checks_actual_files() {
+        let workload = catalog_pressure(1001);
+        let inserts = workload
+            .seed
+            .iter()
+            .filter(|sql| sql.starts_with("INSERT"))
+            .collect::<Vec<_>>();
+        assert_eq!(inserts.len(), 2);
+        assert!(inserts[0].contains("0 + i // 20"));
+        assert!(inserts[0].contains("range(20000)"));
+        assert!(inserts[1].contains("1000 + i // 20"));
+        assert!(inserts[1].contains("range(20)"));
+        assert!(workload.seed.last().unwrap().contains("count(*) = 1001"));
+        for scan in &workload.measured[1..4] {
+            assert!(
+                scan.sql
+                    .contains("sum(length(min_value) + length(max_value))")
+            );
+            assert!(scan.sql.contains("count(*) >= 32032"));
+            assert!(
+                scan.sql
+                    .contains("WHERE table_id = getvariable('memory_table_id')")
+            );
+        }
     }
 
     #[test]
