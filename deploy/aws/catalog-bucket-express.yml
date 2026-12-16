@@ -4,7 +4,7 @@ Description: A Moraine lake with its write-ahead log on an S3 Express One Zone b
 Parameters:
   AvailabilityZoneId:
     Type: String
-    Default: usw2-az1
+    Default: use1-az4
     AllowedPattern: '^[a-z0-9]+-az[0-9]+$'
     Description: >-
       Zone ID holding the directory bucket, which must be in this region

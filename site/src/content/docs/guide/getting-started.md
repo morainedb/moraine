@@ -58,20 +58,13 @@ for [indexes](#index-a-column) and row summaries.
 ## Attach a lake on S3
 
 A lake needs one bucket, created with the console, the CLI, or whatever
-you already use. On AWS, this stack creates one with encryption on and
-public access blocked, and its Outputs include the attach to run against
-it:
+you already use. On AWS, [this stack][template] creates one:
 
 [![Launch Stack][launch-button]][launch-stack]
 
-It takes no parameters, creates no IAM, and leaves the bucket in place if
-the stack is deleted. It launches in `us-west-2`; change `region` in the
-link for anywhere else. The template is
-[`deploy/aws/catalog-bucket.yml`][template].
-
-[launch-button]: https://s3.amazonaws.com/cloudformation-examples/cloudformation-launch-stack.png
-[launch-stack]: https://console.aws.amazon.com/cloudformation/home?region=us-west-2#/stacks/create/review?templateURL=https%3A%2F%2Fs3.us-east-1.amazonaws.com%2Fmoraine-quickstart%2Flatest%2Fcatalog-bucket.yml&stackName=moraine-lake
 [template]: https://github.com/morainedb/moraine/blob/main/deploy/aws/catalog-bucket.yml
+[launch-button]: https://s3.amazonaws.com/cloudformation-examples/cloudformation-launch-stack.png
+[launch-stack]: https://console.aws.amazon.com/cloudformation/home?region=us-east-1#/stacks/create/review?templateURL=https%3A%2F%2Fs3.us-east-1.amazonaws.com%2Fmoraine-quickstart%2Flatest%2Fcatalog-bucket.yml&stackName=moraine-lake
 
 DuckDB opens remote paths read-only by default, and a read-only attach
 cannot create a catalog. Add `READ_WRITE` to create or write a lake on S3:

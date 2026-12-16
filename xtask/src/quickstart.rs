@@ -17,10 +17,9 @@ const BUCKET: &str = "moraine-quickstart";
 /// The region holding `BUCKET`, which a template's URL names.
 const BUCKET_REGION: &str = "us-east-1";
 
-/// The region a button opens the console in, which the guide's own secret
-/// examples name. The templates are served from `BUCKET_REGION` wherever
-/// the stack itself is created.
-const LAUNCH_REGION: &str = "us-west-2";
+/// The region a button opens the console in. The templates are served
+/// from `BUCKET_REGION` wherever the stack itself is created.
+const LAUNCH_REGION: &str = "us-east-1";
 
 /// One template and the button that launches it.
 struct Button {
@@ -52,8 +51,8 @@ const BUTTONS: [Button; 2] = [
         key: "latest/catalog-bucket-express.yml",
         stack_name: "moraine-lake-express",
         // A zone ID cannot be derived in a template, so the button fills
-        // in the one the guide's own examples name.
-        parameters: &[("AvailabilityZoneId", "usw2-az1")],
+        // in one from `LAUNCH_REGION`.
+        parameters: &[("AvailabilityZoneId", "use1-az4")],
     },
 ];
 
@@ -224,7 +223,7 @@ mod tests {
     fn a_parameter_is_filled_in_only_where_the_template_takes_one() {
         let express = launch_url(button("express").expect("the express button"));
         assert!(
-            express.contains("&param_AvailabilityZoneId=usw2-az1"),
+            express.contains("&param_AvailabilityZoneId=use1-az4"),
             "the zone a template cannot derive is filled in: {express}"
         );
         let standard = launch_url(button("standard").expect("the standard button"));

@@ -35,13 +35,14 @@ CREATE UNIQUE INDEX events_by_id ON lake.events (id);
 SELECT payload FROM lake.events WHERE id = 2;
 ```
 
-Any S3-compatible store works. On AWS, this stack creates a bucket ready
-to attach:
+Any S3-compatible store works. On AWS, [this stack][template] creates a
+bucket:
 
 [![Launch Stack][launch-button]][launch-stack]
 
+[template]: https://github.com/morainedb/moraine/blob/main/deploy/aws/catalog-bucket.yml
 [launch-button]: https://s3.amazonaws.com/cloudformation-examples/cloudformation-launch-stack.png
-[launch-stack]: https://console.aws.amazon.com/cloudformation/home?region=us-west-2#/stacks/create/review?templateURL=https%3A%2F%2Fs3.us-east-1.amazonaws.com%2Fmoraine-quickstart%2Flatest%2Fcatalog-bucket.yml&stackName=moraine-lake
+[launch-stack]: https://console.aws.amazon.com/cloudformation/home?region=us-east-1#/stacks/create/review?templateURL=https%3A%2F%2Fs3.us-east-1.amazonaws.com%2Fmoraine-quickstart%2Flatest%2Fcatalog-bucket.yml&stackName=moraine-lake
 
 ## What you get
 
