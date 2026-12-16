@@ -1,0 +1,39 @@
+name: Quickstart templates
+
+on:
+  push:
+    branches: [main]
+    paths: ['deploy/aws/**', '.github/workflows/quickstart-templates.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: quickstart-templates
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish the launch-stack templates
+    runs-on: ubuntu-latest
+    env:
+      # The bucket's region is baked into every published button, so
+      # `quickstart` names it too; these must agree.
+      AWS_REGION: us-east-1
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mr-boxington-action@3f106fb3da31d787c9c05b5b3fdb3f9b4ffca0b6 # v1
+        with:
+          cache-generation: v2-quickstart
+
+      - name: Assume the template publisher role
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          aws-region: ${{ env.AWS_REGION }}
+          role-to-assume: ${{ vars.MORAINE_QUICKSTART_ROLE_ARN }}
+          role-session-name: moraine-quickstart-${{ github.run_id }}
+
+      # Validates each template, then replaces the object the button reads.
+      - run: mbx xtask quickstart --publish

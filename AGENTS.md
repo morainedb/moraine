@@ -23,7 +23,8 @@ summary; [ARCHITECTURE.md](ARCHITECTURE.md) is the map.
   the write-ahead log on a directory bucket beside it. Neither creates
   IAM, so the console asks nothing the stack does not need.
   `cargo xtask quickstart` checks each button against where its template
-  is published, and uploads them there.
+  is published, and uploads them there; the bucket serving them and the
+  role that writes to it are `.github/aws/quickstart-templates.yml`.
 - `xtask` — automation (`cargo xtask e2e`). Rust, not shell scripts. One
   exception: `xtask/cpp/concurrent_writers.c` links DuckDB directly, because
   the CLI holds one connection and so cannot overlap two DuckLake

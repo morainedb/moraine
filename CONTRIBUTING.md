@@ -238,6 +238,46 @@ bucket, an RDS instance, and a host serving a DuckDB file over Quack, all
 in one availability zone, with the bench environment waiting on the runner.
 It is independent of the stack above, which only serves the workflow.
 
+## Publishing the quickstart templates
+
+The README and the getting-started guide publish launch-stack buttons over
+the CloudFormation templates in [`deploy/aws`](deploy/aws). The console
+reads a template only out of S3, so those templates are served from a
+public bucket rather than from the site. `cargo xtask quickstart --check`
+fails a tree whose buttons have drifted from where they are published, and
+runs in CI; the `Quickstart templates` workflow publishes them on every
+push to `main` that touches `deploy/aws`.
+
+### Creating the bucket
+
+The account needs GitHub's OIDC provider, exactly as [the real S3
+benchmark](#one-time-aws-setup) does. Pass its ARN to the bucket template:
+
+```sh
+aws cloudformation deploy \
+  --stack-name moraine-quickstart-templates \
+  --template-file .github/aws/quickstart-templates.yml \
+  --capabilities CAPABILITY_IAM \
+  --parameter-overrides \
+    GitHubOidcProviderArn=arn:aws:iam::123456789012:oidc-provider/token.actions.githubusercontent.com
+```
+
+It creates the `moraine-quickstart` bucket, a bucket policy making only
+the `latest/` prefix world-readable, and a publisher role whose trust
+policy accepts only `morainedb/moraine`'s `main` ref and which may do
+nothing but put objects under that prefix. The bucket is retained when the
+stack is deleted, because every button already published names it.
+
+Copy the role ARN into a repository Actions variable:
+
+| Repository variable | CloudFormation output |
+|---|---|
+| `MORAINE_QUICKSTART_ROLE_ARN` | `GitHubPublisherRoleArn` |
+
+The same four `GitHubOrganization*`/`GitHubRepository*` parameters and
+defaults apply as above; a fork overrides them and `TemplateBucketName`,
+and changes the bucket in `xtask/src/quickstart.rs` to match.
+
 ## Conventions
 
 - **Conventional commits** (`feat:`, `fix:`, `docs:`, …) — release-plz derives
