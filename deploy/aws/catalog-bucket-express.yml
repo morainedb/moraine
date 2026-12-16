@@ -1,0 +1,83 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: A Moraine lake with its write-ahead log on an S3 Express One Zone bucket
+
+Parameters:
+  AvailabilityZoneId:
+    Type: String
+    Default: use1-az4
+    AllowedPattern: '^[a-z0-9]+-az[0-9]+$'
+    Description: >-
+      Zone ID holding the directory bucket, which must be in this region
+      and offer S3 Express. CloudFormation cannot derive a zone ID, and
+      the compute that commits belongs in the same zone.
+
+Resources:
+  CatalogBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: AbortIncompleteUploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  CatalogBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref CatalogBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: s3:*
+            Resource:
+              - !GetAtt CatalogBucket.Arn
+              - !Sub '${CatalogBucket.Arn}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: false
+
+  # The `--<zone>--x-s3` suffix is both what AWS reserves for a directory
+  # bucket and what Moraine reads to address the store as S3 Express.
+  # Objects are encrypted with SSE-S3 by default.
+  WalBucket:
+    Type: AWS::S3Express::DirectoryBucket
+    # The log holds commits not yet written into the catalog store, so it
+    # is not the stack's to delete.
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub '${AWS::StackName}-wal--${AvailabilityZoneId}--x-s3'
+      DataRedundancy: SingleAvailabilityZone
+      LocationName: !Ref AvailabilityZoneId
+
+Outputs:
+  CatalogBucketName:
+    Description: The bucket holding the catalog under lake/ and Parquet under lake-data/
+    Value: !Ref CatalogBucket
+  WalBucketName:
+    Description: The directory bucket holding the write-ahead log
+    Value: !Ref WalBucket
+  CatalogRegion:
+    Description: The region to name in both DuckDB secrets
+    Value: !Ref AWS::Region
+  AttachStatement:
+    Description: The attach that creates the lake, with its log on the directory bucket
+    Value: !Sub "ATTACH 'ducklake:moraine:s3://${CatalogBucket}/lake' AS lake (DATA_PATH 's3://${CatalogBucket}/lake-data/', META_WAL_PATH 's3://${WalBucket}', READ_WRITE);"

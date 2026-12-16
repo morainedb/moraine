@@ -1,0 +1,115 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Public bucket serving moraine's launch-stack templates, and the role that publishes them
+
+Parameters:
+  GitHubOidcProviderArn:
+    Type: String
+    Description: ARN of the account's token.actions.githubusercontent.com OIDC provider
+  TemplateBucketName:
+    Type: String
+    Default: moraine-quickstart
+    Description: >-
+      Bucket serving the templates, which `cargo xtask quickstart` names
+      in every published button. A fork must change both.
+  GitHubOrganization:
+    Type: String
+    Default: morainedb
+  GitHubOrganizationId:
+    Type: String
+    Default: '310371634'
+    AllowedPattern: '^[0-9]+$'
+    Description: Immutable numeric ID of the GitHub organization
+  GitHubRepository:
+    Type: String
+    Default: moraine
+  GitHubRepositoryId:
+    Type: String
+    Default: '1294736153'
+    AllowedPattern: '^[0-9]+$'
+    Description: Immutable numeric ID of the GitHub repository
+
+Resources:
+  # Every published button names this bucket, so a replacement would
+  # break links already in the wild.
+  TemplateBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Ref TemplateBucketName
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      # A bucket policy is what grants the public read below, so the two
+      # settings that would refuse it are off. ACLs stay blocked: no
+      # object carries its own grant.
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: false
+        RestrictPublicBuckets: false
+
+  TemplateBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref TemplateBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          # CloudFormation's console fetches a template as whoever is
+          # signed in, so the published prefix alone is world-readable.
+          - Sid: PublicReadPublishedTemplates
+            Effect: Allow
+            Principal: '*'
+            Action: s3:GetObject
+            Resource: !Sub '${TemplateBucket.Arn}/latest/*'
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: s3:*
+            Resource:
+              - !GetAtt TemplateBucket.Arn
+              - !Sub '${TemplateBucket.Arn}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: false
+
+  GitHubPublisherRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Ref GitHubOidcProviderArn
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub: !Sub 'repo:${GitHubOrganization}@${GitHubOrganizationId}/${GitHubRepository}@${GitHubRepositoryId}:ref:refs/heads/main'
+      Policies:
+        - PolicyName: PublishTemplates
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub '${TemplateBucket.Arn}/latest/*'
+              # `quickstart --publish` validates each template before
+              # uploading it. The action takes no resource.
+              - Effect: Allow
+                Action: cloudformation:ValidateTemplate
+                Resource: '*'
+
+Outputs:
+  AwsRegion:
+    Value: !Ref AWS::Region
+  TemplateBucketName:
+    Value: !Ref TemplateBucket
+  GitHubPublisherRoleArn:
+    Value: !GetAtt GitHubPublisherRole.Arn

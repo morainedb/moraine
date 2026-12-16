@@ -67,6 +67,18 @@ for [indexes](#index-a-column) and row summaries.
 
 ## Attach a lake on S3
 
+A lake needs one bucket, created with the console or the CLI. On AWS,
+[this stack][template] creates one, and an optional
+[second stack][wal-express] adds an S3 Express bucket for the write-ahead
+log:
+
+[![Launch Stack][launch-button]][launch-stack]
+
+[template]: https://github.com/morainedb/moraine/blob/main/deploy/aws/catalog-bucket.yml
+[wal-express]: ../configuration/#the-write-ahead-log-on-a-faster-and-cheaper-bucket
+[launch-button]: https://s3.amazonaws.com/cloudformation-examples/cloudformation-launch-stack.png
+[launch-stack]: https://console.aws.amazon.com/cloudformation/home?region=us-east-1#/stacks/create/review?templateURL=https%3A%2F%2Fs3.us-east-1.amazonaws.com%2Fmoraine-quickstart%2Flatest%2Fcatalog-bucket.yml&stackName=moraine-lake
+
 DuckDB opens remote paths read-only by default, and a read-only attach
 cannot create a catalog. Add `READ_WRITE` to create or write a lake on S3:
 

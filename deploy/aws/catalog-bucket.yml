@@ -1,0 +1,56 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: One S3 bucket for a Moraine lake, holding both the catalog and its Parquet
+
+Resources:
+  CatalogBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: AbortIncompleteUploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  CatalogBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref CatalogBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: s3:*
+            Resource:
+              - !GetAtt CatalogBucket.Arn
+              - !Sub '${CatalogBucket.Arn}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: false
+
+Outputs:
+  CatalogBucketName:
+    Description: The bucket holding the catalog under lake/ and Parquet under lake-data/
+    Value: !Ref CatalogBucket
+  CatalogRegion:
+    Description: The region to name in the DuckDB secret
+    Value: !Ref AWS::Region
+  AttachStatement:
+    Description: The attach that creates the lake in this bucket
+    Value: !Sub "ATTACH 'ducklake:moraine:s3://${CatalogBucket}/lake' AS lake (DATA_PATH 's3://${CatalogBucket}/lake-data/', READ_WRITE);"

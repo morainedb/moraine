@@ -97,6 +97,15 @@ The log store resolves its own `s3` secret. A bucket name ending in the
 suffix AWS reserves for directory buckets (`--x-s3`) is addressed as S3
 Express without further configuration.
 
+On AWS, [this stack][express-template] creates a catalog bucket and a
+directory bucket for the log together:
+
+[![Launch Stack][launch-express]][launch-express-stack]
+
+[express-template]: https://github.com/morainedb/moraine/blob/main/deploy/aws/catalog-bucket-express.yml
+[launch-express]: https://s3.amazonaws.com/cloudformation-examples/cloudformation-launch-stack.png
+[launch-express-stack]: https://console.aws.amazon.com/cloudformation/home?region=us-east-1#/stacks/create/review?templateURL=https%3A%2F%2Fs3.us-east-1.amazonaws.com%2Fmoraine-quickstart%2Flatest%2Fcatalog-bucket-express.yml&stackName=moraine-lake-express&param_AvailabilityZoneId=use1-az4
+
 A commit is acknowledged once its log write is durable. It lives only in the log
 until the next flush writes it into the catalog store. Losing the log store
 therefore loses the commits since the last flush. S3 Express One Zone should be
