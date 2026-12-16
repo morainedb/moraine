@@ -4,8 +4,6 @@ Description: One S3 bucket for a Moraine lake, holding both the catalog and its 
 Resources:
   CatalogBucket:
     Type: AWS::S3::Bucket
-    # A lake outlives the stack that created it, so deleting the stack
-    # leaves the bucket and every object in it untouched.
     DeletionPolicy: Retain
     UpdateReplacePolicy: Retain
     Properties:

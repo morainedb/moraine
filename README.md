@@ -35,6 +35,21 @@ CREATE UNIQUE INDEX events_by_id ON lake.events (id);
 SELECT payload FROM lake.events WHERE id = 2;
 ```
 
+## Create a bucket on AWS
+
+A lake's only permanent resource is a bucket. This stack creates one, and
+nothing else: no parameters to fill in and no IAM, so the console asks
+nothing before creating it.
+
+[![Launch Stack][launch-button]][launch-stack]
+
+A variant that puts the write-ahead log on an S3 Express One Zone bucket
+is in
+[Getting started](https://morainedb.com/guide/getting-started/#with-the-write-ahead-log-on-s3-express).
+
+[launch-button]: https://s3.amazonaws.com/cloudformation-examples/cloudformation-launch-stack.png
+[launch-stack]: https://console.aws.amazon.com/cloudformation/home?region=us-west-2#/stacks/create/review?templateURL=https%3A%2F%2Fs3.us-east-1.amazonaws.com%2Fmoraine-quickstart%2Flatest%2Fcatalog-bucket.yml&stackName=moraine-lake
+
 ## What you get
 
 - **No catalog server:** No catalog server to deploy or monitor. The only

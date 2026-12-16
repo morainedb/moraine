@@ -76,6 +76,29 @@ of its own, so the secret in the next section is still yours to create.
 [launch-stack]: https://console.aws.amazon.com/cloudformation/home?region=us-west-2#/stacks/create/review?templateURL=https%3A%2F%2Fs3.us-east-1.amazonaws.com%2Fmoraine-quickstart%2Flatest%2Fcatalog-bucket.yml&stackName=moraine-lake
 [template]: https://github.com/morainedb/moraine/blob/main/deploy/aws/catalog-bucket.yml
 
+### With the write-ahead log on S3 Express
+
+A commit is durable once one write-ahead-log PUT lands, so moving that one
+write to an S3 Express One Zone directory bucket is what cuts commit
+latency. This stack creates the same catalog bucket with such a bucket
+beside it:
+
+[![Launch Stack][launch-express]][launch-express-stack]
+
+It takes one parameter, the zone ID, because a template cannot derive one
+and the compute that commits belongs in the same zone. The log store
+resolves its own secret, so this attach needs a second `CREATE SECRET`
+scoped to the directory bucket; see [the write-ahead log on a faster and
+cheaper bucket][wal-express].
+
+A directory bucket lives in one zone, and losing the log loses every
+commit since the last flush, so this is for lakes where that is
+acceptable.
+
+[wal-express]: ../configuration/#the-write-ahead-log-on-a-faster-and-cheaper-bucket
+[launch-express]: https://s3.amazonaws.com/cloudformation-examples/cloudformation-launch-stack.png
+[launch-express-stack]: https://console.aws.amazon.com/cloudformation/home?region=us-west-2#/stacks/create/review?templateURL=https%3A%2F%2Fs3.us-east-1.amazonaws.com%2Fmoraine-quickstart%2Flatest%2Fcatalog-bucket-express.yml&stackName=moraine-lake-express&param_AvailabilityZoneId=usw2-az1
+
 ## Attach a lake on S3
 
 DuckDB opens remote paths read-only by default, and a read-only attach
