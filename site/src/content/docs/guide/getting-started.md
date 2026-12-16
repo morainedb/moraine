@@ -57,9 +57,9 @@ for [indexes](#index-a-column) and row summaries.
 
 ## Attach a lake on S3
 
-A lake needs one bucket, created with the console, the CLI, or whatever
-you already use. On AWS, [this stack][template] creates one, and [a
-variant][wal-express] adds an S3 Express bucket for the write-ahead log:
+A lake needs one bucket, created with the console or the CLI. On AWS,
+[this stack][template] creates one, and [a second stack][wal-express]
+adds an S3 Express bucket for the write-ahead log:
 
 [![Launch Stack][launch-button]][launch-stack]
 

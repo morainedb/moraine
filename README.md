@@ -36,8 +36,8 @@ SELECT payload FROM lake.events WHERE id = 2;
 ```
 
 Any S3-compatible store works. On AWS, [this stack][template] creates a
-bucket, and [a variant][wal-express] adds an S3 Express bucket for the
-write-ahead log:
+bucket, and [a second stack][wal-express] adds an S3 Express bucket for
+the write-ahead log:
 
 [![Launch Stack][launch-button]][launch-stack]
 
