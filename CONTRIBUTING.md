@@ -240,10 +240,11 @@ It is independent of the stack above, which only serves the workflow.
 
 ## Publishing the quickstart templates
 
-The README and the getting-started guide publish launch-stack buttons over
-the CloudFormation templates in [`deploy/aws`](deploy/aws). The console
-reads a template only out of S3, so those templates are served from a
-public bucket rather than from the site. `cargo xtask quickstart --check`
+The README and the guide offer launch-stack buttons over the
+CloudFormation templates in [`deploy/aws`](deploy/aws), as one way to
+create a lake's bucket. The console reads a template only out of S3, so
+those templates are served from a public bucket rather than from the
+site. `cargo xtask quickstart --check`
 fails a tree whose buttons have drifted from where they are published, and
 runs in CI; the `Quickstart templates` workflow publishes them on every
 push to `main` that touches `deploy/aws`.

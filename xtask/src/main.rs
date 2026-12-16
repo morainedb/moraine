@@ -21,9 +21,9 @@
 //! - `headline [--check]` writes the published "by the numbers" digest into the
 //!   README and the site's landing page from the AWS tables in
 //!   `docs/benchmarks.md` (see `headline.rs`).
-//! - `quickstart --check|--publish` checks the README's and the guide's
-//!   launch-stack buttons against where their `CloudFormation` templates are
-//!   published, or publishes those templates (see `quickstart.rs`).
+//! - `quickstart --check|--publish` checks the published launch-stack buttons
+//!   against where their `CloudFormation` templates live, or publishes those
+//!   templates (see `quickstart.rs`).
 //! - `check-pins` verifies every place naming a DuckDB version agrees with
 //!   `.github/duckdb-versions` (see `pins.rs`).
 //! - `check-patch-pins` applies the DuckLake patch series to every source

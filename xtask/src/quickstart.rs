@@ -65,15 +65,20 @@ struct Page {
     buttons: &'static [&'static str],
 }
 
-/// The README carries the plain lake; the guide carries both.
-const PAGES: [Page; 2] = [
+/// The plain lake is offered wherever a bucket is; the Express variant
+/// sits with the configuration that explains what it trades away.
+const PAGES: [Page; 3] = [
     Page {
         path: "README.md",
         buttons: &["standard"],
     },
     Page {
         path: "site/src/content/docs/guide/getting-started.md",
-        buttons: &["standard", "express"],
+        buttons: &["standard"],
+    },
+    Page {
+        path: "site/src/content/docs/guide/configuration.md",
+        buttons: &["express"],
     },
 ];
 
