@@ -113,6 +113,14 @@ comparison between the stores worth anything. The S3 prefix is stamped
 when the file is sourced, so re-source it between runs to keep their
 catalogs apart.
 
+The full cycle also records client memory in `catalogs-memory.json` and
+runs `catalog-memory-{200,2000,20000}` with and without a disk cache. These
+steps keep Parquet on S3 and use a fixed 8 MiB catalog cache for the growth
+sweep. RSS, cache occupancy, and hit/miss counters are kept per phase and
+repeat; server memory is not included. See
+[Process memory and cache pressure](../../docs/benchmarks.md#process-memory-and-cache-pressure)
+for standalone commands and interpretation.
+
 Record the round trip to each endpoint beside the numbers. Every catalog
 here costs several sequential requests per commit, so endpoint latency is
 most of what a run reports:

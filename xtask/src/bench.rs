@@ -15,6 +15,7 @@ pub mod cli;
 pub mod concurrent;
 mod endpoints;
 pub mod in_process;
+mod memory;
 pub mod report;
 pub mod support;
 pub mod timing;
@@ -23,7 +24,6 @@ pub mod workloads;
 use std::{
     fmt::Write as _,
     fs,
-    io::Write as _,
     path::PathBuf,
     process::{Command, Stdio},
 };
@@ -88,6 +88,7 @@ struct Options {
     /// Whether every backend's Parquet goes to the S3 store instead of a
     /// local directory.
     data_on_s3: bool,
+    memory: memory::Options,
     flush_interval_ms: u64,
     /// Whether the concurrency workloads write to indexed tables.
     indexed: bool,
@@ -119,6 +120,7 @@ fn parse_options(arguments: &[String]) -> anyhow::Result<Options> {
     let mut seconds: Option<u64> = None;
     let mut cache_dir: Option<PathBuf> = None;
     let mut data_on_s3 = false;
+    let mut memory = memory::Options::default();
     // The default spacing, not the pinned one the latency workloads use:
     // coalescing is what the concurrency workloads are there to measure,
     // and a 1 ms spacing leaves nothing to coalesce.
@@ -161,6 +163,9 @@ fn parse_options(arguments: &[String]) -> anyhow::Result<Options> {
             }
             "--cache-dir" => cache_dir = Some(PathBuf::from(value()?)),
             "--data-on-s3" => data_on_s3 = true,
+            "--memory" => memory.enabled = true,
+            "--cache-memory-mib" => memory.set_cache_mib(value()?)?,
+            "--catalog-files" => memory.set_files(value()?)?,
             "--seconds" => {
                 seconds = Some(
                     value()?
@@ -178,11 +183,14 @@ fn parse_options(arguments: &[String]) -> anyhow::Result<Options> {
                 bail!(
                     "unknown flag `{other}`; valid: --backends, --workloads, --scale, \
                      --repeat, --concurrency, --commits, --seconds, --flush-interval-ms, \
-                     --indexed, --shared, --cache-dir, --data-on-s3"
+                     --indexed, --shared, --cache-dir, --data-on-s3, --memory, \
+                     --cache-memory-mib, --catalog-files"
                 )
             }
         }
     }
+
+    memory.validate(selected_workloads.as_ref())?;
 
     Ok(Options {
         backends: backends.unwrap_or_else(|| BackendKind::all().to_vec()),
@@ -194,6 +202,7 @@ fn parse_options(arguments: &[String]) -> anyhow::Result<Options> {
         seconds,
         cache_dir,
         data_on_s3,
+        memory,
         flush_interval_ms,
         indexed,
         shared,
@@ -327,6 +336,15 @@ impl SessionContext {
     /// `statements` — each of which produces exactly one `Run Time (s)`
     /// line, verified by the caller through [`phase_seconds`].
     fn run(&self, statements: &[Statement]) -> anyhow::Result<String> {
+        self.run_captured(statements, None)
+            .map(|(stdout, _)| stdout)
+    }
+
+    fn run_captured(
+        &self,
+        statements: &[Statement],
+        memory: Option<bool>,
+    ) -> anyhow::Result<(String, Option<memory::Capture>)> {
         let mut script = String::new();
         // write! to a String cannot fail; ignoring the Result avoids a
         // fabricated error path.
@@ -340,12 +358,7 @@ impl SessionContext {
         let _ = writeln!(script, "LOAD '{}';", self.extension.display());
         script.push_str(&self.preamble);
         script.push_str(".timer on\n");
-        for statement in statements {
-            script.push_str(&statement.sql);
-            script.push('\n');
-        }
-
-        let mut child = Command::new(&self.cli)
+        let child = Command::new(&self.cli)
             .arg("-unsigned")
             .arg("-batch")
             .arg("-csv")
@@ -354,15 +367,28 @@ impl SessionContext {
             .stderr(Stdio::piped())
             .spawn()
             .context("spawning the DuckDB CLI")?;
-        child
-            .stdin
-            .take()
-            .context("opening the CLI's stdin")?
-            .write_all(script.as_bytes())
-            .context("writing the session script")?;
-        let output = child
-            .wait_with_output()
-            .context("waiting for the DuckDB CLI")?;
+        let mut capture = memory
+            .map(|moraine| memory::Capture::new(child.id(), moraine))
+            .transpose()?;
+        for (index, statement) in statements.iter().enumerate() {
+            script.push_str(&statement.sql);
+            script.push('\n');
+            if let Some(capture) = &mut capture {
+                if index == 0 {
+                    capture.checkpoint(&mut script, "before_attach");
+                } else if let Some(phase) = statement.phase
+                    && statements
+                        .get(index + 1)
+                        .is_none_or(|next| next.phase != Some(phase))
+                {
+                    capture.checkpoint(&mut script, phase);
+                }
+            }
+        }
+        if let Some(capture) = &capture {
+            capture.finish(&mut script);
+        }
+        let output = cli::communicate(child, &script)?;
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         ensure!(
             output.status.success(),
@@ -370,7 +396,7 @@ impl SessionContext {
              --- stderr ---\n{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        Ok(stdout)
+        Ok((stdout, capture))
     }
 }
 
@@ -397,6 +423,8 @@ fn with_session_prefix(
     statements
 }
 
+type SerialResult = (Vec<(&'static str, f64)>, Option<memory::Run>);
+
 /// One (workload, backend, repeat) run in fresh directories (and, for
 /// Postgres, a fresh database): an untimed seeding session when the
 /// workload has one, then the measured session. Returns per-phase
@@ -408,15 +436,20 @@ fn run_once(
     backend: BackendKind,
     servers: &Servers,
     repeat: usize,
-) -> anyhow::Result<Vec<(&'static str, f64)>> {
+    memory: bool,
+) -> anyhow::Result<SerialResult> {
     let leaf = format!("{}-{}-{repeat}", workload.name, backend.name());
     let run_dir = work_root.join(&leaf);
     let catalog_dir = run_dir.join("catalog");
-    let paths = SessionPaths {
+    let mut paths = SessionPaths {
         moraine_catalog: context.moraine_catalog(backend, &catalog_dir, &leaf)?,
         catalog_dir,
         wal_path: context.wal_path(backend, &leaf)?,
-        cache_dir: context.cache_dir.clone(),
+        cache_dir: if memory {
+            None
+        } else {
+            context.cache_dir.clone()
+        },
         data_path: context.data_path(&run_dir, &leaf)?,
     };
     fs::create_dir_all(&paths.catalog_dir)
@@ -433,6 +466,16 @@ fn run_once(
         phase_seconds(&seed_statements, &stdout)?;
     }
 
+    if memory {
+        paths.cache_dir = context
+            .cache_dir
+            .as_ref()
+            .map(|root| root.join(format!("{}-{leaf}", std::process::id())));
+        if let Some(directory) = &paths.cache_dir {
+            fs::create_dir(directory)?;
+        }
+    }
+    let attach = attach_sql(backend, &paths, remote.as_ref(), LATENCY_FLUSH_INTERVAL_MS)?;
     let measured = with_session_prefix(
         &attach,
         true,
@@ -441,13 +484,21 @@ fn run_once(
             phase: statement.phase,
         }),
     );
-    let stdout = context.run(&measured)?;
+    let (stdout, capture) =
+        context.run_captured(&measured, memory.then_some(backend.is_moraine()))?;
     let phases = phase_seconds(&measured, &stdout)?;
+    let measured_memory = capture
+        .as_ref()
+        .map(|capture| capture.read(workload.name, backend.name(), repeat))
+        .transpose()?;
 
+    if memory && let Some(directory) = &paths.cache_dir {
+        fs::remove_dir_all(directory)?;
+    }
     servers.drop(backend, &scratch_name)?;
     fs::remove_dir_all(&run_dir).with_context(|| format!("removing {}", run_dir.display()))?;
 
-    Ok(phases)
+    Ok((phases, measured_memory))
 }
 
 /// The catalog servers a bench run talks to, when their backends are
@@ -793,6 +844,78 @@ fn available_backends(
         .collect()
 }
 
+/// Serial timing rows and optional per-repeat memory observations.
+fn run_serial(
+    context: &SessionContext,
+    work_root: &std::path::Path,
+    selected: &[&workloads::Workload],
+    backends: &[BackendKind],
+    servers: &Servers,
+    options: &Options,
+) -> anyhow::Result<(Vec<Row>, Vec<memory::Run>)> {
+    let mut rows: Vec<Row> = Vec::new();
+    let mut memory = Vec::new();
+    for workload in selected {
+        for &backend in backends {
+            if workload.moraine_only && !backend.is_moraine() {
+                continue;
+            }
+            for repeat in 0..options.repeat {
+                let (phases, measured_memory) = run_once(
+                    context,
+                    work_root,
+                    workload,
+                    backend,
+                    servers,
+                    repeat,
+                    options.memory.enabled,
+                )?;
+                if let Some(measured_memory) = measured_memory {
+                    for sample in &measured_memory.snapshots {
+                        println!(
+                            "memory: {} {} {} rss={} peak={} catalog_cache={} bytes",
+                            workload.name,
+                            backend.name(),
+                            sample.phase,
+                            sample.rss_bytes,
+                            sample.peak_rss_bytes,
+                            sample
+                                .catalog_cache_bytes
+                                .map_or_else(|| "n/a".to_owned(), |bytes| bytes.to_string())
+                        );
+                    }
+                    memory.push(measured_memory);
+                }
+                for (phase, seconds) in phases {
+                    match rows.iter_mut().find(|row| {
+                        row.workload == workload.name
+                            && row.phase == phase
+                            && row.backend == backend.name()
+                    }) {
+                        Some(row) => row.seconds.push(seconds),
+                        None => rows.push(Row {
+                            workload: workload.name.to_owned(),
+                            phase: phase.to_owned(),
+                            backend: backend.name().to_owned(),
+                            seconds: vec![seconds],
+                            commits: Vec::new(),
+                        }),
+                    }
+                }
+                println!(
+                    "ok: {} on {} (repeat {}/{})",
+                    workload.name,
+                    backend.name(),
+                    repeat + 1,
+                    options.repeat
+                );
+            }
+        }
+    }
+
+    Ok((rows, memory))
+}
+
 /// Runs the whole suite and prints/writes the report.
 pub fn bench(arguments: &[String]) -> anyhow::Result<()> {
     let options = parse_options(arguments)?;
@@ -828,43 +951,18 @@ pub fn bench(arguments: &[String]) -> anyhow::Result<()> {
     let servers = Servers { postgres, quack };
     let backends = available_backends(&options, &context, &servers);
 
-    let all_workloads = workloads::workloads(&options.scale);
+    if let Some(mib) = options.memory.cache_memory_mib {
+        let _ = writeln!(context.preamble, "SET moraine_cache_memory = '{mib}MiB';");
+    }
+    let mut all_workloads = workloads::workloads(&options.scale);
+    if let Some(files) = options.memory.catalog_files {
+        all_workloads.push(workloads::catalog_pressure(files));
+    }
     let selected = select_workloads(&all_workloads, options.workloads.as_ref())?;
 
-    let mut rows: Vec<Row> = Vec::new();
-    for workload in &selected {
-        for &backend in &backends {
-            if workload.moraine_only && !backend.is_moraine() {
-                continue;
-            }
-            for repeat in 0..options.repeat {
-                let phases = run_once(&context, &work_root, workload, backend, &servers, repeat)?;
-                for (phase, seconds) in phases {
-                    match rows.iter_mut().find(|row| {
-                        row.workload == workload.name
-                            && row.phase == phase
-                            && row.backend == backend.name()
-                    }) {
-                        Some(row) => row.seconds.push(seconds),
-                        None => rows.push(Row {
-                            workload: workload.name.to_owned(),
-                            phase: phase.to_owned(),
-                            backend: backend.name().to_owned(),
-                            seconds: vec![seconds],
-                            commits: Vec::new(),
-                        }),
-                    }
-                }
-                println!(
-                    "ok: {} on {} (repeat {}/{})",
-                    workload.name,
-                    backend.name(),
-                    repeat + 1,
-                    options.repeat
-                );
-            }
-        }
-    }
+    let (mut rows, memory) = run_serial(
+        &context, &work_root, &selected, &backends, &servers, &options,
+    )?;
 
     for mode in BurstMode::all() {
         if burst_selected(options.workloads.as_ref(), mode) {
@@ -880,6 +978,13 @@ pub fn bench(arguments: &[String]) -> anyhow::Result<()> {
         data: context.data_description(),
         endpoints: endpoints::probe(&probe_targets(&context, &servers)),
         rows,
+        memory,
+        memory_settings: serde_json::json!({
+            "enabled": options.memory.enabled,
+            "cache_memory_mib": options.memory.cache_memory_mib,
+            "catalog_files": options.memory.catalog_files,
+            "cache_dir": options.cache_dir,
+        }),
     };
     let backend_names: Vec<String> = backends.iter().map(|kind| kind.name().to_owned()).collect();
 
@@ -906,6 +1011,57 @@ pub fn bench(arguments: &[String]) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_options_reject_unmeasured_workloads_and_invalid_budgets() {
+        let parse = |arguments: &[&str]| {
+            parse_options(
+                &arguments
+                    .iter()
+                    .map(|arg| (*arg).to_owned())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert!(parse(&["--memory"]).is_err());
+        assert!(parse(&["--memory", "--workloads", "concurrent_connections"]).is_err());
+        assert!(parse(&["--cache-memory-mib", "8"]).is_err());
+        assert!(parse(&["--memory", "--workloads", "catalog_pressure"]).is_err());
+        assert!(
+            parse(&[
+                "--memory",
+                "--workloads",
+                "catalog_pressure",
+                "--catalog-files",
+                "0"
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&[
+                "--memory",
+                "--workloads",
+                "data_reads",
+                "--cache-memory-mib",
+                "0"
+            ])
+            .is_err()
+        );
+        #[cfg(target_os = "linux")]
+        {
+            let options = parse(&[
+                "--memory",
+                "--workloads",
+                "catalog_pressure",
+                "--catalog-files",
+                "2000",
+                "--cache-memory-mib",
+                "8",
+            ])
+            .unwrap();
+            assert_eq!(options.memory.catalog_files, Some(2000));
+            assert_eq!(options.memory.cache_memory_mib, Some(8));
+        }
+    }
 
     #[test]
     fn options_default_to_all_backends_small_scale_three_repeats() {
