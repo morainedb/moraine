@@ -423,7 +423,52 @@ record catalog size without warming any measured query. The report's
 `memory_settings` records the requested cache budget, file count, and disk
 directory. A null cache budget means the default (640 MiB).
 
-No AWS memory result is recorded yet.
+2026-12-16 at `13c5792e`, v0.11.0 with the memory benchmark harness. A
+`c6i.2xlarge` (8 vCPUs, 16 GiB) in `us-east-1c`, RDS Postgres 16 on
+`db.t4g.small`, and Quack on `t4g.large`. Moraine's catalog and every backend's
+Parquet use standard S3; the Express variant moves only Moraine's log. Medians
+of three repeats, each seeded and measured in separate processes.
+
+Client RSS in MiB for the eight-file `data_reads` workload, with Moraine's
+default 640 MiB cache budget and no disk cache:
+
+| catalog | before attach | after attach | after cold scan | after warm scan |
+|---|---:|---:|---:|---:|
+| moraine | 110.5 | 147.4 | 170.9 | 172.7 |
+| log on Express | 110.2 | 148.6 | 171.4 | 173.0 |
+| duckdb file | 110.0 | 121.2 | 154.7 | 156.0 |
+| postgres | 110.1 | 129.5 | 165.3 | 166.5 |
+| quack | 110.7 | 127.0 | 147.1 | 148.1 |
+
+The 640 MiB budget is a limit, not a reservation. This small catalog retains
+about 0.01 MiB of catalog cache after the warm scan. RSS also includes DuckDB,
+loaded extensions, runtime state, data buffers, and allocator overhead; it
+does not measure the catalog cache alone. Server memory is excluded.
+
+Catalog-pressure results with an 8 MiB cache budget. RSS and cache occupancy
+are sampled after the first repeat of the metadata scan (the warm column):
+
+| files | disk cache | cold scan | warm scan | RSS, MiB | catalog cache, MiB |
+|---:|---|---:|---:|---:|---:|
+| 200 | off | 20 ms | 20 ms | 137.4 | 0.86 |
+| 200 | on | 21 ms | 20 ms | 140.7 | 0.86 |
+| 2,000 | off | 329 ms | 179 ms | 141.5 | 4.00 |
+| 2,000 | on | 308 ms | 181 ms | 144.3 | 4.00 |
+| 20,000 | off | 2,643 ms | 2,756 ms | 158.4 | 6.88 |
+| 20,000 | on | 2,672 ms | 1,858 ms | 157.9 | 6.88 |
+
+At 2,000 files the statistics fit: the warm scan adds no store GETs or block
+evictions. At 20,000 files the catalog has about 77 MiB of SSTs, and its
+statistics exceed the cache budget. The warm scan without disk caching adds
+157 store GETs and 9,327 block evictions. With disk caching it records 9,438
+disk block hits, zero additional store GETs, and 8,818 block evictions. Cache
+occupancy stays at about 6.9 MiB in both cases; the disk tier reduces the cost
+of misses. Counter deltas are paired within each repeat before taking the
+median and include background activity between probes.
+
+These tests demonstrate cache pressure at a small configured budget. They
+do not establish a maximum catalog size, a process-memory ceiling, or the
+latency of a production query whose planning reads only selected statistics.
 
 <!-- /site:omit -->
 
