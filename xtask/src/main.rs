@@ -21,6 +21,9 @@
 //! - `headline [--check]` writes the published "by the numbers" digest into the
 //!   README and the site's landing page from the AWS tables in
 //!   `docs/benchmarks.md` (see `headline.rs`).
+//! - `quickstart --check|--publish` checks the getting-started guide's
+//!   launch-stack button against where its `CloudFormation` template is
+//!   published, or publishes that template (see `quickstart.rs`).
 //! - `check-pins` verifies every place naming a DuckDB version agrees with
 //!   `.github/duckdb-versions` (see `pins.rs`).
 //! - `check-patch-pins` applies the DuckLake patch series to every source
@@ -60,6 +63,7 @@ mod filter_bench;
 mod headline;
 mod locate_bench;
 mod pins;
+mod quickstart;
 mod reader_bench;
 mod release;
 mod s3;
@@ -84,6 +88,7 @@ fn main() -> anyhow::Result<()> {
         Some("s3") => s3::s3(),
         Some("benchmarks") => benchmarks::run(&arguments),
         Some("headline") => headline::run(&arguments),
+        Some("quickstart") => quickstart::run_task(&arguments),
         Some("check-pins") => pins::check_pins(),
         Some("check-patch-pins") => ducklake_patch::check_pins(),
         Some("check-release-assets") => release::check_release_assets(&arguments),
@@ -99,13 +104,13 @@ fn main() -> anyhow::Result<()> {
         Some("community-pr") => community::community_pr(&arguments),
         Some(other) => {
             bail!(
-                "unknown task `{other}`; available: fmt-cpp, tidy-cpp, e2e, build-extension, check-windows-extension, bench, clickbench, commit-bench, locate-bench, filter-bench, reader-bench, s3, headline, check-pins, \
+                "unknown task `{other}`; available: fmt-cpp, tidy-cpp, e2e, build-extension, check-windows-extension, bench, clickbench, commit-bench, locate-bench, filter-bench, reader-bench, s3, headline, quickstart, check-pins, \
                  check-patch-pins, check-release-assets, stage-release-assets, sign-release-assets, validate-release-artifact, \
                  version-matrix, bump-duckdb, pin-descriptor, community-pr"
             )
         }
         None => bail!(
-            "usage: cargo xtask <task>; available: fmt-cpp, tidy-cpp, e2e, build-extension, check-windows-extension, bench, clickbench, commit-bench, locate-bench, filter-bench, reader-bench, s3, headline, check-pins, \
+            "usage: cargo xtask <task>; available: fmt-cpp, tidy-cpp, e2e, build-extension, check-windows-extension, bench, clickbench, commit-bench, locate-bench, filter-bench, reader-bench, s3, headline, quickstart, check-pins, \
              check-patch-pins, check-release-assets, stage-release-assets, sign-release-assets, validate-release-artifact, \
              version-matrix, bump-duckdb, pin-descriptor, community-pr"
         ),

@@ -18,6 +18,11 @@ summary; [ARCHITECTURE.md](ARCHITECTURE.md) is the map.
 - `test/sql` — sqllogictest files run by DuckDB's own runner, for what the
   CLI cannot express: several connections over one instance (concurrent
   DuckLake transactions). Driven by `cargo xtask e2e`.
+- `deploy/aws` — the CloudFormation template behind the getting-started
+  guide's launch-stack button: one bucket for a lake, with no parameters
+  and no IAM, so the console asks nothing before creating it.
+  `cargo xtask quickstart` checks the button against where the template is
+  published, and uploads it there.
 - `xtask` — automation (`cargo xtask e2e`). Rust, not shell scripts. One
   exception: `xtask/cpp/concurrent_writers.c` links DuckDB directly, because
   the CLI holds one connection and so cannot overlap two DuckLake
@@ -93,7 +98,8 @@ cargo +nightly-2026-08-29 fmt --check && cargo clippy --workspace --all-targets 
   && RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps \
   && cargo deny check -D advisory-not-detected \
   && cargo xtask check-pins && cargo xtask check-patch-pins \
-  && cargo xtask headline --check && cargo xtask e2e
+  && cargo xtask headline --check && cargo xtask quickstart --check \
+  && cargo xtask e2e
 ```
 
 `e2e` compiles DuckDB itself, and DuckDB's cmake picks up `ccache` or

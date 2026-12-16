@@ -55,6 +55,27 @@ SELECT * FROM lake.events;
 the catalog, so later attaches can omit it, and Moraine reads the same root
 for [indexes](#index-a-column) and row summaries.
 
+## Create a bucket on AWS
+
+A lake's only permanent resource is a bucket. This stack creates one,
+encrypted and closed to public access, and nothing else:
+
+[![Launch Stack][launch-button]][launch-stack]
+
+There is nothing to fill in, and no IAM user or role is created, so the
+console asks for no capability acknowledgement. The stack's Outputs tab
+carries the bucket's name and the attach that creates the lake in it.
+Deleting the stack leaves the bucket and its objects untouched.
+
+The button creates the bucket in `us-west-2`, the region the secrets
+below name; for another region, change `region` in the link. The template
+is [`deploy/aws/catalog-bucket.yml`][template]. It grants no credentials
+of its own, so the secret in the next section is still yours to create.
+
+[launch-button]: https://s3.amazonaws.com/cloudformation-examples/cloudformation-launch-stack.png
+[launch-stack]: https://console.aws.amazon.com/cloudformation/home?region=us-west-2#/stacks/create/review?templateURL=https%3A%2F%2Fs3.us-east-1.amazonaws.com%2Fmoraine-quickstart%2Flatest%2Fcatalog-bucket.yml&stackName=moraine-lake
+[template]: https://github.com/morainedb/moraine/blob/main/deploy/aws/catalog-bucket.yml
+
 ## Attach a lake on S3
 
 DuckDB opens remote paths read-only by default, and a read-only attach

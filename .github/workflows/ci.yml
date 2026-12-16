@@ -55,6 +55,9 @@ jobs:
       # benchmark tables; this fails a tree where either copy no longer
       # matches docs/benchmarks.md.
       - run: mbx xtask headline --check
+      # The getting-started guide's launch-stack button must keep pointing at
+      # where deploy/aws/catalog-bucket.yml is published.
+      - run: mbx xtask quickstart --check
 
   # moraine-duckdb is a pure Rust static library (the C++ shim and DuckDB
   # link are owned by the extension toolchain, exercised only by the e2e
