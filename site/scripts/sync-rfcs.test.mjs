@@ -115,6 +115,15 @@ test('an RFC withheld from the site is neither synced nor listed, nor its emptie
   assert.ok(!index.includes('## Internal'));
 });
 
+test('the RLS RFC stays out of the site and its source index', async () => {
+  assert.ok(!isPublishedRfc('0015-row-level-security.md'));
+  const source = await readFile(new URL('../../docs/rfcs/README.md', import.meta.url), 'utf8');
+  const index = transformReadme(source);
+  assert.ok(!index.includes('0015-row-level-security'));
+  assert.ok(!index.includes('Row-level security'));
+  assert.ok(!index.includes('tenant policies, and query execution enforcement'));
+});
+
 test('passages marked site:omit are dropped, inline and whole-line', () => {
   const source = [
     '# RFC 0003: Commit protocol',

@@ -25,7 +25,7 @@ export function isRfcFile(name) {
 
 // RFCs kept in the repository but off the site: the design is binding, the
 // feature it serves is not announced.
-const withheld = new Set(['0011-commit-log-seam.md']);
+const withheld = new Set(['0011-commit-log-seam.md', '0015-row-level-security.md']);
 
 export function isPublishedRfc(name) {
   return isRfcFile(name) && !withheld.has(name);
