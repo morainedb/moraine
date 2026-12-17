@@ -2248,3 +2248,170 @@ async fn a_table_without_a_statistics_record_takes_its_first_rows() {
         .await
         .unwrap();
 }
+
+/// The inline schema versions and the versions of the inline chunks
+/// recorded for `table`, and the schema version of `snapshot`.
+async fn inline_versions(
+    catalog: &Catalog,
+    table: TableId,
+    snapshot: SnapshotId,
+) -> (Vec<u64>, Vec<u64>, u64) {
+    use crate::store::{handle::ReadHandle, inline as store_inline, key::InlineOperation, read};
+    let tx = catalog.begin_write_tx().unwrap();
+    let schemas = store_inline::scan_inline_schemas(ReadHandle::Tx(&tx), table.get())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(version, _)| version)
+        .collect();
+    let chunks = store_inline::scan_inline_chunks(ReadHandle::Tx(&tx), table.get())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(op, _)| match op {
+            InlineOperation::Insert { schema_version, .. } => schema_version,
+            other => panic!("not an insert: {other:?}"),
+        })
+        .collect();
+    let schema_version = read::read_snapshot(ReadHandle::Tx(&tx), snapshot.get())
+        .await
+        .unwrap()
+        .expect("snapshot recorded")
+        .schema_version;
+    tx.rollback();
+    (schemas, chunks, schema_version)
+}
+
+/// A request that creates a table and its inlined data table names the
+/// inlined data table with the schema version its client expects the
+/// commit to take. When a schema change lands after the request's baseline,
+/// the commit takes a later version, and the inlined data table and its
+/// rows move to it: left at the client's version, they named a version
+/// another commit owns, at which this table did not change.
+#[tokio::test]
+async fn a_rebased_request_registers_its_inlined_table_at_the_sealed_version() {
+    let catalog = open().await;
+    let (orders, baseline) = seed_table(&catalog, "orders").await;
+    let (_, _, baseline_version) = inline_versions(&catalog, orders, baseline).await;
+    let chunk = |schema_version| crate::catalog::InlineChunk {
+        schema_version,
+        arrow_schema: b"schema".to_vec(),
+        arrow_body: b"body".to_vec(),
+        row_count: 2,
+    };
+    // the inlined data table of orders, at the version that created orders
+    let inlined = catalog
+        .commit_request(&CommitRequest {
+            baseline,
+            operations: vec![RequestOperation::InlineInsert {
+                table: ObjectRef::Existing(orders),
+                chunk: chunk(baseline_version),
+                row_id_start: None,
+            }],
+        })
+        .await
+        .unwrap()
+        .snapshot
+        .unwrap();
+
+    // a schema change after the baseline the next requests read
+    let (_, moved) = seed_table(&catalog, "other").await;
+    let (_, _, moved_version) = inline_versions(&catalog, orders, moved).await;
+    assert_eq!(moved_version, baseline_version + 1);
+
+    // the client of this request read `inlined`, so it computes version
+    // `baseline_version + 1` for its commit
+    let client_version = baseline_version + 1;
+    let late = Placeholder::new(1);
+    let receipt = catalog
+        .commit_request(&CommitRequest {
+            baseline: inlined,
+            operations: vec![
+                RequestOperation::CreateTable {
+                    placeholder: late,
+                    schema: ObjectRef::Existing(SchemaId::new(0)),
+                    name: "late".to_string(),
+                    columns: vec![column("a")],
+                    identity: None,
+                },
+                RequestOperation::RegisterInlineTable {
+                    table: ObjectRef::Created(late),
+                    schema_version: client_version,
+                    arrow_schema: b"schema".to_vec(),
+                },
+                RequestOperation::InlineInsert {
+                    table: ObjectRef::Created(late),
+                    chunk: chunk(client_version),
+                    row_id_start: None,
+                },
+                // an insert into the committed inlined data table of orders
+                RequestOperation::InlineInsert {
+                    table: ObjectRef::Existing(orders),
+                    chunk: chunk(baseline_version),
+                    row_id_start: None,
+                },
+            ],
+        })
+        .await
+        .unwrap();
+    let snapshot = receipt.snapshot.unwrap();
+    let created: std::collections::HashMap<_, _> = receipt.created.into_iter().collect();
+    let CreatedId::Table { id: late, .. } = created[&late] else {
+        panic!("table placeholder resolved to {:?}", created[&late]);
+    };
+
+    let (schemas, chunks, sealed) = inline_versions(&catalog, late, snapshot).await;
+    assert_eq!(sealed, moved_version + 1);
+    assert_eq!(
+        schemas,
+        vec![sealed],
+        "the inlined data table takes the sealed version"
+    );
+    assert_eq!(chunks, vec![sealed], "its rows follow it");
+
+    let (schemas, chunks, _) = inline_versions(&catalog, orders, snapshot).await;
+    assert_eq!(
+        schemas,
+        vec![baseline_version],
+        "a committed inlined data table keeps its version"
+    );
+    assert_eq!(chunks, vec![baseline_version, baseline_version]);
+}
+
+/// Without a schema change after its baseline, a request keeps the
+/// versions its client computed.
+#[tokio::test]
+async fn a_request_on_an_unmoved_schema_keeps_its_inline_versions() {
+    let catalog = open().await;
+    let (orders, baseline) = seed_table(&catalog, "orders").await;
+    let (_, _, baseline_version) = inline_versions(&catalog, orders, baseline).await;
+    let late = Placeholder::new(1);
+    let client_version = baseline_version + 1;
+    let receipt = catalog
+        .commit_request(&CommitRequest {
+            baseline,
+            operations: vec![
+                RequestOperation::CreateTable {
+                    placeholder: late,
+                    schema: ObjectRef::Existing(SchemaId::new(0)),
+                    name: "late".to_string(),
+                    columns: vec![column("a")],
+                    identity: None,
+                },
+                RequestOperation::RegisterInlineTable {
+                    table: ObjectRef::Created(late),
+                    schema_version: client_version,
+                    arrow_schema: b"schema".to_vec(),
+                },
+            ],
+        })
+        .await
+        .unwrap();
+    let created: std::collections::HashMap<_, _> = receipt.created.into_iter().collect();
+    let CreatedId::Table { id: late, .. } = created[&late] else {
+        panic!("table placeholder resolved to {:?}", created[&late]);
+    };
+    let (schemas, _, sealed) = inline_versions(&catalog, late, receipt.snapshot.unwrap()).await;
+    assert_eq!(sealed, client_version);
+    assert_eq!(schemas, vec![client_version]);
+}

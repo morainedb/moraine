@@ -200,6 +200,35 @@ impl Transaction {
         &self.ops
     }
 
+    /// Whether the snapshot this transaction mints takes a new schema
+    /// version.
+    pub(crate) fn changes_schema(&self) -> bool {
+        self.ops.iter().any(Operation::is_schema_changing)
+    }
+
+    /// Moves the inlined data tables this transaction registers, and the
+    /// rows it inlines into them, from the schema version the client
+    /// computed for its commit to the version the commit is sealed at.
+    ///
+    /// A client names the inlined data table a commit creates with the
+    /// schema version it expects the commit to take, one above the version
+    /// of the snapshot it read (`client_schema_version`). When the commit
+    /// lands on a head that has moved past that snapshot, the commit takes
+    /// a later version, and the registration would name a version the
+    /// commit does not have: one other commits own, at which this table did
+    /// not change. Versions at or below the client's read version name
+    /// inlined data tables that are already committed and stay as they are.
+    pub(crate) fn rebase_inline_versions(&mut self, client_schema_version: u64, sealed: u64) {
+        for op in &mut self.inline_ops {
+            if let InlineStage::Schema { schema_version, .. }
+            | InlineStage::Insert { schema_version, .. } = op
+                && *schema_version > client_schema_version
+            {
+                *schema_version = sealed;
+            }
+        }
+    }
+
     /// Records the author, message, and extra information the snapshot
     /// carries. An absent value clears what an earlier call set.
     pub(crate) fn set_commit_info(

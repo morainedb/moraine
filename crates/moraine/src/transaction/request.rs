@@ -1293,6 +1293,36 @@ impl<'a> RequestMember<'a> {
     }
 }
 
+/// Moves the inlined data tables a request registers at the schema version
+/// its client computed onto the version the commit is sealed at, when
+/// commits since the request's baseline moved the schema version. The inner
+/// error declines the request: its baseline is gone, so the version its
+/// client computed cannot be told from one already committed.
+async fn rebase_inline_versions(
+    batch: &Batch,
+    baseline: u64,
+    transaction: &mut Transaction,
+) -> Result<std::result::Result<(), Error>> {
+    let base = &transaction.base.snapshot;
+    if baseline >= base.snapshot_id || !transaction.inner.changes_schema() {
+        return Ok(Ok(()));
+    }
+    let Some(read) = crate::store::read::read_snapshot(batch.db_tx.handle(), baseline).await?
+    else {
+        return Ok(Err(Error::CommitConflict(format!(
+            "commit conflict: the request's baseline snapshot {baseline} is no longer in the \
+             catalog"
+        ))));
+    };
+    if read.schema_version != base.schema_version {
+        let sealed = base.schema_version + 1;
+        transaction
+            .inner
+            .rebase_inline_versions(read.schema_version, sealed);
+    }
+    Ok(Ok(()))
+}
+
 impl StageOnto for RequestMember<'_> {
     async fn stage_onto(
         &self,
@@ -1315,6 +1345,11 @@ impl StageOnto for RequestMember<'_> {
         };
         let mut resolved = Resolved::default();
         let result = replay(self.request, &mut transaction, &mut resolved).await;
+        if result.is_ok()
+            && let Err(error) = rebase_inline_versions(batch, baseline, &mut transaction).await?
+        {
+            return Ok(Staging::Declined(error));
+        }
         if result.is_ok() {
             let ours = ChangeSet::from_operations(transaction.inner.operations());
             if !ours.is_empty() {
