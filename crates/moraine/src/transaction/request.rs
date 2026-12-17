@@ -1293,11 +1293,10 @@ impl<'a> RequestMember<'a> {
     }
 }
 
-/// Moves the inlined data tables a request registers at the schema version
-/// its client computed onto the version the commit is sealed at, when
-/// commits since the request's baseline moved the schema version. The inner
-/// error declines the request: its baseline is gone, so the version its
-/// client computed cannot be told from one already committed.
+/// Moves a replayed request's inline registrations onto the version the
+/// commit is sealed at, when commits since its baseline moved the schema
+/// version. The inner error declines a request whose baseline snapshot is
+/// gone: its client's version can no longer be told from a committed one.
 async fn rebase_inline_versions(
     batch: &Batch,
     baseline: u64,

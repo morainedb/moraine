@@ -211,17 +211,9 @@ impl Transaction {
     }
 
     /// Moves the inlined data tables this transaction registers, and the
-    /// rows it inlines into them, from the schema version the client
-    /// computed for its commit to the version the commit is sealed at.
-    ///
-    /// A client names the inlined data table a commit creates with the
-    /// schema version it expects the commit to take, one above the version
-    /// of the snapshot it read (`client_schema_version`). When the commit
-    /// lands on a head that has moved past that snapshot, the commit takes
-    /// a later version, and the registration would name a version the
-    /// commit does not have: one other commits own, at which this table did
-    /// not change. Versions at or below the client's read version name
-    /// inlined data tables that are already committed and stay as they are.
+    /// rows it inlines into them, from the version the client computed, one
+    /// above `client_schema_version`, to `sealed`. Versions at or below the
+    /// client's name committed inlined data tables and stay.
     pub(crate) fn rebase_inline_versions(&mut self, client_schema_version: u64, sealed: u64) {
         for op in &mut self.inline_ops {
             if let InlineStage::Schema { schema_version, .. }

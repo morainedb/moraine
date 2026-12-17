@@ -218,6 +218,15 @@ Tags on tables and views bump because DuckLake models them as alterations. A
 sort-key change marks the table altered for conflict detection and does not
 bump, matching DuckLake.
 
+A `CommitRequest` names the inlined data tables it registers, and the rows it
+inlines into them, with the schema version its client expects the commit to
+take: one above its baseline's. When the request is sealed at a later version,
+because schema changes landed after the baseline, those registrations and rows
+move to the sealed version. Versions at or below the baseline's name committed
+inlined data tables and stay. A request whose baseline snapshot is no longer in
+the catalog is declined as a commit conflict: without it, the client's version
+cannot be told from a committed one.
+
 ## Entry paths
 
 Both entry paths use the same commit function. They differ in what
