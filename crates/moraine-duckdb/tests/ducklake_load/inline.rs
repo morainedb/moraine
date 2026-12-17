@@ -1089,7 +1089,80 @@ fn inlined_rows_left_by_a_delete_take_table_row_ids() {
             vec!["1002".to_string()],
             vec!["2002".to_string()],
         ],
-        "a DELETE took a row of another commit"
+        "a DELETE removes only the row it names"
+    );
+}
+
+/// An UPDATE re-inlining a committed row beside rows a transaction
+/// inserted gives those rows transaction-local ids; the commit allocates
+/// them table ids, so rows of different commits never share one.
+#[test]
+#[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
+fn inlined_rows_beside_an_update_take_table_row_ids() {
+    let dir = TempDir::new("inline-local-update-ids-store");
+    let data_dir = TempDir::new("inline-local-update-ids-data");
+    let store = dir.path();
+    let data_path = data_dir.path();
+
+    run_ducklake_sql(
+        store,
+        data_path,
+        "CREATE TABLE lake.main.t (a BIGINT);\n\
+         INSERT INTO lake.main.t SELECT range FROM range(0, 300);",
+    );
+    // Each transaction inlines three rows, then updates one committed
+    // row, which re-inlines under its own id.
+    for (base, committed) in [(1000, 5), (2000, 6)] {
+        run_ducklake_sql(
+            store,
+            data_path,
+            &format!(
+                "BEGIN;\n\
+                 INSERT INTO lake.main.t VALUES ({base}), ({base} + 1), ({base} + 2);\n\
+                 UPDATE lake.main.t SET a = -a WHERE a = {committed};\n\
+                 COMMIT;"
+            ),
+        );
+    }
+
+    let rows = run_ducklake_sql(
+        store,
+        data_path,
+        "SELECT count(*), count(DISTINCT rowid), max(rowid) FROM lake.main.t;",
+    );
+    assert_eq!(
+        csv_rows(&rows),
+        vec![vec![
+            "300".to_string(),
+            "300".to_string(),
+            "305".to_string()
+        ]],
+        "every row has its own id below the rows ever inserted"
+    );
+    assert_eq!(
+        csv_rows(&run_standalone_sql(
+            store,
+            "SELECT next_row_id FROM m.ducklake_table_stats;",
+        )),
+        vec![vec!["306".to_string()]]
+    );
+
+    run_ducklake_sql(store, data_path, "DELETE FROM lake.main.t WHERE a = 2001;");
+    let rows = run_ducklake_sql(
+        store,
+        data_path,
+        "SELECT a FROM lake.main.t WHERE a IN (1000, 1001, 2000, 2001, -5, -6) ORDER BY a;",
+    );
+    assert_eq!(
+        csv_rows(&rows),
+        vec![
+            vec!["-6".to_string()],
+            vec!["-5".to_string()],
+            vec!["1000".to_string()],
+            vec!["1001".to_string()],
+            vec!["2000".to_string()],
+        ],
+        "a DELETE removes only the row it names"
     );
 }
 
