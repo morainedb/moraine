@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "xtask"]
+members = ["crates/*", "xtask", "fuzz"]
 
 [workspace.package]
 version = "0.11.0"
@@ -24,6 +24,7 @@ foyer = { version = "0.22.6", features = ["serde"] }
 futures = { version = "0.3", default-features = false, features = ["std"] }
 hashbrown = { version = "0.17.1", default-features = false }
 imbl = "7.0.2"
+libfuzzer-sys = "0.4"
 log = "0.4"
 lru-slab = "0.1.2"
 moraine = { path = "crates/moraine", version = "0.11.0" }

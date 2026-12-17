@@ -2,31 +2,27 @@
 name = "moraine-fuzz"
 version = "0.0.0"
 publish = false
-# Spelled out rather than inherited: the empty `[workspace]` below makes
-# this its own root, so there is no outer workspace to inherit from.
-edition = "2024"
-rust-version = "1.95"
-
-# Its own workspace: the fuzz targets build against a nightly-only
-# instrumentation runtime and are never part of the ordinary `--workspace`
-# build, test, or lint pass.
-[workspace]
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
 
 [package.metadata]
 cargo-fuzz = true
 
 [dependencies]
-libfuzzer-sys = "0.4"
-arbitrary = { version = "1", features = ["derive"] }
-moraine = { path = "../crates/moraine", features = ["fuzzing"] }
+libfuzzer-sys = { workspace = true }
+moraine = { workspace = true, features = ["fuzzing"] }
 
 # The crash-recovery target drives a real catalog over a store that stops
 # writing partway through, so it needs a runtime and the object-store trait.
-async-trait = "0.1"
-futures = "0.3"
-bytes = "1"
-object_store = "0.14"
-tokio = { version = "1", features = ["rt", "time"] }
+async-trait = { workspace = true }
+futures = { workspace = true }
+bytes = { workspace = true }
+object_store = { workspace = true }
+tokio = { workspace = true, features = ["rt", "time"] }
+
+[lints]
+workspace = true
 
 [[bin]]
 name = "key_decode"

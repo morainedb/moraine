@@ -17,6 +17,8 @@ allow = [
     "CC0-1.0",
     # cbindgen (ABI generation) and imbl (persistent catalog maps):
     "MPL-2.0",
+    # libfuzzer-sys bundles LLVM's libFuzzer runtime:
+    "NCSA",
 ]
 
 [bans]

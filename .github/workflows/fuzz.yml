@@ -47,8 +47,6 @@ jobs:
       # saves from a push or an opted-in trigger, and a scheduled run is
       # neither, so every night would restore an entry and fill none.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: fuzz
       - run: cargo install cargo-fuzz --locked
       # The corpus from previous runs, so each night resumes the search
       # rather than restarting it. `restore-keys` takes the newest prior

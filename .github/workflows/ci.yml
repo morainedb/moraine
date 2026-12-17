@@ -74,9 +74,6 @@ jobs:
       # The default build never compiles the fault-injection seams, so
       # nothing else would catch the feature rotting.
       - run: mbx clippy --workspace --all-targets --all-features -- -D warnings
-      # The fuzz targets are their own workspace, so nothing above builds
-      # them; a core API change left one uncompilable until the nightly run.
-      - run: mbx check --manifest-path fuzz/Cargo.toml --all-targets --locked
 
   test:
     runs-on: ubuntu-latest
@@ -141,7 +138,6 @@ jobs:
       # outlived their advisories unnoticed. Failing on it makes a stale one
       # say so.
       - run: cargo deny check -D advisory-not-detected
-      - run: cargo deny --manifest-path fuzz/Cargo.toml --locked check advisories -D advisory-not-detected
 
   pins:
     runs-on: ubuntu-latest

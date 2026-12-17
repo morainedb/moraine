@@ -19,6 +19,9 @@
 //! as a finding on top of the one it is actually looking for.
 
 #![no_main]
+// A fuzz target reports a finding by panicking, so the steps that must
+// succeed for the iteration to mean anything say so with `expect`.
+#![allow(clippy::expect_used)]
 
 use std::sync::Arc;
 
