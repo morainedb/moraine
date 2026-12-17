@@ -45,28 +45,38 @@ duckdb::idx_t MoraineMetadataManager::GetNextColumnId(duckdb::TableIndex table_i
 	return highest.GetIndex() + 1;
 }
 
-duckdb::idx_t MoraineMetadataManager::GetBeginSnapshotForSchemaVersion(duckdb::TableIndex table_id,
-                                                                       duckdb::idx_t schema_version) {
+duckdb::DuckLakeSnapshot MoraineMetadataManager::GetSchemaVersionRowSnapshot(duckdb::TableIndex table_id,
+                                                                             duckdb::idx_t schema_version) {
 	auto &catalog = transaction.GetCatalog();
-	auto begin = catalog.TryGetSchemaVersionBeginSnapshot(table_id, schema_version);
-	if (begin.IsValid()) {
-		return begin.GetIndex();
+	duckdb::DuckLakeSnapshot cached;
+	if (catalog.TryGetSchemaVersionRowSnapshot(table_id, schema_version, cached)) {
+		return cached;
 	}
+	// The latest version row at or below the version: an inlined data table or a data file can name a version the
+	// table did not change at. Loading the table at that row's snapshot under the requested version would cache a
+	// catalog without the tables created since under the requested version.
+	duckdb::optional_idx begin;
+	duckdb::optional_idx version;
 	VisitMetadata("ducklake_schema_versions", {}, table_id.index, [&](const std::vector<duckdb::Value> &row) {
-		if (row[1].GetValue<duckdb::idx_t>() == schema_version) {
-			auto candidate = row[0].GetValue<duckdb::idx_t>();
-			if (!begin.IsValid() || candidate < begin.GetIndex()) {
-				begin = candidate;
-			}
+		auto candidate = row[1].GetValue<duckdb::idx_t>();
+		if (candidate > schema_version || (version.IsValid() && candidate < version.GetIndex())) {
+			return;
 		}
+		auto candidate_begin = row[0].GetValue<duckdb::idx_t>();
+		if (version.IsValid() && candidate == version.GetIndex() && candidate_begin >= begin.GetIndex()) {
+			return;
+		}
+		version = candidate;
+		begin = candidate_begin;
 	});
-	if (!begin.IsValid()) {
-		return GetBeginSnapshotForTable(table_id);
+	if (!version.IsValid()) {
+		return GetTableCreationSnapshot(table_id);
 	}
+	duckdb::DuckLakeSnapshot snapshot(begin.GetIndex(), version.GetIndex(), 0, 0);
 	if (!transaction.ChangesMade()) {
-		catalog.CacheSchemaVersionBeginSnapshot(table_id, schema_version, begin.GetIndex());
+		catalog.CacheSchemaVersionRowSnapshot(table_id, schema_version, snapshot);
 	}
-	return begin.GetIndex();
+	return snapshot;
 }
 
 duckdb::DuckLakeTableSchemaVersions MoraineMetadataManager::GetTableSchemaVersions(duckdb::TableIndex table_id,

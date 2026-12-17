@@ -156,7 +156,8 @@ public:
 
 	duckdb::DuckLakeCatalogInfo GetCatalogForSnapshot(duckdb::DuckLakeSnapshot snapshot) override;
 	duckdb::idx_t GetBeginSnapshotForTable(duckdb::TableIndex table_id) override;
-	duckdb::idx_t GetBeginSnapshotForSchemaVersion(duckdb::TableIndex table_id, duckdb::idx_t schema_version) override;
+	duckdb::DuckLakeSnapshot GetSchemaVersionRowSnapshot(duckdb::TableIndex table_id,
+	                                                     duckdb::idx_t schema_version) override;
 	duckdb::DuckLakeTableSchemaVersions GetTableSchemaVersions(duckdb::TableIndex table_id,
 	                                                           duckdb::DuckLakeSnapshot snapshot) override;
 	duckdb::vector<duckdb::DuckLakeInlinedTableInfo> GetInlinedDataTables(const duckdb::DuckLakeTableEntry &table,
