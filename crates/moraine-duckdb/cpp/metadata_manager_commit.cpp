@@ -1660,8 +1660,15 @@ void MoraineMetadataManager::FlushChangesTyped(duckdb::DuckLakeTransaction &flus
 			throw duckdb::InternalException("moraine: typed commit lost table %llu", table_id.index);
 		}
 		auto &table = table_entry->Cast<duckdb::DuckLakeTableEntry>();
+		// A later statement that deletes a file's last rows drops the file
+		// but leaves the delete files earlier statements wrote for it; the
+		// drop takes the file's deletes with it.
+		auto dropped = DroppedFrom(dropped_files, table_id.index);
 		for (auto &file_entry : table_changes.new_delete_files) {
 			for (auto &file : file_entry.second) {
+				if (dropped.ids.count(file.data_file_id)) {
+					continue;
+				}
 				auto path = duckdb::DuckLakeMetadataManager::GetRelativePath(file.file_name, table.DataPath(),
 				                                                             lake.Separator());
 				CellRecord record;
