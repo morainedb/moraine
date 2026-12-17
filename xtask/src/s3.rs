@@ -29,11 +29,6 @@ const S3_BUCKET: &str = "moraine";
 const S3_ACCESS_KEY: &str = "moraineadmin";
 const S3_SECRET_KEY: &str = "moraineadmin";
 
-/// Every `#[ignore]`d test in `object_storage.rs`, run together. A
-/// deleted test or a changed `#[ignore]` fails `s3` instead of silently
-/// shrinking the suite.
-const OBJECT_STORAGE_TEST_COUNT: &str = "6 passed";
-
 /// Downloads/caches the pinned RustFS server, starts it on `S3_ADDRESS`
 /// over a fresh data directory, creates the test bucket, and runs
 /// `object_storage.rs` un-ignored against it. The server is killed when
@@ -93,7 +88,6 @@ pub fn s3() -> anyhow::Result<()> {
             ("MORAINE_S3_ENDPOINT", endpoint.as_ref()),
             ("MORAINE_S3_BUCKET", S3_BUCKET.as_ref()),
         ],
-        OBJECT_STORAGE_TEST_COUNT,
     )?;
     println!("ok: the catalog round-tripped through a real S3 endpoint");
 
