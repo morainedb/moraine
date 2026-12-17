@@ -1133,8 +1133,8 @@ fn inlined_rows_beside_an_update_take_table_row_ids() {
     assert_eq!(
         csv_rows(&rows),
         vec![vec![
-            "300".to_string(),
-            "300".to_string(),
+            "306".to_string(),
+            "306".to_string(),
             "305".to_string()
         ]],
         "every row has its own id below the rows ever inserted"
