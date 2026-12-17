@@ -131,32 +131,53 @@ pub fn cpp_compilers() -> anyhow::Result<Option<CppCompilers>> {
 }
 
 /// Runs one package's `#[ignore]`d test target with `envs` set, echoing
-/// both output streams, and fails unless the run succeeds **and** reports
-/// `expected_count` — a filter matching nothing still exits 0 ("0
-/// passed"), which would let a deleted or renamed test pass vacuously.
+/// both output streams. The run must succeed and report as many passed
+/// tests as the harness lists for the same arguments: a filter matching
+/// nothing still exits 0 ("0 passed"), which would let a deleted or
+/// renamed test pass vacuously.
 pub fn run_ignored_suite(
     package: &str,
     test_target: &str,
     release: bool,
     extra_args: &[&str],
     envs: &[(&str, &std::ffi::OsStr)],
-    expected_count: &str,
 ) -> anyhow::Result<()> {
-    let mut command = Command::new("cargo");
-    command.args(["test", "-p", package]);
-    if release {
-        command.arg("--release");
-    }
-    command.args(["--test", test_target, "--", "--ignored"]);
-    command.args(extra_args);
-    for (key, value) in envs {
-        command.env(key, value);
-    }
+    let command = |list: bool| {
+        let mut command = Command::new("cargo");
+        command.args(["test", "-p", package]);
+        if release {
+            command.arg("--release");
+        }
+        command.args(["--test", test_target, "--", "--ignored"]);
+        if list {
+            command.arg("--list");
+        }
+        command.args(extra_args);
+        for (key, value) in envs {
+            command.env(key, value);
+        }
+        command
+    };
 
-    let output = command
+    let listing = command(true)
+        .output()
+        .with_context(|| format!("listing the {test_target} integration tests"))?;
+    ensure!(
+        listing.status.success(),
+        "listing the {test_target} integration tests failed:\n{}",
+        String::from_utf8_lossy(&listing.stderr)
+    );
+    let listed = listed_tests(&String::from_utf8_lossy(&listing.stdout));
+    ensure!(
+        !listed.is_empty(),
+        "{test_target} lists no #[ignore]d test for these arguments; a test may have been \
+         deleted, renamed, or its #[ignore] removed"
+    );
+
+    let output = command(false)
         .output()
         .with_context(|| format!("spawning the {test_target} integration test"))?;
-    // Stdio isn't inherited (unlike `run`), so the count can be checked
+    // Stdio isn't inherited (unlike `run`), so the summary can be checked
     // below; echo both streams so failures stay visible on the console.
     print!("{}", String::from_utf8_lossy(&output.stdout));
     eprint!("{}", String::from_utf8_lossy(&output.stderr));
@@ -164,11 +185,46 @@ pub fn run_ignored_suite(
         output.status.success(),
         "{test_target} integration test failed"
     );
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    check_ran_every_listed(
+        test_target,
+        listed.len(),
+        &String::from_utf8_lossy(&output.stdout),
+    )
+}
+
+/// The tests a libtest binary lists with `--list`: one `<name>: test` line
+/// each.
+pub fn listed_tests(list_output: &str) -> Vec<String> {
+    list_output
+        .lines()
+        .filter_map(|line| line.strip_suffix(": test"))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The passed count on libtest's `test result:` line, if the output has
+/// one.
+pub fn passed_count(stdout: &str) -> Option<u64> {
+    stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("test result:"))
+        .and_then(|summary| summary.split_once(" passed"))
+        .and_then(|(before, _)| before.rsplit(' ').next())
+        .and_then(|count| count.parse().ok())
+}
+
+/// Fails unless `stdout` reports exactly `listed` passed tests.
+pub fn check_ran_every_listed(
+    test_target: &str,
+    listed: usize,
+    stdout: &str,
+) -> anyhow::Result<()> {
+    let passed = passed_count(stdout)
+        .with_context(|| format!("{test_target} reported no `test result:` line:\n{stdout}"))?;
     ensure!(
-        stdout.contains(expected_count),
-        "expected {test_target} to report `{expected_count}`; a test may have been deleted, \
-         renamed, or its #[ignore] removed/changed. Got:\n{stdout}"
+        passed == listed as u64,
+        "{test_target} listed {listed} tests but {passed} passed; a test was filtered out or \
+         skipped. Got:\n{stdout}"
     );
     Ok(())
 }
@@ -480,6 +536,51 @@ pub(crate) fn optional_command_output(command: &mut Command) -> anyhow::Result<O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const LISTING: &str = "\
+attach::an_attach_reads_the_lake: test
+wire_contract::typed_file_filters_preserve_rows: test
+
+2 tests, 0 benchmarks
+";
+
+    /// A listing counts one test per `: test` line and nothing else.
+    #[test]
+    fn a_listing_names_each_test_once() {
+        assert_eq!(
+            listed_tests(LISTING),
+            [
+                "attach::an_attach_reads_the_lake",
+                "wire_contract::typed_file_filters_preserve_rows"
+            ]
+        );
+        assert!(listed_tests("\n0 tests, 0 benchmarks\n").is_empty());
+    }
+
+    /// The passed count comes off the summary line alone.
+    #[test]
+    fn the_passed_count_comes_from_the_summary_line() {
+        let stdout = "test a ... ok\ntest result: ok. 317 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 1.0s\n";
+        assert_eq!(passed_count(stdout), Some(317));
+        assert_eq!(passed_count("running 2 tests\n"), None);
+    }
+
+    /// A suite passes only when every listed test ran.
+    #[test]
+    fn a_suite_that_ran_fewer_tests_than_listed_is_refused() {
+        let ran = |passed: u64| {
+            format!(
+                "test result: ok. {passed} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n"
+            )
+        };
+        check_ran_every_listed("ducklake_load", 2, &ran(2)).unwrap();
+        let error = check_ran_every_listed("ducklake_load", 2, &ran(1)).unwrap_err();
+        assert!(
+            error.to_string().contains("listed 2 tests but 1 passed"),
+            "{error}"
+        );
+        check_ran_every_listed("ducklake_load", 2, "running 0 tests\n").unwrap_err();
+    }
 
     /// A platform resolves to the asset a DuckDB release actually carries,
     /// which spells it with hyphens.

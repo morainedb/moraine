@@ -1,9 +1,35 @@
 name: Windows MSVC
 
+# A pull request runs this only when it touches what the MSVC build
+# consumes: the dependency set, the cmake and CRT files, the extension
+# crate, the task runner, and the DuckDB pin. A core-only change cannot
+# move the static CRT check, and the release validates the published
+# `windows_amd64` build before it ships. The weekly run keeps `main`
+# proven and the compiler cache warm between dependency bumps.
 on:
   pull_request:
+    paths:
+      - .github/workflows/windows.yml
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - vcpkg.json
+      - CMakeLists.txt
+      - extension_config.cmake
+      - Makefile
+      - cmake/**
+      - test/cmake/**
+      - crates/moraine-duckdb/**
+      - xtask/**
+      - patches/**
+      - duckdb
+      - extension-ci-tools
+      - .github/duckdb-versions
   push:
     branches: [main]
+  schedule:
+    # Mondays at 06:00 UTC.
+    - cron: '0 6 * * 1'
   workflow_dispatch:
 
 permissions:

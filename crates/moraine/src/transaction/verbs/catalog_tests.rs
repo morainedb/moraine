@@ -475,3 +475,27 @@ async fn column_alter_carries_tags_forward() {
     assert_eq!(renamed.tags[0].value, "kept");
     catalog.close().await.unwrap();
 }
+
+/// A preserved inline row id in DuckLake's transaction-local range was
+/// never allocated, so the commit refuses it rather than store it.
+#[tokio::test]
+async fn an_inline_insert_refuses_a_transaction_local_row_id() {
+    let catalog = open().await;
+    let (table, _) = seed_table(&catalog).await;
+    let chunk = bigint_chunk(&[7]);
+
+    let err = catalog
+        .commit(async |tx| {
+            tx.inline_insert_at(table, &chunk, 1_000_000_000_000_000_000)
+                .await?;
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Constraint(_)), "{err}");
+
+    let head = catalog.materialized().await.unwrap();
+    let stats = head.table_stats(table).unwrap();
+    assert_eq!(stats.next_row_id, 0, "a refused insert moves no counter");
+    catalog.close().await.unwrap();
+}
