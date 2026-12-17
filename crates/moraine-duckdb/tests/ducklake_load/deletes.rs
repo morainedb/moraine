@@ -255,6 +255,21 @@ fn deletes_that_empty_a_file_across_statements_drop_it() {
         )),
         vec![vec!["300", "299"]]
     );
+    assert_eq!(
+        count(store, "SELECT record_count FROM m.ducklake_table_stats;"),
+        "300"
+    );
+
+    // The first statement's delete file is on disk but catalogued
+    // nowhere, so the orphan sweep reclaims it; the dropped data file
+    // stays for time travel.
+    assert_eq!(parquet_files_under(data_path).len(), 3);
+    run_ducklake_sql(
+        store,
+        data_path,
+        "CALL ducklake_delete_orphaned_files('lake', cleanup_all => true);",
+    );
+    assert_eq!(parquet_files_under(data_path).len(), 2);
 }
 
 /// The two cheap paths are mutually exclusive on one file. A delete
