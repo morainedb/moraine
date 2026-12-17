@@ -1,0 +1,104 @@
+# name: test/sql/table_at_unchanged_schema_version.test
+# group: [moraine]
+#
+# Reading a table at a schema version it did not change at keeps the other
+# tables of that version.
+#
+# The first inlined insert into an existing table creates its inlined data
+# table at the schema version of that commit. DuckLake loaded the table for
+# that version at the snapshot that created the table, and cached that
+# catalog under the version: tables created since were missing from every
+# later lookup at the version. A scan then opened another table's inlined
+# data as a file ("Cannot open file ducklake_inlined_data_*"), a REST scan
+# dropped those rows, and a flush failed. Patch 0018 loads the table at its
+# latest version row at or below the version, under that row's version, and
+# a table that did not change after the version as of the current snapshot.
+# See duckdb/ducklake#2055.
+#
+# Needs the built extension, which `cargo xtask e2e` supplies.
+
+require-env MORAINE_DUCKDB_EXT
+
+require-env MORAINE_EXTENSION_DIR
+
+statement ok
+SET extension_directory='{MORAINE_EXTENSION_DIR}';
+
+statement ok
+LOAD parquet;
+
+statement ok
+LOAD '{MORAINE_DUCKDB_EXT}';
+
+statement ok
+ATTACH 'ducklake:moraine:{TEST_DIR}/unchanged-version-store' AS lake (DATA_PATH '{TEST_DIR}/unchanged-version-data/', DATA_INLINING_ROW_LIMIT 0);
+
+# a is created at snapshot 1 (schema version 1), b at snapshot 2 (schema version 2)
+statement ok
+CREATE TABLE lake.a (i BIGINT);
+
+statement ok
+CREATE TABLE lake.b (i BIGINT);
+
+statement ok
+INSERT INTO lake.b SELECT range FROM range(3);
+
+statement ok
+CALL lake.set_option('data_inlining_row_limit', 100);
+
+# creates the inlined data table of a at schema version 3, at which a did not change
+statement ok
+INSERT INTO lake.a VALUES (1), (2);
+
+query II
+SELECT snapshot_id, schema_version FROM ducklake_snapshots('lake') WHERE snapshot_id = 4
+----
+4	3
+
+statement ok
+CREATE TABLE lake.d (i BIGINT);
+
+# a changes after schema version 3, so it is not the table of the current
+# snapshot at 3: reading its inlined rows loads it at its latest version row
+# at or below 3
+statement ok
+ALTER TABLE lake.a ADD COLUMN j BIGINT;
+
+# start from an empty schema cache
+statement ok
+DETACH lake;
+
+statement ok
+ATTACH 'ducklake:moraine:{TEST_DIR}/unchanged-version-store' AS lake (DATA_PATH '{TEST_DIR}/unchanged-version-data/');
+
+# reading the inlined rows of a looks a up at schema version 3
+query II
+SELECT * FROM lake.a ORDER BY ALL
+----
+1	NULL
+2	NULL
+
+# snapshot 4 has schema version 3: b exists there
+query I
+SELECT * FROM lake.b AT (VERSION => 4) ORDER BY ALL
+----
+0
+1
+2
+
+# the flush looks a up at schema version 3 as well
+statement ok
+CALL ducklake_flush_inlined_data('lake');
+
+query II
+SELECT * FROM lake.a ORDER BY ALL
+----
+1	NULL
+2	NULL
+
+query I
+SELECT * FROM lake.b AT (VERSION => 4) ORDER BY ALL
+----
+0
+1
+2

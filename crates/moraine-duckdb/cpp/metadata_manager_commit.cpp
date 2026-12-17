@@ -7,6 +7,7 @@
 
 #include "common/ducklake_name_map.hpp"
 #include "common/ducklake_util.hpp"
+#include "common/index.hpp"
 #include "storage/ducklake_catalog.hpp"
 #include "storage/ducklake_catalog_set.hpp"
 #include "storage/ducklake_inlined_data.hpp"
@@ -1535,7 +1536,8 @@ void MoraineMetadataManager::FlushChangesTyped(duckdb::DuckLakeTransaction &flus
 				}
 			};
 			// Rows that keep their ids go in runs of consecutive ids, as the
-			// request takes a start per chunk.
+			// request takes a start per chunk. Rows new to the transaction
+			// carry transaction-local ids, which the commit allocates.
 			bool preserved = inlined.HasPreservedRowIds();
 			duckdb::idx_t position = 0;
 			for (auto &chunk : inlined.data->Chunks()) {
@@ -1545,13 +1547,19 @@ void MoraineMetadataManager::FlushChangesTyped(duckdb::DuckLakeTransaction &flus
 				}
 				duckdb::idx_t run_start = 0;
 				while (run_start < chunk.size()) {
-					auto first = static_cast<uint64_t>(inlined.row_ids[position + run_start]);
+					auto first = inlined.row_ids[position + run_start];
+					bool local = duckdb::DuckLakeConstants::IsTransactionLocalRowId(first);
 					duckdb::idx_t run_end = run_start + 1;
-					while (run_end < chunk.size() && static_cast<uint64_t>(inlined.row_ids[position + run_end]) ==
-					                                     first + (run_end - run_start)) {
+					while (run_end < chunk.size()) {
+						auto row_id = inlined.row_ids[position + run_end];
+						if (duckdb::DuckLakeConstants::IsTransactionLocalRowId(row_id) != local ||
+						    (!local && row_id != first + static_cast<int64_t>(run_end - run_start))) {
+							break;
+						}
 						run_end++;
 					}
-					insert_rows(chunk, run_start, run_end - run_start, true, first);
+					insert_rows(chunk, run_start, run_end - run_start, !local,
+					            local ? 0 : static_cast<uint64_t>(first));
 					run_start = run_end;
 				}
 				position += chunk.size();
