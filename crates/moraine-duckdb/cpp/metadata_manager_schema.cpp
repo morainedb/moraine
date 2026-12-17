@@ -70,7 +70,7 @@ duckdb::DuckLakeSnapshot MoraineMetadataManager::GetSchemaVersionRowSnapshot(duc
 		begin = candidate_begin;
 	});
 	if (!version.IsValid()) {
-		return GetTableCreationSnapshot(table_id);
+		return GetTableCreationSnapshot(table_id, schema_version);
 	}
 	duckdb::DuckLakeSnapshot snapshot(begin.GetIndex(), version.GetIndex(), 0, 0);
 	if (!transaction.ChangesMade()) {

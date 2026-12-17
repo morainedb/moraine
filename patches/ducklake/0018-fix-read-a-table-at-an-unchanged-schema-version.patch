@@ -42,10 +42,10 @@ index d208cace6..1bf7ef735 100644
  	optional_idx columns_with_values_snapshot;
  	set<pair<idx_t, idx_t>> columns_with_values;
 diff --git a/src/include/storage/ducklake_metadata_manager.hpp b/src/include/storage/ducklake_metadata_manager.hpp
-index 860cdc910..6a89cd5ff 100644
+index 860cdc910..440879966 100644
 --- a/src/include/storage/ducklake_metadata_manager.hpp
 +++ b/src/include/storage/ducklake_metadata_manager.hpp
-@@ -441,7 +441,11 @@ public:
+@@ -441,7 +441,12 @@ public:
  	                                                                  DuckLakeSnapshot snapshot,
  	                                                                  DuckLakeFileSizeOptions options);
  	virtual idx_t GetBeginSnapshotForTable(TableIndex table_id);
@@ -53,16 +53,17 @@ index 860cdc910..6a89cd5ff 100644
 +	//! The begin snapshot and schema version of the latest version row of the table at or below the schema version.
 +	//! The table is the same at both versions, and the snapshot has the version, so it can load the cached schema
 +	virtual DuckLakeSnapshot GetSchemaVersionRowSnapshot(TableIndex table_id, idx_t schema_version);
-+	//! The snapshot that created the table, with the schema version of that snapshot
-+	DuckLakeSnapshot GetTableCreationSnapshot(TableIndex table_id);
++	//! The snapshot that created the table, with the schema version of that snapshot, or with the schema version that
++	//! was asked for if the snapshot was expired
++	DuckLakeSnapshot GetTableCreationSnapshot(TableIndex table_id, idx_t schema_version);
  	virtual DuckLakeTableSchemaVersions GetTableSchemaVersions(TableIndex table_id, DuckLakeSnapshot snapshot);
  	//! The net row count of the data files that were committed before the snapshot's next file id
  	virtual idx_t GetNetDataFileRowCount(TableIndex table_id, DuckLakeSnapshot snapshot);
 diff --git a/src/storage/ducklake_catalog.cpp b/src/storage/ducklake_catalog.cpp
-index 6eb3a9dff..168465d72 100644
+index 6eb3a9dff..6fc0973c9 100644
 --- a/src/storage/ducklake_catalog.cpp
 +++ b/src/storage/ducklake_catalog.cpp
-@@ -556,16 +556,9 @@ optional_ptr<CatalogEntry> DuckLakeCatalog::GetEntryById(DuckLakeTransaction &tr
+@@ -556,16 +556,17 @@ optional_ptr<CatalogEntry> DuckLakeCatalog::GetEntryById(DuckLakeTransaction &tr
  	return schema.GetEntryById(macro_id);
  }
  
@@ -76,11 +77,19 @@ index 6eb3a9dff..168465d72 100644
                                                                            TableIndex table_id, idx_t schema_version) {
 -	DuckLakeSnapshot snapshot(GetBeginSnapshotForSchemaVersion(table_id, schema_version, transaction), schema_version,
 -	                          0, 0);
++	// a table without a version row above the version is the table of the transaction's snapshot
++	auto last_change = GetTableSchemaVersions(transaction, table_id).last_change;
++	if (last_change.IsValid() && last_change.GetIndex() <= schema_version) {
++		auto current = GetEntryById(transaction, transaction.GetSnapshot(), table_id);
++		if (current) {
++			return &current->Cast<DuckLakeTableEntry>();
++		}
++	}
 +	auto snapshot = transaction.GetMetadataManager().GetSchemaVersionRowSnapshot(table_id, schema_version);
  	auto entry = GetEntryById(transaction, snapshot, table_id);
  	if (!entry) {
  		// LCOV_EXCL_START
-@@ -1629,18 +1622,22 @@ DuckLakeTableSchemaVersions DuckLakeCatalog::GetTableSchemaVersions(DuckLakeTran
+@@ -1629,18 +1630,22 @@ DuckLakeTableSchemaVersions DuckLakeCatalog::GetTableSchemaVersions(DuckLakeTran
  	return schema_versions;
  }
  
@@ -111,10 +120,10 @@ index 6eb3a9dff..168465d72 100644
  
  bool DuckLakeCatalog::ColumnHoldsValues(TableIndex table_id, FieldIndex column_id, idx_t snapshot_id) {
 diff --git a/src/storage/ducklake_metadata_manager.cpp b/src/storage/ducklake_metadata_manager.cpp
-index f5c025e40..0f046cbc5 100644
+index f5c025e40..bfb2f98ed 100644
 --- a/src/storage/ducklake_metadata_manager.cpp
 +++ b/src/storage/ducklake_metadata_manager.cpp
-@@ -986,30 +986,46 @@ DuckLakeTableSchemaVersions DuckLakeMetadataManager::GetTableSchemaVersions(Tabl
+@@ -986,30 +986,48 @@ DuckLakeTableSchemaVersions DuckLakeMetadataManager::GetTableSchemaVersions(Tabl
  	return schema_versions;
  }
  
@@ -157,10 +166,10 @@ index f5c025e40..0f046cbc5 100644
 -		return begin_snapshot;
 +		return snapshot;
 +	}
-+	return GetTableCreationSnapshot(table_id);
++	return GetTableCreationSnapshot(table_id, schema_version);
 +}
 +
-+DuckLakeSnapshot DuckLakeMetadataManager::GetTableCreationSnapshot(TableIndex table_id) {
++DuckLakeSnapshot DuckLakeMetadataManager::GetTableCreationSnapshot(TableIndex table_id, idx_t schema_version) {
 +	// without a version row the table is read as created, under the schema version of its creation: the schema
 +	// is cached per version, and a snapshot with another version would cache this one under that version
 +	auto begin_snapshot = GetBeginSnapshotForTable(table_id);
@@ -172,7 +181,9 @@ index f5c025e40..0f046cbc5 100644
  	}
 -	// We need to fallback to GetBeginSnapshotForTable if this table doesnt have an alter yet
 -	return GetBeginSnapshotForTable(table_id);
-+	throw InvalidInputException("Failed to get the schema version of snapshot %d from DuckLake", begin_snapshot);
++	// the creation snapshot was expired (a catalog without version rows, migrated from before they existed): its
++	// version is unknown, so the table is read as created under the version that was asked for
++	return DuckLakeSnapshot(begin_snapshot, schema_version, 0, 0);
  }
  
  string DuckLakeMetadataManager::GetNetDataFileRowCountSql(TableIndex table_id, const Identifier &inlined_deletion_table,

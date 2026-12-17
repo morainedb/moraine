@@ -61,8 +61,12 @@ revision. The build and wire-contract tests validate the resulting pair.
    at the snapshot that created the table but cached the catalog under the
    requested version, so tables created since were missing from every later
    lookup at that version: another table's inlined data was opened as a file,
-   a REST scan dropped those rows, and a flush failed. The metadata-manager
-   hook is now `GetSchemaVersionRowSnapshot`, which moraine overrides.
+   a REST scan dropped those rows, and a flush failed. A table that did not
+   change after the version is the table of the transaction's snapshot, as
+   before; when the creation snapshot of a table without a version row was
+   expired, the table is read as created under the requested version. The
+   metadata-manager hook is now `GetSchemaVersionRowSnapshot`, which moraine
+   overrides.
    Upstream: duckdb/ducklake#2055; the patch can be dropped once a DuckLake
    release has the fix.
 
