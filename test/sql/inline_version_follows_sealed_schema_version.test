@@ -1,0 +1,89 @@
+# name: test/sql/inline_version_follows_sealed_schema_version.test
+# group: [moraine]
+#
+# A transaction that creates a table and inlines rows into it commits after
+# another connection has moved the schema version. Its inlined data table
+# must take the version the commit is sealed at, the one the table's own
+# schema-version row carries, not the version the client computed before
+# the race.
+#
+# Two connections over one instance are the only way to land a commit on a
+# head that moved past its baseline, which is what this runner gives and
+# the CLI cannot.
+#
+# Needs the built extension, which `cargo xtask e2e` supplies.
+
+require-env MORAINE_DUCKDB_EXT
+
+require-env MORAINE_EXTENSION_DIR
+
+# Pin one thread so the connections, not the scheduler, are the concurrency.
+statement ok
+SET threads=1;
+
+statement ok
+SET extension_directory='{MORAINE_EXTENSION_DIR}';
+
+statement ok
+LOAD parquet;
+
+statement ok
+LOAD '{MORAINE_DUCKDB_EXT}';
+
+statement ok
+ATTACH 'ducklake:moraine:{TEST_DIR}/sealed-version-store' AS lake (DATA_PATH '{TEST_DIR}/sealed-version-data/', DATA_INLINING_ROW_LIMIT 100);
+
+statement ok con1
+BEGIN
+
+statement ok con1
+CREATE TABLE lake.main.first(i BIGINT);
+
+statement ok con1
+INSERT INTO lake.main.first VALUES (1), (2);
+
+# con2 commits a schema change after con1's baseline, so con1's commit is
+# sealed one version later than its client computed.
+statement ok con2
+CREATE TABLE lake.main.second(i BIGINT);
+
+statement ok con1
+COMMIT
+
+# The inlined data table of `first` is registered at the version of the
+# commit that created `first`.
+query I
+SELECT inlined.schema_version = versions.schema_version
+FROM __ducklake_metadata_lake.ducklake_inlined_data_tables inlined
+JOIN __ducklake_metadata_lake.ducklake_schema_versions versions USING (table_id)
+JOIN __ducklake_metadata_lake.ducklake_table tables USING (table_id)
+WHERE tables.table_name = 'first'
+----
+true
+
+# A cold schema cache reads both tables.
+statement ok
+DETACH lake;
+
+statement ok
+ATTACH 'ducklake:moraine:{TEST_DIR}/sealed-version-store' AS lake (DATA_PATH '{TEST_DIR}/sealed-version-data/');
+
+query I
+SELECT i FROM lake.main.first ORDER BY i
+----
+1
+2
+
+query I
+SELECT count(*) FROM lake.main.second
+----
+0
+
+statement ok
+CALL ducklake_flush_inlined_data('lake');
+
+query I
+SELECT i FROM lake.main.first ORDER BY i
+----
+1
+2

@@ -204,6 +204,27 @@ impl Transaction {
         &self.ops
     }
 
+    /// Whether the snapshot this transaction mints takes a new schema
+    /// version.
+    pub(crate) fn changes_schema(&self) -> bool {
+        self.ops.iter().any(Operation::is_schema_changing)
+    }
+
+    /// Moves the inlined data tables this transaction registers, and the
+    /// rows it inlines into them, from the version the client computed, one
+    /// above `client_schema_version`, to `sealed`. Versions at or below the
+    /// client's name committed inlined data tables and stay.
+    pub(crate) fn rebase_inline_versions(&mut self, client_schema_version: u64, sealed: u64) {
+        for op in &mut self.inline_ops {
+            if let InlineStage::Schema { schema_version, .. }
+            | InlineStage::Insert { schema_version, .. } = op
+                && *schema_version > client_schema_version
+            {
+                *schema_version = sealed;
+            }
+        }
+    }
+
     /// Records the author, message, and extra information the snapshot
     /// carries. An absent value clears what an earlier call set.
     pub(crate) fn set_commit_info(
