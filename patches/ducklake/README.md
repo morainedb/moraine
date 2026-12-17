@@ -54,6 +54,22 @@ revision. The build and wire-contract tests validate the resulting pair.
    inlined rows. Upstream: duckdb/ducklake#2028 and #2029; the patch can be
    dropped once a DuckLake release has the fix.
 
+7. `0018-fix-read-a-table-at-an-unchanged-schema-version.patch` loads a table
+   at a schema version it did not change at (the version of the commit that
+   created its inlined data table, or of a data file) at its latest version
+   row at or below that version, under that row's version. DuckLake loaded it
+   at the snapshot that created the table but cached the catalog under the
+   requested version, so tables created since were missing from every later
+   lookup at that version: another table's inlined data was opened as a file,
+   a REST scan dropped those rows, and a flush failed. A table that did not
+   change after the version is the table of the transaction's snapshot, as
+   before; when the creation snapshot of a table without a version row was
+   expired, the table is read as created under the requested version. The
+   metadata-manager hook is now `GetSchemaVersionRowSnapshot`, which moraine
+   overrides.
+   Upstream: duckdb/ducklake#2055; the patch can be dropped once a DuckLake
+   release has the fix.
+
 The series is applied in one `git apply` invocation rather than one per file.
 
 The series is pinned to the explicit DuckLake revision paired with each
