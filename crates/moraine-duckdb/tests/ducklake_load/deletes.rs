@@ -211,6 +211,67 @@ fn ducklake_partition_aligned_delete_drops_the_data_file() {
     );
 }
 
+/// Two statements of one transaction that together delete every row of
+/// a file commit as the file's drop: the first one's delete file goes
+/// with it. Regression: the commit registered that delete file against
+/// the file it dropped and failed.
+#[test]
+#[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
+fn deletes_that_empty_a_file_across_statements_drop_it() {
+    let dir = TempDir::new("delete-across-statements-store");
+    let data_dir = TempDir::new("delete-across-statements-data");
+    let store = dir.path();
+    let data_path = data_dir.path();
+
+    run_ducklake_sql(
+        store,
+        data_path,
+        "CREATE TABLE lake.main.t (id BIGINT);\n\
+         INSERT INTO lake.main.t SELECT range FROM range(0, 300);\n\
+         INSERT INTO lake.main.t SELECT range FROM range(300, 330);",
+    );
+    assert_eq!(live_data_files(store), "2");
+
+    // Each statement deletes more rows than the inlining limit, so the
+    // first writes a delete file and the second, folding it in, covers
+    // the file.
+    run_ducklake_sql(
+        store,
+        data_path,
+        "BEGIN;\n\
+         DELETE FROM lake.main.t WHERE id BETWEEN 300 AND 314;\n\
+         DELETE FROM lake.main.t WHERE id BETWEEN 315 AND 329;\n\
+         COMMIT;",
+    );
+
+    assert_eq!(live_data_files(store), "1");
+    assert_eq!(ended_data_files(store), "1", "dropped by ending its row");
+    assert_eq!(live_delete_files(store), "0");
+    assert_eq!(
+        csv_rows(&run_ducklake_sql(
+            store,
+            data_path,
+            "SELECT count(*), max(id) FROM lake.main.t;",
+        )),
+        vec![vec!["300", "299"]]
+    );
+    assert_eq!(
+        count(store, "SELECT record_count FROM m.ducklake_table_stats;"),
+        "300"
+    );
+
+    // The first statement's delete file is on disk but catalogued
+    // nowhere, so the orphan sweep reclaims it; the dropped data file
+    // stays for time travel.
+    assert_eq!(parquet_files_under(data_path).len(), 3);
+    run_ducklake_sql(
+        store,
+        data_path,
+        "CALL ducklake_delete_orphaned_files('lake', cleanup_all => true);",
+    );
+    assert_eq!(parquet_files_under(data_path).len(), 2);
+}
+
 /// The two cheap paths are mutually exclusive on one file. A delete
 /// small enough to inline leaves a tombstone, which takes that row out
 /// of the file's live count — so a later delete of the rest no longer
