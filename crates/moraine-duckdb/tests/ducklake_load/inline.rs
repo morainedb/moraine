@@ -1019,6 +1019,80 @@ fn an_update_re_inlining_scattered_rows_keeps_each_rows_own_id() {
     );
 }
 
+/// Deleting from rows a transaction inlined gives the rest
+/// transaction-local ids; the commit allocates them table ids, so rows of
+/// different commits never share one. Regression: they kept the local
+/// ids, every such commit reused them, and a DELETE of one row took
+/// another commit's row with it.
+#[test]
+#[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
+fn inlined_rows_left_by_a_delete_take_table_row_ids() {
+    let dir = TempDir::new("inline-local-ids-store");
+    let data_dir = TempDir::new("inline-local-ids-data");
+    let store = dir.path();
+    let data_path = data_dir.path();
+
+    run_ducklake_sql(
+        store,
+        data_path,
+        "CREATE TABLE lake.main.t (a BIGINT);\n\
+         INSERT INTO lake.main.t SELECT range FROM range(0, 300);",
+    );
+    // Each transaction inlines three rows, deletes one, and appends a
+    // data file.
+    for base in [1000, 2000] {
+        run_ducklake_sql(
+            store,
+            data_path,
+            &format!(
+                "BEGIN;\n\
+                 INSERT INTO lake.main.t VALUES ({base}), ({base} + 1), ({base} + 2);\n\
+                 DELETE FROM lake.main.t WHERE a = {base};\n\
+                 INSERT INTO lake.main.t SELECT {base} + 100 + range FROM range(0, 43);\n\
+                 COMMIT;"
+            ),
+        );
+    }
+
+    let rows = run_ducklake_sql(
+        store,
+        data_path,
+        "SELECT count(*), count(DISTINCT rowid), max(rowid) FROM lake.main.t;",
+    );
+    assert_eq!(
+        csv_rows(&rows),
+        vec![vec![
+            "390".to_string(),
+            "390".to_string(),
+            "389".to_string()
+        ]],
+        "every row has its own id below the rows ever inserted"
+    );
+    assert_eq!(
+        csv_rows(&run_standalone_sql(
+            store,
+            "SELECT next_row_id FROM m.ducklake_table_stats;",
+        )),
+        vec![vec!["390".to_string()]]
+    );
+
+    run_ducklake_sql(store, data_path, "DELETE FROM lake.main.t WHERE a = 2001;");
+    let rows = run_ducklake_sql(
+        store,
+        data_path,
+        "SELECT a FROM lake.main.t WHERE a IN (1001, 1002, 2001, 2002) ORDER BY a;",
+    );
+    assert_eq!(
+        csv_rows(&rows),
+        vec![
+            vec!["1001".to_string()],
+            vec!["1002".to_string()],
+            vec!["2002".to_string()],
+        ],
+        "a DELETE took a row of another commit"
+    );
+}
+
 /// A flush of an inlined table larger than one scan window: the shim
 /// serves the rows a window at a time, so what lands in Parquet must be
 /// every row, with each row's user columns still its own, and the flush's
