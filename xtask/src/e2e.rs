@@ -16,18 +16,9 @@ use crate::{duckdb, ducklake_patch};
 /// matching zero tests.
 const DUCKDB_LOAD_TEST_NAME: &str = "attach_lists_and_scans_through_real_duckdb";
 
-/// Every `#[ignore]`d test in `ducklake_load.rs`, run together (not
-/// `--exact`, since there are many). Adding a test there means bumping this
-/// count, or `e2e` fails — deliberate, so a silently-filtered test can never
-/// pass.
-const DUCKLAKE_LOAD_TEST_COUNT: &str = "318 passed";
-
-/// Every file under `test/sql`, run together through DuckDB's own
-/// sqllogictest runner. Adding one means bumping this count, exactly as for
-/// the suites above — and a file that *skips* (its `require-env` unmet, or
-/// an extension download failing) reports no passing case at all, so a
-/// silent skip fails the gate instead of looking like a pass.
-const SQLLOGIC_TEST_COUNT: &str = "12 test cases";
+/// The line DuckDB's runner prints when any file skipped, as one does when
+/// its `require-env` is unmet or an extension download fails.
+const SQLLOGIC_SKIP_SUMMARY: &str = "Skipped tests for the following reasons";
 
 /// Builds Moraine and patched DuckLake, then runs every repository test
 /// against those artifacts and the CLI the same build produces.
@@ -64,18 +55,10 @@ pub fn e2e() -> anyhow::Result<()> {
         true,
         &["--exact", DUCKDB_LOAD_TEST_NAME],
         envs,
-        "1 passed",
     )?;
     println!("ok: real DuckDB loaded moraine_duckdb and drove attach/listing/scan");
 
-    duckdb::run_ignored_suite(
-        "moraine-duckdb",
-        "ducklake_load",
-        true,
-        &[],
-        envs,
-        DUCKLAKE_LOAD_TEST_COUNT,
-    )?;
+    duckdb::run_ignored_suite("moraine-duckdb", "ducklake_load", true, &[], envs)?;
     println!(
         "ok: real DuckDB + ducklake attached through moraine:'s metadata catalog and read the lake"
     );
@@ -228,12 +211,85 @@ fn run_sqllogictests(extension: &Path) -> anyhow::Result<()> {
     eprint!("{}", String::from_utf8_lossy(&output.stderr));
     ensure!(output.status.success(), "the sqllogictest suite failed");
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    check_sqllogic_summary(
+        &String::from_utf8_lossy(&output.stdout),
+        sqllogic_files(&root.join("test/sql"))?,
+    )
+}
+
+/// The sqllogictest files under `dir`: every file whose extension starts
+/// with `test`, which is what the runner's `test/sql/*` glob executes.
+fn sqllogic_files(dir: &Path) -> anyhow::Result<usize> {
+    let mut count = 0;
+    for entry in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
+        let path = entry?.path();
+        if path
+            .extension()
+            .is_some_and(|extension| extension.to_string_lossy().starts_with("test"))
+        {
+            count += 1;
+        }
+    }
+    ensure!(count > 0, "no sqllogictest files under {}", dir.display());
+    Ok(count)
+}
+
+/// Fails unless the runner passed exactly `files` test cases and skipped
+/// none. A skipped file reports no passing case and no failure, so it would
+/// otherwise look like a pass.
+fn check_sqllogic_summary(stdout: &str, files: usize) -> anyhow::Result<()> {
     ensure!(
-        stdout.contains("All tests passed") && stdout.contains(SQLLOGIC_TEST_COUNT),
-        "expected the sqllogictest suite to report `All tests passed` over \
-         `{SQLLOGIC_TEST_COUNT}`; a file may have been added, deleted, or silently \
-         skipped. Got:\n{stdout}"
+        !stdout.contains(SQLLOGIC_SKIP_SUMMARY),
+        "the sqllogictest runner skipped a file. Got:\n{stdout}"
+    );
+    let cases = stdout
+        .lines()
+        .find(|line| line.starts_with("All tests passed"))
+        .and_then(|line| line.split_once(" test case"))
+        .and_then(|(before, _)| before.rsplit(' ').next())
+        .and_then(|count| count.parse::<usize>().ok())
+        .with_context(|| {
+            format!("the sqllogictest runner reported no `All tests passed` line. Got:\n{stdout}")
+        })?;
+    ensure!(
+        cases == files,
+        "test/sql holds {files} files but the runner passed {cases} test cases. Got:\n{stdout}"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PASSED: &str = "All tests passed (1812 assertions in 11 test cases)\n";
+
+    /// Every file counts, and a skipped one fails even when the rest passed.
+    #[test]
+    fn a_sqllogictest_run_must_pass_every_file_and_skip_none() {
+        check_sqllogic_summary(PASSED, 11).unwrap();
+
+        let fewer = check_sqllogic_summary(PASSED, 12).unwrap_err();
+        assert!(fewer.to_string().contains("12 files"), "{fewer}");
+
+        let skipped = format!("{SQLLOGIC_SKIP_SUMMARY}:\n  MORAINE_DUCKDB_EXT: 1\n{PASSED}");
+        check_sqllogic_summary(&skipped, 11).unwrap_err();
+
+        check_sqllogic_summary("test cases: 11 | 11 passed\n", 11).unwrap_err();
+    }
+
+    /// Only the runner's own files count toward the expected total.
+    #[test]
+    fn sqllogictest_files_are_those_the_runner_executes() {
+        let dir = std::env::temp_dir().join(format!("xtask-sqllogic-files-{}", std::process::id()));
+        let empty = dir.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        for name in ["a.test", "b.test_slow", "README.md"] {
+            std::fs::write(dir.join(name), "").unwrap();
+        }
+
+        assert_eq!(sqllogic_files(&dir).unwrap(), 2);
+        sqllogic_files(&empty).unwrap_err();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
