@@ -21,7 +21,7 @@ fuzz_target!(|data: &[u8]| {
     let Some((&split, rest)) = data.split_first() else {
         return;
     };
-  
+
     let at = usize::from(split).min(rest.len());
     let (key, value) = rest.split_at(at);
     moraine::fuzz::decode_record(key, value);
