@@ -612,17 +612,20 @@ std::vector<MaintenanceStep> MaintenanceScheduler::RunPass(bool skip_if_busy, co
 	duckdb::Connection connection(db_);
 	auto lake = ResolveLakeName(connection);
 
-	// Exhausted table conflicts defer only those tables. Global cleanup
-	// waits for a complete pass; other failures still abandon the sequence.
+	// Exhausted table conflicts defer only those tables. Old-file cleanup
+	// waits for a complete pass; other failures still abandon the sequence,
+	// except orphan deletion, which reads no step's result and is what
+	// reclaims the files a failed step left uncommitted.
 	std::string aborted_by;
 	std::string deferred_by;
 	std::set<std::pair<std::string, std::string>> deferred_tables;
 	for (auto &spec : StepSpecs()) {
-		if (!aborted_by.empty()) {
+		const bool independent = spec.name == std::string("delete_orphaned_files");
+		if (!aborted_by.empty() && !independent) {
 			report.push_back(MaintenanceStep {spec.name, "skipped", "not attempted: " + aborted_by + " failed"});
 			continue;
 		}
-		if (!deferred_tables.empty() && !IsTableStep(spec.name)) {
+		if (!deferred_tables.empty() && !IsTableStep(spec.name) && !independent) {
 			report.push_back(MaintenanceStep {spec.name, "skipped", "not attempted: " + deferred_by + " failed"});
 			continue;
 		}
