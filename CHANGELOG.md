@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.1](https://github.com/morainedb/moraine/compare/v0.11.0...v0.11.1) - 2026-12-18
+
+### Added
+
+- *(deploy)* launch a lake's bucket from the README and the guide ([#665](https://github.com/morainedb/moraine/pull/665))
+
+### Fixed
+
+- *(commit)* register a rebased request's inlined tables at its sealed schema version ([#669](https://github.com/morainedb/moraine/pull/669))
+- *(commit)* allocate table row ids for transaction-local inlined rows ([#672](https://github.com/morainedb/moraine/pull/672))
+- *(commit)* drop the delete files of a data file the commit drops ([#673](https://github.com/morainedb/moraine/pull/673))
+- *(duckdb)* read a table at a schema version it did not change at under its own version ([#668](https://github.com/morainedb/moraine/pull/668))
+
+### Other
+
+- pin community descriptor to ext-v0.11.0 ([#663](https://github.com/morainedb/moraine/pull/663))
+- publish Moraine 0.11 with S3-data benchmarks ([#660](https://github.com/morainedb/moraine/pull/660))
+
 ## [0.11.0](https://github.com/morainedb/moraine/compare/v0.10.0...v0.11.0) - 2026-12-14
 
 ### Added
