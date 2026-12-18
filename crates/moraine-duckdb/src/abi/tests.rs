@@ -1443,6 +1443,50 @@ fn maintenance_status_roundtrips_through_the_abi() {
     }
 }
 
+/// A due claim records its start and returns the boundary; the next claim
+/// within the retry delay is not due.
+#[test]
+fn a_maintenance_claim_delays_the_next_one_through_the_abi() {
+    let dir = TempDir::new("maintenance-claim-abi");
+    seed(dir.path());
+    let handle = attach_ok(dir.path());
+    let mut err = MoraineError::default();
+
+    let mut reasons = Vec::new();
+    for _ in 0..2 {
+        let mut reason = 99;
+        let mut snapshot_id = 0;
+        let mut batch_seq = 0;
+        // SAFETY: the handle, string and output/error slots remain valid.
+        let code = unsafe {
+            moraine_maintenance_claim(
+                handle,
+                1,
+                c"test-definition".as_ptr(),
+                0,
+                600_000,
+                &raw mut reason,
+                &raw mut snapshot_id,
+                &raw mut batch_seq,
+                &raw mut err,
+            )
+        };
+        assert_eq!(code, codes::OK);
+        reasons.push((reason, snapshot_id > 0));
+    }
+    assert_eq!(reasons, [(1, true), (0, false)]);
+
+    let handle_ref = attached(handle);
+    let state = handle_ref
+        .block_on(handle_ref.catalog.reads().maintenance_state())
+        .unwrap();
+    assert_eq!(state.attempts.len(), 1);
+    assert_eq!(state.attempts[0].definition, "test-definition");
+
+    // SAFETY: the handle is released exactly once.
+    unsafe { moraine_detach(handle) };
+}
+
 /// The census ABI names every subspace, writes the manifest version
 /// through its slot, and carries the live counts only when asked.
 #[test]

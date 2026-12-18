@@ -2,8 +2,8 @@
 use std::time::Duration;
 
 use moraine::{
-    MaintenanceBoundary, MaintenanceDue, MaintenanceKind, MaintenancePolicy, MaintenanceProgress,
-    MaintenanceState, Timestamp,
+    MaintenanceAttempt, MaintenanceBoundary, MaintenanceDue, MaintenanceKind, MaintenancePolicy,
+    MaintenanceProgress, MaintenanceState, Timestamp,
 };
 
 fn state() -> MaintenanceState {
@@ -22,6 +22,7 @@ fn state() -> MaintenanceState {
             work_pending: false,
             definition: "retention-v1".into(),
         }],
+        attempts: Vec::new(),
     }
 }
 
@@ -138,5 +139,87 @@ fn disabled_policy_stays_disabled_even_with_changed_configuration() {
     assert_eq!(
         policy.due(&state(), MaintenanceKind::Routine, "new", Timestamp::now()),
         None
+    );
+}
+
+fn attempt(unsuccessful: u32) -> MaintenanceAttempt {
+    MaintenanceAttempt {
+        definition: "retention-v1".into(),
+        kind: MaintenanceKind::Routine,
+        started_at: Timestamp::from_micros(1_000_000_000),
+        unsuccessful,
+    }
+}
+
+fn after_start(seconds: i64) -> Timestamp {
+    Timestamp::from_micros(1_000_000_000 + seconds * 1_000_000)
+}
+
+#[test]
+fn an_unsuccessful_start_delays_every_trigger() {
+    let policy = MaintenancePolicy {
+        after_snapshots: Some(10),
+        interval: Some(Duration::from_mins(10)),
+    };
+    let mut state = state();
+    state.progress.clear();
+    state.attempts.push(attempt(1));
+    let due = |state: &MaintenanceState, now| {
+        policy.due(state, MaintenanceKind::Routine, "retention-v1", now)
+    };
+
+    assert_eq!(due(&state, after_start(59)), None);
+    assert_eq!(
+        due(&state, after_start(60)),
+        Some(MaintenanceDue::NoSuccess)
+    );
+
+    state.attempts[0].unsuccessful = 3;
+    assert_eq!(due(&state, after_start(239)), None);
+    assert_eq!(
+        due(&state, after_start(240)),
+        Some(MaintenanceDue::NoSuccess)
+    );
+}
+
+#[test]
+fn retry_delays_double_up_to_the_interval() {
+    let policy = MaintenancePolicy {
+        after_snapshots: None,
+        interval: Some(Duration::from_mins(10)),
+    };
+    let delays: Vec<_> = (0..=6).map(|count| policy.retry_delay(count)).collect();
+    assert_eq!(
+        delays,
+        [1, 1, 2, 4, 8, 10, 10].map(Duration::from_mins).to_vec()
+    );
+
+    let snapshots_only = MaintenancePolicy {
+        after_snapshots: Some(10),
+        interval: None,
+    };
+    assert_eq!(
+        snapshots_only.retry_delay(u32::MAX),
+        Duration::from_hours(1)
+    );
+}
+
+#[test]
+fn starts_of_another_kind_or_definition_delay_nothing() {
+    let mut state = state();
+    state.progress.clear();
+    let mut other_kind = attempt(5);
+    other_kind.kind = MaintenanceKind::Heavy;
+    let mut other_definition = attempt(5);
+    other_definition.definition = "retention-v0".into();
+    state.attempts = vec![other_kind, other_definition];
+    assert_eq!(
+        policy().due(
+            &state,
+            MaintenanceKind::Routine,
+            "retention-v1",
+            after_start(0)
+        ),
+        Some(MaintenanceDue::NoSuccess)
     );
 }
