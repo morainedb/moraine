@@ -1300,8 +1300,8 @@ fn maintenance_never_runs_on_a_read_only_attach() {
 }
 
 /// A failed DuckLake step abandons the rest of that sequence — its steps
-/// depend on each other — but never the sweep, which depends on none of
-/// them. Suppressing the sweep would stop moraine's own reclamation on
+/// depend on each other — but never orphan deletion or the sweep, which
+/// depend on none of them. Suppressing either would stop reclamation on
 /// every future pass for as long as the misconfiguration stood.
 #[test]
 #[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
@@ -1310,9 +1310,13 @@ fn maintenance_sweeps_even_when_a_ducklake_step_fails() {
     let data = TempDir::new("maint-fail-data");
     // DuckLake rejects a delete threshold outside 0..1 at bind.
     let options = format!(
-        ", META_DATA_PATH '{}', META_MAINTENANCE_REWRITE_DATA_FILES_DELETE_THRESHOLD 99.0",
+        ", META_DATA_PATH '{}', META_MAINTENANCE_REWRITE_DATA_FILES_DELETE_THRESHOLD 99.0, \
+         META_MAINTENANCE_CLEANUP_OLD_FILES, \
+         META_MAINTENANCE_DELETE_ORPHANED_FILES_CLEANUP_ALL true",
         data.path().display()
     );
+    let stray = data.path().join("stray.parquet");
+    std::fs::write(&stray, b"not parquet").expect("plant stray file");
 
     let rows = csv_rows(&run_ducklake_sql_with_options(
         store.path(),
@@ -1337,14 +1341,21 @@ fn maintenance_sweeps_even_when_a_ducklake_step_fails() {
     );
     // Steps after the failure are reported, not dropped, so every pass
     // emits the same rows and two passes stay comparable.
-    for later in ["cleanup_old_files", "delete_orphaned_files"] {
-        let (status, detail) = by_step[later];
-        assert_eq!(status, "skipped", "{later} in {rows:?}");
-        assert!(
-            detail.contains("not attempted: rewrite_data_files failed"),
-            "{later} should name what aborted it: {detail}"
-        );
-    }
+    let (status, detail) = by_step["cleanup_old_files"];
+    assert_eq!(status, "skipped", "{rows:?}");
+    assert!(
+        detail.contains("not attempted: rewrite_data_files failed"),
+        "cleanup_old_files should name what aborted it: {detail}"
+    );
+    // Orphan deletion reads no earlier step's result, and a failed step is
+    // what leaves uncommitted files for it to reclaim.
+    // Its detail quotes the call, commas included, so match on the status.
+    let orphan = rows
+        .iter()
+        .find(|row| row[0] == "delete_orphaned_files")
+        .expect("orphan deletion is reported");
+    assert_eq!(orphan[1], "ran", "{rows:?}");
+    assert!(!stray.exists(), "the uncatalogued file survived the pass");
     // The whole point: reclamation still happened.
     let (status, detail) = by_step["sweep_indexes"];
     assert_eq!(status, "ran", "the sweep must survive a failed step");
