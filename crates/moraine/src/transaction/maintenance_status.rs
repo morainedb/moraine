@@ -4,14 +4,15 @@
 use std::sync::Arc;
 
 use crate::{
-    Catalog, MaintenanceBoundary, MaintenanceCoverage, MaintenanceKind, MaintenanceProgress,
-    MaintenanceState, MaintenanceStatusPass, MaintenanceStatusStep, ReadOnlyCatalog, Timestamp,
+    Catalog, MaintenanceAttempt, MaintenanceBoundary, MaintenanceCoverage, MaintenanceDue,
+    MaintenanceKind, MaintenancePolicy, MaintenanceProgress, MaintenanceState,
+    MaintenanceStatusPass, MaintenanceStatusStep, ReadOnlyCatalog, Timestamp,
     error::{Error, Result},
     store::{
         key::{Key, SysKey},
         proto::{
-            MaintenanceCoverageValue, MaintenanceProgressValue, MaintenanceStatusPassValue,
-            MaintenanceStatusStepValue,
+            HeadValue, MaintenanceAttemptValue, MaintenanceCoverageValue, MaintenanceProgressValue,
+            MaintenanceStatusPassValue, MaintenanceStatusStepValue, MaintenanceStatusValue,
         },
         read, value,
     },
@@ -41,13 +42,78 @@ pub(crate) async fn state(catalog: &ReadOnlyCatalog) -> Result<MaintenanceState>
     let head = commit::read_head_value(session.handle()).await?;
     let stored = read::read_maintenance_status(session.handle()).await?;
     session.finish();
-    Ok(MaintenanceState {
+    Ok(decode_state(&head, stored.unwrap_or_default()))
+}
+
+/// Decides from one view whether `kind` is due and, when it is, records the
+/// start in the same snapshot-preserving commit, so a start that never
+/// completes still delays the next one. Returns the trigger and the boundary
+/// the pass covers.
+pub(crate) async fn claim(
+    catalog: &Catalog,
+    kind: MaintenanceKind,
+    definition: &str,
+    policy: MaintenancePolicy,
+) -> Result<Option<(MaintenanceDue, MaintenanceBoundary)>> {
+    let store = catalog.store();
+    let counters = catalog.cache_counters();
+    let mut claimed = None;
+
+    let plan = async |attempt: &commit::SnapshotPreservingAttempt<'_>| {
+        claimed = None;
+        let head = HeadValue {
+            snapshot_id: attempt.head.snapshot.snapshot_id,
+            batch_seq: attempt.head.batch_seq,
+        };
+        let mut status = read::read_maintenance_status(attempt.session.handle())
+            .await?
+            .unwrap_or_default();
+        let now = Timestamp::now();
+        let state = decode_state(&head, status.clone());
+        let Some(due) = policy.due(&state, kind, definition, now) else {
+            return Ok(None);
+        };
+
+        let encoded_kind = encode_kind(kind);
+        let unsuccessful = status
+            .attempts
+            .iter()
+            .find(|value| value.kind == encoded_kind && value.definition == definition)
+            .map_or(1, |value| value.unsuccessful.saturating_add(1));
+        status.attempts.retain(|value| value.kind != encoded_kind);
+        status.attempts.push(MaintenanceAttemptValue {
+            kind: encoded_kind,
+            definition: definition.to_owned(),
+            started_at_micros: now.as_micros(),
+            unsuccessful,
+        });
+        claimed = Some((due, state.head));
+
+        Ok(Some(vec![(
+            Key::Sys(SysKey::MaintenanceStatus).encode(),
+            Some(value::encode_value(&status)),
+        )]))
+    };
+
+    commit::submit_snapshot_preserving(
+        &store,
+        catalog.folded_head(),
+        &counters,
+        catalog.commits(),
+        commit::SnapshotPreservingOptions::default(),
+        plan,
+    )
+    .await?;
+    Ok(claimed)
+}
+
+fn decode_state(head: &HeadValue, stored: MaintenanceStatusValue) -> MaintenanceState {
+    MaintenanceState {
         head: MaintenanceBoundary {
             snapshot_id: head.snapshot_id,
             batch_seq: head.batch_seq,
         },
         progress: stored
-            .unwrap_or_default()
             .progress
             .into_iter()
             .filter_map(|progress| {
@@ -61,7 +127,19 @@ pub(crate) async fn state(catalog: &ReadOnlyCatalog) -> Result<MaintenanceState>
                 })
             })
             .collect(),
-    })
+        attempts: stored
+            .attempts
+            .into_iter()
+            .filter_map(|attempt| {
+                Some(MaintenanceAttempt {
+                    kind: decode_kind(attempt.kind)?,
+                    definition: attempt.definition,
+                    started_at: Timestamp::from_micros(attempt.started_at_micros),
+                    unsuccessful: attempt.unsuccessful,
+                })
+            })
+            .collect(),
+    }
 }
 
 /// Appends one pass and durably retains the newest bounded window, as a
@@ -92,6 +170,7 @@ pub(crate) async fn record(catalog: &Catalog, mut pass: MaintenanceStatusPass) -
                 .all(|step| matches!(step.status.as_str(), "ran" | "skipped"))
             {
                 let encoded = encode_coverage(coverage);
+                let encoded_kind = encoded.kind;
                 let previous = status.progress.iter().position(|progress| {
                     progress
                         .coverage
@@ -116,6 +195,9 @@ pub(crate) async fn record(catalog: &Catalog, mut pass: MaintenanceStatusPass) -
                     } else {
                         status.progress.push(progress);
                     }
+                    status
+                        .attempts
+                        .retain(|attempt| attempt.kind != encoded_kind);
                 }
             }
         }
@@ -181,25 +263,32 @@ fn decode_pass(pass: MaintenanceStatusPassValue) -> MaintenanceStatusPass {
     decoded
 }
 
+fn encode_kind(kind: MaintenanceKind) -> u32 {
+    match kind {
+        MaintenanceKind::Routine => 1,
+        MaintenanceKind::Heavy => 2,
+    }
+}
+
+fn decode_kind(value: u32) -> Option<MaintenanceKind> {
+    match value {
+        1 => Some(MaintenanceKind::Routine),
+        2 => Some(MaintenanceKind::Heavy),
+        _ => None,
+    }
+}
+
 fn encode_coverage(coverage: MaintenanceCoverage) -> MaintenanceCoverageValue {
     MaintenanceCoverageValue {
-        kind: match coverage.kind {
-            MaintenanceKind::Routine => 1,
-            MaintenanceKind::Heavy => 2,
-        },
+        kind: encode_kind(coverage.kind),
         snapshot_id: coverage.boundary.snapshot_id,
         batch_seq: coverage.boundary.batch_seq,
     }
 }
 
 fn decode_coverage(value: MaintenanceCoverageValue) -> Option<MaintenanceCoverage> {
-    let kind = match value.kind {
-        1 => MaintenanceKind::Routine,
-        2 => MaintenanceKind::Heavy,
-        _ => return None,
-    };
     Some(MaintenanceCoverage {
-        kind,
+        kind: decode_kind(value.kind)?,
         boundary: MaintenanceBoundary {
             snapshot_id: value.snapshot_id,
             batch_seq: value.batch_seq,

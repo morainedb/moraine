@@ -44,8 +44,8 @@ missing success or a changed definition is immediately due. A snapshot threshold
 can trigger earlier than the configured interval. The interval triggers even
 without newer snapshots or `work_pending`: retained snapshots and files can
 become eligible as they age. A future completion timestamp has age zero.
-Callers retain their own retry backoff and execution ownership, then reread
-progress before running. Read failure defers scheduled work.
+Callers retain execution ownership and reread progress before running. Read
+failure defers scheduled work.
 
 Reports and successful progress also store a `definition` string. Missing fields
 on older records decode as empty and cannot suppress a defined schedule.
@@ -66,10 +66,30 @@ behavior and does not suppress either shared kind.
 
 `moraine_maintenance` accepts `only_if_due`, `after_snapshots`, `interval_ms`,
 and an optional declared `definition` alongside `kind`. Without an explicit
-definition it uses the attach's maintenance options. Scheduled execution checks
-the shared Rust policy while holding the local pass mutex and captures coverage
-from the same catalog read. A skip returns one `schedule, skipped, not due` row
-and writes no success. Explicit manual execution remains unconditional. The core
-timer has no distributed lease; concurrent timers remain ordinary conflicting
-catalog writers. Enterprise runners acquire their existing per-lake lease before
-calling the scheduled SQL path. Fencing and file safety remain independent.
+definition it uses the attach's maintenance options. Scheduled execution claims
+the pass through the shared Rust policy while holding the local pass mutex,
+recording the start and capturing coverage from the same catalog view. A skip
+returns one `schedule, skipped, not due` row and writes no success. Explicit
+manual execution remains unconditional. The core timer has no distributed lease;
+concurrent timers remain ordinary conflicting catalog writers. Enterprise
+runners acquire their existing per-lake lease before calling the scheduled SQL
+path. Fencing and file safety remain independent.
+
+## Retry delay
+
+`sys/maintenance_status` also keeps at most one attempt record per kind: the
+latest scheduled start not yet followed by a success of that kind, with its
+definition, start time, and the number of such starts since the last success.
+`Catalog::claim_maintenance` evaluates the policy and, when the pass is due,
+writes the attempt in the same snapshot-preserving commit before the pass
+runs. A successful report of the kind removes the record; a failed report
+leaves it. A pass that fails, or whose process dies before it reports,
+therefore still delays the next one, on whichever writer runs it.
+
+While a record of the kind and definition exists, `due` holds every trigger
+until its retry delay has passed since the recorded start: one minute,
+doubling with each unsuccessful start, capped at the interval, or at an hour
+without one. A record for another definition delays nothing. Without the
+record, a failing pass was due again at every timer tick, and a pass killed
+mid-way left nothing behind to slow the next writer down. Older report
+writers can discard the field; that only removes a delay.

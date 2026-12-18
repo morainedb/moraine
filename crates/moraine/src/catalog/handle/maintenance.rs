@@ -12,6 +12,7 @@ use tracing::info;
 
 use super::{Catalog, ReadOnlyCatalog};
 use crate::{
+    MaintenanceDue, MaintenancePolicy,
     catalog::{
         IndexId, Timestamp,
         census::{
@@ -228,6 +229,19 @@ pub struct MaintenanceProgress {
     pub work_pending: bool,
 }
 
+/// The latest scheduled start of one kind that no success has followed yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaintenanceAttempt {
+    /// Pass definition the start was scheduled for.
+    pub definition: String,
+    /// The class of work started.
+    pub kind: MaintenanceKind,
+    /// When the start was recorded.
+    pub started_at: Timestamp,
+    /// Scheduled starts since the kind's last success, this one included.
+    pub unsuccessful: u32,
+}
+
 /// The current head and shared scheduling progress from one fixed read view.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct MaintenanceState {
@@ -235,6 +249,8 @@ pub struct MaintenanceState {
     pub head: MaintenanceBoundary,
     /// At most one successful record per kind.
     pub progress: Vec<MaintenanceProgress>,
+    /// At most one unfinished or failed scheduled start per kind.
+    pub attempts: Vec<MaintenanceAttempt>,
 }
 
 /// One completed maintenance pass in the catalog's durable status history.
@@ -545,6 +561,28 @@ impl Catalog {
     /// Returns an error if the status cannot be encoded or durably written.
     pub async fn record_maintenance_pass(&self, pass: MaintenanceStatusPass) -> Result<()> {
         maintenance_status::record(self, pass).await
+    }
+
+    /// Decides whether a scheduled pass of `kind` is due and, if it is,
+    /// durably records its start before returning the trigger and the
+    /// boundary the pass covers.
+    ///
+    /// The start counts as unsuccessful until a successful pass of the kind
+    /// is recorded, so a pass that fails or never reports delays the next
+    /// one by [`MaintenancePolicy::retry_delay`]. This is an unversioned
+    /// catalog update.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the status cannot be read, encoded, or durably
+    /// written.
+    pub async fn claim_maintenance(
+        &self,
+        kind: MaintenanceKind,
+        definition: &str,
+        policy: MaintenancePolicy,
+    ) -> Result<Option<(MaintenanceDue, MaintenanceBoundary)>> {
+        maintenance_status::claim(self, kind, definition, policy).await
     }
 
     /// Deletes up to `limit` orphaned entries of a dropped index, in one

@@ -589,9 +589,11 @@ std::vector<MaintenanceStep> MaintenanceScheduler::RunPass(bool skip_if_busy, co
 	if (schedule.only_if_due) {
 		MoraineError err {};
 		uint32_t reason = 0;
-		if (moraine_maintenance_due(handle_, kind, schedule.definition.c_str(), schedule.after_snapshots,
-		                            schedule.interval_ms, &reason, &covered_snapshot_id, &covered_batch_seq,
-		                            &err) != MORAINE_OK) {
+		// Recording the start before the pass runs is what delays the next
+		// one when this pass fails or the process dies inside it.
+		if (moraine_maintenance_claim(handle_, kind, schedule.definition.c_str(), schedule.after_snapshots,
+		                              schedule.interval_ms, &reason, &covered_snapshot_id, &covered_batch_seq,
+		                              &err) != MORAINE_OK) {
 			ThrowMoraineError(err);
 		}
 		if (reason == 0) {

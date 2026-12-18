@@ -1,7 +1,7 @@
 use object_store::memory::InMemory;
 
 use super::*;
-use crate::{CatalogOptions, MaintenanceKind};
+use crate::{CatalogOptions, MaintenanceDue, MaintenanceKind, MaintenancePolicy};
 
 async fn catalog() -> Catalog {
     Catalog::open(Arc::new(InMemory::new()), CatalogOptions::default())
@@ -171,4 +171,107 @@ async fn definition_survives_reopen_and_failed_changes_do_not_certify_it() {
         "retention-v2"
     );
     reopened.close().await.unwrap();
+}
+
+fn every_tick() -> MaintenancePolicy {
+    MaintenancePolicy {
+        after_snapshots: None,
+        interval: Some(std::time::Duration::from_mins(10)),
+    }
+}
+
+#[tokio::test]
+async fn a_claimed_start_delays_the_next_claim_across_reopen() {
+    let backing = Arc::new(InMemory::new());
+    let catalog = Catalog::open(backing.clone(), CatalogOptions::default())
+        .await
+        .unwrap();
+    let head = catalog.maintenance_state().await.unwrap().head;
+    let claimed = catalog
+        .claim_maintenance(MaintenanceKind::Routine, "retention-v1", every_tick())
+        .await
+        .unwrap();
+    assert_eq!(claimed, Some((MaintenanceDue::NoSuccess, head)));
+    assert!(catalog.maintenance_status().await.unwrap().is_empty());
+    catalog.close().await.unwrap();
+
+    let reopened = Catalog::open(backing, CatalogOptions::default())
+        .await
+        .unwrap();
+    let attempts = reopened.maintenance_state().await.unwrap().attempts;
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].unsuccessful, 1);
+    assert_eq!(
+        reopened
+            .claim_maintenance(MaintenanceKind::Routine, "retention-v1", every_tick())
+            .await
+            .unwrap(),
+        None
+    );
+    reopened.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn unsuccessful_starts_accumulate_until_a_success_clears_them() {
+    let catalog = catalog().await;
+    let without_delay = MaintenancePolicy {
+        after_snapshots: None,
+        interval: Some(std::time::Duration::ZERO),
+    };
+    for _ in 0..3 {
+        catalog
+            .claim_maintenance(MaintenanceKind::Routine, "retention-v1", without_delay)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let boundary = catalog.maintenance_state().await.unwrap().head;
+    let mut failed = pass(MaintenanceKind::Routine, boundary).with_definition("retention-v1");
+    failed
+        .steps
+        .push(MaintenanceStatusStep::new("merge", "failed", "error"));
+    catalog.record_maintenance_pass(failed).await.unwrap();
+    assert_eq!(
+        catalog.maintenance_state().await.unwrap().attempts[0].unsuccessful,
+        3
+    );
+
+    catalog
+        .claim_maintenance(MaintenanceKind::Heavy, "orphans-v1", without_delay)
+        .await
+        .unwrap()
+        .unwrap();
+    let boundary = catalog.maintenance_state().await.unwrap().head;
+    catalog
+        .record_maintenance_pass(
+            pass(MaintenanceKind::Routine, boundary).with_definition("retention-v1"),
+        )
+        .await
+        .unwrap();
+    let attempts = catalog.maintenance_state().await.unwrap().attempts;
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].kind, MaintenanceKind::Heavy);
+    catalog.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_claim_that_is_not_due_writes_nothing() {
+    let catalog = catalog().await;
+    let boundary = catalog.maintenance_state().await.unwrap().head;
+    catalog
+        .record_maintenance_pass(
+            pass(MaintenanceKind::Routine, boundary).with_definition("retention-v1"),
+        )
+        .await
+        .unwrap();
+    let before = catalog.maintenance_state().await.unwrap();
+    assert_eq!(
+        catalog
+            .claim_maintenance(MaintenanceKind::Routine, "retention-v1", every_tick())
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(catalog.maintenance_state().await.unwrap(), before);
+    catalog.close().await.unwrap();
 }

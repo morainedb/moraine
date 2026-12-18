@@ -1,5 +1,4 @@
-//! Shared maintenance decisions; callers own execution, leases and retry
-//! delays.
+//! Shared maintenance decisions; callers own execution and leases.
 use std::{collections::BTreeMap, time::Duration};
 
 use crate::{MaintenanceKind, MaintenanceState, Timestamp};
@@ -49,11 +48,49 @@ pub enum MaintenanceDue {
     Periodic,
 }
 
+/// Delay after the first scheduled start that no success followed; it
+/// doubles with each further one.
+const FIRST_RETRY_DELAY: Duration = Duration::from_mins(1);
+
+/// Longest retry delay of a policy without an interval.
+const MAX_RETRY_DELAY: Duration = Duration::from_hours(1);
+
 impl MaintenancePolicy {
     /// Decides from one catalog view. Refresh the view after obtaining
     /// execution ownership.
+    ///
+    /// A kind whose recorded scheduled starts have not been followed by a
+    /// success waits [`retry_delay`](Self::retry_delay) after the latest
+    /// one before it is due again, whatever triggers it.
     #[must_use]
     pub fn due(
+        self,
+        state: &MaintenanceState,
+        kind: MaintenanceKind,
+        definition: &str,
+        now: Timestamp,
+    ) -> Option<MaintenanceDue> {
+        let due = self.trigger(state, kind, definition, now)?;
+        let waiting = state.attempts.iter().any(|attempt| {
+            attempt.kind == kind
+                && attempt.definition == definition
+                && elapsed(attempt.started_at, now) < self.retry_delay(attempt.unsuccessful)
+        });
+        (!waiting).then_some(due)
+    }
+
+    /// How long a kind waits after its latest scheduled start when
+    /// `unsuccessful` starts have not been followed by a success: one
+    /// minute, doubling per start, capped at the interval (an hour without
+    /// one).
+    #[must_use]
+    pub fn retry_delay(self, unsuccessful: u32) -> Duration {
+        let cap = self.interval.unwrap_or(MAX_RETRY_DELAY);
+        let doublings = unsuccessful.saturating_sub(1).min(16);
+        FIRST_RETRY_DELAY.saturating_mul(1 << doublings).min(cap)
+    }
+
+    fn trigger(
         self,
         state: &MaintenanceState,
         kind: MaintenanceKind,
@@ -79,14 +116,9 @@ impl MaintenancePolicy {
         {
             return Some(MaintenanceDue::Snapshots);
         }
-        let age = u64::try_from(
-            now.as_micros()
-                .saturating_sub(success.completed_at.as_micros()),
-        )
-        .unwrap_or(0);
         if self
             .interval
-            .is_some_and(|interval| Duration::from_micros(age) >= interval)
+            .is_some_and(|interval| elapsed(success.completed_at, now) >= interval)
         {
             return Some(if success.work_pending {
                 MaintenanceDue::PendingWork
@@ -96,6 +128,13 @@ impl MaintenancePolicy {
         }
         None
     }
+}
+
+/// Time from `then` to `now`; zero when `then` is in the future.
+fn elapsed(then: Timestamp, now: Timestamp) -> Duration {
+    Duration::from_micros(
+        u64::try_from(now.as_micros().saturating_sub(then.as_micros())).unwrap_or(0),
+    )
 }
 
 /// Identifies a pass by its sorted maintenance options and SQL literal values.

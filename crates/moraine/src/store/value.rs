@@ -222,6 +222,11 @@ mod tests {
         MaintenanceProgressValue
     );
     codec_tests!(
+        roundtrip_maintenance_attempt,
+        garbage_maintenance_attempt,
+        MaintenanceAttemptValue
+    );
+    codec_tests!(
         roundtrip_inline_schema,
         garbage_inline_schema,
         InlineSchemaValue

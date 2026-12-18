@@ -2124,6 +2124,24 @@ int32_t moraine_maintenance_due(struct MoraineCatalogHandle *handle,
                                 uint64_t *batch_seq,
                                 struct MoraineError *err);
 
+// As [`moraine_maintenance_due`], and when the pass is due, durably records
+// its start before returning, so a pass that fails or never reports delays
+// the next scheduled one. The boundary outputs are written only when the
+// pass is due. Requires a writer handle.
+//
+// # Safety
+// `handle` must be live, `definition` a valid C string, all output pointers
+// writable, and `err`, if non-null, writable.
+int32_t moraine_maintenance_claim(struct MoraineCatalogHandle *handle,
+                                  uint32_t kind,
+                                  const char *definition,
+                                  uint64_t after_snapshots,
+                                  uint64_t interval_ms,
+                                  uint32_t *reason,
+                                  uint64_t *snapshot_id,
+                                  uint64_t *batch_seq,
+                                  struct MoraineError *err);
+
 // Durably records one completed maintenance pass. `work_pending` says
 // whether the pass left work for a later one. `kind` is 0 for unclassified,
 // 1 for routine, or 2 for heavy; classified passes supply their starting head.

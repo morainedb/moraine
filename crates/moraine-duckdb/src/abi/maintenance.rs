@@ -198,38 +198,16 @@ pub unsafe extern "C" fn moraine_maintenance_due(
                 "maintenance decision requires non-null pointers",
             ));
         }
-        let kind = match kind {
-            1 => moraine::MaintenanceKind::Routine,
-            2 => moraine::MaintenanceKind::Heavy,
-            _ => {
-                return Err(AbiError::invalid_argument(
-                    "scheduled maintenance requires a kind",
-                ));
-            }
-        };
+        let kind = scheduled_kind(kind)?;
         // SAFETY: caller guarantees the live handle and valid string.
         let (handle, definition) = unsafe { (&*handle, borrow_str(definition, "definition")?) };
-        if definition.is_empty() {
-            return Err(AbiError::invalid_argument(
-                "scheduled maintenance requires a definition",
-            ));
-        }
+        let definition = scheduled_definition(definition)?;
         let state = handle.block_on(handle.catalog.reads().maintenance_state())?;
-        let policy = moraine::MaintenancePolicy {
-            after_snapshots: (after_snapshots > 0).then_some(after_snapshots),
-            interval: (interval_ms > 0).then(|| Duration::from_millis(interval_ms)),
-        };
+        let policy = scheduled_policy(after_snapshots, interval_ms);
         let due = policy.due(&state, kind, definition, moraine::Timestamp::now());
         // SAFETY: caller guarantees writable outputs, checked non-null above.
         unsafe {
-            *reason = match due {
-                None => 0,
-                Some(moraine::MaintenanceDue::NoSuccess) => 1,
-                Some(moraine::MaintenanceDue::DefinitionChanged) => 2,
-                Some(moraine::MaintenanceDue::Snapshots) => 3,
-                Some(moraine::MaintenanceDue::PendingWork) => 4,
-                Some(moraine::MaintenanceDue::Periodic) => 5,
-            };
+            *reason = due_code(due);
             *snapshot_id = state.head.snapshot_id;
             *batch_seq = state.head.batch_seq;
         }
@@ -239,6 +217,98 @@ pub unsafe extern "C" fn moraine_maintenance_due(
     match unsafe { guard(err, attempt) } {
         Ok(()) => codes::OK,
         Err(code) => code,
+    }
+}
+
+/// As [`moraine_maintenance_due`], and when the pass is due, durably records
+/// its start before returning, so a pass that fails or never reports delays
+/// the next scheduled one. The boundary outputs are written only when the
+/// pass is due. Requires a writer handle.
+///
+/// # Safety
+/// `handle` must be live, `definition` a valid C string, all output pointers
+/// writable, and `err`, if non-null, writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn moraine_maintenance_claim(
+    handle: *mut MoraineCatalogHandle,
+    kind: u32,
+    definition: *const c_char,
+    after_snapshots: u64,
+    interval_ms: u64,
+    reason: *mut u32,
+    snapshot_id: *mut u64,
+    batch_seq: *mut u64,
+    err: *mut MoraineError,
+) -> i32 {
+    let attempt = || -> Result<(), AbiError> {
+        if handle.is_null() || reason.is_null() || snapshot_id.is_null() || batch_seq.is_null() {
+            return Err(AbiError::invalid_argument(
+                "maintenance claim requires non-null pointers",
+            ));
+        }
+        let kind = scheduled_kind(kind)?;
+        // SAFETY: caller guarantees the live handle and valid string.
+        let (handle, definition) = unsafe { (&*handle, borrow_str(definition, "definition")?) };
+        let definition = scheduled_definition(definition)?;
+        let policy = scheduled_policy(after_snapshots, interval_ms);
+        let claimed = handle.block_on(
+            handle
+                .catalog
+                .writer()?
+                .claim_maintenance(kind, definition, policy),
+        )?;
+        // SAFETY: caller guarantees writable outputs, checked non-null above.
+        unsafe {
+            *reason = due_code(claimed.map(|(due, _)| due));
+            if let Some((_, boundary)) = claimed {
+                *snapshot_id = boundary.snapshot_id;
+                *batch_seq = boundary.batch_seq;
+            }
+        }
+        Ok(())
+    };
+    // SAFETY: caller contract for the error slot.
+    match unsafe { guard(err, attempt) } {
+        Ok(()) => codes::OK,
+        Err(code) => code,
+    }
+}
+
+fn scheduled_kind(kind: u32) -> Result<moraine::MaintenanceKind, AbiError> {
+    match kind {
+        1 => Ok(moraine::MaintenanceKind::Routine),
+        2 => Ok(moraine::MaintenanceKind::Heavy),
+        _ => Err(AbiError::invalid_argument(
+            "scheduled maintenance requires a kind",
+        )),
+    }
+}
+
+fn scheduled_definition(definition: &str) -> Result<&str, AbiError> {
+    if definition.is_empty() {
+        return Err(AbiError::invalid_argument(
+            "scheduled maintenance requires a definition",
+        ));
+    }
+    Ok(definition)
+}
+
+fn scheduled_policy(after_snapshots: u64, interval_ms: u64) -> moraine::MaintenancePolicy {
+    moraine::MaintenancePolicy {
+        after_snapshots: (after_snapshots > 0).then_some(after_snapshots),
+        interval: (interval_ms > 0).then(|| Duration::from_millis(interval_ms)),
+    }
+}
+
+/// Zero when not due.
+fn due_code(due: Option<moraine::MaintenanceDue>) -> u32 {
+    match due {
+        None => 0,
+        Some(moraine::MaintenanceDue::NoSuccess) => 1,
+        Some(moraine::MaintenanceDue::DefinitionChanged) => 2,
+        Some(moraine::MaintenanceDue::Snapshots) => 3,
+        Some(moraine::MaintenanceDue::PendingWork) => 4,
+        Some(moraine::MaintenanceDue::Periodic) => 5,
     }
 }
 
