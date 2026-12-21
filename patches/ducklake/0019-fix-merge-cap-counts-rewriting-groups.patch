@@ -1,0 +1,18 @@
+diff --git a/src/functions/ducklake_compaction_functions.cpp b/src/functions/ducklake_compaction_functions.cpp
+index 9553c09d..93dcbd32 100644
+--- a/src/functions/ducklake_compaction_functions.cpp
++++ b/src/functions/ducklake_compaction_functions.cpp
+@@ -417,11 +417,8 @@ void DuckLakeCompactor::GenerateCompactions(DuckLakeTableEntry &table,
+ 			if (start_idx < compaction_idx) {
+ 				idx_t compaction_file_count = compaction_idx - start_idx;
+ 				if (type == CompactionType::MERGE_ADJACENT_TABLES && compaction_file_count == 1) {
+-					// If we only have one file to merge, we have nothing to compact
+-					compacted_files++;
+-					if (compacted_files >= max_files) {
+-						break;
+-					}
++					// A lone file is left as it is and does not count against max_compacted_files: only a
++					// group that rewrites files does, so a cap of one schedules a merge whenever one exists
+ 					continue;
+ 				}
+ 				vector<DuckLakeCompactionFileEntry> compaction_files;

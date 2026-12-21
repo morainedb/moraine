@@ -20,7 +20,7 @@ const DUCKLAKE_FETCH_DEPTH: &str = "50";
 const SHALLOW: &str = "1";
 const VCPKG_URL: &str = "https://github.com/microsoft/vcpkg.git";
 const VCPKG_REVISION: &str = "ea1a7396b05637a53bf23c078647ecc0edee4b80";
-pub(crate) const PATCH_PATHS: [&str; 7] = [
+pub(crate) const PATCH_PATHS: [&str; 8] = [
     "patches/ducklake/0012-perf-scope-table-statistics-reads.patch",
     "patches/ducklake/0013-feat-authorize-orphan-deletion-before-removing-files.patch",
     "patches/ducklake/0014-fix-ordered-copy-for-duckdb-2.0.patch",
@@ -28,6 +28,7 @@ pub(crate) const PATCH_PATHS: [&str; 7] = [
     "patches/ducklake/0016-fix-rebind-prepared-statements-after-schema-reload.patch",
     "patches/ducklake/0017-perf-read-rest-scan-files-before-inlined-rows.patch",
     "patches/ducklake/0018-fix-read-a-table-at-an-unchanged-schema-version.patch",
+    "patches/ducklake/0019-fix-merge-cap-counts-rewriting-groups.patch",
 ];
 pub(crate) const CONFIG_PATH: &str = "patches/ducklake/ducklake.cmake";
 

@@ -39,6 +39,7 @@ else()
             ${CMAKE_CURRENT_LIST_DIR}/0016-fix-rebind-prepared-statements-after-schema-reload.patch
             ${CMAKE_CURRENT_LIST_DIR}/0017-perf-read-rest-scan-files-before-inlined-rows.patch
             ${CMAKE_CURRENT_LIST_DIR}/0018-fix-read-a-table-at-an-unchanged-schema-version.patch
+            ${CMAKE_CURRENT_LIST_DIR}/0019-fix-merge-cap-counts-rewriting-groups.patch
     )
     FetchContent_GetProperties(moraine_patched_ducklake)
     if(NOT moraine_patched_ducklake_POPULATED)

@@ -191,6 +191,112 @@ fn maintenance_capped_merge_marks_work_pending_until_a_pass_finds_none() {
     );
 }
 
+/// Without a cap of its own, the scheduled merge commits one group at a
+/// time until a call finds nothing, so a halt loses one group, not the
+/// table.
+#[test]
+#[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
+fn maintenance_merge_commits_each_group_on_its_own_by_default() {
+    let store = TempDir::new("maint-merge-groups-store");
+    let data = TempDir::new("maint-merge-groups-data");
+    let options = ", META_MAINTENANCE_MERGE_ADJACENT_FILES true";
+    let mut seed = String::from(
+        "SET ducklake_default_data_inlining_row_limit = 0; \
+         CREATE TABLE lake.t(region VARCHAR, i BIGINT); \
+         ALTER TABLE lake.t SET PARTITIONED BY (region);",
+    );
+    for region in ["a", "b", "c", "d"] {
+        for batch in 0..3 {
+            write!(
+                seed,
+                "INSERT INTO lake.t SELECT '{region}', i + {} FROM range(1000) t(i);",
+                batch * 1000
+            )
+            .unwrap();
+        }
+    }
+    seed.push_str("SELECT 'SNAPSHOTS', count(*)::VARCHAR FROM lake.snapshots();");
+    let seeded = run_ducklake_sql_with_options(store.path(), data.path(), options, &seed);
+    let snapshots_before: u64 = csv_rows(&seeded)
+        .iter()
+        .find(|row| row[0] == "SNAPSHOTS")
+        .map(|row| row[1].parse().unwrap())
+        .unwrap();
+
+    let sql = "SELECT step, status, detail FROM moraine_maintenance('lake') WHERE step = 'merge_adjacent_files'; \
+               SELECT 'FILES', count(*)::VARCHAR FROM __ducklake_metadata_lake.ducklake_data_file WHERE end_snapshot IS NULL; \
+               SELECT 'ROWS', count(*)::VARCHAR, sum(i)::VARCHAR FROM lake.t; \
+               SELECT 'SNAPSHOTS', count(*)::VARCHAR FROM lake.snapshots(); \
+               SELECT 'PENDING', work_pending::VARCHAR FROM moraine_maintenance_status('lake') ORDER BY started_at DESC LIMIT 1;";
+    let output = run_ducklake_sql_with_options(store.path(), data.path(), options, sql);
+    let rows = csv_rows(&output);
+    let merge = rows
+        .iter()
+        .find(|row| row[0] == "merge_adjacent_files")
+        .unwrap();
+    assert_eq!(merge[1], "ran", "{output}");
+    assert!(
+        output.contains("max_compacted_files => 1); merged 12 files into 4 in 4 commits"),
+        "{output}"
+    );
+    assert!(rows.contains(&vec!["FILES".into(), "4".into()]), "{output}");
+    assert!(
+        rows.contains(&vec!["ROWS".into(), "12000".into(), "17994000".into()]),
+        "{output}"
+    );
+    let snapshots_after: u64 = rows
+        .iter()
+        .find(|row| row[0] == "SNAPSHOTS")
+        .map(|row| row[1].parse().unwrap())
+        .unwrap();
+    assert_eq!(
+        snapshots_after - snapshots_before,
+        4,
+        "each merged group is its own commit: {output}"
+    );
+    assert!(
+        rows.contains(&vec!["PENDING".into(), "false".into()]),
+        "{output}"
+    );
+}
+
+/// A merge cap counts groups that rewrite files, so a cap of one merges
+/// the first mergeable group instead of stopping at a file that cannot
+/// merge toward the target size.
+#[test]
+#[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
+fn merge_cap_counts_only_groups_that_rewrite_files() {
+    let store = TempDir::new("merge-cap-lone-store");
+    let data = TempDir::new("merge-cap-lone-data");
+    // Two files near the target and two small ones behind them: the first
+    // cannot merge with the second, and the rest merge into one.
+    let output = run_ducklake_sql(
+        store.path(),
+        data.path(),
+        "SET ducklake_default_data_inlining_row_limit = 0; \
+         CREATE TABLE lake.t(i BIGINT); \
+         INSERT INTO lake.t SELECT i FROM range(1000) t(i); \
+         INSERT INTO lake.t SELECT i + 1000 FROM range(1000) t(i); \
+         INSERT INTO lake.t SELECT i + 2000 FROM range(100) t(i); \
+         INSERT INTO lake.t SELECT i + 2100 FROM range(100) t(i); \
+         SET ducklake_target_file_size = '6KB'; \
+         SELECT 'PROCESSED', files_processed::VARCHAR, files_created::VARCHAR \
+           FROM ducklake_merge_adjacent_files('lake', 't', max_compacted_files => 1); \
+         SELECT 'FILES', count(*)::VARCHAR FROM __ducklake_metadata_lake.ducklake_data_file WHERE end_snapshot IS NULL; \
+         SELECT 'ROWS', count(*)::VARCHAR, sum(i)::VARCHAR FROM lake.t;",
+    );
+    let rows = csv_rows(&output);
+    assert!(
+        rows.contains(&vec!["PROCESSED".into(), "3".into(), "1".into()]),
+        "{output}"
+    );
+    assert!(rows.contains(&vec!["FILES".into(), "2".into()]), "{output}");
+    assert!(
+        rows.contains(&vec!["ROWS".into(), "2200".into(), "2418900".into()]),
+        "{output}"
+    );
+}
+
 /// Rewriting deletes under a cap preserves every surviving row.
 #[test]
 #[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]

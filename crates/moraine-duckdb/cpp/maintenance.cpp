@@ -59,6 +59,28 @@ bool CanRetryStep(const std::string &name) {
 	return IsTableStep(name) || name == "expire_snapshots";
 }
 
+bool HasArgument(const DuckLakeStep &step, const std::string &parameter) {
+	return std::any_of(step.arguments.begin(), step.arguments.end(),
+	                   [&](const std::string &argument) { return argument.rfind(parameter + " =>", 0) == 0; });
+}
+
+std::string RenderDuckLakeCall(const std::string &lake, const DuckLakeStep &step) {
+	std::string sql = "CALL ducklake_" + step.name + "(" + duckdb::KeywordHelper::WriteQuoted(lake, '\'');
+	if (!step.table.empty()) {
+		if (step.name == "flush_inlined_data") {
+			sql += ", table_name => " + duckdb::KeywordHelper::WriteQuoted(step.table, '\'') + ", schema_name => " +
+			       duckdb::KeywordHelper::WriteQuoted(step.schema, '\'');
+		} else {
+			sql += ", " + duckdb::KeywordHelper::WriteQuoted(step.table, '\'') + ", schema => " +
+			       duckdb::KeywordHelper::WriteQuoted(step.schema, '\'');
+		}
+	}
+	for (auto &argument : step.arguments) {
+		sql += ", " + argument;
+	}
+	return sql + ")";
+}
+
 bool IsTransactionConflict(const duckdb::QueryResult &result) {
 	const auto &error = result.GetError();
 	return result.GetErrorType() == duckdb::ExceptionType::TRANSACTION &&
@@ -805,20 +827,10 @@ MaintenanceStep MaintenanceScheduler::RunDuckLakeStep(duckdb::Connection &connec
 		return MaintenanceStep {step.name, "ran", detail, pending};
 	}
 
-	std::string sql = "CALL ducklake_" + step.name + "(" + duckdb::KeywordHelper::WriteQuoted(lake, '\'');
-	if (!step.table.empty()) {
-		if (step.name == "flush_inlined_data") {
-			sql += ", table_name => " + duckdb::KeywordHelper::WriteQuoted(step.table, '\'') + ", schema_name => " +
-			       duckdb::KeywordHelper::WriteQuoted(step.schema, '\'');
-		} else {
-			sql += ", " + duckdb::KeywordHelper::WriteQuoted(step.table, '\'') + ", schema => " +
-			       duckdb::KeywordHelper::WriteQuoted(step.schema, '\'');
-		}
+	if (step.name == "merge_adjacent_files" && !HasArgument(step, "max_compacted_files")) {
+		return RunBoundedMerge(lake, step);
 	}
-	for (auto &argument : step.arguments) {
-		sql += ", " + argument;
-	}
-	sql += ")";
+	const auto sql = RenderDuckLakeCall(lake, step);
 	if (step.name == "expire_snapshots") {
 		// The core lands the whole selection in capped commits; a failure
 		// leaves the backlog for the next pass.
@@ -827,6 +839,40 @@ MaintenanceStep MaintenanceScheduler::RunDuckLakeStep(duckdb::Connection &connec
 		return outcome;
 	}
 	return RunDuckLakeQuery(step, sql);
+}
+
+MaintenanceStep MaintenanceScheduler::RunBoundedMerge(const std::string &lake, DuckLakeStep step) {
+	// A group becomes durable the moment its call commits, so a halt loses
+	// one call's uploads and the next pass resumes from the last commit.
+	step.arguments.push_back("max_compacted_files => 1");
+	const auto sql = RenderDuckLakeCall(lake, step);
+	uint64_t commits = 0;
+	uint64_t files_processed = 0;
+	uint64_t files_created = 0;
+	auto summary = [&]() {
+		return "merged " + std::to_string(files_processed) + " files into " + std::to_string(files_created) + " in " +
+		       std::to_string(commits) + " commits";
+	};
+	for (;;) {
+		auto outcome = RunDuckLakeQuery(step, sql);
+		if (outcome.status != "ran") {
+			if (commits > 0) {
+				outcome.detail += "; " + summary() + " before the failure";
+			}
+			return outcome;
+		}
+		if (outcome.files_processed == 0) {
+			break;
+		}
+		commits++;
+		files_processed += outcome.files_processed;
+		files_created += outcome.files_created;
+		Progress(config_.progress, step.name, "merge_committed " + std::to_string(commits));
+		if (Stopping()) {
+			return MaintenanceStep {step.name, "ran", sql + "; stopped; " + summary(), true};
+		}
+	}
+	return MaintenanceStep {step.name, "ran", sql + "; " + summary()};
 }
 
 MaintenanceStep MaintenanceScheduler::RunDuckLakeQuery(const DuckLakeStep &step, const std::string &sql) {
@@ -860,19 +906,6 @@ MaintenanceStep MaintenanceScheduler::RunDuckLakeQuery(const DuckLakeStep &step,
 			return MaintenanceStep {step.name, "failed", "stopped before retry: " + error};
 		}
 	}
-	// A capped compaction that made progress may have left more candidates.
-	bool pending = false;
-	const bool capped = std::any_of(step.arguments.begin(), step.arguments.end(),
-	                                [](const std::string &arg) { return arg.rfind("max_compacted_files =>", 0) == 0; });
-	if (capped) {
-		for (duckdb::idx_t column = 0; column < result->ColumnCount(); column++) {
-			if (result->GetNames()[column] == "files_processed") {
-				for (auto &row : *result) {
-					pending = pending || row.GetValue<uint64_t>(column) > 0;
-				}
-			}
-		}
-	}
 	if (step.name == "expire_snapshots") {
 		uint64_t expired = 0;
 		for (auto &row : *result) {
@@ -881,7 +914,31 @@ MaintenanceStep MaintenanceScheduler::RunDuckLakeQuery(const DuckLakeStep &step,
 		}
 		return MaintenanceStep {step.name, "ran", sql + "; expired " + std::to_string(expired) + " snapshots"};
 	}
-	return MaintenanceStep {step.name, "ran", sql, pending};
+	MaintenanceStep outcome {step.name, "ran", sql};
+	const auto &names = result->GetNames();
+	duckdb::optional_idx processed_column;
+	duckdb::optional_idx created_column;
+	for (duckdb::idx_t column = 0; column < names.size(); column++) {
+		if (names[column] == "files_processed") {
+			processed_column = column;
+		} else if (names[column] == "files_created") {
+			created_column = column;
+		}
+	}
+	// A wrapper that sums an empty result reports NULL counts.
+	auto count = [](const auto &row, duckdb::optional_idx column) -> uint64_t {
+		if (!column.IsValid() || row.IsNull(column.GetIndex())) {
+			return 0;
+		}
+		return row.template GetValue<uint64_t>(column.GetIndex());
+	};
+	for (auto &row : *result) {
+		outcome.files_processed += count(row, processed_column);
+		outcome.files_created += count(row, created_column);
+	}
+	// A capped compaction that made progress may have left more candidates.
+	outcome.work_pending = HasArgument(step, "max_compacted_files") && outcome.files_processed > 0;
+	return outcome;
 }
 
 MaintenanceStep MaintenanceScheduler::RunSweep() {
