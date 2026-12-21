@@ -414,18 +414,21 @@ duckdb::unique_ptr<duckdb::FunctionData> ObjectStoreTallyBind(duckdb::ClientCont
 	// not reach: a statement can read data files while showing no main-store
 	// request at all. `*_gets` are reads that return bytes; head probes and
 	// listings, most of what an open costs, have columns of their own.
-	// Listings stream, so they carry no duration.
+	// Listings stream, so they carry no duration. `slots_won` and
+	// `races_lost` count commit-log rounds, not requests: one commit can
+	// take several, and both are zero for a lake with no commit log.
 	names = {"main_gets", "main_get_ms", "main_puts",  "main_put_ms", "main_deletes", "main_delete_ms",
 	         "wal_gets",  "wal_get_ms",  "wal_puts",   "wal_put_ms",  "wal_deletes",  "wal_delete_ms",
 	         "errors",    "data_gets",   "data_bytes", "main_heads",  "main_head_ms", "main_lists",
-	         "wal_heads", "wal_head_ms", "wal_lists"};
+	         "wal_heads", "wal_head_ms", "wal_lists",  "slots_won",   "races_lost"};
 	return_types = {duckdb::LogicalType::UBIGINT, duckdb::LogicalType::DOUBLE,  duckdb::LogicalType::UBIGINT,
 	                duckdb::LogicalType::DOUBLE,  duckdb::LogicalType::UBIGINT, duckdb::LogicalType::DOUBLE,
 	                duckdb::LogicalType::UBIGINT, duckdb::LogicalType::DOUBLE,  duckdb::LogicalType::UBIGINT,
 	                duckdb::LogicalType::DOUBLE,  duckdb::LogicalType::UBIGINT, duckdb::LogicalType::DOUBLE,
 	                duckdb::LogicalType::UBIGINT, duckdb::LogicalType::UBIGINT, duckdb::LogicalType::UBIGINT,
 	                duckdb::LogicalType::UBIGINT, duckdb::LogicalType::DOUBLE,  duckdb::LogicalType::UBIGINT,
-	                duckdb::LogicalType::UBIGINT, duckdb::LogicalType::DOUBLE,  duckdb::LogicalType::UBIGINT};
+	                duckdb::LogicalType::UBIGINT, duckdb::LogicalType::DOUBLE,  duckdb::LogicalType::UBIGINT,
+	                duckdb::LogicalType::UBIGINT, duckdb::LogicalType::UBIGINT};
 	return bind_data;
 }
 
@@ -469,6 +472,8 @@ void ObjectStoreTallyImpl(duckdb::ClientContext &context, duckdb::TableFunctionI
 	output.SetValue(18, 0, duckdb::Value::UBIGINT(tally.wal_heads));
 	output.SetValue(19, 0, milliseconds(tally.wal_head_nanoseconds));
 	output.SetValue(20, 0, duckdb::Value::UBIGINT(tally.wal_lists));
+	output.SetValue(21, 0, duckdb::Value::UBIGINT(tally.slots_won));
+	output.SetValue(22, 0, duckdb::Value::UBIGINT(tally.races_lost));
 	output.SetChildCardinality(1);
 }
 
