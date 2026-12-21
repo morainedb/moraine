@@ -52,10 +52,11 @@ prefix. In the order they run:
 | `CLEANUP_OLD_FILES` | `OLDER_THAN`, `CLEANUP_ALL` |
 | `DELETE_ORPHANED_FILES` | `OLDER_THAN`, `CLEANUP_ALL` |
 
-`MAX_COMPACTED_FILES` counts output groups, not input files, so it has a
-short spelling that says so: `META_MAINTENANCE_MERGE_MAX_OUTPUTS` and
-`META_MAINTENANCE_REWRITE_MAX_OUTPUTS`. Either spelling is the same
-option.
+`MAX_COMPACTED_FILES` is DuckLake's name for the compaction cap. Despite
+the name, it bounds how many files a call writes, not how many it reads.
+`META_MAINTENANCE_MERGE_MAX_OUTPUTS` and
+`META_MAINTENANCE_REWRITE_MAX_OUTPUTS` set the same cap under a name that
+says what it counts.
 
 After the DuckLake steps, the pass sweeps orphaned index entries, file
 statistics, inline tables, and row summaries.
