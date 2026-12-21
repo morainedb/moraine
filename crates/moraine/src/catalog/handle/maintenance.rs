@@ -229,14 +229,15 @@ pub struct MaintenanceProgress {
     pub work_pending: bool,
 }
 
-/// The latest scheduled start of one kind that no success has followed yet.
+/// The latest scheduled start of one kind that no success has followed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MaintenanceAttempt {
     /// Pass definition the start was scheduled for.
     pub definition: String,
     /// The class of work started.
     pub kind: MaintenanceKind,
-    /// When the start was recorded.
+    /// When the start was recorded, or when the pass it started reported
+    /// a failure.
     pub started_at: Timestamp,
     /// Scheduled starts since the kind's last success, this one included.
     pub unsuccessful: u32,
@@ -565,12 +566,9 @@ impl Catalog {
 
     /// Decides whether a scheduled pass of `kind` is due and, if it is,
     /// durably records its start before returning the trigger and the
-    /// boundary the pass covers.
-    ///
-    /// The start counts as unsuccessful until a successful pass of the kind
-    /// is recorded, so a pass that fails or never reports delays the next
-    /// one by [`MaintenancePolicy::retry_delay`]. This is an unversioned
-    /// catalog update.
+    /// boundary the pass covers. The start counts as unsuccessful until a
+    /// success of the kind is recorded. This is an unversioned catalog
+    /// update.
     ///
     /// # Errors
     ///

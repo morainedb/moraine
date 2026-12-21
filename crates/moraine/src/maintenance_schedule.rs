@@ -57,11 +57,8 @@ const MAX_RETRY_DELAY: Duration = Duration::from_hours(1);
 
 impl MaintenancePolicy {
     /// Decides from one catalog view. Refresh the view after obtaining
-    /// execution ownership.
-    ///
-    /// A kind whose recorded scheduled starts have not been followed by a
-    /// success waits [`retry_delay`](Self::retry_delay) after the latest
-    /// one before it is due again, whatever triggers it.
+    /// execution ownership. A kind with an unsuccessful start waits
+    /// [`retry_delay`](Self::retry_delay) after it, whatever triggers it.
     #[must_use]
     pub fn due(
         self,
@@ -79,10 +76,8 @@ impl MaintenancePolicy {
         (!waiting).then_some(due)
     }
 
-    /// How long a kind waits after its latest scheduled start when
-    /// `unsuccessful` starts have not been followed by a success: one
-    /// minute, doubling per start, capped at the interval (an hour without
-    /// one).
+    /// One minute after the first unsuccessful start, doubling per start,
+    /// capped at the interval, or at an hour without one.
     #[must_use]
     pub fn retry_delay(self, unsuccessful: u32) -> Duration {
         let cap = self.interval.unwrap_or(MAX_RETRY_DELAY);

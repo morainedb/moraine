@@ -255,6 +255,30 @@ async fn unsuccessful_starts_accumulate_until_a_success_clears_them() {
 }
 
 #[tokio::test]
+async fn a_failed_report_restarts_the_delay_from_the_report() {
+    let catalog = catalog().await;
+    catalog
+        .claim_maintenance(MaintenanceKind::Routine, "retention-v1", every_tick())
+        .await
+        .unwrap()
+        .unwrap();
+    let started_at = catalog.maintenance_state().await.unwrap().attempts[0].started_at;
+
+    let boundary = catalog.maintenance_state().await.unwrap().head;
+    let mut failed = pass(MaintenanceKind::Routine, boundary).with_definition("retention-v1");
+    failed
+        .steps
+        .push(MaintenanceStatusStep::new("merge", "failed", "error"));
+    catalog.record_maintenance_pass(failed).await.unwrap();
+
+    let attempts = catalog.maintenance_state().await.unwrap().attempts;
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].unsuccessful, 1);
+    assert!(attempts[0].started_at > started_at);
+    catalog.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn a_claim_that_is_not_due_writes_nothing() {
     let catalog = catalog().await;
     let boundary = catalog.maintenance_state().await.unwrap().head;

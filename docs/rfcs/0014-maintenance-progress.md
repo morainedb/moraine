@@ -83,11 +83,13 @@ definition, start time, and the number of such starts since the last success.
 `Catalog::claim_maintenance` evaluates the policy and, when the pass is due,
 writes the attempt in the same snapshot-preserving commit before the pass
 runs. A successful report of the kind removes the record; a failed report
-leaves it. A pass that fails, or whose process dies before it reports,
-therefore still delays the next one, on whichever writer runs it.
+keeps it and moves its time to the report, so the delay runs from the
+failure rather than from a start the pass outlived. A pass whose process
+dies before it reports keeps the start time. Either way the next pass is
+delayed, on whichever writer runs it.
 
 While a record of the kind and definition exists, `due` holds every trigger
-until its retry delay has passed since the recorded start: one minute,
+until its retry delay has passed since the recorded time: one minute,
 doubling with each unsuccessful start, capped at the interval, or at an hour
 without one. A record for another definition delays nothing. Without the
 record, a failing pass was due again at every timer tick, and a pass killed

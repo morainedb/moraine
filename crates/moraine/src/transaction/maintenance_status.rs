@@ -46,9 +46,8 @@ pub(crate) async fn state(catalog: &ReadOnlyCatalog) -> Result<MaintenanceState>
 }
 
 /// Decides from one view whether `kind` is due and, when it is, records the
-/// start in the same snapshot-preserving commit, so a start that never
-/// completes still delays the next one. Returns the trigger and the boundary
-/// the pass covers.
+/// start in the same snapshot-preserving commit. Returns the trigger and the
+/// boundary the pass covers.
 pub(crate) async fn claim(
     catalog: &Catalog,
     kind: MaintenanceKind,
@@ -164,13 +163,13 @@ pub(crate) async fn record(catalog: &Catalog, mut pass: MaintenanceStatusPass) -
                     "maintenance coverage is ahead of the catalog head".into(),
                 ));
             }
+            let encoded = encode_coverage(coverage);
+            let encoded_kind = encoded.kind;
             if pass
                 .steps
                 .iter()
                 .all(|step| matches!(step.status.as_str(), "ran" | "skipped"))
             {
-                let encoded = encode_coverage(coverage);
-                let encoded_kind = encoded.kind;
                 let previous = status.progress.iter().position(|progress| {
                     progress
                         .coverage
@@ -198,6 +197,14 @@ pub(crate) async fn record(catalog: &Catalog, mut pass: MaintenanceStatusPass) -
                     status
                         .attempts
                         .retain(|attempt| attempt.kind != encoded_kind);
+                }
+            } else {
+                // The delay runs from the failure, not from a start the
+                // pass may have outlived.
+                for attempt in status.attempts.iter_mut().filter(|attempt| {
+                    attempt.kind == encoded_kind && attempt.definition == pass.definition
+                }) {
+                    attempt.started_at_micros = completed_at.as_micros();
                 }
             }
         }
