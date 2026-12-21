@@ -107,8 +107,9 @@
 //! the DuckLake sequence but never the sweep. The merge step commits one
 //! group per table at a time, repeating until a call merges nothing, so a
 //! halt loses one call's uploads and never the table;
-//! `META_MAINTENANCE_MERGE_ADJACENT_FILES_MAX_COMPACTED_FILES` replaces
-//! that loop with one call per pass under the given cap.
+//! `META_MAINTENANCE_MERGE_ADJACENT_FILES_MAX_COMPACTED_FILES`, or its
+//! short spelling `META_MAINTENANCE_MERGE_MAX_OUTPUTS`, replaces that loop
+//! with one call per pass under the given cap.
 //! `META_MAINTENANCE_SWEEP_INDEXES false` disables the sweep and
 //! `META_MAINTENANCE_BATCH_SIZE` bounds its deletes per commit. DuckLake
 //! rejects a list-valued `META_` option, so `expire_snapshots`' `versions`

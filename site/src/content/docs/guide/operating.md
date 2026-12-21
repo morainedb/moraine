@@ -52,6 +52,11 @@ prefix. In the order they run:
 | `CLEANUP_OLD_FILES` | `OLDER_THAN`, `CLEANUP_ALL` |
 | `DELETE_ORPHANED_FILES` | `OLDER_THAN`, `CLEANUP_ALL` |
 
+`MAX_COMPACTED_FILES` counts output groups, not input files, so it has a
+short spelling that says so: `META_MAINTENANCE_MERGE_MAX_OUTPUTS` and
+`META_MAINTENANCE_REWRITE_MAX_OUTPUTS`. Either spelling is the same
+option.
+
 After the DuckLake steps, the pass sweeps orphaned index entries, file
 statistics, inline tables, and row summaries.
 
@@ -60,9 +65,9 @@ statistics, inline tables, and row summaries.
 `MERGE_ADJACENT_FILES` commits one group at a time: each call merges at
 most one group per table, commits, and the step repeats until a call
 merges nothing. A halt or failure loses one call's uploads, and committed
-groups are never redone. `MAX_COMPACTED_FILES` replaces that loop with a
-single call per pass under the given cap; the cap counts groups, which is
-to say output files, not bytes.
+groups are never redone. `MAX_COMPACTED_FILES`, or `MERGE_MAX_OUTPUTS`,
+replaces that loop with a single call per pass under the given cap; the cap
+counts groups, which is to say output files, not bytes.
 
 The byte lever is DuckLake's `target_file_size`, which bounds the output
 file a group is gathered toward, and so roughly what one merge call

@@ -260,6 +260,46 @@ fn maintenance_merge_commits_each_group_on_its_own_by_default() {
     );
 }
 
+/// `MERGE_MAX_OUTPUTS` is the short spelling of the merge cap: the pass
+/// runs the one capped call the long name configures, and giving both
+/// spellings is refused at attach.
+#[test]
+#[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
+fn maintenance_merge_max_outputs_aliases_the_compaction_cap() {
+    let store = TempDir::new("maint-alias-store");
+    let data = TempDir::new("maint-alias-data");
+    let output = run_ducklake_sql_with_options(
+        store.path(),
+        data.path(),
+        ", META_MAINTENANCE_MERGE_MAX_OUTPUTS 4, META_MAINTENANCE_REWRITE_MAX_OUTPUTS 2",
+        "SET ducklake_default_data_inlining_row_limit = 0; \
+         CREATE TABLE lake.t(i BIGINT); \
+         INSERT INTO lake.t SELECT i FROM range(100) t(i); \
+         INSERT INTO lake.t SELECT i + 100 FROM range(100) t(i); \
+         SELECT step, status, detail FROM moraine_maintenance('lake') \
+           WHERE step IN ('merge_adjacent_files', 'rewrite_data_files');",
+    );
+    assert!(
+        output.contains("ducklake_merge_adjacent_files('lake', max_compacted_files => 4)"),
+        "{output}"
+    );
+    assert!(
+        output.contains("ducklake_rewrite_data_files('lake', max_compacted_files => 2)"),
+        "{output}"
+    );
+
+    let twice = run_ducklake_sql_expect_err_with_options(
+        store.path(),
+        data.path(),
+        ", META_MAINTENANCE_MERGE_MAX_OUTPUTS 4, META_MAINTENANCE_MERGE_ADJACENT_FILES_MAX_COMPACTED_FILES 4",
+        "SELECT 1;",
+    );
+    assert!(
+        twice.contains("max_compacted_files") && twice.contains("twice"),
+        "got: {twice}"
+    );
+}
+
 /// A merge cap counts groups that rewrite files, so a cap of one merges
 /// the first mergeable group instead of stopping at a file that cannot
 /// merge toward the target size.
