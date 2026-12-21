@@ -242,7 +242,7 @@ fn encode_pass(pass: MaintenanceStatusPass) -> MaintenanceStatusPassValue {
             .into_iter()
             .map(|step| MaintenanceStatusStepValue {
                 step: step.step,
-                status: step.status.as_str().to_owned(),
+                status: step.status.to_string(),
                 detail: step.detail,
             })
             .collect(),
