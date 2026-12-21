@@ -178,6 +178,15 @@ pub struct ObjectStoreTally {
     pub data_gets: u64,
     /// Bytes those reads returned.
     pub data_bytes: u64,
+    /// Rounds the commit store behind this handle won. An unadopted log is
+    /// adopted by a writer opened for it and let go, so no handle counts
+    /// that round. Zero without a commit-log provider, and zero for a
+    /// provider whose log cannot be raced.
+    pub slots_won: u64,
+    /// Rounds a peer's slot beat this process to the sequence. One commit
+    /// can take several rounds, so these count rounds, not commits or
+    /// requests.
+    pub races_lost: u64,
 }
 
 impl CacheTally {
@@ -256,7 +265,17 @@ impl ObjectStoreTally {
             wal_lists: self.wal_lists.saturating_sub(before.wal_lists),
             data_gets: self.data_gets.saturating_sub(before.data_gets),
             data_bytes: self.data_bytes.saturating_sub(before.data_bytes),
+            slots_won: self.slots_won.saturating_sub(before.slots_won),
+            races_lost: self.races_lost.saturating_sub(before.races_lost),
         }
+    }
+
+    /// The share of resolved commit-log rounds a peer won, `None` before
+    /// any round resolved. A rate that stays high is mechanical contention
+    /// rather than overlapping change sets.
+    #[must_use]
+    pub fn lost_race_rate(&self) -> Option<f64> {
+        rate(self.races_lost, self.slots_won)
     }
 }
 
@@ -398,6 +417,8 @@ impl CacheCounters {
             wal_lists: load(&self.wal_lists),
             data_gets: 0,
             data_bytes: 0,
+            slots_won: 0,
+            races_lost: 0,
         }
     }
 
