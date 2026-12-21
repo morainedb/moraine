@@ -165,11 +165,7 @@ pub(crate) async fn record(catalog: &Catalog, mut pass: MaintenanceStatusPass) -
             }
             let encoded = encode_coverage(coverage);
             let encoded_kind = encoded.kind;
-            if pass
-                .steps
-                .iter()
-                .all(|step| matches!(step.status.as_str(), "ran" | "skipped"))
-            {
+            if pass.succeeded() {
                 let previous = status.progress.iter().position(|progress| {
                     progress
                         .coverage

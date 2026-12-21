@@ -320,6 +320,15 @@ impl MaintenanceStatusPass {
         self.work_pending = pending;
         self
     }
+
+    /// Whether every step ran or was skipped. Only such a pass advances
+    /// progress and clears its kind's attempt.
+    #[must_use]
+    pub fn succeeded(&self) -> bool {
+        self.steps
+            .iter()
+            .all(|step| matches!(step.status.as_str(), "ran" | "skipped"))
+    }
 }
 
 /// What one search for stranded inlined schemas examined, so a pass that
