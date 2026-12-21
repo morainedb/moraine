@@ -112,6 +112,15 @@ struct PendingStep {
 	std::vector<std::string> arguments;
 };
 
+// Short spellings of the compaction caps, named for what the cap counts.
+const std::map<std::string, std::string> &OptionAliases() {
+	static const std::map<std::string, std::string> aliases = {
+	    {"merge_max_outputs", "merge_adjacent_files_max_compacted_files"},
+	    {"rewrite_max_outputs", "rewrite_data_files_max_compacted_files"},
+	};
+	return aliases;
+}
+
 std::string KnownStepList() {
 	std::string known;
 	for (auto &spec : StepSpecs()) {
@@ -129,6 +138,7 @@ MaintenanceConfig ParseMaintenanceOptions(const std::vector<std::pair<std::strin
 	MaintenanceConfig config;
 	std::map<std::string, std::string> definition_options;
 	std::vector<PendingStep> pending(StepSpecs().size());
+	std::set<std::string> parameters_given;
 	bool compact_store_parameter_given = false;
 	bool compact_store_explicitly_disabled = false;
 
@@ -138,6 +148,13 @@ MaintenanceConfig ParseMaintenanceOptions(const std::vector<std::pair<std::strin
 			continue;
 		}
 		auto rest = name.substr(std::string("maintenance_").size());
+		// Expanded before anything reads the name, so an alias and the full
+		// name describe one configuration.
+		auto alias = OptionAliases().find(rest);
+		if (alias != OptionAliases().end()) {
+			rest = alias->second;
+			name = "maintenance_" + rest;
+		}
 		if (rest == "kind") {
 			auto kind = option.second.GetValue<std::string>();
 			if (kind != "routine" && kind != "heavy") {
@@ -253,6 +270,11 @@ MaintenanceConfig ParseMaintenanceOptions(const std::vector<std::pair<std::strin
 				    "ducklake_%s takes no parameter named \"%s\"; MAINTENANCE_%s_<parameter> passes "
 				    "DuckLake's own parameters through unchanged",
 				    step, parameter, duckdb::StringUtil::Upper(step));
+			}
+			if (!parameters_given.insert(rest).second) {
+				throw duckdb::BinderException(
+				    "ducklake_%s's parameter \"%s\" was supplied twice; a short alias and the full name are one option",
+				    step, parameter);
 			}
 			if (parameter == "max_compacted_files" && option.second.GetValue<uint64_t>() == 0) {
 				throw duckdb::BinderException("MAINTENANCE_%s_MAX_COMPACTED_FILES must be positive",

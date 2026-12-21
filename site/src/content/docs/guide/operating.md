@@ -52,39 +52,57 @@ prefix. In the order they run:
 | `CLEANUP_OLD_FILES` | `OLDER_THAN`, `CLEANUP_ALL` |
 | `DELETE_ORPHANED_FILES` | `OLDER_THAN`, `CLEANUP_ALL` |
 
+`META_MAINTENANCE_MERGE_MAX_OUTPUTS` and
+`META_MAINTENANCE_REWRITE_MAX_OUTPUTS` are short spellings of the two
+`MAX_COMPACTED_FILES` options; see [Sizing a merge](#sizing-a-merge).
+
 After the DuckLake steps, the pass sweeps orphaned index entries, file
 statistics, inline tables, and row summaries.
 
 ### Sizing a merge
 
-`MERGE_ADJACENT_FILES` commits one group at a time: each call merges at
-most one group per table, commits, and the step repeats until a call
-merges nothing. A halt or failure loses one call's uploads, and committed
-groups are never redone. `MAX_COMPACTED_FILES` replaces that loop with a
-single call per pass under the given cap; the cap counts groups, which is
-to say output files, not bytes.
-
-The byte lever is DuckLake's `target_file_size`, which bounds the output
-file a group is gathered toward, and so roughly what one merge call
-uploads per table. It defaults to 512 MiB and also governs the files an
-insert writes:
+The setting that matters is DuckLake's `target_file_size`. It is the size
+a merge gathers small files toward, so it decides how much one merge
+commit uploads, how long that commit takes, and how much a halt in the
+middle of one throws away. It also sets the size an insert splits its
+files at. The default is 512 MiB, and it is set per table or for the lake:
 
 ```sql
 CALL lake.set_option('target_file_size', '128MB', table_name => 't');
+CALL lake.set_option('target_file_size', '128MB');
 ```
 
-Merge output goes through DuckDB's own file system, so the upload rate is
-DuckDB's and the store's; Moraine has no setting for it. A store that
-cannot absorb one upload stream needs a smaller `target_file_size` or more
-headroom.
+Lower it when a merge commit is too large for the store or the network it
+runs over: a scheduled pass that fails partway through a merge, or one
+that needs most of the interval to upload one file, is the sign. Raise it
+when scans are slowed by many small files and the store takes uploads
+easily. Moraine has no setting for the upload rate itself; merge output
+goes through DuckDB's own file system, so the rate is DuckDB's and the
+store's.
+
+Within that size, the merge step already bounds its own work. It commits
+one group at a time, at most one group per table per commit, and repeats
+until a call finds nothing to merge. A halt loses one commit's uploads and
+committed groups are never redone. Two options change how far a pass goes:
+
+- `META_MAINTENANCE_MERGE_MAX_OUTPUTS n` stops the merge after it has
+  written `n` files per table, leaving the rest for the next pass. Set it
+  when a pass must finish within a window, or share the store with other
+  work, rather than clear the whole backlog at once. It is DuckLake's
+  `max_compacted_files`, which despite its name counts files written, not
+  files read; `META_MAINTENANCE_MERGE_ADJACENT_FILES_MAX_COMPACTED_FILES`
+  is the same option under that name.
+- `META_MAINTENANCE_TABLE_BATCHES true` runs one table per call, so a lake
+  with many tables commits one group at a time instead of one per table.
 
 ### Reclaiming a failed merge
 
 A merge that fails or is halted after uploading leaves Parquet files the
 catalog never recorded. `DELETE_ORPHANED_FILES` is the step that removes
-them, and it runs even when an earlier step of the pass failed. Give it a
-grace period longer than a merge call, so a file still being written is
-not mistaken for an orphan; DuckLake's default is two days:
+them, and it runs even when an earlier step of the pass failed, so enable
+it on any lake whose merges can fail. Give it a grace period longer than
+a merge commit, so a file still being written is not mistaken for an
+orphan; DuckLake's default is two days:
 
 ```sql
 META_MAINTENANCE_DELETE_ORPHANED_FILES_OLDER_THAN INTERVAL 1 DAY

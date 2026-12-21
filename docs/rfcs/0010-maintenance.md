@@ -204,6 +204,8 @@ the parameter. Supplying a parameter enables its step.
 | `MAINTENANCE_REWRITE_DATA_FILES` | off | `DELETE_THRESHOLD`, `MAX_COMPACTED_FILES` |
 | `MAINTENANCE_CLEANUP_OLD_FILES` | off | `OLDER_THAN`, `CLEANUP_ALL` |
 | `MAINTENANCE_DELETE_ORPHANED_FILES` | off | `OLDER_THAN`, `CLEANUP_ALL` |
+| `MAINTENANCE_MERGE_MAX_OUTPUTS` | alias | `MAINTENANCE_MERGE_ADJACENT_FILES_MAX_COMPACTED_FILES` |
+| `MAINTENANCE_REWRITE_MAX_OUTPUTS` | alias | `MAINTENANCE_REWRITE_DATA_FILES_MAX_COMPACTED_FILES` |
 
 An `older_than` given as an `INTERVAL` renders as `now()::TIMESTAMP -
 <interval>`, which DuckLake evaluates on every pass. Attach options are
@@ -211,10 +213,16 @@ evaluated once, so a timestamp written as `now()` would freeze at attach. A
 timestamp literal passes through verbatim. DuckLake refuses a list-valued
 `META_` option, so `versions` is spelled as a string such as `'[1,2]'`.
 
+The two aliases name what `max_compacted_files` counts, output groups
+rather than input files. An alias expands to its long name before the
+option is read, so the definition string records the long name and either
+spelling is one configuration.
+
 Validation happens at bind. An unknown option, an unknown parameter for a
-known step, an unknown subspace name, a non-positive interval, batch size,
-timeout, or `max_compacted_files`, and a step set `false` while one of its
-parameters is supplied each raise a `BinderException`. The subspace name is
+known step, a parameter supplied twice (by alias and by its long name), an
+unknown subspace name, a non-positive interval, batch size, timeout, or
+`max_compacted_files`, and a step set `false` while one of its parameters
+is supplied each raise a `BinderException`. The subspace name is
 checked against the core's vocabulary through `moraine_subspace_is_known`.
 
 ## Scheduler invariants
