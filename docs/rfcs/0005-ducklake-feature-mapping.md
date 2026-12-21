@@ -5,7 +5,8 @@
 DuckLake supplies catalog rows for schema changes, partitioning, sorting,
 column mappings, macros, and encryption. Moraine validates their structure,
 stores them, and serves them back to DuckLake. DuckLake evaluates expressions
-and reconstructs the change data feed from those records.
+and reads the rows of the change data feed; moraine selects the files each
+snapshot window touches.
 
 ## Shared rules
 
@@ -255,15 +256,39 @@ key policy and bucket configuration.
 
 ## Change data feed
 
-`ducklake_table_changes`, `ducklake_table_insertions`, and
-`ducklake_table_deletions` need no moraine support. DuckLake resolves the
-bounds against `ducklake_snapshot` and reconstructs each snapshot's inserted
-and deleted rows from `begin_snapshot`, `end_snapshot`, and `partial_max` on
-the file tables, from per-row begin and end snapshots on inlined data, and
-from `row_id_start` and the inlined `row_id` column. moraine serves all of
-those verbatim and allocates none of them. `changes_made` is not consulted by
-the feed. The e2e suite pins the feed over inlined data, across a flush, and
-against a stock DuckLake catalog in
+`ducklake_table_changes` is DuckLake's macro over `ducklake_table_insertions`
+and `ducklake_table_deletions`, and DuckLake's Parquet reader does the
+row-level work for both: it applies the snapshot filters, subtracts earlier
+delete masks, and pairs an insertion with a deletion of the same row id into
+an update. Moraine supplies the file-level events those scans read, through
+`FileChangeCursor` in `ffi_support::metadata_cursor::file_changes`, which the
+shim's `GetTableInsertions` and `GetTableDeletions` call over the ABI.
+
+The cursor runs at the end snapshot as its read point and streams every data
+file of the table, ended files included. It emits:
+
+- an insertion for a file whose `begin_snapshot` lies in the window, or whose
+  `partial_max` shows a merged file overlapping it; a merged file carries a
+  minimum and maximum snapshot filter clipped to the window and the list of
+  rewrite snapshots to exclude;
+- a deletion for each delete file whose `begin_snapshot` lies in the window,
+  paired with the file's previous delete mask so no row is reported twice;
+- a whole-file deletion when `end_snapshot` lies in the window and is not a
+  rewrite;
+- the inline deletions of the file, when the table has them, as
+  `(row_position, deletion_snapshot)` pairs.
+
+Rewrite snapshots are the ones whose `changes_made` names the table under
+`rewrite_delete`; the cursor parses that field and excludes them, so a
+rewrite or merge reports no rows. Every page reserves its working memory
+against the process budget. Moraine serves `begin_snapshot`, `end_snapshot`,
+`partial_max`, `row_id_start`, and the per-row snapshots on inlined data
+verbatim and allocates none of them.
+
+Unit tests in `file_changes/tests.rs` pin partial bounds and rewrite
+exclusion, previous masks and inline attribution, the fixed read point, and
+paging of one file's delete history. The e2e suite pins the feed over inlined
+data, across a flush, and against a stock DuckLake catalog in
 `crates/moraine-duckdb/tests/ducklake_load/change_feed.rs`.
 
 ## Tests
