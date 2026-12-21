@@ -30,6 +30,9 @@ struct MaintenanceStep {
 	bool work_pending = false;
 	// Exhausted table-scoped conflicts permit other table batches to run.
 	bool deferred_conflict = false;
+	// What a compaction call reported, when it reported anything.
+	uint64_t files_processed = 0;
+	uint64_t files_created = 0;
 };
 
 // A DuckLake step the attach configured, with the arguments to pass.
@@ -127,6 +130,9 @@ private:
 	// Enumerates tables on `connection` and runs each batch with fresh transactions.
 	MaintenanceStep RunDuckLakeStep(duckdb::Connection &connection, const std::string &lake, const DuckLakeStep &step,
 	                                std::set<std::pair<std::string, std::string>> &deferred_tables);
+	// Merges one group per table per call, each call its own commit, until
+	// a call merges nothing or a stop arrives.
+	MaintenanceStep RunBoundedMerge(const std::string &lake, DuckLakeStep step);
 	// Reruns eligible transaction conflicts with bounded, interruptible backoff.
 	MaintenanceStep RunDuckLakeQuery(const DuckLakeStep &step, const std::string &sql);
 	MaintenanceStep RunSweep();

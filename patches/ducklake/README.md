@@ -70,6 +70,14 @@ revision. The build and wire-contract tests validate the resulting pair.
    Upstream: duckdb/ducklake#2055; the patch can be dropped once a DuckLake
    release has the fix.
 
+8. `0019-fix-merge-cap-counts-rewriting-groups.patch` has
+   `ducklake_merge_adjacent_files` count only a group that rewrites files
+   against `max_compacted_files`. A lone file DuckLake leaves as it is
+   counted too, so a cap of one could return having merged nothing while
+   merges remained; with the patch, a capped call merges whenever a merge
+   exists, which is what lets moraine's scheduled merge commit one group at
+   a time until a call finds none.
+
 The series is applied in one `git apply` invocation rather than one per file.
 
 The series is pinned to the explicit DuckLake revision paired with each

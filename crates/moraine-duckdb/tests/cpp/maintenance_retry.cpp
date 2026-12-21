@@ -208,9 +208,10 @@ SELECT unnest(ids) AS snapshot_id FROM result WHERE raced >= 0
 		auto threshold = step == "rewrite_data_files" ? ", delete_threshold := 0.0" : "";
 		auto argument = step == "rewrite_data_files" ? ", delete_threshold => delete_threshold" : "";
 		wrapper = "CREATE MACRO ducklake_" + step + "(lake_name, target_table, schema := 'main'" + threshold +
-		          ") AS TABLE SELECT sum(files_processed) AS files_processed, sum(files_created) AS files_created, "
-		          "maintenance_race(target_table) FROM system.main.ducklake_" +
-		          step + "(lake_name, target_table, schema => schema" + argument + ")";
+		          ", max_compacted_files := 1000000) AS TABLE SELECT sum(files_processed) AS files_processed, "
+		          "sum(files_created) AS files_created, maintenance_race(target_table) FROM system.main.ducklake_" +
+		          step + "(lake_name, target_table, schema => schema" + argument +
+		          ", max_compacted_files => max_compacted_files)";
 	}
 	Query(connection, wrapper);
 	auto report = Query(connection, "SELECT step, status, detail FROM moraine_maintenance('lake')");
@@ -227,8 +228,10 @@ SELECT unnest(ids) AS snapshot_id FROM result WHERE raced >= 0
 		return;
 	}
 	const bool exhausted = conflicts >= 3;
+	// The bounded merge ends on a call that merges nothing.
+	const unsigned closing_call = step == "merge_adjacent_files" ? 1U : 0U;
 	Require(steps.at(step).first == (exhausted ? "failed" : "ran"), step + ": " + steps.at(step).second);
-	Require(state.calls["a_busy"] == (exhausted ? 3U : 2U),
+	Require(state.calls["a_busy"] == (exhausted ? 3U : 2U + closing_call),
 	        step + " did not obey the retry bound: calls=" + std::to_string(state.calls["a_busy"]));
 	Require(steps.at("cleanup_old_files").first == (exhausted ? "skipped" : "ran"), "incorrect cleanup outcome");
 	if (exhausted) {
@@ -242,7 +245,7 @@ SELECT unnest(ids) AS snapshot_id FROM result WHERE raced >= 0
 		Require(retained->Fetch()->GetValue(0, 0).GetValue<int64_t>() == (exhausted ? 1 : 0),
 		        "failed expiry did not roll back its metadata writes");
 	} else {
-		Require(state.calls["z_healthy"] == 1, "a busy table blocked healthy table work");
+		Require(state.calls["z_healthy"] == 1 + closing_call, "a busy table blocked healthy table work");
 		auto count = Query(connection, "SELECT count(*) FROM lake.a_busy");
 		auto initial_rows = step == "rewrite_data_files" ? 125 : 250;
 		Require(count->Fetch()->GetValue(0, 0).GetValue<int64_t>() == initial_rows - (exhausted ? 3 : 1),
