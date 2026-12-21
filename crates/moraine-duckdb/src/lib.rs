@@ -77,7 +77,10 @@
 //!
 //! When `META_MAINTENANCE_INTERVAL` is given, a read-write attach runs a
 //! thread that performs the same pass on that cadence. Without an interval
-//! no thread starts, and a read-only attach never schedules.
+//! no thread starts, and a read-only attach never schedules. With
+//! `META_MAINTENANCE_KIND`, the timer records each start in the catalog
+//! before running it; after a start that no success followed, on any
+//! writer, the next waits one minute, doubling up to the interval.
 //!
 //! ```sql
 //! ATTACH 'ducklake:moraine:/lake/catalog' AS lake (

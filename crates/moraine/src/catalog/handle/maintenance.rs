@@ -2,6 +2,8 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
+    fmt,
+    str::FromStr,
     sync::Arc,
     time::Instant,
 };
@@ -12,6 +14,7 @@ use tracing::info;
 
 use super::{Catalog, ReadOnlyCatalog};
 use crate::{
+    MaintenanceDue, MaintenancePolicy,
     catalog::{
         IndexId, Timestamp,
         census::{
@@ -163,8 +166,8 @@ pub struct MaintenanceReport {
 pub struct MaintenanceStatusStep {
     /// Maintenance operation name.
     pub step: String,
-    /// Outcome name, such as `ran`, `skipped`, or `failed`.
-    pub status: String,
+    /// The step's outcome.
+    pub status: MaintenanceStepStatus,
     /// Human-readable outcome detail.
     pub detail: String,
 }
@@ -174,13 +177,57 @@ impl MaintenanceStatusStep {
     #[must_use]
     pub fn new(
         step: impl Into<String>,
-        status: impl Into<String>,
+        status: MaintenanceStepStatus,
         detail: impl Into<String>,
     ) -> Self {
         Self {
             step: step.into(),
-            status: status.into(),
+            status,
             detail: detail.into(),
+        }
+    }
+}
+
+/// The outcome of one maintenance step, stored and shown by its name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaintenanceStepStatus {
+    /// The step ran to completion.
+    Ran,
+    /// The step was not attempted: disabled, not due, or behind a failure.
+    Skipped,
+    /// The step started and failed.
+    Failed,
+}
+
+impl MaintenanceStepStatus {
+    /// The name this status is stored and shown under.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ran => "ran",
+            Self::Skipped => "skipped",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+impl fmt::Display for MaintenanceStepStatus {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl FromStr for MaintenanceStepStatus {
+    type Err = Error;
+
+    fn from_str(name: &str) -> Result<Self> {
+        match name {
+            "ran" => Ok(Self::Ran),
+            "skipped" => Ok(Self::Skipped),
+            "failed" => Ok(Self::Failed),
+            other => Err(Error::Configuration(format!(
+                "unknown maintenance step status `{other}`; expected ran, skipped, or failed"
+            ))),
         }
     }
 }
@@ -228,6 +275,20 @@ pub struct MaintenanceProgress {
     pub work_pending: bool,
 }
 
+/// The latest scheduled start of one kind that no success has followed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaintenanceAttempt {
+    /// Pass definition the start was scheduled for.
+    pub definition: String,
+    /// The class of work started.
+    pub kind: MaintenanceKind,
+    /// When the start was recorded, or when the pass it started reported
+    /// a failure.
+    pub started_at: Timestamp,
+    /// Scheduled starts since the kind's last success, this one included.
+    pub unsuccessful: u32,
+}
+
 /// The current head and shared scheduling progress from one fixed read view.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct MaintenanceState {
@@ -235,6 +296,8 @@ pub struct MaintenanceState {
     pub head: MaintenanceBoundary,
     /// At most one successful record per kind.
     pub progress: Vec<MaintenanceProgress>,
+    /// At most one unfinished or failed scheduled start per kind.
+    pub attempts: Vec<MaintenanceAttempt>,
 }
 
 /// One completed maintenance pass in the catalog's durable status history.
@@ -302,6 +365,18 @@ impl MaintenanceStatusPass {
     pub fn with_work_pending(mut self, pending: bool) -> Self {
         self.work_pending = pending;
         self
+    }
+
+    /// Whether every step ran or was skipped. Only such a pass advances
+    /// progress and clears its kind's attempt.
+    #[must_use]
+    pub fn succeeded(&self) -> bool {
+        self.steps.iter().all(|step| {
+            matches!(
+                step.status,
+                MaintenanceStepStatus::Ran | MaintenanceStepStatus::Skipped
+            )
+        })
     }
 }
 
@@ -545,6 +620,25 @@ impl Catalog {
     /// Returns an error if the status cannot be encoded or durably written.
     pub async fn record_maintenance_pass(&self, pass: MaintenanceStatusPass) -> Result<()> {
         maintenance_status::record(self, pass).await
+    }
+
+    /// Decides whether a scheduled pass of `kind` is due and, if it is,
+    /// durably records its start before returning the trigger and the
+    /// boundary the pass covers. The start counts as unsuccessful until a
+    /// success of the kind is recorded. This is an unversioned catalog
+    /// update.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the status cannot be read, encoded, or durably
+    /// written.
+    pub async fn claim_maintenance(
+        &self,
+        kind: MaintenanceKind,
+        definition: &str,
+        policy: MaintenancePolicy,
+    ) -> Result<Option<(MaintenanceDue, MaintenanceBoundary)>> {
+        maintenance_status::claim(self, kind, definition, policy).await
     }
 
     /// Deletes up to `limit` orphaned entries of a dropped index, in one

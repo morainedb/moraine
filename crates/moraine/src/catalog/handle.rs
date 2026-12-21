@@ -35,9 +35,9 @@ use std::{
 pub use index_read_scope::{IndexReadIdentity, IndexReadScope};
 pub(crate) use inline_scan::InlineScan;
 pub use maintenance::{
-    MaintenanceBoundary, MaintenanceCoverage, MaintenanceKind, MaintenanceProgress,
-    MaintenanceReport, MaintenanceRequest, MaintenanceState, MaintenanceStatusPass,
-    MaintenanceStatusStep,
+    MaintenanceAttempt, MaintenanceBoundary, MaintenanceCoverage, MaintenanceKind,
+    MaintenanceProgress, MaintenanceReport, MaintenanceRequest, MaintenanceState,
+    MaintenanceStatusPass, MaintenanceStatusStep, MaintenanceStepStatus,
 };
 use object_store::ObjectStore;
 pub use row_location::{

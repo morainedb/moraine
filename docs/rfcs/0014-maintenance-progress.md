@@ -7,8 +7,9 @@ concurrent commit as covered merely because that commit preceded its report.
 
 `sys/maintenance_status` retains its bounded history and adds at most one
 successful progress record per kind. Each contains the captured boundary,
-completion time, and whether work remains. A successful pass has only `ran`
-or `skipped` steps. Failures remain in history without advancing progress.
+completion time, and whether work remains. A successful pass has no `failed`
+step; `MaintenanceStatusPass::succeeded` is that rule. Failures remain in
+history without advancing progress.
 A bounded successful pass may advance its examined boundary while leaving
 `work_pending`; that flag requires another pass even without new commits.
 
@@ -44,8 +45,8 @@ missing success or a changed definition is immediately due. A snapshot threshold
 can trigger earlier than the configured interval. The interval triggers even
 without newer snapshots or `work_pending`: retained snapshots and files can
 become eligible as they age. A future completion timestamp has age zero.
-Callers retain their own retry backoff and execution ownership, then reread
-progress before running. Read failure defers scheduled work.
+Callers retain execution ownership and reread progress before running. Read
+failure defers scheduled work.
 
 Reports and successful progress also store a `definition` string. Missing fields
 on older records decode as empty and cannot suppress a defined schedule.
@@ -66,10 +67,32 @@ behavior and does not suppress either shared kind.
 
 `moraine_maintenance` accepts `only_if_due`, `after_snapshots`, `interval_ms`,
 and an optional declared `definition` alongside `kind`. Without an explicit
-definition it uses the attach's maintenance options. Scheduled execution checks
-the shared Rust policy while holding the local pass mutex and captures coverage
-from the same catalog read. A skip returns one `schedule, skipped, not due` row
-and writes no success. Explicit manual execution remains unconditional. The core
-timer has no distributed lease; concurrent timers remain ordinary conflicting
-catalog writers. Enterprise runners acquire their existing per-lake lease before
-calling the scheduled SQL path. Fencing and file safety remain independent.
+definition it uses the attach's maintenance options. Scheduled execution claims
+the pass through the shared Rust policy while holding the local pass mutex,
+recording the start and capturing coverage from the same catalog view. A skip
+returns one `schedule, skipped, not due` row and writes no success. Explicit
+manual execution remains unconditional. The core timer has no distributed lease;
+concurrent timers remain ordinary conflicting catalog writers. Enterprise
+runners acquire their existing per-lake lease before calling the scheduled SQL
+path. Fencing and file safety remain independent.
+
+## Retry delay
+
+`sys/maintenance_status` also keeps at most one attempt record per kind: the
+latest scheduled start not yet followed by a success of that kind, with its
+definition, start time, and the number of such starts since the last success.
+`Catalog::claim_maintenance` evaluates the policy and, when the pass is due,
+writes the attempt in the same snapshot-preserving commit before the pass
+runs. A successful report of the kind removes the record; a failed report
+keeps it and moves its time to the report, so the delay runs from the
+failure rather than from a start the pass outlived. A pass whose process
+dies before it reports keeps the start time. Either way the next pass is
+delayed, on whichever writer runs it.
+
+While a record of the kind and definition exists, `due` holds every trigger
+until its retry delay has passed since the recorded time: one minute,
+doubling with each unsuccessful start, capped at the interval, or at an hour
+without one. A record for another definition delays nothing. Without the
+record, a failing pass was due again at every timer tick, and a pass killed
+mid-way left nothing behind to slow the next writer down. Older report
+writers can discard the field; that only removes a delay.
