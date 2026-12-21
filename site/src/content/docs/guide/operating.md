@@ -34,6 +34,8 @@ ATTACH 'ducklake:moraine:s3://bucket/prefix' AS lake
 | Option | Meaning |
 |---|---|
 | `META_MAINTENANCE_INTERVAL` | Enables scheduled maintenance; sets the interval between passes. |
+| `META_MAINTENANCE_KIND 'routine'` | Records each scheduled start in the catalog, so a failed pass is retried after one minute, doubling up to the interval, on whichever writer runs it. |
+| `META_MAINTENANCE_TABLE_BATCHES true` | Run merge and rewrite one table per call, each committing on its own. |
 | `META_MAINTENANCE_<STEP> true` | Enable a step with DuckLake's defaults. |
 | `META_MAINTENANCE_<STEP>_<PARAMETER> value` | Enable the step and pass one of its parameters, e.g. `META_MAINTENANCE_MERGE_ADJACENT_FILES_MAX_COMPACTED_FILES 50`. An `OLDER_THAN` interval is a rolling window, evaluated each pass. |
 | `META_MAINTENANCE_COMPACT_STORE true` | Run a SlateDB compaction of the catalog store during maintenance. |
@@ -52,6 +54,41 @@ prefix. In the order they run:
 
 After the DuckLake steps, the pass sweeps orphaned index entries, file
 statistics, inline tables, and row summaries.
+
+### Sizing a merge
+
+`MERGE_ADJACENT_FILES` commits one group at a time: each call merges at
+most one group per table, commits, and the step repeats until a call
+merges nothing. A halt or failure loses one call's uploads, and committed
+groups are never redone. `MAX_COMPACTED_FILES` replaces that loop with a
+single call per pass under the given cap; the cap counts groups, which is
+to say output files, not bytes.
+
+The byte lever is DuckLake's `target_file_size`, which bounds the output
+file a group is gathered toward, and so roughly what one merge call
+uploads per table. It defaults to 512 MiB and also governs the files an
+insert writes:
+
+```sql
+CALL lake.set_option('target_file_size', '128MB', table_name => 't');
+```
+
+Merge output goes through DuckDB's own file system, so the upload rate is
+DuckDB's and the store's; Moraine has no setting for it. A store that
+cannot absorb one upload stream needs a smaller `target_file_size` or more
+headroom.
+
+### Reclaiming a failed merge
+
+A merge that fails or is halted after uploading leaves Parquet files the
+catalog never recorded. `DELETE_ORPHANED_FILES` is the step that removes
+them, and it runs even when an earlier step of the pass failed. Give it a
+grace period longer than a merge call, so a file still being written is
+not mistaken for an orphan; DuckLake's default is two days:
+
+```sql
+META_MAINTENANCE_DELETE_ORPHANED_FILES_OLDER_THAN INTERVAL 1 DAY
+```
 
 A table's sort order survives maintenance. `ALTER TABLE t SET SORTED BY
 (a, b)` makes every insert write its files in that order, and
