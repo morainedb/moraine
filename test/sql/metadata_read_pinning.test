@@ -221,6 +221,12 @@ FROM moraine_object_store_tally('lake');
 ----
 true
 
+# A lake with no commit log resolves no rounds: nothing raced it.
+query I
+SELECT slots_won = 0 AND races_lost = 0 FROM moraine_object_store_tally('lake');
+----
+true
+
 # An open lists the manifest directory and probes for the end of the
 # write-ahead log; neither is a read that returns bytes.
 query I
