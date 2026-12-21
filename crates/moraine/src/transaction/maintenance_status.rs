@@ -27,13 +27,13 @@ pub(crate) async fn read(catalog: &ReadOnlyCatalog) -> Result<Vec<MaintenanceSta
     let stored = read::read_maintenance_status(session.handle()).await;
     session.finish();
 
-    Ok(stored?
+    stored?
         .unwrap_or_default()
         .passes
         .into_iter()
         .rev()
         .map(decode_pass)
-        .collect())
+        .collect()
 }
 
 /// Reads progress and its comparison head from the same view.
@@ -242,28 +242,35 @@ fn encode_pass(pass: MaintenanceStatusPass) -> MaintenanceStatusPassValue {
             .into_iter()
             .map(|step| MaintenanceStatusStepValue {
                 step: step.step,
-                status: step.status,
+                status: step.status.as_str().to_owned(),
                 detail: step.detail,
             })
             .collect(),
     }
 }
 
-fn decode_pass(pass: MaintenanceStatusPassValue) -> MaintenanceStatusPass {
+fn decode_pass(pass: MaintenanceStatusPassValue) -> Result<MaintenanceStatusPass> {
+    let steps = pass
+        .steps
+        .into_iter()
+        .map(|step| {
+            let status = step.status.parse().map_err(|_| {
+                Error::Corruption(format!("unknown maintenance step status `{}`", step.status))
+            })?;
+            Ok(MaintenanceStatusStep::new(step.step, status, step.detail))
+        })
+        .collect::<Result<Vec<_>>>()?;
     let mut decoded = MaintenanceStatusPass::new(
         Timestamp::from_micros(pass.started_at_micros),
         pass.trigger,
-        pass.steps
-            .into_iter()
-            .map(|step| MaintenanceStatusStep::new(step.step, step.status, step.detail))
-            .collect(),
+        steps,
     );
     decoded.definition = pass.definition;
     decoded.head_snapshot_id = pass.head_snapshot_id;
     decoded.head_batch_seq = pass.head_batch_seq;
     decoded.work_pending = pass.work_pending;
     decoded.coverage = pass.coverage.and_then(decode_coverage);
-    decoded
+    Ok(decoded)
 }
 
 fn encode_kind(kind: MaintenanceKind) -> u32 {

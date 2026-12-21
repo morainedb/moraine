@@ -345,9 +345,13 @@ pub unsafe extern "C" fn moraine_maintenance_status_record(
             .iter()
             .map(|input| {
                 // SAFETY: caller contract covers every input string.
+                let status = unsafe { borrow_str(input.status, "status") }?
+                    .parse::<moraine::MaintenanceStepStatus>()
+                    .map_err(|error| AbiError::invalid_argument(error.to_string()))?;
+                // SAFETY: caller contract covers every input string.
                 Ok(moraine::MaintenanceStatusStep::new(
                     unsafe { borrow_str(input.step, "step") }?,
-                    unsafe { borrow_str(input.status, "status") }?,
+                    status,
                     unsafe { borrow_str(input.detail, "detail") }?,
                 ))
             })
@@ -417,7 +421,7 @@ pub unsafe extern "C" fn moraine_maintenance_status_rows(
                         started_at_micros,
                         to_c_string(trigger.as_str())?,
                         to_c_string(step.step)?,
-                        to_c_string(step.status)?,
+                        to_c_string(step.status.as_str())?,
                         to_c_string(step.detail)?,
                         work_pending,
                     ))

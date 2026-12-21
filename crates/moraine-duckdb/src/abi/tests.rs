@@ -1443,6 +1443,57 @@ fn maintenance_status_roundtrips_through_the_abi() {
     }
 }
 
+/// A step status the core does not know is refused at the boundary, before
+/// anything is recorded.
+#[test]
+fn an_unknown_step_status_is_an_invalid_argument() {
+    let dir = TempDir::new("maintenance-status-unknown");
+    seed(dir.path());
+    let handle = attach_ok(dir.path());
+    let step = c"sweep_indexes";
+    let status = c"exploded";
+    let inputs = [MoraineMaintenanceStatusStepInput {
+        step: step.as_ptr(),
+        status: status.as_ptr(),
+        detail: c"".as_ptr(),
+    }];
+    let mut err = MoraineError::default();
+
+    // SAFETY: the live handle, strings, input slice, and error slot remain
+    // valid for the call.
+    let code = unsafe {
+        moraine_maintenance_status_record(
+            handle,
+            123,
+            c"scheduled".as_ptr(),
+            inputs.as_ptr(),
+            inputs.len(),
+            false,
+            0,
+            0,
+            0,
+            c"".as_ptr(),
+            &raw mut err,
+        )
+    };
+    assert_eq!(code, codes::INVALID_ARGUMENT);
+    // SAFETY: a failed call fills the error slot with a live string.
+    let message = unsafe { CStr::from_ptr(err.message) }.to_str().unwrap();
+    assert!(message.contains("exploded"), "{message}");
+
+    let handle_ref = attached(handle);
+    let status = handle_ref
+        .block_on(handle_ref.catalog.reads().maintenance_status())
+        .unwrap();
+    assert!(status.is_empty(), "nothing was recorded");
+
+    // SAFETY: the error string and the handle are released exactly once.
+    unsafe {
+        moraine_error_free(err.message);
+        moraine_detach(handle);
+    }
+}
+
 /// A due claim records its start and returns the boundary; the next claim
 /// within the retry delay is not due.
 #[test]

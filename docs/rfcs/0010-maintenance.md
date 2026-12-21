@@ -310,12 +310,23 @@ pub struct MaintenanceReport {
 pub struct MaintenanceStatusPass {
     pub started_at: Timestamp,
     pub trigger: String,
-    pub steps: Vec<MaintenanceStatusStep>, // step, status, detail
+    pub steps: Vec<MaintenanceStatusStep>,
     pub head_snapshot_id: u64,
     pub head_batch_seq: u64,
     pub work_pending: bool,
     pub coverage: Option<MaintenanceCoverage>,
 }
+
+pub struct MaintenanceStatusStep {
+    pub step: String,
+    pub status: MaintenanceStepStatus,
+    pub detail: String,
+}
+
+// Stored and shown as `ran`, `skipped`, `failed`. The shim passes the name
+// over the C ABI; the core refuses any other name there, and a stored name
+// it does not know is corruption.
+pub enum MaintenanceStepStatus { Ran, Skipped, Failed }
 
 pub enum CompactionTarget { WholeStore, Subspace(SubspaceName) }
 

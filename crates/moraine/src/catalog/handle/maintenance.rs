@@ -2,6 +2,8 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
+    fmt,
+    str::FromStr,
     sync::Arc,
     time::Instant,
 };
@@ -164,8 +166,8 @@ pub struct MaintenanceReport {
 pub struct MaintenanceStatusStep {
     /// Maintenance operation name.
     pub step: String,
-    /// Outcome name, such as `ran`, `skipped`, or `failed`.
-    pub status: String,
+    /// The step's outcome.
+    pub status: MaintenanceStepStatus,
     /// Human-readable outcome detail.
     pub detail: String,
 }
@@ -175,13 +177,57 @@ impl MaintenanceStatusStep {
     #[must_use]
     pub fn new(
         step: impl Into<String>,
-        status: impl Into<String>,
+        status: MaintenanceStepStatus,
         detail: impl Into<String>,
     ) -> Self {
         Self {
             step: step.into(),
-            status: status.into(),
+            status,
             detail: detail.into(),
+        }
+    }
+}
+
+/// The outcome of one maintenance step, stored and shown by its name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaintenanceStepStatus {
+    /// The step ran to completion.
+    Ran,
+    /// The step was not attempted: disabled, not due, or behind a failure.
+    Skipped,
+    /// The step started and failed.
+    Failed,
+}
+
+impl MaintenanceStepStatus {
+    /// The name this status is stored and shown under.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ran => "ran",
+            Self::Skipped => "skipped",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+impl fmt::Display for MaintenanceStepStatus {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl FromStr for MaintenanceStepStatus {
+    type Err = Error;
+
+    fn from_str(name: &str) -> Result<Self> {
+        match name {
+            "ran" => Ok(Self::Ran),
+            "skipped" => Ok(Self::Skipped),
+            "failed" => Ok(Self::Failed),
+            other => Err(Error::Configuration(format!(
+                "unknown maintenance step status `{other}`; expected ran, skipped, or failed"
+            ))),
         }
     }
 }
@@ -325,9 +371,12 @@ impl MaintenanceStatusPass {
     /// progress and clears its kind's attempt.
     #[must_use]
     pub fn succeeded(&self) -> bool {
-        self.steps
-            .iter()
-            .all(|step| matches!(step.status.as_str(), "ran" | "skipped"))
+        self.steps.iter().all(|step| {
+            matches!(
+                step.status,
+                MaintenanceStepStatus::Ran | MaintenanceStepStatus::Skipped
+            )
+        })
     }
 }
 

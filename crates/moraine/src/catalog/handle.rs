@@ -37,7 +37,7 @@ pub(crate) use inline_scan::InlineScan;
 pub use maintenance::{
     MaintenanceAttempt, MaintenanceBoundary, MaintenanceCoverage, MaintenanceKind,
     MaintenanceProgress, MaintenanceReport, MaintenanceRequest, MaintenanceState,
-    MaintenanceStatusPass, MaintenanceStatusStep,
+    MaintenanceStatusPass, MaintenanceStatusStep, MaintenanceStepStatus,
 };
 use object_store::ObjectStore;
 pub use row_location::{

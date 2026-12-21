@@ -33,8 +33,8 @@ pub use handle::{
     IndexPredicateRows, IndexReadIdentity, IndexReadScope, IndexVerification, LocatedDeletion,
     LocatedRowScan, MaintenanceAttempt, MaintenanceBoundary, MaintenanceCoverage, MaintenanceKind,
     MaintenanceProgress, MaintenanceReport, MaintenanceRequest, MaintenanceState,
-    MaintenanceStatusPass, MaintenanceStatusStep, MigrationRequest, ReadOnlyCatalog,
-    RowSummaryProgress, RowSummaryPublish,
+    MaintenanceStatusPass, MaintenanceStatusStep, MaintenanceStepStatus, MigrationRequest,
+    ReadOnlyCatalog, RowSummaryProgress, RowSummaryPublish,
 };
 pub(crate) use handle::{InlineScan, Store};
 pub use snapshot::CatalogSnapshot;

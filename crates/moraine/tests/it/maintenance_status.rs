@@ -1,6 +1,9 @@
 use std::sync::Arc;
 
-use moraine::{Catalog, CatalogOptions, MaintenanceStatusPass, MaintenanceStatusStep, Timestamp};
+use moraine::{
+    Catalog, CatalogOptions, MaintenanceStatusPass, MaintenanceStatusStep, MaintenanceStepStatus,
+    Timestamp,
+};
 use object_store::{ObjectStore, memory::InMemory};
 
 fn pass(number: u32) -> MaintenanceStatusPass {
@@ -13,7 +16,7 @@ fn pass(number: u32) -> MaintenanceStatusPass {
         },
         vec![MaintenanceStatusStep::new(
             "sweep_indexes",
-            "ran",
+            MaintenanceStepStatus::Ran,
             format!("pass {number}"),
         )],
     )

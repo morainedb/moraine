@@ -7,8 +7,9 @@ concurrent commit as covered merely because that commit preceded its report.
 
 `sys/maintenance_status` retains its bounded history and adds at most one
 successful progress record per kind. Each contains the captured boundary,
-completion time, and whether work remains. A successful pass has only `ran`
-or `skipped` steps. Failures remain in history without advancing progress.
+completion time, and whether work remains. A successful pass has no `failed`
+step; `MaintenanceStatusPass::succeeded` is that rule. Failures remain in
+history without advancing progress.
 A bounded successful pass may advance its examined boundary while leaving
 `work_pending`; that flag requires another pass even without new commits.
 
