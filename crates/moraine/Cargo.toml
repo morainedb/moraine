@@ -11,6 +11,11 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+# Callers read this crate's public structs and do not construct them, so a
+# field appended to one ships in a patch release.
+[package.metadata.cargo-semver-checks.lints]
+constructible_struct_adds_field = { required-update = "minor" }
+
 [dependencies]
 arrow = { workspace = true, features = ["ipc"] }
 async-trait = { workspace = true }
