@@ -484,8 +484,6 @@ pub(crate) struct TestStore {
     /// Serializes offers and the folds that follow them.
     guard: tokio::sync::Mutex<()>,
     folded_since_flush: AtomicU64,
-    slots_won: AtomicU64,
-    races_lost: AtomicU64,
     closed: AtomicBool,
     poll: Mutex<
         Option<(
@@ -513,8 +511,6 @@ impl TestStore {
             hooks,
             guard: tokio::sync::Mutex::new(()),
             folded_since_flush: AtomicU64::new(0),
-            slots_won: AtomicU64::new(0),
-            races_lost: AtomicU64::new(0),
             closed: AtomicBool::new(false),
             poll: Mutex::new(None),
         });
@@ -674,13 +670,6 @@ impl TestStore {
 
 #[async_trait]
 impl CommitStore for TestStore {
-    fn contention(&self) -> Option<crate::commit_log::LogContention> {
-        Some(crate::commit_log::LogContention {
-            slots_won: self.slots_won.load(Ordering::SeqCst),
-            races_lost: self.races_lost.load(Ordering::SeqCst),
-        })
-    }
-
     async fn maintenance_batch_completed(&self) {
         self.log.maintenance_batches.fetch_add(1, Ordering::SeqCst);
     }
@@ -722,10 +711,6 @@ impl CommitStore for TestStore {
             }
         };
         self.fold_from_cursor(db, &self.cursor).await?;
-        match &adoption {
-            SlotAdoption::Adopted => self.slots_won.fetch_add(1, Ordering::SeqCst),
-            SlotAdoption::AdoptedByPeer(_) => self.races_lost.fetch_add(1, Ordering::SeqCst),
-        };
 
         Ok(adoption)
     }
@@ -762,7 +747,7 @@ impl CommitStore for TestStore {
                 None
             }
         };
-        let offer = match (lost, &self.side) {
+        match (lost, &self.side) {
             (Some(winner), Side::Holder(db)) => {
                 self.fold_from_cursor(db, &self.cursor).await?;
                 Ok(SlotOffer::Lost {
@@ -800,19 +785,7 @@ impl CommitStore for TestStore {
                 })?;
                 Ok(SlotOffer::Won { sequence })
             }
-        };
-        match &offer {
-            Ok(SlotOffer::Lost { .. }) => {
-                self.races_lost.fetch_add(1, Ordering::SeqCst);
-            }
-            Ok(SlotOffer::Won { .. }) => {
-                self.slots_won.fetch_add(1, Ordering::SeqCst);
-            }
-            // An offer that reached no outcome counts in neither.
-            Err(_) => {}
         }
-
-        offer
     }
 
     async fn fold_tail(&self) -> Result<u64> {

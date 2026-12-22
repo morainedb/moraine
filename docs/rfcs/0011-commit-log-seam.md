@@ -59,7 +59,6 @@ catalog opened.
 | `write_at(sequence, commit)` | Offers `commit` as the slot at `sequence`. Returns `SlotOffer`. |
 | `fold_tail` | Folds what landed past this process's cursor into a held store, or refreshes a followed reader. Returns the slot count. |
 | `close` | Writes a held store out, lets it go, and closes the store or reader beneath. |
-| `contention` | What this process's offers have cost it, as `LogContention { slots_won, races_lost }`. `None` from a provider whose log cannot be raced. |
 
 `write_at` is the commit path through the log. The caller derives `sequence`
 from the state the commit was prepared against. The sequence may be at most one
@@ -71,17 +70,6 @@ known win into an unknown outcome. A lost slot requires a fresh fixed view and
 revalidation; the catalog never writes a logged batch into SlateDB itself.
 
 `adopted` and `adopt` serve the open path. `fold_tail` serves demotion.
-
-`contention` is the seam's one reporting method. It reads counters the
-provider already keeps and returns without I/O, so the catalog may call it
-on any path. The catalog folds it into `ObjectStoreTally` as `slots_won`
-and `races_lost`, beside the request counts, and `lost_race_rate` is their
-ratio — the number that says whether optimistic retry is enough for a
-deployment. The counts are rounds that reached an outcome, not commits and
-not requests: one commit can take several rounds, and an offer that reached
-no outcome counts in neither. An unadopted log is adopted by a writer
-opened for it and let go, so the round that adopts is on no catalog's
-tally.
 
 ## Provider and sessions
 

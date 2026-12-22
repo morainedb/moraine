@@ -599,10 +599,6 @@ pub struct MoraineObjectStoreTally {
     pub wal_head_nanoseconds: u64,
     /// Listings of the WAL store.
     pub wal_lists: u64,
-    /// Rounds the commit store behind this catalog won at the log.
-    pub slots_won: u64,
-    /// Rounds a peer's slot beat it to the sequence.
-    pub races_lost: u64,
 }
 
 /// Returns the process-wide lookup-cache allowance and estimated occupancy.
@@ -723,8 +719,6 @@ impl From<moraine::ObjectStoreTally> for MoraineObjectStoreTally {
             wal_heads: tally.wal_heads,
             wal_head_nanoseconds: duration_nanoseconds(tally.wal_head_duration),
             wal_lists: tally.wal_lists,
-            slots_won: tally.slots_won,
-            races_lost: tally.races_lost,
         }
     }
 }

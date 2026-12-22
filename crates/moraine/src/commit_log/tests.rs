@@ -329,46 +329,6 @@ async fn a_lost_race_is_served_the_winner_before_the_retry_lands() {
     db.close().await.unwrap();
 }
 
-/// Every round the store a handle holds resolves reaches that handle's
-/// object-store tally: the rebased win is counted won, the slot a peer took
-/// is counted lost, and the rate is their ratio. The adoption is a
-/// transient writer's round and is on no handle.
-#[tokio::test]
-async fn resolved_rounds_reach_the_object_store_tally() {
-    let object_store = Arc::new(InMemory::new());
-    bootstrapped(object_store.clone(), "lake").await;
-    let provider = Arc::new(TestProvider::default());
-
-    let committer = Catalog::open(
-        object_store.clone(),
-        CatalogOptions {
-            commit_log: Some(provider.clone()),
-            ..options_at("lake")
-        },
-    )
-    .await
-    .unwrap();
-
-    provider
-        .log
-        .land_unseen(2, peer_slot(&provider, 2, b"\xffpeer", b"landed"));
-
-    committer
-        .commit_materialized(|tx| tx.create_schema("s").map(|_| ()))
-        .await
-        .unwrap();
-
-    let tally = committer.object_store_tally();
-    assert_eq!(
-        (tally.slots_won, tally.races_lost),
-        (1, 1),
-        "the retry won the slot after the peer's took the one raced"
-    );
-    assert_eq!(tally.lost_race_rate(), Some(0.5));
-
-    committer.close().await.unwrap();
-}
-
 /// Two read-write processes commit over tailing readers: neither needs a
 /// store of its own, each lands its batch as a slot, and each is served
 /// the other's the moment it reads.

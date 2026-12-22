@@ -526,10 +526,6 @@ typedef struct MoraineObjectStoreTally {
   uint64_t wal_head_nanoseconds;
   // Listings of the WAL store.
   uint64_t wal_lists;
-  // Rounds the commit store behind this catalog won at the log.
-  uint64_t slots_won;
-  // Rounds a peer's slot beat it to the sequence.
-  uint64_t races_lost;
 } MoraineObjectStoreTally;
 
 // One successful maintenance kind, retained beyond the report window.
