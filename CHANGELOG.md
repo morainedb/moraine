@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.1](https://github.com/morainedb/moraine/compare/v0.11.0...v0.11.1) - 2026-12-22
+
+### Added
+
+- *(commit-log)* report what a process's offers cost it ([#694](https://github.com/morainedb/moraine/pull/694))
+- *(deploy)* launch a lake's bucket from the README and the guide ([#665](https://github.com/morainedb/moraine/pull/665))
+- *(maintenance)* alias the compaction caps as MAX_OUTPUTS ([#693](https://github.com/morainedb/moraine/pull/693))
+- *(maintenance)* commit the scheduled merge one group at a time ([#690](https://github.com/morainedb/moraine/pull/690))
+
+### Fixed
+
+- *(maintenance)* delay a scheduled pass after an unsuccessful start ([#689](https://github.com/morainedb/moraine/pull/689))
+- *(commit)* register a rebased request's inlined tables at its sealed schema version ([#669](https://github.com/morainedb/moraine/pull/669))
+- *(commit)* allocate table row ids for transaction-local inlined rows ([#672](https://github.com/morainedb/moraine/pull/672))
+- *(maintenance)* delete orphaned files after a failed step ([#688](https://github.com/morainedb/moraine/pull/688))
+- *(commit)* drop the delete files of a data file the commit drops ([#673](https://github.com/morainedb/moraine/pull/673))
+- *(duckdb)* read a table at a schema version it did not change at under its own version ([#668](https://github.com/morainedb/moraine/pull/668))
+
+### Other
+
+- report what a process's offers cost it ([#694](https://github.com/morainedb/moraine/pull/694)) ([#696](https://github.com/morainedb/moraine/pull/696))
+- *(semver)* let an appended struct field ship in a patch release ([#697](https://github.com/morainedb/moraine/pull/697))
+- pin community descriptor to ext-v0.11.0 ([#663](https://github.com/morainedb/moraine/pull/663))
+- publish Moraine 0.11 with S3-data benchmarks ([#660](https://github.com/morainedb/moraine/pull/660))
+
 ## [0.11.0](https://github.com/morainedb/moraine/compare/v0.10.0...v0.11.0) - 2026-12-14
 
 ### Added
