@@ -130,6 +130,7 @@ pub unsafe extern "C" fn moraine_metadata_cursor_at_snapshot(
 /// value in the text DuckLake writes its statistics with. A null side is
 /// unbounded.
 #[repr(C)]
+#[non_exhaustive]
 pub struct MoraineColumnRange {
     /// Field id of the column the range applies to.
     pub column_id: u64,

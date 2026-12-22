@@ -15,6 +15,7 @@ use crate::{
 
 /// One file-level change and its independently owned masks.
 #[repr(C)]
+#[non_exhaustive]
 pub struct MoraineFileChangeRow {
     /// Registered data file; non-null in a successful result.
     pub data: *mut MoraineDataFileRow,

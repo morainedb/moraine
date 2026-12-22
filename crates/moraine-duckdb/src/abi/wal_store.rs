@@ -22,6 +22,7 @@ use crate::{
 /// of the same forms an attach path takes; `s3` supplies credentials for
 /// an `s3://` one and may be null to use the AWS_* environment.
 #[repr(C)]
+#[non_exhaustive]
 pub struct MoraineWalStore {
     /// The store URI the log is written to. Null or empty keeps the log in
     /// the catalog store.

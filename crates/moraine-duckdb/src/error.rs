@@ -231,6 +231,7 @@ fn error_chain(err: &dyn std::error::Error) -> String {
 /// the entry point never frees a previous message.
 #[repr(C)]
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct MoraineError {
     /// One of the [`codes`] constants.
     pub code: i32,

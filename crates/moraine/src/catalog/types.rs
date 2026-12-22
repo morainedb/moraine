@@ -285,6 +285,7 @@ pub struct PartitionColumnDef {
 /// most one live spec; setting a new one ends the old, and files written
 /// under the old spec keep referencing it.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PartitionSpec {
     /// The spec's id.
     pub id: PartitionId,
@@ -318,6 +319,7 @@ pub struct SortKeyDef {
 /// data file records the sort spec it was written under — a sort spec is a
 /// write-time instruction, not file provenance.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SortSpec {
     /// The spec's id.
     pub id: SortId,
@@ -354,6 +356,7 @@ impl TagTarget {
 
 /// A live data file, as read from a snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct DataFileInfo {
     /// The file's id.
     pub id: DataFileId,
@@ -398,6 +401,7 @@ pub struct DataFileInfo {
 /// elsewhere. Choosing between them stays DuckLake's delete and snapshot
 /// processing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[non_exhaustive]
 pub struct FileRowCandidate {
     /// The stable row id located.
     pub row_id: u64,
@@ -408,6 +412,7 @@ pub struct FileRowCandidate {
 
 /// A live delete file, as read from a snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct DeleteFileInfo {
     /// The delete file's id.
     pub id: DeleteFileId,
@@ -431,6 +436,7 @@ pub struct DeleteFileInfo {
 
 /// A table's statistics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct TableStats {
     /// Total rows across the table's live data files.
     pub record_count: u64,
@@ -517,6 +523,7 @@ pub struct PathIdentity {
 
 /// A live schema.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SchemaInfo {
     /// The schema's id.
     pub id: SchemaId,
@@ -528,6 +535,7 @@ pub struct SchemaInfo {
 
 /// A live table.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct TableInfo {
     /// The table's id.
     pub id: TableId,
@@ -539,6 +547,7 @@ pub struct TableInfo {
 
 /// A live view.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ViewInfo {
     /// The view's id.
     pub id: ViewId,
@@ -583,6 +592,7 @@ pub struct MacroImplementationDef {
 
 /// A macro with its implementations.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct MacroInfo {
     /// The macro's id.
     pub id: MacroId,
@@ -616,6 +626,7 @@ pub struct NameMappingDef {
 /// A column mapping for externally written Parquet: immutable once
 /// created, referenced by data files via their `mapping_id`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct MappingInfo {
     /// The mapping's id.
     pub id: MappingId,
@@ -709,6 +720,7 @@ impl Default for ColumnOrder {
 
 /// A live equality index, as read from a snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct IndexInfo {
     /// The index's id.
     pub id: IndexId,
@@ -842,6 +854,7 @@ pub struct ColumnDef {
 
 /// A live column: its definition plus identity and position.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ColumnInfo {
     /// The column's field id.
     pub id: ColumnId,
@@ -885,6 +898,7 @@ pub struct ColumnAlteration {
 
 /// Identity and metadata of a committed snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SnapshotInfo {
     /// The snapshot's id.
     pub id: SnapshotId,
@@ -899,6 +913,7 @@ pub struct SnapshotInfo {
 /// like any temporal row. Ended entries stay readable for time travel
 /// until garbage-collected.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct TagEntry {
     /// Snapshot at which this tag value became visible.
     pub begin_snapshot: u64,
@@ -917,6 +932,7 @@ pub struct TagEntry {
 /// collection, so a listing that shows one far behind the live manifest
 /// explains storage a compaction appears to have reclaimed.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct StoreCheckpoint {
     /// The id [`Catalog::create_checkpoint`](crate::Catalog::create_checkpoint)
     /// hands out and
@@ -937,6 +953,7 @@ pub struct StoreCheckpoint {
 /// One `ducklake_files_scheduled_for_deletion` row: a path awaiting
 /// physical deletion, decoupled from the expiry that scheduled it.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ScheduledDeletion {
     /// The data or delete file id the path belonged to (the schedule's
     /// row identity).
@@ -997,6 +1014,7 @@ pub struct FlushedDataFile {
 /// Rows of one chunk share one `chunk_body`, and rows of one schema
 /// version share one `arrow_schema`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RecentRow {
     /// The row's dense id.
     pub row_id: u64,

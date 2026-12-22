@@ -28,6 +28,7 @@ pub struct MoraineRowScan {
 /// File positions a selective scan treats as deleted on top of the
 /// snapshot's own delete files: the caller's uncommitted deletions.
 #[repr(C)]
+#[non_exhaustive]
 pub struct MoraineExcludedPositions {
     /// The data file the positions are within.
     pub data_file_id: u64,
@@ -232,6 +233,7 @@ pub unsafe extern "C" fn moraine_row_scan_is_selective(
 /// Data-store bytes and ranges read by a cursor, excluding cache hits.
 #[repr(C)]
 #[derive(Default)]
+#[non_exhaustive]
 pub struct MoraineRowScanMetrics {
     /// Payload/metadata bytes fetched.
     pub bytes_read: u64,

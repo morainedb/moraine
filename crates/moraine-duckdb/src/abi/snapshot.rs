@@ -35,6 +35,7 @@ pub unsafe extern "C" fn moraine_snapshot_free(snapshot: *mut MoraineSnapshotHan
 
 /// One schema, as returned by [`moraine_snapshot_schemas`].
 #[repr(C)]
+#[non_exhaustive]
 pub struct MoraineSchemaDesc {
     /// The schema's id.
     pub id: u64,
@@ -104,6 +105,7 @@ pub unsafe extern "C" fn moraine_snapshot_schemas_free(items: *mut MoraineSchema
 
 /// One table, as returned by [`moraine_snapshot_tables_in`].
 #[repr(C)]
+#[non_exhaustive]
 pub struct MoraineTableDesc {
     /// The table's id.
     pub id: u64,
@@ -176,6 +178,7 @@ pub unsafe extern "C" fn moraine_snapshot_tables_in_free(items: *mut MoraineTabl
 
 /// One column, as returned by [`moraine_snapshot_columns_of`].
 #[repr(C)]
+#[non_exhaustive]
 pub struct MoraineColumnDesc {
     /// The column's field id.
     pub id: u64,
@@ -274,6 +277,7 @@ pub unsafe extern "C" fn moraine_snapshot_columns_of_free(
 
 /// One view, as returned by [`moraine_snapshot_views_in`].
 #[repr(C)]
+#[non_exhaustive]
 pub struct MoraineViewDesc {
     /// The view's id.
     pub id: u64,

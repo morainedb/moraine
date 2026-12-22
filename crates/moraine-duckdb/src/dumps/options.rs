@@ -10,6 +10,7 @@ use super::{conversion::dump_row, free_rows};
 
 /// One `ducklake_metadata` row, as the metadata cursors page it.
 #[repr(C)]
+#[non_exhaustive]
 pub struct MoraineOptionRow {
     /// `key`, owned.
     pub key: *mut c_char,
