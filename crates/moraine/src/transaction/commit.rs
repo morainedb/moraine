@@ -705,6 +705,7 @@ pub(crate) async fn adopt_commit_log(store: &dyn CommitStore, db: &Db, format: u
             validated_head: head.snapshot_id,
             changes_made: String::new(),
             writes: vec![stamp],
+            rounds: Some(1),
         })
         .await?
     {
@@ -748,8 +749,9 @@ async fn offer_batch(
     head_after: u64,
     staged_writes: &[StagedWrite],
     folded_head: &std::sync::RwLock<FoldedHeadState>,
+    rounds: &Rounds,
 ) -> Offered {
-    match offer_slot(log, head_before, head_after, staged_writes).await {
+    match offer_slot(log, head_before, head_after, staged_writes, rounds).await {
         Ok(SlotOffer::Won { sequence }) => Offered::Won(sequence),
         // What beat the batch is in this process's store already; the held
         // view is dropped so the retry re-prepares against it.
@@ -772,6 +774,7 @@ async fn offer_slot(
     head_before: u64,
     head_after: u64,
     writes: &[StagedWrite],
+    rounds: &Rounds,
 ) -> Result<SlotOffer> {
     let Some(stamp) = staged_head_value(writes) else {
         return Err(Error::Corruption(
@@ -793,9 +796,25 @@ async fn offer_slot(
                         value: value.clone(),
                     })
                     .collect(),
+                rounds: Some(rounds.offered()),
             },
         )
         .await
+}
+
+/// How many times one commit has been offered to the log. A retry forms a
+/// fresh batch, so the count cannot live on the batch; it follows the
+/// commit across its attempts and is read by the offer that records it.
+#[derive(Debug, Default)]
+pub(crate) struct Rounds(std::sync::atomic::AtomicU64);
+
+impl Rounds {
+    /// Counts one offer and returns which round it is, from one.
+    pub(crate) fn offered(&self) -> u64 {
+        self.0
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .saturating_add(1)
+    }
 }
 
 /// The `changes_made` of the snapshot a batch mints, or empty when it mints
@@ -1254,11 +1273,12 @@ async fn attempt_group<M>(
     db: &Store,
     members: &M,
     coalescer: &Arc<Coalescer>,
+    rounds: &Arc<Rounds>,
 ) -> Result<CommitOutcome>
 where
     M: group::StageOnto + ?Sized,
 {
-    let staged = coalescer.stage(db, members).await?;
+    let staged = coalescer.stage(db, members, rounds).await?;
 
     // A caller that staged nothing against committed state alone is not
     // riding the batch and does not wait on it.
@@ -1761,12 +1781,14 @@ pub(crate) fn rollback(db_tx: Arc<CommitSession>) {
 pub(crate) struct Landing<'a> {
     pub(crate) folded_head: &'a std::sync::RwLock<FoldedHeadState>,
     pub(crate) log: Option<&'a LogCommitter>,
+    pub(crate) rounds: &'a Rounds,
 }
 
 /// [`Landing`] owned, for a submission that runs on a task of its own.
 pub(crate) struct OwnedLanding {
     pub(crate) folded_head: Arc<std::sync::RwLock<FoldedHeadState>>,
     pub(crate) log: Option<LogCommitter>,
+    pub(crate) rounds: Arc<Rounds>,
 }
 
 impl OwnedLanding {
@@ -1774,6 +1796,7 @@ impl OwnedLanding {
         Landing {
             folded_head: &self.folded_head,
             log: self.log.as_ref(),
+            rounds: &self.rounds,
         }
     }
 }
@@ -1799,7 +1822,11 @@ pub(crate) async fn submit_batch(
         return Ok(Submission::Rejected(reason));
     }
     validation?;
-    let Landing { folded_head, log } = landing;
+    let Landing {
+        folded_head,
+        log,
+        rounds,
+    } = landing;
     // The probes read the transaction from their own tasks, so it is
     // shared; every one is awaited before staging returns, leaving this
     // the last reference.
@@ -1824,18 +1851,18 @@ pub(crate) async fn submit_batch(
     // it, so the session's own transaction is let go rather than committed.
     let (staged_writes, _memory) = db_tx.take_staged()?;
     if let Some(log) = log {
-        let sequence = match offer_batch(log, heads.before, head, &staged_writes, folded_head).await
-        {
-            Offered::Won(sequence) => sequence,
-            Offered::Lost => {
-                db_tx.rollback();
-                return Ok(Submission::LostRace);
-            }
-            Offered::Failed(err) => {
-                db_tx.rollback();
-                return Err(err);
-            }
-        };
+        let sequence =
+            match offer_batch(log, heads.before, head, &staged_writes, folded_head, rounds).await {
+                Offered::Won(sequence) => sequence,
+                Offered::Lost => {
+                    db_tx.rollback();
+                    return Ok(Submission::LostRace);
+                }
+                Offered::Failed(err) => {
+                    db_tx.rollback();
+                    return Err(err);
+                }
+            };
         db_tx.rollback();
         let fold_started = Instant::now();
         settle_folded_head(folded_head, writes, head);
@@ -2056,12 +2083,13 @@ where
     let started = std::time::Instant::now();
     let mut first_head = None;
     let mut last_intervening = Vec::new();
+    let rounds = Arc::new(Rounds::default());
 
     for attempt in 0..MAX_COMMIT_ATTEMPTS {
         if attempt > 0 {
             tokio::time::sleep(retry_backoff(attempt)).await;
         }
-        match Box::pin(attempt_group(db, members, coalescer)).await? {
+        match Box::pin(attempt_group(db, members, coalescer, &rounds)).await? {
             CommitOutcome::Abandoned => {
                 tracing::debug!(attempt, "commit's batch wrote nothing; retrying");
             }
