@@ -7,9 +7,9 @@ use std::{sync::Arc, time::Instant};
 use tracing::{debug, warn};
 
 use super::{
-    Coalescer, CommitDurability, HeadTransition, Landed, OwnedLanding, StagedWrite, Submission,
-    SubmissionHold, Submitted, await_submitted, header, next_transaction_id, retry_backoff,
-    stage_writes_on, submit_batch,
+    Coalescer, CommitDurability, HeadTransition, Landed, OwnedLanding, Rounds, StagedWrite,
+    Submission, SubmissionHold, Submitted, await_submitted, header, next_transaction_id,
+    retry_backoff, stage_writes_on, submit_batch,
 };
 use crate::{
     cache::CacheCounters,
@@ -114,6 +114,7 @@ where
     let started = Instant::now();
     let durability = store.commit_durability();
     let log = store.commit_log().cloned();
+    let rounds = Arc::new(Rounds::default());
 
     for attempt in 0..MAX_SNAPSHOT_PRESERVING_ATTEMPTS {
         if attempt > 0 {
@@ -173,6 +174,7 @@ where
                 OwnedLanding {
                     folded_head: Arc::clone(folded_head),
                     log: log.clone(),
+                    rounds: Arc::clone(&rounds),
                 },
                 durability.clone(),
                 options.await_durable,

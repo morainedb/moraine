@@ -133,6 +133,7 @@ fn peer_commit(provider: &TestProvider, sequence: u64, key: &[u8], value: &[u8])
                 value: head_value,
             },
         ],
+        rounds: Some(1),
     }
 }
 
@@ -144,6 +145,25 @@ fn peer_slot(provider: &TestProvider, sequence: u64, key: &[u8], value: &[u8]) -
 }
 
 /// The sequences the log holds, in order.
+/// The rounds recorded on each slot's commits, by sequence.
+fn rounds(provider: &TestProvider) -> Vec<(u64, Vec<Option<u64>>)> {
+    provider
+        .log
+        .slots()
+        .iter()
+        .map(|(sequence, envelope)| {
+            (
+                *sequence,
+                envelope
+                    .commits
+                    .iter()
+                    .map(|commit| commit.rounds)
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
 fn sequences(provider: &TestProvider) -> Vec<u64> {
     provider
         .log
@@ -278,6 +298,55 @@ async fn a_committer_adopts_the_log_and_commits_through_it() {
 
 /// A commit prepared against a head a peer has moved past names a taken
 /// slot and loses: the committer is served the winner and the retry lands
+/// A commit records how many offers it took to win, so the slot says what
+/// the round cost, and an uncontended commit reads one rather than absent.
+#[tokio::test]
+async fn a_slot_records_the_rounds_its_commit_took() {
+    let object_store = Arc::new(InMemory::new());
+    bootstrapped(object_store.clone(), "lake").await;
+    let provider = Arc::new(TestProvider::default());
+
+    let committer = Catalog::open(
+        object_store.clone(),
+        CatalogOptions {
+            commit_log: Some(provider.clone()),
+            ..options_at("lake")
+        },
+    )
+    .await
+    .unwrap();
+
+    // Uncontended: one offer, one round.
+    committer
+        .commit_materialized(|tx| tx.create_schema("first").map(|_| ()))
+        .await
+        .unwrap();
+    assert_eq!(
+        rounds(&provider).last().map(|(_, rounds)| rounds.clone()),
+        Some(vec![Some(1)]),
+        "{:?}",
+        rounds(&provider)
+    );
+
+    // A peer takes the slot this commit named, so it offers twice.
+    let next = provider.folded_sequence().saturating_add(1);
+    provider
+        .log
+        .land_unseen(next, peer_slot(&provider, next, b"\xffpeer", b"landed"));
+    committer
+        .commit_materialized(|tx| tx.create_schema("second").map(|_| ()))
+        .await
+        .unwrap();
+    assert_eq!(
+        rounds(&provider).last().map(|(_, rounds)| rounds.clone()),
+        Some(vec![Some(2)]),
+        "the retry's slot records both offers: {:?}",
+        rounds(&provider)
+    );
+
+    committer.close().await.unwrap();
+}
+
 /// after it, and the next writer open replays the winner into the store.
 #[tokio::test]
 async fn a_lost_race_is_served_the_winner_before_the_retry_lands() {

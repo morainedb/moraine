@@ -55,6 +55,11 @@ pub struct SlotCommit {
     pub changes_made: String,
     /// The writes, in the order they apply.
     pub writes: Vec<SlotWrite>,
+    /// How many times this commit was offered to the log, the winning offer
+    /// included, or `None` where the committer did not count. A commit that
+    /// rode another's batch contributes no slot of its own and so never
+    /// carries a count.
+    pub rounds: Option<u64>,
 }
 
 /// What one slot holds: the commits that won it, in order.

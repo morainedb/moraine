@@ -297,6 +297,7 @@ async fn land(
     session: CommitSession,
     mut staged: StagedBytes,
     log: Option<&crate::commit_log::LogCommitter>,
+    rounds: &commit::Rounds,
 ) -> Result<commit::Landed> {
     let head = commit::read_head_value(session.handle()).await?;
     let (key, value) = commit::head_stamp(head.snapshot_id, head.batch_seq);
@@ -315,6 +316,7 @@ async fn land(
         commit::Landing {
             folded_head: &folded_head,
             log,
+            rounds,
         },
         &CommitDurability::OnFlushInterval,
     )
@@ -350,6 +352,7 @@ async fn start(
     unit: &MigrationUnit,
     log: Option<&crate::commit_log::LogCommitter>,
 ) -> Result<()> {
+    let rounds = commit::Rounds::default();
     for attempt in 0..MAX_COMMIT_ATTEMPTS {
         if attempt > 0 {
             tokio::time::sleep(commit::retry_backoff(attempt)).await;
@@ -359,7 +362,7 @@ async fn start(
         check_progress(&session, unit, None).await?;
         let staged = stage_marker(&session, unit, &[])?;
         if matches!(
-            land(session, staged, log).await?,
+            land(session, staged, log, &rounds).await?,
             commit::Landed::Committed(_)
         ) {
             return Ok(());
@@ -393,7 +396,7 @@ async fn finish(
     staged.add(marker.len(), 0);
     session.put(format, stamp)?;
     session.delete(marker)?;
-    require_landed(land(session, staged, log).await?)
+    require_landed(land(session, staged, log, &commit::Rounds::default()).await?)
 }
 
 fn require_landed(landed: commit::Landed) -> Result<()> {
@@ -433,7 +436,7 @@ async fn run_unit(
         };
         let mut staged = stage_marker(&session, unit, &next)?;
         staged.0 = staged.0.saturating_add(rewritten.0);
-        require_landed(land(session, staged, log).await?)?;
+        require_landed(land(session, staged, log, &commit::Rounds::default()).await?)?;
         crash_seam(CrashPoint::AfterStep)?;
         cursor = next;
     }
