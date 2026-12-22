@@ -96,6 +96,10 @@ pub(crate) struct Batch {
     /// What the members have staged onto `db_tx`, index entries included.
     staged_bytes: StagedBytes,
     outcome: watch::Sender<BatchState>,
+    /// The round count of the commit that formed the batch. A rider brings
+    /// its own count and does not replace this one: the slot is the forming
+    /// commit's, and a rider raced for none of it.
+    rounds: Arc<super::Rounds>,
 }
 
 /// What staging onto a batch did.
@@ -336,7 +340,11 @@ impl Batch {
         })
     }
 
-    async fn open(db: &Store, _folded_head: &std::sync::RwLock<FoldedHeadState>) -> Result<Self> {
+    async fn open(
+        db: &Store,
+        _folded_head: &std::sync::RwLock<FoldedHeadState>,
+        rounds: &Arc<super::Rounds>,
+    ) -> Result<Self> {
         let db_tx = db.begin_commit_session().await?;
         let base = match super::header(db_tx.handle()).await {
             Ok(base) => Arc::new(base),
@@ -363,6 +371,7 @@ impl Batch {
             change_sets: Vec::new(),
             staged_bytes: StagedBytes::default(),
             outcome: watch::Sender::new(BatchState::Forming),
+            rounds: Arc::clone(rounds),
         })
     }
 
@@ -597,7 +606,12 @@ impl Coalescer {
 
     /// Stages `members` onto whichever batch is forming, opening one if
     /// none is, and seals the batch if this caller is the last one in.
-    pub(crate) async fn stage<M>(self: &Arc<Self>, db: &Store, members: &M) -> Result<Staged>
+    pub(crate) async fn stage<M>(
+        self: &Arc<Self>,
+        db: &Store,
+        members: &M,
+        rounds: &Arc<super::Rounds>,
+    ) -> Result<Staged>
     where
         M: StageOnto + ?Sized,
     {
@@ -610,7 +624,7 @@ impl Coalescer {
 
         let mut batch = match shared.forming.take() {
             Some(batch) => batch,
-            None => reporting_phase("open", Batch::open(db, &self.folded_head)).await?,
+            None => reporting_phase("open", Batch::open(db, &self.folded_head, rounds)).await?,
         };
 
         let staging = match reporting_phase(
@@ -689,6 +703,7 @@ impl Coalescer {
             staged_bytes,
             outcome,
             members,
+            rounds,
             ..
         } = batch;
 
@@ -706,6 +721,7 @@ impl Coalescer {
                 super::Landing {
                     folded_head: &self.folded_head,
                     log: self.commit_log.as_ref(),
+                    rounds: &rounds,
                 },
             ),
         ))
@@ -905,7 +921,13 @@ mod tests {
             .await
             .unwrap();
         let store = catalog.store();
-        let mut batch = Batch::open(&store, catalog.folded_head()).await.unwrap();
+        let mut batch = Batch::open(
+            &store,
+            catalog.folded_head(),
+            &Arc::new(super::super::Rounds::default()),
+        )
+        .await
+        .unwrap();
         batch
             .stage(
                 &[|tx: &mut Transaction| {
@@ -952,7 +974,13 @@ mod tests {
 
         // Staged, not sealed: exactly what a caller leaves behind when it is
         // not the last arrival in.
-        let mut batch = Batch::open(&store, catalog.folded_head()).await.unwrap();
+        let mut batch = Batch::open(
+            &store,
+            catalog.folded_head(),
+            &Arc::new(super::super::Rounds::default()),
+        )
+        .await
+        .unwrap();
         batch
             .stage(
                 &[|tx: &mut Transaction| {
@@ -1000,6 +1028,7 @@ mod tests {
             .stage(
                 &store,
                 &[|tx: &mut Transaction| tx.create_schema("a").map(|_| ())],
+                &Arc::new(super::super::Rounds::default()),
             )
             .await
             .unwrap();
@@ -1029,6 +1058,7 @@ mod tests {
                     .ok_or_else(|| Error::NotFound("a".into()))
             }],
             &coalescer,
+            &Arc::new(super::super::Rounds::default()),
         )
         .await
         .unwrap();
@@ -1135,7 +1165,13 @@ mod tests {
         let member =
             |request| RequestMember::new(request, catalog.cache_counters(), catalog.data_reads());
         let (first, second) = (update(1), update(2));
-        let mut batch = Batch::open(&store, catalog.folded_head()).await.unwrap();
+        let mut batch = Batch::open(
+            &store,
+            catalog.folded_head(),
+            &Arc::new(super::super::Rounds::default()),
+        )
+        .await
+        .unwrap();
         let staged = member(&first)
             .stage_onto(&mut batch, &store, catalog.folded_head())
             .await
@@ -1159,7 +1195,13 @@ mod tests {
             baseline,
             operations: vec![insert(3)],
         };
-        let mut batch = Batch::open(&store, catalog.folded_head()).await.unwrap();
+        let mut batch = Batch::open(
+            &store,
+            catalog.folded_head(),
+            &Arc::new(super::super::Rounds::default()),
+        )
+        .await
+        .unwrap();
         for _ in 0..2 {
             let appended = member(&append)
                 .stage_onto(&mut batch, &store, catalog.folded_head())

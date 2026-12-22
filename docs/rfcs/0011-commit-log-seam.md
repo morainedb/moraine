@@ -19,9 +19,15 @@ sequence a batch names, stamps the format, supplies the hooks, and calls
 
 Every byte that crosses the seam is opaque to the library. A `SlotWrite` is a
 key and an optional value. A `SlotCommit` is a batch of writes under a
-committer-minted `transaction_id`, with its `validated_head` and the DuckLake
-`changes_made` of the snapshot it mints. A `SlotEnvelope` is the commits that
-won one slot, in order.
+committer-minted `transaction_id`, with its `validated_head`, the DuckLake
+`changes_made` of the snapshot it mints, and `rounds`: how many times the
+commit was offered before one won, the winning offer included. A commit that
+rode another's batch raced for no slot of its own and carries no count, so
+summing `rounds` against the commits that carry one gives the lake's lost-race
+rate over any run of slots, after every process that contended has exited. A
+provider that does not record the count writes `None`, which reads as not
+known rather than as one. A `SlotEnvelope` is the commits that won one slot,
+in order.
 
 The catalog configures every SlateDB store and reader. A provider completes
 fixed reader construction so it can capture and protect its log boundary.

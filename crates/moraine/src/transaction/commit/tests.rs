@@ -4663,6 +4663,7 @@ async fn a_commit_landing_after_an_attempts_materialization_is_always_detected()
         Landing {
             folded_head: catalog.folded_head(),
             log: None,
+            rounds: &Rounds::default(),
         },
         &CommitDurability::OnFlushInterval,
     )
