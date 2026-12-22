@@ -926,9 +926,8 @@ impl ReadOnlyCatalog {
         Arc::clone(&self.cache)
     }
 
-    /// Object-store calls reported by SlateDB, logical data ranges read, and
-    /// the commit-log rounds this process resolved, since this catalog
-    /// attached. Client-internal retries are not counted.
+    /// Object-store calls reported by SlateDB and logical data ranges read
+    /// since this catalog attached. Client-internal retries are not counted.
     ///
     /// Counts include retries. Moraine's WAL objects use its main physical
     /// store today, so their requests appear under `main_*`; `wal_*` is for
@@ -939,14 +938,6 @@ impl ReadOnlyCatalog {
         let mut tally = self.cache.object_store_tally();
         tally.data_gets = self.data_reads.gets();
         tally.data_bytes = self.data_reads.bytes();
-        if let Some(contention) = self
-            .store
-            .commit_log()
-            .and_then(|committer| committer.store.contention())
-        {
-            tally.slots_won = contention.slots_won;
-            tally.races_lost = contention.races_lost;
-        }
         tally
     }
 

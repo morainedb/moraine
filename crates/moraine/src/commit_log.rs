@@ -103,17 +103,6 @@ pub enum SlotAdoption {
     AdoptedByPeer(SlotEnvelope),
 }
 
-/// What a process's offers to the log have cost it, counted per round that
-/// reached an outcome. An offer that reached none — a put whose attempts ran
-/// out, a fence found before anything was offered — counts in neither.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct LogContention {
-    /// Rounds this process won, its adoption of an unadopted log included.
-    pub slots_won: u64,
-    /// Rounds a peer's slot beat it to the sequence.
-    pub races_lost: u64,
-}
-
 /// The shared commit interface over the store or reader the catalog opened.
 /// The provider owns log offers, reader refresh, and holder folds; maintenance
 /// scheduling is independent of committing callers.
@@ -166,13 +155,6 @@ pub trait CommitStore: fmt::Debug + Send + Sync + 'static {
     /// Notifies the provider after a bounded maintenance batch.
     /// Providers may yield here to regulate maintenance writes.
     async fn maintenance_batch_completed(&self) {}
-
-    /// What this process's offers have cost it so far. A provider whose
-    /// log cannot be raced reports `None`, which the catalog tallies as no
-    /// rounds rather than as rounds all won.
-    fn contention(&self) -> Option<LogContention> {
-        None
-    }
 
     /// Writes a held store out and lets it go, and closes the store or
     /// reader this was built over. The catalog closes neither itself.
