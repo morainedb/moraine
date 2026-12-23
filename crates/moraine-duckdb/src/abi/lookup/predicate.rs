@@ -15,6 +15,7 @@ use crate::{
 
 /// One conjunctive comparison on a stored column.
 #[repr(C)]
+#[non_exhaustive]
 pub struct MoraineIndexPredicate {
     /// Stable catalog field identifier.
     pub field_id: u64,

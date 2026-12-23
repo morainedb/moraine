@@ -65,6 +65,7 @@ unsafe fn release_shared_bytes(owner: *mut c_void) {
 /// `chunk_index` names the owning chunk in the window's parallel
 /// [`MoraineInlineChunk`] array.
 #[repr(C)]
+#[non_exhaustive]
 pub struct MoraineInlineRow {
     /// The row's dense id.
     pub row_id: u64,
@@ -88,6 +89,7 @@ pub struct MoraineInlineRow {
 /// returned once per chunk however many rows of the window reference it,
 /// and empty for a scan opened without bodies.
 #[repr(C)]
+#[non_exhaustive]
 pub struct MoraineInlineChunk {
     /// The chunk's Arrow IPC record-batch body, owned.
     pub body: *mut u8,
@@ -390,6 +392,7 @@ pub unsafe extern "C" fn moraine_inline_scan_free(
 /// One `(schema_version, arrow_schema)` pair, as returned by
 /// [`moraine_inline_schemas`].
 #[repr(C)]
+#[non_exhaustive]
 pub struct MoraineInlineSchemaRow {
     /// The schema's version.
     pub schema_version: u64,
@@ -646,6 +649,7 @@ pub unsafe extern "C" fn moraine_inline_reregister_stranded(
 /// One `(table_id, schema_version)` pair, as returned by
 /// [`moraine_inline_registered_tables`].
 #[repr(C)]
+#[non_exhaustive]
 pub struct MoraineInlineTableRow {
     /// The table's id.
     pub table_id: u64,
@@ -783,6 +787,7 @@ pub unsafe extern "C" fn moraine_inline_file_delete_table_exists(
 /// One `ducklake_inlined_delete_<t>` row, as returned by
 /// [`moraine_inline_file_deletes`].
 #[repr(C)]
+#[non_exhaustive]
 pub struct MoraineInlineFileDeleteRow {
     /// The targeted data file.
     pub file_id: u64,

@@ -18,6 +18,7 @@ use slatedb_common::metrics::{CounterFn, GaugeFn, HistogramFn, MetricsRecorder, 
 /// [`ReadOnlyCatalog::cache_tally`](crate::ReadOnlyCatalog::cache_tally)
 /// one attach's.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CacheTally {
     /// Filter, index, and stats lookups the meta slot served.
     pub metadata_hits: u64,

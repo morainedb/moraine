@@ -23,6 +23,7 @@ pub enum FileChangeKind {
 }
 
 /// A file and its masks for one insertion or deletion scan.
+#[non_exhaustive]
 pub struct FileChange {
     /// Registered data file, including ended files needed for history.
     pub data: DataFileRecord,

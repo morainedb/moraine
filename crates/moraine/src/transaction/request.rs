@@ -481,6 +481,7 @@ pub enum CreatedId {
 
 /// What a committed request produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CommitReceipt {
     /// The minted snapshot; `None` for an options-only request.
     pub snapshot: Option<SnapshotId>,

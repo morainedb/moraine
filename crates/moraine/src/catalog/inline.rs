@@ -14,6 +14,7 @@ use crate::store::{
 /// by index + offset. The first deletion event after `begin_snapshot`
 /// determines `end_snapshot`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct InlineRow {
     /// The row's dense id (`chunk.row_id_start + offset_in_chunk`).
     pub row_id: u64,

@@ -24,6 +24,7 @@ const SAMPLE: usize = 32;
 /// What one verifier pass found. A clean index has `missing`, `dead` and
 /// `mismatched` all zero and `stored == expected`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub struct IndexVerification {
     /// Entries the index holds.
     pub stored: u64,

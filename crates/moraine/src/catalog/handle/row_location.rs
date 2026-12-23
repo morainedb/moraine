@@ -31,6 +31,7 @@ use crate::{
 /// One requested row's exact position within one of a table's current data
 /// files, with the delete file currently registered against it, if any.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct LocatedDeletion {
     /// The data file the positions below are within.
     pub data_file_id: DataFileId,
@@ -246,6 +247,7 @@ fn candidate_rows(
 
 /// What one publishing pass did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RowSummaryPublish {
     /// Current data files the pass looked at.
     pub files_considered: u64,

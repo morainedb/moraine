@@ -21,6 +21,7 @@ use crate::{
 
 /// One checkpoint the store's manifest carries.
 #[repr(C)]
+#[non_exhaustive]
 pub struct MoraineCheckpoint {
     /// The checkpoint's id, in the form `moraine_attach_with_wal_store`'s
     /// `checkpoint` takes. Owned by the array.

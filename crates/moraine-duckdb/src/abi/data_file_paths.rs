@@ -17,6 +17,7 @@ use crate::{
 /// One data file's recorded path, as [`moraine_data_file_paths`] returns
 /// it. Free with [`moraine_data_file_paths_free`].
 #[repr(C)]
+#[non_exhaustive]
 pub struct MoraineDataFilePath {
     /// The data file.
     pub data_file_id: u64,

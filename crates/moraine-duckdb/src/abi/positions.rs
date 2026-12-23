@@ -19,6 +19,7 @@ use crate::{
 /// [`moraine_locate_row_positions`] groups its answer. Free with
 /// [`moraine_locate_row_positions_free_files`].
 #[repr(C)]
+#[non_exhaustive]
 pub struct MoraineLocatedFile {
     /// The data file these positions are within.
     pub data_file_id: u64,

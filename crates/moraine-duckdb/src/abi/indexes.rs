@@ -30,6 +30,7 @@ pub enum MoraineIndexState {
 
 /// One index, as returned by [`moraine_indexes`].
 #[repr(C)]
+#[non_exhaustive]
 pub struct MoraineIndexDesc {
     /// The index's id.
     pub index_id: u64,
@@ -486,6 +487,7 @@ pub unsafe extern "C" fn moraine_indexes_free(items: *mut MoraineIndexDesc, len:
 
 /// One verifier pass's counts.
 #[repr(C)]
+#[non_exhaustive]
 pub struct MoraineIndexVerification {
     /// Entries the index holds.
     pub stored: u64,

@@ -43,6 +43,7 @@ impl IndexComparison {
 }
 
 /// Candidate rows returned by an automatically selected index.
+#[non_exhaustive]
 pub struct IndexPredicateRows {
     /// Stable row identifiers; the caller retains residual predicates.
     pub rows: Vec<u64>,

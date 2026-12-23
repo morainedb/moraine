@@ -10,6 +10,7 @@ use super::{conversion::dump_row, free_rows};
 /// moraine-internal gc-file counter bookkeeping, not a DuckLake column,
 /// and is not carried here.
 #[repr(C)]
+#[non_exhaustive]
 pub struct MoraineSnapshotRow {
     /// `snapshot_id`.
     pub snapshot_id: u64,
@@ -59,6 +60,7 @@ pub unsafe extern "C" fn moraine_dump_snapshots_free(items: *mut MoraineSnapshot
 /// history, flattened from the snapshot records it folds into (see
 /// `moraine::ffi_support::SchemaVersionRow`).
 #[repr(C)]
+#[non_exhaustive]
 pub struct MoraineSchemaVersionRow {
     /// `begin_snapshot` — the snapshot the schema change landed in.
     pub begin_snapshot: u64,

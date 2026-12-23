@@ -25,6 +25,7 @@ pub type MoraineS3CredentialReceiver = unsafe extern "C" fn(
 /// returning; it returns false on failure. Calls may overlap across stores.
 #[repr(C)]
 #[derive(Clone, Copy)]
+#[non_exhaustive]
 pub struct MoraineS3CredentialSource {
     /// Callback state, kept alive by balanced retain/release calls.
     pub context: *mut c_void,

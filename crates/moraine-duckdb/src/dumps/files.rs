@@ -11,6 +11,7 @@ use super::{conversion::dump_row, free_rows};
 /// (`ducklake_file_partition_value`) are a separate table and not
 /// carried here.
 #[repr(C)]
+#[non_exhaustive]
 pub struct MoraineDataFileRow {
     /// `data_file_id`.
     pub data_file_id: u64,
@@ -105,6 +106,7 @@ pub unsafe extern "C" fn moraine_dump_data_files_free(items: *mut MoraineDataFil
 /// One `ducklake_delete_file` row, as the metadata
 /// cursors page it.
 #[repr(C)]
+#[non_exhaustive]
 pub struct MoraineDeleteFileRow {
     /// `delete_file_id`.
     pub delete_file_id: u64,
@@ -185,6 +187,7 @@ pub unsafe extern "C" fn moraine_dump_delete_files_free(
 /// cursors page it — flattened from the data-file
 /// record's embedded partition values.
 #[repr(C)]
+#[non_exhaustive]
 pub struct MoraineFilePartitionValueRow {
     /// `data_file_id`.
     pub data_file_id: u64,
@@ -225,6 +228,7 @@ pub unsafe extern "C" fn moraine_dump_file_partition_values_free(
 /// One `ducklake_files_scheduled_for_deletion` row, as the metadata
 /// cursors page it.
 #[repr(C)]
+#[non_exhaustive]
 pub struct MoraineScheduledDeletionRow {
     /// `data_file_id`.
     pub data_file_id: u64,

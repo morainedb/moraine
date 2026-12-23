@@ -8,6 +8,7 @@ use super::{conversion::dump_row, free_rows};
 /// flattened from the object's container record; ended entries included,
 /// lifecycle carried verbatim.
 #[repr(C)]
+#[non_exhaustive]
 pub struct MoraineTagRow {
     /// `object_id`.
     pub object_id: u64,
@@ -51,6 +52,7 @@ pub unsafe extern "C" fn moraine_dump_tags_free(items: *mut MoraineTagRow, len: 
 /// record (a version transition carries entries forward, so only the
 /// latest record's set is emitted).
 #[repr(C)]
+#[non_exhaustive]
 pub struct MoraineColumnTagRow {
     /// `table_id`.
     pub table_id: u64,
@@ -98,6 +100,7 @@ pub unsafe extern "C" fn moraine_dump_column_tags_free(
 /// cursors page it — flattened from the view's latest
 /// record, as column tags are from their column's.
 #[repr(C)]
+#[non_exhaustive]
 pub struct MoraineViewColumnTagRow {
     /// `view_id`.
     pub view_id: u64,

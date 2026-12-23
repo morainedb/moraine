@@ -8,6 +8,7 @@ use super::{conversion::dump_row, free_rows};
 /// One `ducklake_column_mapping` row, as the metadata
 /// cursors page it.
 #[repr(C)]
+#[non_exhaustive]
 pub struct MoraineColumnMappingRow {
     /// `mapping_id`.
     pub mapping_id: u64,
@@ -46,6 +47,7 @@ pub unsafe extern "C" fn moraine_dump_column_mappings_free(
 /// One `ducklake_name_mapping` row, as the metadata
 /// cursors page it.
 #[repr(C)]
+#[non_exhaustive]
 pub struct MoraineNameMappingRow {
     /// `mapping_id`.
     pub mapping_id: u64,

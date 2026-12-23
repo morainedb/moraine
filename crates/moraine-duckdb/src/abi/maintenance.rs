@@ -112,6 +112,7 @@ pub unsafe extern "C" fn moraine_maintain(
 
 /// One borrowed step supplied to [`moraine_maintenance_status_record`].
 #[repr(C)]
+#[non_exhaustive]
 pub struct MoraineMaintenanceStatusStepInput {
     /// Maintenance operation name.
     pub step: *const c_char,
@@ -123,6 +124,7 @@ pub struct MoraineMaintenanceStatusStepInput {
 
 /// One flattened status row returned by [`moraine_maintenance_status_rows`].
 #[repr(C)]
+#[non_exhaustive]
 pub struct MoraineMaintenanceStatusRow {
     /// Pass start time, in microseconds from the Unix epoch.
     pub started_at_micros: i64,
@@ -492,6 +494,7 @@ pub unsafe extern "C" fn moraine_maintenance_status_free(
 /// One subspace's row of a store census, as returned by
 /// [`moraine_store_census`].
 #[repr(C)]
+#[non_exhaustive]
 pub struct MoraineSubspaceCensus {
     /// The subspace's name, owned — free via [`moraine_store_census_free`].
     pub subspace: *mut c_char,
@@ -524,6 +527,7 @@ pub struct MoraineSubspaceCensus {
 
 /// Store-wide object totals, as returned by [`moraine_store_census`].
 #[repr(C)]
+#[non_exhaustive]
 pub struct MoraineStoreObjects {
     /// Whether the store could be listed at all; false leaves every other
     /// field zero.
@@ -554,6 +558,7 @@ pub struct MoraineStoreObjects {
 /// [`moraine_catalog_object_store_tally`].
 #[repr(C)]
 #[derive(Default)]
+#[non_exhaustive]
 pub struct MoraineObjectStoreTally {
     /// Reads from the main store.
     pub main_gets: u64,
@@ -634,6 +639,7 @@ pub unsafe extern "C" fn moraine_lookup_cache_status(
 /// Process-wide counts of what published row summaries have done.
 #[repr(C)]
 #[derive(Default)]
+#[non_exhaustive]
 pub struct MoraineSidecarTally {
     /// Summaries a published sidecar answered.
     pub hits: u64,
@@ -650,6 +656,7 @@ pub struct MoraineSidecarTally {
 /// Process-wide cache capacity, occupancy, and eviction counters.
 #[repr(C)]
 #[derive(Default)]
+#[non_exhaustive]
 pub struct MoraineCacheStatus {
     /// Memory reserved for decoded SlateDB metadata.
     pub metadata_capacity_bytes: u64,
@@ -678,6 +685,7 @@ pub struct MoraineCacheStatus {
 /// Logical memory attributed to one catalog and the process-shared caches.
 #[repr(C)]
 #[derive(Default)]
+#[non_exhaustive]
 pub struct MoraineMemoryTally {
     /// SlateDB WAL-plus-memtable bytes for this catalog.
     pub slatedb_unflushed_bytes: u64,
@@ -853,6 +861,7 @@ pub unsafe extern "C" fn moraine_store_census_free(items: *mut MoraineSubspaceCe
 
 /// One subspace's merge, as returned by [`moraine_compact_store`].
 #[repr(C)]
+#[non_exhaustive]
 pub struct MoraineSubspaceMerge {
     /// The subspace merged, owned — free via [`moraine_compact_store_free`].
     pub subspace: *mut c_char,
@@ -1494,6 +1503,7 @@ pub unsafe extern "C" fn moraine_sweep_row_summaries(
 
 /// One successful maintenance kind, retained beyond the report window.
 #[repr(C)]
+#[non_exhaustive]
 pub struct MoraineMaintenanceProgressRow {
     /// 1 for routine, 2 for heavy.
     pub kind: u32,

@@ -7,6 +7,7 @@ use super::{conversion::dump_row, free_rows};
 
 /// One `ducklake_schema` row, as the metadata cursors page it.
 #[repr(C)]
+#[non_exhaustive]
 pub struct MoraineSchemaRow {
     /// `schema_id`.
     pub schema_id: u64,
@@ -57,6 +58,7 @@ pub unsafe extern "C" fn moraine_dump_schemas_free(items: *mut MoraineSchemaRow,
 /// `next_column_id` is moraine-internal field-id bookkeeping, not a
 /// DuckLake column, and is not carried here.
 #[repr(C)]
+#[non_exhaustive]
 pub struct MoraineTableRow {
     /// `table_id`.
     pub table_id: u64,
@@ -103,6 +105,7 @@ pub unsafe extern "C" fn moraine_dump_tables_free(items: *mut MoraineTableRow, l
 
 /// One `ducklake_view` row, as the metadata cursors page it.
 #[repr(C)]
+#[non_exhaustive]
 pub struct MoraineViewRow {
     /// `view_id`.
     pub view_id: u64,
@@ -153,6 +156,7 @@ pub unsafe extern "C" fn moraine_dump_views_free(items: *mut MoraineViewRow, len
 /// Column tags (`ducklake_column_tag`) are a separate table, not a
 /// column, and are not carried here.
 #[repr(C)]
+#[non_exhaustive]
 pub struct MoraineColumnRow {
     /// `column_id`.
     pub column_id: u64,

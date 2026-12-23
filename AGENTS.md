@@ -71,6 +71,11 @@ summary; [ARCHITECTURE.md](ARCHITECTURE.md) is the map.
   is long and the abbreviation is conventional (`tx`, not `tbl`).
 - Code and code comments never cite RFCs by number or name. State the
   constraint itself in the comment; RFCs reference code, not the reverse.
+- A public struct the library only ever hands out carries
+  `#[non_exhaustive]`, so a later field is additive rather than breaking.
+  One a caller constructs — a definition, a described file, anything across
+  the commit-log plug boundary — stays exhaustive, and gaining a field
+  there is a minor release.
 - Features are additive-only and documented in the crate root.
 - Conventional commits; PRs squash-merge into `main`.
 

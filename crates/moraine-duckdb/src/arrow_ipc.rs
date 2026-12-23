@@ -55,6 +55,7 @@ fn decode_error(message: impl std::fmt::Display) -> AbiError {
 
 /// A byte buffer owned by Rust and freed via [`moraine_arrow_bytes_free`].
 #[repr(C)]
+#[non_exhaustive]
 pub struct MoraineArrowBytes {
     /// Pointer to the buffer, or null on failure.
     pub data: *mut u8,
