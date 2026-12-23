@@ -19,6 +19,7 @@ use crate::{
 /// holding it. A row id can appear more than once when more than one
 /// current file is a candidate for it.
 #[repr(C)]
+#[non_exhaustive]
 pub struct MoraineRowId {
     /// The numeric row id.
     pub value: u64,
@@ -138,6 +139,7 @@ unsafe fn resolve_index<'a>(
 /// fills the field matching `kind`; the ABI coerces it to the indexed
 /// column's canonical form.
 #[repr(C)]
+#[non_exhaustive]
 pub struct MoraineLookupValue {
     /// `0`=IS NULL (a prefix predicate for [`moraine_index_nulls`]), `1`=i64,
     /// `2`=u64, `3`=f64, `4`=bool, `5`=string, `6`=bytes.
@@ -160,6 +162,7 @@ pub struct MoraineLookupValue {
 
 /// One complete equality key passed to [`moraine_index_in`].
 #[repr(C)]
+#[non_exhaustive]
 pub struct MoraineLookupKey {
     /// The key's values, in the index's column order.
     pub values: *const MoraineLookupValue,

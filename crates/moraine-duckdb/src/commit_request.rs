@@ -28,6 +28,7 @@ mod decode;
 /// `str_value` is borrowed, valid only for the duration of the call that
 /// reads it.
 #[repr(C)]
+#[non_exhaustive]
 pub struct MoraineCell {
     /// `0` = NULL, `1` = u64, `2` = i64, `3` = bool, `4` = string.
     pub kind: i32,
@@ -59,6 +60,7 @@ impl MoraineCommitRequestHandle {
 
 /// One placeholder's resolution in a [`MoraineCommitReceipt`].
 #[repr(C)]
+#[non_exhaustive]
 pub struct MoraineCreatedId {
     /// The placeholder the request named.
     pub placeholder: u64,
@@ -76,6 +78,7 @@ pub struct MoraineCreatedId {
 /// What a submitted request produced. Owned arrays are released by
 /// [`moraine_commit_receipt_free`].
 #[repr(C)]
+#[non_exhaustive]
 pub struct MoraineCommitReceipt {
     /// Whether the commit minted a snapshot; false for an options-only
     /// request.

@@ -163,6 +163,7 @@ pub struct MaintenanceReport {
 
 /// One step reported by a completed maintenance pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct MaintenanceStatusStep {
     /// Maintenance operation name.
     pub step: String,
@@ -252,6 +253,7 @@ pub struct MaintenanceBoundary {
 
 /// The scheduling class and starting boundary examined by a pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct MaintenanceCoverage {
     /// The class of work performed.
     pub kind: MaintenanceKind,

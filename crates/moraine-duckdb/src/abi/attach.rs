@@ -39,6 +39,7 @@ use crate::{
 /// call. A non-null `credential_source` must stay live for that call and obey
 /// its callback contract; Rust retains its context for the store's lifetime.
 #[repr(C)]
+#[non_exhaustive]
 pub struct MoraineS3Config {
     /// AWS access key id.
     pub key_id: *const c_char,
@@ -1126,6 +1127,7 @@ pub unsafe extern "C" fn moraine_raise_catalog_version(
 
 /// What one [`moraine_migrate_with_wal_store`] call did.
 #[repr(C)]
+#[non_exhaustive]
 pub struct MoraineMigrationReport {
     /// The structural format the store carried when the call began.
     pub from_format: u64,
@@ -1403,6 +1405,7 @@ pub unsafe extern "C" fn moraine_detach(handle: *mut MoraineCatalogHandle) {
 /// environment variable or default. Mirrors `moraine::MemoryBudgets`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
+#[non_exhaustive]
 pub struct MoraineMemoryBudgets {
     /// Live working allocations, process-wide.
     pub working: u64,

@@ -245,6 +245,7 @@ pub enum NullOrder {
 /// the ordering the column was declared with.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg(test)]
+#[non_exhaustive]
 pub struct OrderedColumn {
     /// The column value, or `None` for NULL.
     pub value: Option<IndexKeyValue>,

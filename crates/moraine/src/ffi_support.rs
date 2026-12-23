@@ -444,6 +444,7 @@ pub async fn dump_snapshots(catalog: &ReadOnlyCatalog) -> Result<Vec<SnapshotVal
 /// schema version that snapshot minted.
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SchemaVersionRow {
     /// The snapshot the schema change landed in.
     pub begin_snapshot: u64,
@@ -575,6 +576,7 @@ pub async fn dump_scheduled_deletions(catalog: &ReadOnlyCatalog) -> Result<Vec<G
 /// One `ducklake_tag` row, flattened from its object's container record.
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct TagRow {
     /// The tagged object (a schema/table/view id).
     pub object_id: u64,
@@ -624,6 +626,7 @@ pub fn tag_rows_from(containers: Vec<TagValue>) -> Vec<TagRow> {
 /// scope's record.
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct OptionRow {
     /// Option key.
     pub key: String,
@@ -683,6 +686,7 @@ pub fn option_rows_from(scopes: Vec<(u64, u64, OptionScopeValue)>) -> Vec<Option
 /// One `ducklake_column_tag` row, flattened from its column's record.
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ColumnTagRow {
     /// The tagged column's table.
     pub table_id: u64,
@@ -702,6 +706,7 @@ pub struct ColumnTagRow {
 /// its column's versions.
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ColumnTags {
     /// The owning table.
     pub table_id: u64,
@@ -780,6 +785,7 @@ pub async fn dump_column_tags(catalog: &ReadOnlyCatalog) -> Result<Vec<ColumnTag
 /// One `ducklake_view_column_tag` row, flattened from its view's record.
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ViewColumnTagRow {
     /// The tagged column's view.
     pub view_id: u64,
@@ -799,6 +805,7 @@ pub struct ViewColumnTagRow {
 /// its view's versions.
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ViewColumnTags {
     /// The tagged view.
     pub view_id: u64,
@@ -879,6 +886,7 @@ pub async fn dump_view_column_tags(catalog: &ReadOnlyCatalog) -> Result<Vec<View
 /// One `ducklake_macro_impl` row, flattened from its macro's record.
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct MacroImplRow {
     /// The owning macro.
     pub macro_id: u64,
@@ -924,6 +932,7 @@ pub async fn dump_macro_impl_rows(catalog: &ReadOnlyCatalog) -> Result<Vec<Macro
 /// record.
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct MacroParameterRow {
     /// The owning macro.
     pub macro_id: u64,
@@ -976,6 +985,7 @@ pub async fn dump_macro_parameter_rows(
 /// One `ducklake_name_mapping` row, flattened from its mapping's record.
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct NameMappingRow {
     /// The owning column mapping.
     pub mapping_id: u64,
@@ -1023,6 +1033,7 @@ pub async fn dump_name_mapping_rows(catalog: &ReadOnlyCatalog) -> Result<Vec<Nam
 /// One `ducklake_partition_column` row, flattened from its spec's record.
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PartitionColumnRow {
     /// The owning partition spec.
     pub partition_id: u64,
@@ -1071,6 +1082,7 @@ pub async fn dump_partition_column_rows(
 /// record.
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct FilePartitionValueRow {
     /// The owning data file.
     pub data_file_id: u64,
@@ -1116,6 +1128,7 @@ pub async fn dump_file_partition_value_rows(
 /// the column it describes.
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct FileVariantStatsRow {
     /// The data file the stats describe.
     pub data_file_id: u64,
@@ -1201,6 +1214,7 @@ pub async fn dump_file_variant_stats_rows_of(
 /// One `ducklake_sort_expression` row, flattened from its spec's record.
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SortExpressionRow {
     /// The owning sort spec.
     pub sort_id: u64,

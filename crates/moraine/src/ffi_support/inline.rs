@@ -22,6 +22,7 @@ use crate::{
 /// window's deduplicated
 /// [`chunk_bodies`](InlineScanRecord::chunk_bodies).
 #[doc(hidden)]
+#[non_exhaustive]
 pub struct InlineRowRecord {
     /// The row's dense id.
     pub row_id: u64,
@@ -39,6 +40,7 @@ pub struct InlineRowRecord {
 
 /// One window of a scan: the rows plus the chunk bodies they reference.
 #[doc(hidden)]
+#[non_exhaustive]
 pub struct InlineScanRecord {
     /// The window's rows, in the scan variant's order.
     pub rows: Vec<InlineRowRecord>,

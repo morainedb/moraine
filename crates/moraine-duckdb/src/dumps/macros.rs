@@ -7,6 +7,7 @@ use super::{conversion::dump_row, free_rows};
 
 /// One `ducklake_macro` row, as the metadata cursors page it.
 #[repr(C)]
+#[non_exhaustive]
 pub struct MoraineMacroRow {
     /// `schema_id`.
     pub schema_id: u64,
@@ -48,6 +49,7 @@ pub unsafe extern "C" fn moraine_dump_macros_free(items: *mut MoraineMacroRow, l
 /// One `ducklake_macro_impl` row, as the metadata
 /// cursors page it.
 #[repr(C)]
+#[non_exhaustive]
 pub struct MoraineMacroImplRow {
     /// `macro_id`.
     pub macro_id: u64,
@@ -90,6 +92,7 @@ pub unsafe extern "C" fn moraine_dump_macro_impls_free(
 /// One `ducklake_macro_parameters` row, as the metadata
 /// cursors page it.
 #[repr(C)]
+#[non_exhaustive]
 pub struct MoraineMacroParameterRow {
     /// `macro_id`.
     pub macro_id: u64,

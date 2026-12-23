@@ -8,6 +8,7 @@ use super::{conversion::dump_row, free_rows};
 /// One `ducklake_table_stats` row, as the metadata
 /// cursors page it. Unversioned — no lifecycle columns.
 #[repr(C)]
+#[non_exhaustive]
 pub struct MoraineTableStatsRow {
     /// `table_id`.
     pub table_id: u64,
@@ -48,6 +49,7 @@ pub unsafe extern "C" fn moraine_dump_table_stats_free(
 /// One `ducklake_table_column_stats` row, as the metadata
 /// cursors page it. Unversioned.
 #[repr(C)]
+#[non_exhaustive]
 pub struct MoraineTableColumnStatsRow {
     /// `table_id`.
     pub table_id: u64,
@@ -113,6 +115,7 @@ pub unsafe extern "C" fn moraine_dump_table_column_stats_free(
 /// (`ducklake_file_variant_stats`) are a separate table and not carried
 /// here.
 #[repr(C)]
+#[non_exhaustive]
 pub struct MoraineFileColumnStatsRow {
     /// `data_file_id`.
     pub data_file_id: u64,
@@ -186,6 +189,7 @@ pub unsafe extern "C" fn moraine_dump_file_column_stats_free(
 /// cursors page it — flattened from the embedded
 /// entries of the column's statistics record.
 #[repr(C)]
+#[non_exhaustive]
 pub struct MoraineFileVariantStatsRow {
     /// `data_file_id`.
     pub data_file_id: u64,

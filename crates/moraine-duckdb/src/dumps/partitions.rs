@@ -9,6 +9,7 @@ use super::{conversion::dump_row, free_rows};
 /// One `ducklake_partition_info` row, as the metadata cursors page it.
 /// Partition columns (`ducklake_partition_column`) are a separate table.
 #[repr(C)]
+#[non_exhaustive]
 pub struct MorainePartitionInfoRow {
     /// `partition_id`.
     pub partition_id: u64,
@@ -52,6 +53,7 @@ pub unsafe extern "C" fn moraine_dump_partition_info_free(
 /// cursors page it — flattened from the partition
 /// record's embedded columns.
 #[repr(C)]
+#[non_exhaustive]
 pub struct MorainePartitionColumnRow {
     /// `partition_id`.
     pub partition_id: u64,
@@ -94,6 +96,7 @@ pub unsafe extern "C" fn moraine_dump_partition_columns_free(
 /// One `ducklake_sort_info` row, as the metadata cursors page it. Sort
 /// expressions (`ducklake_sort_expression`) are a separate table.
 #[repr(C)]
+#[non_exhaustive]
 pub struct MoraineSortInfoRow {
     /// `sort_id`.
     pub sort_id: u64,
@@ -134,6 +137,7 @@ pub unsafe extern "C" fn moraine_dump_sort_info_free(items: *mut MoraineSortInfo
 /// cursors page it — flattened from the sort record's
 /// embedded expressions.
 #[repr(C)]
+#[non_exhaustive]
 pub struct MoraineSortExpressionRow {
     /// `sort_id`.
     pub sort_id: u64,
