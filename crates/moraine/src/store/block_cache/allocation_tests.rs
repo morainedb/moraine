@@ -541,3 +541,67 @@ async fn a_concurrent_burst_settles_into_a_fair_split() {
         String::from_utf8_lossy(&output.stdout)
     );
 }
+
+const MANY_STORES_CHILD: &str = "MORAINE_CACHE_MANY_STORES_CHILD";
+
+/// Stores enough for the donor sort to check its order, all of them
+/// growing and evicting while each one's reserve sorts the others.
+async fn many_busy_stores_scenario() {
+    let config = CacheConfig {
+        parquet_percent: None,
+        memory: Some(8 * 1024 * 1024),
+        dir: None,
+        disk_size: None,
+    };
+    let objects = Arc::new(object_store::memory::InMemory::new());
+    let identity = crate::CacheIdentity::new("many-stores-test");
+    let settings = Settings {
+        flush_interval: None,
+        compactor_options: None,
+        manifest_poll_interval: Duration::from_mins(1),
+        ..Settings::default()
+    };
+    let mut stores = Vec::new();
+    for number in 0..64 {
+        let path = format!("store-{number}");
+        stores.push(open_store(&path, &config, &settings, &objects, identity).await);
+    }
+
+    let workers = stores.into_iter().map(|(db, counters)| {
+        tokio::spawn(async move {
+            for version in 1..=4 {
+                write_keys(&db, version, 4096).await;
+                probe_keys(&db, &counters, version, 4096, "many stores").await;
+            }
+            db.close().await.unwrap();
+        })
+    });
+    for worker in futures::future::join_all(workers).await {
+        worker.unwrap();
+    }
+    assert_budget();
+}
+
+/// Usage moves under a reserve that ranks the other stores by it, and the
+/// ranking holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn many_stores_reserve_while_their_usage_moves() {
+    if std::env::var(MANY_STORES_CHILD).is_ok() {
+        // A panicking fill can leave its waiters pending instead of failing.
+        tokio::time::timeout(Duration::from_mins(1), many_busy_stores_scenario())
+            .await
+            .unwrap();
+        return;
+    }
+    let name = "store::block_cache::allocation_tests::many_stores_reserve_while_their_usage_moves";
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .env(MANY_STORES_CHILD, "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && !stderr.contains("panicked"),
+        "{stderr}"
+    );
+}
