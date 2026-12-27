@@ -1,0 +1,126 @@
+diff --git a/src/rest/ducklake_rest_server.cpp b/src/rest/ducklake_rest_server.cpp
+--- a/src/rest/ducklake_rest_server.cpp
++++ b/src/rest/ducklake_rest_server.cpp
+@@ -19,6 +19,12 @@
+ #include "httplib.hpp"
+ #include "re2/re2.h"
+ 
++#include <condition_variable>
++#include <deque>
++#include <map>
++#include <system_error>
++#include <thread>
++
+ namespace duckdb {
+ 
+ //===--------------------------------------------------------------------===//
+@@ -249,9 +255,109 @@ int32_t DuckLakeRESTServer::HandleRequest(const RESTRoute &route, optional_ptr<c
+ 	}
+ }
+ 
++//===--------------------------------------------------------------------===//
++// Threads
++//===--------------------------------------------------------------------===//
++//! The threads of the server. httplib holds a thread for each connection, also while it is idle. Its own ThreadPool has
++//! at most 32 threads on up to 9 CPUs, and it adds a thread only if none is idle: of several connections that arrive
++//! while fewer threads are idle, the rest wait until another connection is closed, which takes 5 seconds. Here a thread
++//! is added whenever more connections wait than threads are idle. Threads that are not needed end by themselves.
++class RESTConnectionThreads : public duckdb_httplib::TaskQueue {
++public:
++	static constexpr idx_t MAX_THREADS = 1024;
++	static constexpr idx_t IDLE_SECONDS = 3;
++
++	bool enqueue(std::function<void()> fn) override {
++		vector<std::thread> ended;
++		{
++			lock_guard<mutex> guard(lock);
++			if (stopped) {
++				return false;
++			}
++			ended = std::move(finished);
++			finished.clear();
++			jobs.push_back(std::move(fn));
++			if (jobs.size() > idle && threads.size() < MAX_THREADS) {
++				try {
++					std::thread thread([this]() { Run(); });
++					auto id = thread.get_id();
++					threads.emplace(id, std::move(thread));
++				} catch (std::system_error &) {
++					// no more threads: a thread that is there takes the connection later
++					if (threads.empty()) {
++						jobs.pop_back();
++						return false;
++					}
++				}
++			}
++		}
++		available.notify_one();
++		Join(ended);
++		return true;
++	}
++
++	void shutdown() override {
++		vector<std::thread> ended;
++		{
++			lock_guard<mutex> guard(lock);
++			stopped = true;
++			ended = std::move(finished);
++			finished.clear();
++			for (auto &entry : threads) {
++				ended.push_back(std::move(entry.second));
++			}
++			threads.clear();
++		}
++		available.notify_all();
++		Join(ended);
++	}
++
++private:
++	void Run() {
++		unique_lock<mutex> guard(lock);
++		while (true) {
++			idle++;
++			available.wait_for(guard, std::chrono::seconds(IDLE_SECONDS),
++			                   [this]() { return !jobs.empty() || stopped; });
++			idle--;
++			if (jobs.empty()) {
++				break;
++			}
++			auto job = std::move(jobs.front());
++			jobs.pop_front();
++			guard.unlock();
++			job();
++			guard.lock();
++		}
++		// after shutdown() has taken the threads, it joins this one
++		auto entry = threads.find(std::this_thread::get_id());
++		if (entry != threads.end()) {
++			finished.push_back(std::move(entry->second));
++			threads.erase(entry);
++		}
++	}
++
++	static void Join(vector<std::thread> &ended) {
++		for (auto &thread : ended) {
++			thread.join();
++		}
++	}
++
++	mutex lock;
++	std::condition_variable available;
++	std::deque<std::function<void()>> jobs;
++	std::map<std::thread::id, std::thread> threads;
++	vector<std::thread> finished;
++	idx_t idle = 0;
++	bool stopped = false;
++};
++
+ idx_t DuckLakeRESTServer::Start(const string &host, idx_t port) {
+ 	server = make_uniq<duckdb_httplib::Server>();
+ 	server->set_tcp_nodelay(true);
++	server->new_task_queue = []() {
++		return make_uniq<RESTConnectionThreads>().release();
++	};
+ 	for (auto &route : DuckLakeRESTAPI::GetRoutes()) {
+ 		for (bool with_prefix : {false, true}) {
+ 			if (with_prefix && route.no_prefix) {
