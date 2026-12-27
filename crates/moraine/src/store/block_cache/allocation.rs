@@ -89,7 +89,7 @@ impl StoreCache {
             .values()
             .filter(|store| store.capacity() > 0 && !std::ptr::eq(self, store.as_ref()))
             .collect();
-        donors.sort_by_key(|store| store.tier.usage());
+        donors.sort_by_cached_key(|store| store.tier.usage());
         let busy = 1 + donors.iter().filter(|store| store.busy()).count();
         let fair = budget / as_bytes(busy);
         let growth = capacity
