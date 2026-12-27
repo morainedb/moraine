@@ -1,0 +1,69 @@
+# name: test/sql/rest_idle_connections.test
+# group: [moraine]
+#
+# The server of ducklake_rest_serve answers clients at once, however many
+# other clients keep an idle connection and however many arrive together.
+#
+# Its HTTP library holds a thread for each open connection, idle or not. A
+# request that found no thread waited until another connection had been idle
+# for 5 seconds and was closed: with more connections than the 32 threads of a
+# server on up to 9 CPUs, and also below that, when more connections arrived
+# at once than threads were idle. Patch 0020 adds a thread whenever more
+# connections wait than threads are idle. See duckdb/ducklake#2026.
+#
+# Needs the built extension, which `cargo xtask e2e` supplies.
+
+require-env MORAINE_DUCKDB_EXT
+
+require-env MORAINE_EXTENSION_DIR
+
+statement ok
+SET extension_directory='{MORAINE_EXTENSION_DIR}';
+
+statement ok
+LOAD parquet;
+
+statement ok
+LOAD '{MORAINE_DUCKDB_EXT}';
+
+statement ok
+ATTACH 'ducklake:moraine:{TEST_DIR}/rest-idle-store' AS lake (DATA_PATH '{TEST_DIR}/rest-idle-data/');
+
+statement ok
+CREATE TABLE lake.t AS SELECT 42 AS i;
+
+# An ephemeral port, so a run never collides with whatever else holds one.
+statement ok server
+SET VARIABLE rest_uri = (SELECT listen_uri FROM ducklake_rest_serve('lake', host := '127.0.0.1'));
+
+set variable rest_server <variable:server:rest_uri>
+
+# A request that waits for the thread of an idle connection waits 5 seconds.
+set query_timeout 3
+
+# A few clients leave some of the threads idle, but not enough for the next.
+loop i 0 4
+
+statement ok
+ATTACH 'ducklake:rest:{rest_server}' AS idle_{i};
+
+endloop
+
+# Every client keeps its connection.
+concurrentloop i 0 64
+
+statement ok
+ATTACH 'ducklake:rest:{rest_server}' AS client_{i};
+
+query I
+SELECT i FROM client_{i}.t
+----
+42
+
+endloop
+
+# The client that was idle the longest still works.
+query I
+SELECT i FROM idle_0.t
+----
+42
