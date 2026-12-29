@@ -417,7 +417,7 @@ mod tests {
         transaction
             .put(entry_key(&info, 999, 7), 7u64.to_be_bytes())
             .unwrap();
-        transaction.commit().await.unwrap();
+        catalog.commit_write_tx(transaction).await.unwrap();
 
         let report = catalog
             .verify_index(table, "by_a", Some(store), "/lake/")
@@ -450,7 +450,7 @@ mod tests {
             .unwrap();
             let transaction = catalog.begin_write_tx().unwrap();
             transaction.put(key, []).unwrap();
-            transaction.commit().await.unwrap();
+            catalog.commit_write_tx(transaction).await.unwrap();
             let report = catalog
                 .verify_index(table, "by_a", Some(store), "/lake/")
                 .await
@@ -468,7 +468,7 @@ mod tests {
         let (catalog, table, info, store) = indexed_table().await;
         let transaction = catalog.begin_write_tx().unwrap();
         transaction.delete(entry_key(&info, 30, 2)).unwrap();
-        transaction.commit().await.unwrap();
+        catalog.commit_write_tx(transaction).await.unwrap();
 
         let report = catalog
             .verify_index(table, "by_a", Some(store), "/lake/")
@@ -493,7 +493,7 @@ mod tests {
         transaction
             .put(entry_key(&info, 30, 2), 41u64.to_be_bytes())
             .unwrap();
-        transaction.commit().await.unwrap();
+        catalog.commit_write_tx(transaction).await.unwrap();
 
         let report = catalog
             .verify_index(table, "by_a", Some(store), "/lake/")

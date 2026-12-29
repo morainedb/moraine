@@ -388,6 +388,25 @@ Acknowledgement ends there. The writer announces nothing and writes no
 manifest: a commit is one object-store request, the write-ahead-log object
 that makes it durable. The writer reads its own writes from its `Db`.
 
+A batch is applied to the `Db` before its log object lands, so by default a
+read on the writer's handle resolves a commit that is not acknowledged yet, and
+that a crash can still take back. `CatalogOptions::durable_reads` closes that
+window:
+
+1. Each batch that lands leaves a snapshot, and a read is served the one at the
+   durable sequence. It waits only when none is held there, as right after an
+   open.
+2. Every acknowledged commit is durable, so a session always reads its own.
+3. Mutators that decide against the head, namely maintenance and index builds,
+   keep reading applied state, and return once what they read and wrote is
+   durable.
+4. A request refused over a commit that is not durable yet is answered once
+   that commit is, within a bound, since a retry reads durable state and would
+   otherwise lose to the same commit again.
+
+Appends and reads keep their throughput. Sessions updating the same table give
+up some, since each retry waits for the commit it lost to.
+
 Visibility elsewhere follows from the log, not from an announcement. A
 `DbReader` replays the write-ahead log past the manifest it opened on, so it
 resolves every commit acknowledged before it opened, as specified in [the read

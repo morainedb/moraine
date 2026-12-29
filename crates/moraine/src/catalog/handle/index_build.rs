@@ -555,10 +555,11 @@ impl Catalog {
             ));
         }
 
-        let index = self
+        let this = self.applied();
+        let index = this
             .begin_staged_index(table, def, orders, maintenance, data_store.is_some())
             .await?;
-        let outcome = self
+        let outcome = this
             .drive_staged_build(table, def, index, data_store, data_prefix, step)
             .await;
 
@@ -566,7 +567,7 @@ impl Catalog {
         // A cleanup that itself fails is logged, never substituted for the
         // failure that caused it.
         if outcome.is_err()
-            && let Err(cleanup) = self
+            && let Err(cleanup) = this
                 .commit_table(table, TableRead::Definition, |tx| tx.drop_index(index))
                 .await
         {
@@ -576,7 +577,11 @@ impl Catalog {
                 "could not drop the definition of a failed staged build"
             );
         }
-        outcome.map(|()| index)
+        outcome?;
+        // Another session may have finished the build in a commit that is
+        // not durable yet.
+        this.settle_reads().await?;
+        Ok(index)
     }
 
     /// Repairs every deferred non-unique index awaiting upkeep, using the
@@ -596,6 +601,7 @@ impl Catalog {
         data_prefix: &str,
         step: Option<BuildStep>,
     ) -> Result<u64> {
+        let this = self.applied();
         let step = step.unwrap_or_default();
         if step.entries == 0 || step.bytes == 0 {
             return Err(Error::Constraint(
@@ -603,7 +609,7 @@ impl Catalog {
             ));
         }
 
-        let snapshot = reporting_phase("repair-snapshot", self.index_head()).await?;
+        let snapshot = reporting_phase("repair-snapshot", this.index_head()).await?;
         let pending: Vec<_> = snapshot
             .indexes
             .values()
@@ -633,7 +639,7 @@ impl Catalog {
             };
             reporting_phase(
                 "index-repair",
-                self.drive_staged_build(
+                this.drive_staged_build(
                     index.table_id,
                     &def,
                     index.id,
@@ -645,6 +651,7 @@ impl Catalog {
             .await?;
             repaired = repaired.saturating_add(1);
         }
+        this.settle_reads().await?;
         Ok(repaired)
     }
 

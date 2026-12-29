@@ -60,6 +60,7 @@ prefix.
 | `META_READER_POLL_INTERVAL_MS` | 10000 | How stale a read-only attach may be before it looks for new commits. |
 | `META_STORAGE_TIMEOUT_MS` | 120000 | How long the attach and each statement wait on object storage that answers nothing before failing. Zero waits without bound. |
 | `META_FLUSH_INTERVAL_MS` | 100 | Minimum spacing between two write-ahead-log flushes. |
+| `META_DURABLE_READS` | `false` | Serve reads only commits that are in object storage. By default a read can see a commit slightly before that, and what it read is gone if the writer dies in between. Concurrent updates of one table get slower. |
 | `META_FLUSH_ON_COMMIT` | false | Flush on every commit, one PUT each, whatever the interval. |
 | `META_WAL_PATH` | The catalog store | A separate object store for the write-ahead log. Recorded in the lake; every attach must name the same one. |
 | `META_CACHE_PUTS` | True | Admit a store's own writes into the cache as they land. |

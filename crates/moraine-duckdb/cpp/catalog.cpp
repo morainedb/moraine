@@ -825,6 +825,7 @@ duckdb::unique_ptr<duckdb::Catalog> MoraineCatalog::Attach(duckdb::optional_ptr<
 	bool flush_on_commit = false;
 	uint64_t reader_poll_interval_ms = 0;
 	uint64_t storage_timeout_ms = 0;
+	bool durable_reads = false;
 	std::string cache_dir;
 	uint64_t cache_size_bytes = 0;
 	uint64_t cache_memory_bytes = 0;
@@ -877,6 +878,8 @@ duckdb::unique_ptr<duckdb::Catalog> MoraineCatalog::Attach(duckdb::optional_ptr<
 		} else if (name == "storage_timeout_ms") {
 			uint64_t requested = option.second.GetValue<uint64_t>();
 			storage_timeout_ms = requested == 0 ? UINT64_MAX : requested;
+		} else if (name == "durable_reads") {
+			durable_reads = option.second.DefaultCastAs(duckdb::LogicalType::BOOLEAN).GetValue<bool>();
 		} else if (name == "cache_dir") {
 			cache_dir = option.second.GetValue<std::string>();
 		} else if (name == "cache_size") {
@@ -951,7 +954,7 @@ duckdb::unique_ptr<duckdb::Catalog> MoraineCatalog::Attach(duckdb::optional_ptr<
 	    reader_poll_interval_ms, cache_dir.empty() ? nullptr : cache_dir.c_str(), cache_size_bytes, cache_memory_bytes,
 	    static_cast<uint32_t>(cache_parquet_percent), cache_puts, cache_compaction_puts,
 	    data_path.empty() ? nullptr : data_path.c_str(), wal_path.empty() ? nullptr : &wal,
-	    checkpoint.empty() ? nullptr : checkpoint.c_str(), host_threads, storage_timeout_ms,
+	    checkpoint.empty() ? nullptr : checkpoint.c_str(), host_threads, storage_timeout_ms, durable_reads,
 	    moraine_shim_is_interrupted, &context, &handle, &err);
 	// Drained on both exits: the open's own events (and a failed open's)
 	// would otherwise sit buffered until some later commit — or forever, on

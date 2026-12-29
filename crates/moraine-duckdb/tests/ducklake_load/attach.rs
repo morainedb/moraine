@@ -315,6 +315,36 @@ fn ducklake_attach_storage_timeout_option_is_applied() {
     );
 }
 
+/// `DURABLE_READS` end to end, as a boolean and as text: commits land and
+/// the session reads its own.
+#[test]
+#[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
+fn ducklake_attach_durable_reads_option_is_applied() {
+    let dir = TempDir::new("durable-reads-store");
+    let data_dir = TempDir::new("durable-reads-data");
+
+    for (option, expected) in [("true", "1"), ("'true'", "2"), ("false", "3")] {
+        let setup = if expected == "1" {
+            "CREATE TABLE lake.main.t(id BIGINT);"
+        } else {
+            ""
+        };
+        let output = run_ducklake_sql_with_options(
+            dir.path(),
+            data_dir.path(),
+            &format!(", META_DURABLE_READS {option}"),
+            &format!(
+                "{setup} INSERT INTO lake.main.t VALUES (1); SELECT count(*) FROM lake.main.t;"
+            ),
+        );
+        assert_eq!(
+            csv_rows(&output).last(),
+            Some(&vec![expected.to_string()]),
+            "{option}: {output}"
+        );
+    }
+}
+
 /// The cache options end to end: `ATTACH (META_CACHE_DIR '…',
 /// META_CACHE_SIZE 67108864, META_CACHE_PUTS true)` → DuckLake's `META_`
 /// passthrough → this shim's inner attach → the store's on-disk object

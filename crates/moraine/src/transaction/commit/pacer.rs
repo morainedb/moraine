@@ -2,11 +2,12 @@
 //! and no commit waiting longer than the spacing for its bytes to land.
 
 use std::{
+    collections::BTreeMap,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
 
-use slatedb::{Db, WriteHandle};
+use slatedb::{Db, DbSnapshot, WriteHandle};
 use tokio::time::Instant;
 
 /// One writer's flush pacing. A commit whose spacing has elapsed since the
@@ -31,6 +32,13 @@ pub(crate) struct FlushPacer {
     /// Wakes the scheduled flush before its deadline once the population
     /// the last flush carried has joined it.
     population: tokio::sync::Notify,
+    /// Set once, before the catalog is shared.
+    durable_reads: std::sync::OnceLock<bool>,
+    status: tokio::sync::watch::Receiver<slatedb::DbStatus>,
+    /// Snapshots taken as batches land, by sequence, so that a read can be
+    /// served the newest durable one. Held only with durable reads, and
+    /// only from the newest durable one on.
+    landed: Mutex<BTreeMap<u64, Arc<DbSnapshot>>>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -156,6 +164,7 @@ impl PacerState {
 
 impl FlushPacer {
     pub(crate) fn new(db: Db, spacing: Duration) -> Arc<Self> {
+        let status = db.subscribe();
         Arc::new(Self {
             db,
             spacing,
@@ -163,7 +172,108 @@ impl FlushPacer {
             flushes: tokio::sync::Mutex::new(()),
             stranded: tokio::sync::watch::Sender::new(0),
             population: tokio::sync::Notify::new(),
+            durable_reads: std::sync::OnceLock::new(),
+            status,
+            landed: Mutex::new(BTreeMap::new()),
         })
+    }
+
+    pub(crate) fn set_durable_reads(&self, durable: bool) {
+        let _ = self.durable_reads.set(durable);
+    }
+
+    pub(crate) fn durable_reads(&self) -> bool {
+        self.durable_reads.get().copied().unwrap_or(false)
+    }
+
+    fn durable_seq(&self) -> u64 {
+        self.status.borrow().durable_seq
+    }
+
+    /// The snapshot a read session opens at: the newest state, or with
+    /// durable reads the newest durable one.
+    pub(crate) async fn read_snapshot(&self) -> Result<Arc<DbSnapshot>, slatedb::Error> {
+        let current = self.db.snapshot()?;
+        if !self.durable_reads() || current.seq() <= self.durable_seq() {
+            return Ok(current);
+        }
+        if let Some(held) = self.newest_durable() {
+            return Ok(held);
+        }
+        // None is held right after the open, or when a batch landed between
+        // a commit and its snapshot.
+        self.wait_durable(current.seq()).await?;
+        Ok(current)
+    }
+
+    /// Waits until everything applied so far is durable, unless reads
+    /// observe applied commits anyway.
+    pub(crate) async fn settle_reads(&self) -> Result<(), slatedb::Error> {
+        if !self.durable_reads() {
+            return Ok(());
+        }
+        self.wait_durable(self.db.snapshot()?.seq()).await
+    }
+
+    /// As [`Self::settle_reads`], for a commit already refused: bounded, and
+    /// silent about a failure, since with storage stalled the refusal is
+    /// still the answer.
+    pub(crate) async fn settle_refusal(&self) {
+        let limit = Duration::from_secs(2) + self.spacing * 2;
+        let _ = tokio::time::timeout(limit, self.settle_reads()).await;
+    }
+
+    /// The snapshot at exactly the durable sequence. An older one would
+    /// hide a commit already acknowledged to the reading session.
+    fn newest_durable(&self) -> Option<Arc<DbSnapshot>> {
+        let mut landed = self.landed.lock().unwrap_or_else(PoisonError::into_inner);
+        let durable = self.durable_seq();
+        *landed = landed.split_off(&durable);
+        landed.get(&durable).cloned()
+    }
+
+    fn hold_landed(&self) {
+        if !self.durable_reads() {
+            return;
+        }
+        if let Ok(snapshot) = self.db.snapshot() {
+            let mut landed = self.landed.lock().unwrap_or_else(PoisonError::into_inner);
+            *landed = landed.split_off(&self.durable_seq());
+            landed.insert(snapshot.seq(), snapshot);
+        }
+    }
+
+    /// Waits until every write up to `seq` is durable. The commits that
+    /// wrote them flush; a read flushes only when none did for a while,
+    /// since a cancelled commit leaves nobody to.
+    async fn wait_durable(&self, seq: u64) -> Result<(), slatedb::Error> {
+        let mut status = self.status.clone();
+        let patience = (self.spacing * 2).max(Duration::from_millis(200));
+        loop {
+            // Reduced to owned values here: the watch guard must not be held
+            // across the flush below.
+            let durable = tokio::time::timeout(
+                patience,
+                status
+                    .wait_for(|status| status.durable_seq >= seq || status.close_reason.is_some()),
+            )
+            .await
+            .map(|waited| waited.is_ok_and(|status| status.durable_seq >= seq));
+            match durable {
+                Ok(true) => return Ok(()),
+                Ok(false) => {
+                    return Err(slatedb::Error::unavailable(
+                        "the store closed before the state read was durable".to_owned(),
+                    ));
+                }
+                Err(_elapsed) => {
+                    let _serialized = self.flushes.lock().await;
+                    if self.durable_seq() < seq {
+                        self.db.flush().await?;
+                    }
+                }
+            }
+        }
     }
 
     fn state(&self) -> MutexGuard<'_, PacerState> {
@@ -180,6 +290,7 @@ impl FlushPacer {
         handle: WriteHandle,
         commits: usize,
     ) -> Result<(), slatedb::Error> {
+        self.hold_landed();
         loop {
             // Subscribed before the claim, so a flush stranded between the
             // two is seen as a change rather than missed.
