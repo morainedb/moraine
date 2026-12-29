@@ -313,6 +313,13 @@ pub struct CatalogOptions {
     /// sees a later commit, however long the catalog stays open. Refused by
     /// [`Catalog::open`], which is a writer.
     pub checkpoint: Option<String>,
+    /// Whether reads on the writer's handle observe only durable commits,
+    /// which includes every acknowledged one. By default a read observes a
+    /// commit as soon as it is applied in memory, and what it read is gone
+    /// if the writer dies before the commit lands. A read waits only when no
+    /// snapshot of the durable state is held, as right after an open.
+    /// Defaults to `false`.
+    pub durable_reads: bool,
 }
 
 impl Default for CatalogOptions {
@@ -335,6 +342,7 @@ impl Default for CatalogOptions {
             data_path: None,
             reader_poll_interval: Duration::from_secs(10),
             checkpoint: None,
+            durable_reads: false,
         }
     }
 }
@@ -784,6 +792,10 @@ pub struct ReadOnlyCatalog {
     commits: Arc<commit::Coalescer>,
     // `None` on a read-only handle.
     writer_status: Option<watch::Receiver<DbStatus>>,
+    /// Reads observe every applied commit whatever
+    /// [`CatalogOptions::durable_reads`] says. Set on the view a mutator
+    /// works through, see [`Catalog::applied`].
+    applied_reads: bool,
 }
 
 impl std::fmt::Debug for ReadOnlyCatalog {
@@ -1238,6 +1250,12 @@ impl ReadOnlyCatalog {
             return Ok(ReadSession::Pinned(handle));
         }
         let session = match self.store.as_ref() {
+            Store::Writer { pacer, .. } if !self.applied_reads && pacer.durable_reads() => {
+                self.reads.note_read_transaction();
+                ReadSession::Pinned(crate::store::handle::OwnedReadHandle::Snapshot(
+                    pacer.read_snapshot().await.map_err(Error::from)?,
+                ))
+            }
             Store::Writer { db, .. } => {
                 self.reads.note_read_transaction();
                 ReadSession::Tx(db.begin(IsolationLevel::Snapshot).map_err(Error::from)?)
@@ -1503,12 +1521,14 @@ impl Catalog {
         // The open already validated the stamp; commits below this floor
         // owe no format read.
         crate::catalog::folded_head::raise_format_floor(&folded_head, format);
+        pacer.set_durable_reads(options.durable_reads);
         let durability = commit::CommitDurability::Paced(Arc::clone(&pacer));
         Ok(Self {
             inner: ReadOnlyCatalog {
                 pinned: None,
                 reader_scopes: None,
                 writer_status: Some(db.subscribe()),
+                applied_reads: false,
                 store: Arc::new(Store::Writer {
                     db,
                     pacer,
@@ -1629,6 +1649,42 @@ impl Catalog {
             object_store,
             options,
         )
+    }
+
+    /// This catalog with reads that observe every applied commit, for a
+    /// mutator that decides against the head. It must not report what it
+    /// read before a later commit, or [`Self::settle_reads`], is durable.
+    pub(crate) fn applied(&self) -> Self {
+        let mut inner = self.inner.clone();
+        inner.applied_reads = true;
+        Self { inner }
+    }
+
+    /// Holds a refusal back until the commit that caused it is durable. The
+    /// caller retries from a new read, and a read served durable state would
+    /// not observe that commit yet and lose to it again.
+    async fn settle_refusal<T>(&self, committed: Result<T>) -> Result<T> {
+        if matches!(
+            committed,
+            Err(Error::CommitConflict(_)
+                | Error::AlreadyExists(_)
+                | Error::NotFound(_)
+                | Error::Constraint(_))
+        ) && let Store::Writer { pacer, .. } = self.store.as_ref()
+        {
+            pacer.settle_refusal().await;
+        }
+        committed
+    }
+
+    /// Waits until everything applied so far is durable, unless reads
+    /// observe applied commits anyway: a mutator that commits without
+    /// waiting calls it last, so the caller's next read observes its work.
+    pub(crate) async fn settle_reads(&self) -> Result<()> {
+        match self.store.as_ref() {
+            Store::Writer { pacer, .. } => pacer.settle_reads().await.map_err(Error::from),
+            Store::Reader(_) | Store::Committer { .. } => Ok(()),
+        }
     }
 
     /// Commits `writes` as one snapshot-preserving batch: the head keeps its
@@ -1851,6 +1907,7 @@ impl Catalog {
             pinned: None,
             reader_scopes: Some(reader_scopes),
             writer_status: None,
+            applied_reads: false,
             store: Arc::new(Store::Reader(reader)),
             location: Arc::new(StoreLocation {
                 path: options.path,
@@ -2266,7 +2323,8 @@ impl Catalog {
             self.cache_counters(),
             self.data_reads(),
         );
-        commit::commit_cycle(&self.store, &member, &self.commits).await?;
+        self.settle_refusal(commit::commit_cycle(&self.store, &member, &self.commits).await)
+            .await?;
         member.into_receipt()
     }
 
@@ -2294,7 +2352,8 @@ impl Catalog {
             self.data_reads(),
         )
         .with_data_store(data_store, data_prefix);
-        commit::commit_cycle(&self.store, &member, &self.commits).await?;
+        self.settle_refusal(commit::commit_cycle(&self.store, &member, &self.commits).await)
+            .await?;
         member.into_receipt()
     }
 

@@ -650,7 +650,8 @@ impl Catalog {
     /// Returns [`Error::Constraint`] if the index is still live, or a store
     /// error.
     pub async fn reclaim_index_entries(&self, index: IndexId, limit: usize) -> Result<usize> {
-        let head = self.index_head().await?;
+        let this = self.applied();
+        let head = this.index_head().await?;
         if head
             .indexes
             .values()
@@ -666,7 +667,7 @@ impl Catalog {
         }
 
         let mut deletes: Vec<commit::StagedWrite> = Vec::new();
-        let session = self.begin_read().await?;
+        let session = this.begin_read().await?;
         for kind in [IndexKind::Unique, IndexKind::Multi] {
             if deletes.len() >= limit {
                 break;
@@ -692,7 +693,7 @@ impl Catalog {
         if reclaimed > 0 {
             // Durable before returning: a host resumes from this batch, so
             // a crash after it must not take it back.
-            self.commit_own_rows_durably(deletes).await?;
+            this.commit_own_rows_durably(deletes).await?;
         }
 
         Ok(reclaimed)
@@ -747,7 +748,7 @@ impl Catalog {
             return Ok(report);
         }
 
-        let snapshot = self.index_head().await?;
+        let snapshot = self.applied().index_head().await?;
         self.reclaim_orphaned_indexes(&snapshot, &request, &mut report)
             .await?;
         Ok(report)
@@ -780,6 +781,7 @@ impl Catalog {
         request: &MaintenanceRequest,
         report: &mut MaintenanceReport,
     ) -> Result<()> {
+        let this = self.applied();
         let live: HashSet<u64> = snapshot
             .indexes
             .values()
@@ -788,13 +790,13 @@ impl Catalog {
 
         for kind in [IndexKind::Unique, IndexKind::Multi] {
             let mut from = 0u64;
-            while let Some(index_id) = self.first_index_id_from(kind, from).await? {
+            while let Some(index_id) = this.first_index_id_from(kind, from).await? {
                 // Later scans may see new indexes absent from this snapshot.
                 if index_id >= snapshot.snapshot.next_catalog_id {
                     break;
                 }
                 if !live.contains(&index_id) {
-                    let reclaimed = self
+                    let reclaimed = this
                         .reclaim_dead_range(kind, index_id, request.batch_size)
                         .await?;
                     if reclaimed > 0 {
@@ -810,6 +812,7 @@ impl Catalog {
             }
         }
 
+        this.settle_reads().await?;
         Ok(())
     }
 
@@ -836,9 +839,10 @@ impl Catalog {
     /// # Ok::<(), moraine::Error>(()) }).unwrap();
     /// ```
     pub async fn reregister_stranded_inline_schemas(&self) -> Result<Vec<(u64, u64)>> {
-        self.writer()?;
+        let this = self.applied();
+        this.writer()?;
 
-        let session = self.begin_read().await?;
+        let session = this.begin_read().await?;
         let found = stranded_inline_schemas(session.handle()).await;
         session.finish();
         let (stranded, scan) = found?;
@@ -855,7 +859,7 @@ impl Catalog {
             return Ok(stranded);
         }
 
-        let tx = self.begin_write_tx()?;
+        let tx = this.begin_write_tx()?;
         for &(table_id, schema_version) in &stranded {
             let (key, _) = inline_schema_undrop_write(table_id, schema_version);
             tx.delete(key).map_err(Error::from)?;
@@ -871,6 +875,7 @@ impl Catalog {
             versions = stranded.len(),
             "re-registered inlined schema versions that still held rows: {stranded:?}"
         );
+        this.settle_reads().await?;
         Ok(stranded)
     }
 
@@ -1049,11 +1054,12 @@ impl Catalog {
     /// nowhere, `batch_size` keys per commit. Returns the tables swept and
     /// the keys deleted.
     async fn reclaim_orphaned_inline_tables(&self, batch_size: usize) -> Result<(u64, u64)> {
-        let session = self.begin_read().await?;
+        let this = self.applied();
+        let session = this.begin_read().await?;
         let registered = store_inline::scan_all_inline_schema_keys(session.handle()).await;
         session.finish();
 
-        let recorded = self.recorded_tables().await?;
+        let recorded = this.recorded_tables().await?;
         let orphans: BTreeSet<u64> = registered?
             .into_iter()
             .map(|(table_id, _)| table_id)
@@ -1063,7 +1069,7 @@ impl Catalog {
         let mut swept = 0u64;
         let mut reclaimed = 0u64;
         for table_id in orphans {
-            let session = self.begin_read().await?;
+            let session = this.begin_read().await?;
             let keys = store_inline::scan_inline_table_keys(session.handle(), table_id).await;
             session.finish();
             let keys = keys?;
@@ -1072,14 +1078,14 @@ impl Catalog {
             }
 
             for batch in keys.chunks(batch_size) {
-                self.commit_own_rows(batch.iter().map(|key| (key.clone(), None)).collect())
+                this.commit_own_rows(batch.iter().map(|key| (key.clone(), None)).collect())
                     .await?;
                 reclaimed += batch.len() as u64;
-                self.maintenance_batch_completed().await;
+                this.maintenance_batch_completed().await;
             }
             // Inlined keys are not folded, so the maintained state still
             // holds what the batches removed.
-            invalidate_current_state(&self.folded_head);
+            invalidate_current_state(&this.folded_head);
             swept += 1;
             info!(
                 table_id,
@@ -1088,6 +1094,7 @@ impl Catalog {
             );
         }
 
+        this.settle_reads().await?;
         Ok((swept, reclaimed))
     }
 
@@ -1095,7 +1102,8 @@ impl Catalog {
     /// state and history, `batch_size` per commit, and returns how many
     /// records went.
     async fn reclaim_orphaned_file_column_stats(&self, batch_size: usize) -> Result<u64> {
-        let scope = self.index_read_scope().await?;
+        let this = self.applied();
+        let scope = this.index_read_scope().await?;
         let session = scope.reads().begin_read().await?;
         let handle = session.handle();
         let mut stats = handle
@@ -1153,15 +1161,16 @@ impl Catalog {
             }
             if batch.len() >= batch_size {
                 total += batch.len() as u64;
-                self.commit_own_rows(std::mem::take(&mut batch)).await?;
-                self.maintenance_batch_completed().await;
+                this.commit_own_rows(std::mem::take(&mut batch)).await?;
+                this.maintenance_batch_completed().await;
             }
         }
         if !batch.is_empty() {
             total += batch.len() as u64;
-            self.commit_own_rows(batch).await?;
+            this.commit_own_rows(batch).await?;
         }
         session.finish();
+        this.settle_reads().await?;
         Ok(total)
     }
 

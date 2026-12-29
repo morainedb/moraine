@@ -566,7 +566,7 @@ mod tests {
                 transaction.put(key, []).unwrap();
             }
         }
-        transaction.commit().await.unwrap();
+        catalog.commit_write_tx(transaction).await.unwrap();
         let scope = catalog.index_read_scope().await.unwrap();
         let reads = scope.reads();
         let snapshot = reads.materialized().await.unwrap();

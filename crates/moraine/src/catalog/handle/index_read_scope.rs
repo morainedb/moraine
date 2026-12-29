@@ -101,8 +101,12 @@ impl ReadOnlyCatalog {
             let reader = Box::pin(scopes.acquire()).await?;
             let revision = reader.revision;
             (OwnedReadHandle::Checkpoint(reader), revision)
-        } else if let Store::Writer { db, .. } = self.store.as_ref() {
-            let snapshot = db.snapshot()?;
+        } else if let Store::Writer { db, pacer, .. } = self.store.as_ref() {
+            let snapshot = if self.applied_reads {
+                db.snapshot()?
+            } else {
+                pacer.read_snapshot().await?
+            };
             let revision = snapshot.seq();
             (OwnedReadHandle::Snapshot(snapshot), revision)
         } else {

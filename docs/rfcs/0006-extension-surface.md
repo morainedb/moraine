@@ -87,6 +87,7 @@ live with the owning document.
 | `DATA_PATH` | `CatalogOptions::data_path`; normally omitted, since the root the bundled DuckLake records on the first attach is adopted on first use | the recorded root |
 | `WAL_PATH` | `CatalogOptions::wal_store`, see [the commit protocol](0003-commit-protocol.md) | catalog store |
 | `FLUSH_INTERVAL_MS` | `CatalogOptions::flush_interval`, zero maps to continuous flush | 100 |
+| `DURABLE_READS` | `CatalogOptions::durable_reads`, reads are served the newest durable state rather than the newest applied one | `false` |
 | `FLUSH_ON_COMMIT` | `CatalogOptions::flush_on_commit` | `false` |
 | `READER_POLL_INTERVAL_MS` | `CatalogOptions::reader_poll_interval` | 10000 |
 | `STORAGE_TIMEOUT_MS` | the handle's `StorageWatch`, see [the read path](0007-read-path-and-caching.md#cancellation-and-the-statements-storage-timeout); zero waits without bound | 120000 |

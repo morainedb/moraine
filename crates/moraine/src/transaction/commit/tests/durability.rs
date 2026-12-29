@@ -103,3 +103,124 @@ async fn empty_durable_commit_completes_without_flush() {
     assert!(result.is_none());
     db.close().await.unwrap();
 }
+
+/// Opens a catalog whose second commit stays applied but not durable for
+/// two seconds, and returns it with that commit still in the air.
+async fn catalog_with_pending_commit(
+    durable_reads: bool,
+) -> (crate::Catalog, tokio::task::JoinHandle<()>) {
+    let options = crate::CatalogOptions {
+        flush_interval: Duration::from_secs(20),
+        durable_reads,
+        ..crate::CatalogOptions::default()
+    };
+    let catalog = crate::Catalog::open(Arc::new(InMemory::new()), options)
+        .await
+        .unwrap();
+    // Waits out the pacing left over from the open's own commit.
+    catalog
+        .commit(async |tx| tx.create_schema("durable").await.map(|_| ()))
+        .await
+        .unwrap();
+    let writer = catalog.clone();
+    let pending = tokio::spawn(async move {
+        let _ = writer
+            .commit(async |tx| tx.create_schema("pending").await.map(|_| ()))
+            .await;
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    (catalog, pending)
+}
+
+async fn sees(catalog: &crate::Catalog, name: &str) -> bool {
+    let scope = catalog.read_scope().await.unwrap();
+    scope.schema_by_name(name).await.unwrap().is_some()
+}
+
+/// The default: a read observes a commit before it is durable.
+#[tokio::test]
+async fn applied_reads_observe_a_pending_commit() {
+    let (catalog, pending) = catalog_with_pending_commit(false).await;
+    assert!(sees(&catalog, "pending").await);
+    pending.abort();
+}
+
+/// Durable reads are served the newest durable state at once.
+#[tokio::test]
+async fn durable_reads_skip_a_pending_commit_without_waiting() {
+    let (catalog, pending) = catalog_with_pending_commit(true).await;
+    let started = std::time::Instant::now();
+    assert!(!sees(&catalog, "pending").await);
+    assert!(
+        sees(&catalog, "durable").await,
+        "an acknowledged commit is visible"
+    );
+    assert!(started.elapsed() < Duration::from_millis(500));
+    pending.await.unwrap();
+    assert!(sees(&catalog, "pending").await, "visible once durable");
+}
+
+/// A commit refused over a pending one is answered once that one is
+/// durable, so a retry from a new read observes it.
+#[tokio::test]
+async fn a_refusal_waits_for_the_commit_that_caused_it() {
+    let options = crate::CatalogOptions {
+        flush_interval: Duration::from_secs(5),
+        durable_reads: true,
+        ..crate::CatalogOptions::default()
+    };
+    let catalog = crate::Catalog::open(Arc::new(InMemory::new()), options)
+        .await
+        .unwrap();
+    let dropped = std::cell::Cell::new(None);
+    catalog
+        .commit(async |tx| {
+            dropped.set(Some(tx.create_schema("dropped").await?));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let create = crate::RequestOperation::CreateSchema {
+        placeholder: crate::Placeholder::new(0),
+        name: "created".into(),
+        identity: None,
+        parent: None,
+    };
+    let drop = crate::RequestOperation::DropSchema {
+        schema: dropped.get().unwrap(),
+    };
+    for (operation, name, exists) in [(create, "created", true), (drop, "dropped", false)] {
+        let baseline = catalog.read_scope().await.unwrap().current_snapshot().id;
+        let request = crate::CommitRequest {
+            baseline,
+            operations: vec![operation],
+        };
+        let losing = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(sees(&catalog, name).await, !exists, "{name} is pending");
+            let refused = catalog.commit_request(&request).await;
+            assert!(refused.is_err(), "{name}: {refused:?}");
+            assert_eq!(sees(&catalog, name).await, exists, "{name}: {refused:?}");
+        };
+        let (won, ()) = tokio::join!(catalog.commit_request(&request), losing);
+        won.unwrap();
+    }
+    catalog.close().await.unwrap();
+}
+
+/// A cancelled commit leaves nobody to flush it; a waiting read does.
+#[tokio::test]
+async fn a_waiting_read_flushes_what_a_cancelled_commit_left() {
+    let db = manual_flush_store(Arc::new(InMemory::new())).await;
+    let pacer = FlushPacer::new(db.clone(), Duration::from_millis(10));
+    pacer.set_durable_reads(true);
+    let tx = db.begin(IsolationLevel::Snapshot).unwrap();
+    tx.put(b"key", b"value").unwrap();
+    drop(tx.commit().await.unwrap());
+    let snapshot = tokio::time::timeout(Duration::from_secs(5), pacer.read_snapshot())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(db.status().durable_seq >= snapshot.seq());
+    db.close().await.unwrap();
+}
