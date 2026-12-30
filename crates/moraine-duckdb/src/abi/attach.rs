@@ -760,11 +760,11 @@ fn flush_interval_option(flush_interval_ms: u64) -> Option<std::time::Duration> 
 /// valid [`MoraineS3Config`].
 /// `cache_size_bytes`, `cache_memory_bytes`, `cache_puts`,
 /// `cache_compaction_puts`, `flush_on_commit`, `reader_poll_interval_ms`,
-/// `host_threads`, and `storage_timeout_ms` are unconstrained. `probe`, if
-/// non-null, must be safe to call with `probe_ctx` from any thread. `out` must
-/// be a valid, writable `*mut *mut MoraineCatalogHandle`. `err`, if non-null,
-/// must be a valid, writable [`MoraineError`]. All for the duration of this
-/// call.
+/// `host_threads`, and `storage_timeout_ms` are unconstrained.
+/// `probe`, if non-null, must be safe to call with `probe_ctx` from any thread.
+/// `out` must be a valid, writable `*mut *mut MoraineCatalogHandle`. `err`, if
+/// non-null, must be a valid, writable [`MoraineError`]. All for the duration
+/// of this call.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_lines)]
 pub unsafe extern "C" fn moraine_attach_with_options(

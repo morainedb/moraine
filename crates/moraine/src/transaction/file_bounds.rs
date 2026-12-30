@@ -360,7 +360,7 @@ mod tests {
         let file = files[0];
 
         catalog
-            .commit_own_rows(vec![(
+            .commit_own_rows_durably(vec![(
                 Key::current(EntityKey::FileColumnStats {
                     table_id: table,
                     data_file_id: file,

@@ -43,7 +43,7 @@ use object_store::ObjectStore;
 pub use row_location::{
     ExcludedPositions, LocatedDeletion, LocatedRowScan, RowSummaryProgress, RowSummaryPublish,
 };
-use slatedb::{CloseReason, Db, DbReader, DbStatus, DbTransaction, IsolationLevel};
+use slatedb::{CloseReason, Db, DbReader, DbStatus, IsolationLevel};
 use tokio::sync::watch;
 use tracing::{info, warn};
 
@@ -780,6 +780,10 @@ pub struct ReadOnlyCatalog {
     commits: Arc<commit::Coalescer>,
     // `None` on a read-only handle.
     writer_status: Option<watch::Receiver<DbStatus>>,
+    /// Reads observe every applied commit rather than only the durable
+    /// ones. Set on the view a mutator works through, see
+    /// [`Catalog::applied`].
+    applied_reads: bool,
 }
 
 impl std::fmt::Debug for ReadOnlyCatalog {
@@ -1243,6 +1247,12 @@ impl ReadOnlyCatalog {
             return Ok(ReadSession::Pinned(handle));
         }
         let session = match self.store.as_ref() {
+            Store::Writer { pacer, .. } if !self.applied_reads => {
+                self.reads.note_read_transaction();
+                ReadSession::Pinned(crate::store::handle::OwnedReadHandle::Snapshot(
+                    pacer.read_snapshot().await.map_err(Error::from)?,
+                ))
+            }
             Store::Writer { db, .. } => {
                 self.reads.note_read_transaction();
                 ReadSession::Tx(db.begin(IsolationLevel::Snapshot).map_err(Error::from)?)
@@ -1514,6 +1524,7 @@ impl Catalog {
                 pinned: None,
                 reader_scopes: None,
                 writer_status: Some(db.subscribe()),
+                applied_reads: false,
                 store: Arc::new(Store::Writer { db, pacer }),
                 location: Arc::new(StoreLocation {
                     path: options.path,
@@ -1630,6 +1641,42 @@ impl Catalog {
             object_store,
             options,
         )
+    }
+
+    /// This catalog with reads that observe every applied commit, for a
+    /// mutator that decides against the head. It must not report what it
+    /// read before a later commit, or [`Self::settle_reads`], is durable.
+    pub(crate) fn applied(&self) -> Self {
+        let mut inner = self.inner.clone();
+        inner.applied_reads = true;
+        Self { inner }
+    }
+
+    /// Holds a refusal back until the commit that caused it is durable. The
+    /// caller retries from a new read, and a read served durable state would
+    /// not observe that commit yet and lose to it again.
+    async fn settle_refusal<T>(&self, committed: Result<T>) -> Result<T> {
+        if matches!(
+            committed,
+            Err(Error::CommitConflict(_)
+                | Error::AlreadyExists(_)
+                | Error::NotFound(_)
+                | Error::Constraint(_))
+        ) && let Store::Writer { pacer, .. } = self.store.as_ref()
+        {
+            pacer.settle_refusal().await;
+        }
+        committed
+    }
+
+    /// Waits until everything applied so far is durable: a mutator that
+    /// commits without waiting calls it last, so the caller's next read
+    /// observes its work.
+    pub(crate) async fn settle_reads(&self) -> Result<()> {
+        match self.store.as_ref() {
+            Store::Writer { pacer, .. } => pacer.settle_reads().await.map_err(Error::from),
+            Store::Reader(_) | Store::Committer { .. } => Ok(()),
+        }
     }
 
     /// Commits `writes` as one snapshot-preserving batch: the head keeps its
@@ -1852,6 +1899,7 @@ impl Catalog {
             pinned: None,
             reader_scopes: Some(reader_scopes),
             writer_status: None,
+            applied_reads: false,
             store: Arc::new(Store::Reader(reader)),
             location: Arc::new(StoreLocation {
                 path: options.path,
@@ -2101,7 +2149,10 @@ impl Catalog {
         Arc::clone(&self.store)
     }
 
-    pub(crate) fn begin_write_tx(&self) -> Result<DbTransaction> {
+    /// A raw store transaction on the writer, bypassing the commit pipeline;
+    /// every library write goes through the pipeline.
+    #[cfg(test)]
+    pub(crate) fn begin_write_tx(&self) -> Result<slatedb::DbTransaction> {
         self.writer()?
             .begin(IsolationLevel::Snapshot)
             .map_err(Error::from)
@@ -2124,7 +2175,7 @@ impl Catalog {
     /// for tests that stage bytes the verbs do not; the writer runs no
     /// flush timer, so a bare durability wait would never resolve.
     #[cfg(test)]
-    pub(crate) async fn commit_write_tx(&self, tx: DbTransaction) -> Result<()> {
+    pub(crate) async fn commit_write_tx(&self, tx: slatedb::DbTransaction) -> Result<()> {
         commit::commit_durable(
             tx,
             "test",
@@ -2267,7 +2318,8 @@ impl Catalog {
             self.cache_counters(),
             self.data_reads(),
         );
-        commit::commit_cycle(&self.store, &member, &self.commits).await?;
+        self.settle_refusal(commit::commit_cycle(&self.store, &member, &self.commits).await)
+            .await?;
         member.into_receipt()
     }
 
@@ -2295,7 +2347,8 @@ impl Catalog {
             self.data_reads(),
         )
         .with_data_store(data_store, data_prefix);
-        commit::commit_cycle(&self.store, &member, &self.commits).await?;
+        self.settle_refusal(commit::commit_cycle(&self.store, &member, &self.commits).await)
+            .await?;
         member.into_receipt()
     }
 

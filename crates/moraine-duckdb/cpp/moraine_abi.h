@@ -1542,11 +1542,11 @@ void moraine_error_free(char *message);
 // valid [`MoraineS3Config`].
 // `cache_size_bytes`, `cache_memory_bytes`, `cache_puts`,
 // `cache_compaction_puts`, `flush_on_commit`, `reader_poll_interval_ms`,
-// `host_threads`, and `storage_timeout_ms` are unconstrained. `probe`, if
-// non-null, must be safe to call with `probe_ctx` from any thread. `out` must
-// be a valid, writable `*mut *mut MoraineCatalogHandle`. `err`, if non-null,
-// must be a valid, writable [`MoraineError`]. All for the duration of this
-// call.
+// `host_threads`, and `storage_timeout_ms` are unconstrained.
+// `probe`, if non-null, must be safe to call with `probe_ctx` from any thread.
+// `out` must be a valid, writable `*mut *mut MoraineCatalogHandle`. `err`, if
+// non-null, must be a valid, writable [`MoraineError`]. All for the duration
+// of this call.
 int32_t moraine_attach_with_options(const char *path,
                                     const struct MoraineS3Config *s3,
                                     bool read_only,

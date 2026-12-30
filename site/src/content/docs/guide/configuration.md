@@ -68,8 +68,10 @@ prefix.
 
 ## Commit latency
 
-A commit is durable once one write-ahead-log PUT reaches object storage.
-`META_FLUSH_INTERVAL_MS` is the minimum spacing between two flushes. A commit
+A commit is durable once one write-ahead-log PUT reaches object storage. A
+session reads its own commits at once, and another session's once that PUT
+has landed. `META_FLUSH_INTERVAL_MS` is the minimum spacing between two
+flushes. A commit
 that arrives after the spacing elapsed flushes and waits only for its own PUT.
 One that arrives inside the spacing interval joins the next flush. A burst
 therefore costs at most one spacing plus one PUT and the PUT rate never exceeds

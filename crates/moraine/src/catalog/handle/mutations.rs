@@ -113,8 +113,9 @@ impl Catalog {
         data_store: Option<DataStore>,
         data_prefix: &str,
     ) -> Result<IndexId> {
+        let applied = self.applied();
         for _ in 0..commit::MAX_COMMIT_ATTEMPTS {
-            let scope = self.index_read_scope().await?;
+            let scope = applied.index_read_scope().await?;
             let reads = scope.reads();
             let session = reads.begin_read().await?;
             super::index_build::require_data_store_at(
@@ -141,7 +142,7 @@ impl Catalog {
             )?;
             backfill.extend(inline);
             let index = Cell::new(None);
-            let result = self
+            let result = applied
                 .commit_table(table, TableRead::IndexCreation, |tx| {
                     if tx.current_snapshot().id.get() != head.snapshot_id
                         || tx.batch_seq != head.batch_seq

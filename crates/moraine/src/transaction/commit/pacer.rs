@@ -2,11 +2,12 @@
 //! and no commit waiting longer than the spacing for its bytes to land.
 
 use std::{
+    collections::BTreeMap,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
 
-use slatedb::{Db, WriteHandle};
+use slatedb::{Db, DbSnapshot, WriteHandle};
 use tokio::time::Instant;
 
 /// One writer's flush pacing. A commit whose spacing has elapsed since the
@@ -31,6 +32,10 @@ pub(crate) struct FlushPacer {
     /// Wakes the scheduled flush before its deadline once the population
     /// the last flush carried has joined it.
     population: tokio::sync::Notify,
+    status: tokio::sync::watch::Receiver<slatedb::DbStatus>,
+    /// Snapshots taken as batches land, by sequence, so that a read can be
+    /// served the one at the durable sequence. Held from that one on.
+    landed: Mutex<BTreeMap<u64, Arc<DbSnapshot>>>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -156,6 +161,7 @@ impl PacerState {
 
 impl FlushPacer {
     pub(crate) fn new(db: Db, spacing: Duration) -> Arc<Self> {
+        let status = db.subscribe();
         Arc::new(Self {
             db,
             spacing,
@@ -163,7 +169,94 @@ impl FlushPacer {
             flushes: tokio::sync::Mutex::new(()),
             stranded: tokio::sync::watch::Sender::new(0),
             population: tokio::sync::Notify::new(),
+            status,
+            landed: Mutex::new(BTreeMap::new()),
         })
+    }
+
+    fn durable_seq(&self) -> u64 {
+        self.status.borrow().durable_seq
+    }
+
+    /// The snapshot a read session opens at: the newest durable state.
+    pub(crate) async fn read_snapshot(&self) -> Result<Arc<DbSnapshot>, slatedb::Error> {
+        let current = self.db.snapshot()?;
+        if current.seq() <= self.durable_seq() {
+            return Ok(current);
+        }
+        if let Some(held) = self.newest_durable() {
+            return Ok(held);
+        }
+        // None is held right after the open, or when a batch landed between
+        // a commit and its snapshot.
+        self.wait_durable(current.seq()).await?;
+        Ok(current)
+    }
+
+    /// Waits until everything applied so far is durable.
+    pub(crate) async fn settle_reads(&self) -> Result<(), slatedb::Error> {
+        self.wait_durable(self.db.snapshot()?.seq()).await
+    }
+
+    /// As [`Self::settle_reads`], for a commit already refused: bounded, and
+    /// silent about a failure, since with storage stalled the refusal is
+    /// still the answer.
+    pub(crate) async fn settle_refusal(&self) {
+        let limit = Duration::from_secs(2) + self.spacing * 2;
+        let _ = tokio::time::timeout(limit, self.settle_reads()).await;
+    }
+
+    /// The snapshot at exactly the durable sequence. An older one would
+    /// hide a commit already acknowledged to the reading session.
+    fn newest_durable(&self) -> Option<Arc<DbSnapshot>> {
+        let mut landed = self.landed.lock().unwrap_or_else(PoisonError::into_inner);
+        let durable = self.durable_seq();
+        *landed = landed.split_off(&durable);
+        landed.get(&durable).cloned()
+    }
+
+    /// Holds a snapshot of the state just written, for a read to be served
+    /// once it is durable. Called inside the flight slot, so the snapshot
+    /// is exactly one batch's.
+    pub(crate) fn hold_landed(&self) {
+        if let Ok(snapshot) = self.db.snapshot() {
+            let mut landed = self.landed.lock().unwrap_or_else(PoisonError::into_inner);
+            *landed = landed.split_off(&self.durable_seq());
+            landed.insert(snapshot.seq(), snapshot);
+        }
+    }
+
+    /// Waits until every write up to `seq` is durable. The commits that
+    /// wrote them flush; a read flushes only when none did for a while,
+    /// since a cancelled commit leaves nobody to.
+    async fn wait_durable(&self, seq: u64) -> Result<(), slatedb::Error> {
+        let mut status = self.status.clone();
+        let patience = (self.spacing * 2).max(Duration::from_millis(200));
+        loop {
+            // Reduced to owned values here: the watch guard must not be held
+            // across the flush below.
+            let durable = tokio::time::timeout(
+                patience,
+                status
+                    .wait_for(|status| status.durable_seq >= seq || status.close_reason.is_some()),
+            )
+            .await
+            .map(|waited| waited.is_ok_and(|status| status.durable_seq >= seq));
+            match durable {
+                Ok(true) => return Ok(()),
+                Ok(false) => {
+                    return Err(slatedb::Error::unavailable(
+                        "the store closed before the state read was durable".to_owned(),
+                    ));
+                }
+                Err(_elapsed) => {
+                    let _serialized = self.flushes.lock().await;
+                    if self.durable_seq() < seq {
+                        self.db.flush().await?;
+                    }
+                }
+            }
+        }
     }
 
     fn state(&self) -> MutexGuard<'_, PacerState> {
@@ -389,6 +482,49 @@ mod tests {
             !pacer.state().scheduled,
             "the claim is released once it runs"
         );
+    }
+
+    /// A read is served the snapshot held at the durable sequence, not the
+    /// newest state and not after a wait.
+    #[tokio::test]
+    async fn a_read_is_served_the_held_snapshot_at_the_durable_sequence() {
+        let db = Db::builder("", Arc::new(InMemory::new()))
+            .with_settings(Settings {
+                flush_interval: None,
+                ..Settings::default()
+            })
+            .build()
+            .await
+            .unwrap();
+        let pacer = FlushPacer::new(db.clone(), SPACING);
+        // As the flight slot lands a batch: written, then held.
+        let land = async |key: &[u8]| {
+            let tx = db.begin(slatedb::IsolationLevel::Snapshot).unwrap();
+            tx.put(key, b"value").unwrap();
+            drop(tx.commit().await.unwrap().unwrap());
+            pacer.hold_landed();
+            db.snapshot().unwrap().seq()
+        };
+
+        let durable = land(b"durable").await;
+        db.flush().await.unwrap();
+        land(b"pending").await;
+        let newest = land(b"also pending").await;
+        assert!(pacer.durable_seq() < newest);
+
+        let served = tokio::time::timeout(Duration::from_millis(100), pacer.read_snapshot())
+            .await
+            .expect("served from the held snapshot, without a wait")
+            .unwrap();
+        assert_eq!(served.seq(), durable);
+        assert!(served.get(b"durable").await.unwrap().is_some());
+        assert!(served.get(b"pending").await.unwrap().is_none());
+
+        db.flush().await.unwrap();
+        let served = pacer.read_snapshot().await.unwrap();
+        assert_eq!(served.seq(), newest);
+        assert!(served.get(b"also pending").await.unwrap().is_some());
+        db.close().await.unwrap();
     }
 
     fn at(base: Instant, millis: u64) -> Instant {

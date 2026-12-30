@@ -386,7 +386,24 @@ returns no handle and waits for nothing.
 
 Acknowledgement ends there. The writer announces nothing and writes no
 manifest: a commit is one object-store request, the write-ahead-log object
-that makes it durable. The writer reads its own writes from its `Db`.
+that makes it durable.
+
+A batch is applied to the `Db` before its log object lands, but a session
+observes only commits that are in object storage, and so always its own.
+Each landed batch leaves a snapshot, taken before the flight slot is released
+so it holds exactly that batch; a read is served the one at the durable
+sequence, and waits only when none is held there, as right after an open.
+Maintenance and index builds, which decide against the head, read applied
+state and return once what they read and wrote is durable. A request refused
+over a commit not yet durable is answered once it is, so the retry's read
+observes that commit rather than losing to it again.
+
+Appends and reads keep their throughput; sessions updating the same table
+give up some, since each retry waits for the commit it lost to. SlateDB's
+`Remote` read filter is evaluated per operation, so a session's view would
+move between its reads ([slatedb#2097]); the held snapshot is a fixed view.
+
+[slatedb#2097]: https://github.com/slatedb/slatedb/issues/2097
 
 Visibility elsewhere follows from the log, not from an announcement. A
 `DbReader` replays the write-ahead log past the manifest it opened on, so it
