@@ -720,7 +720,7 @@ wins, and a budget already read keeps the value it was read with.
 | `working` | `MORAINE_WORKING_MEMORY_BYTES` | 1 GiB | live allocations, process-wide |
 | `staging` | `MORAINE_STAGING_MEMORY_BYTES` | 256 MiB | per maintenance commit: operation vectors, cells, strings, schemas, Arrow bodies |
 | `commit` | `MORAINE_COMMIT_MEMORY_BYTES` | 256 MiB | per commit session: translation scratch and the write ledger, admitted before each store write |
-| `store` | `MORAINE_STORE_MEMORY_BYTES` | 1 GiB | SlateDB's unflushed-bytes threshold per writer. A transaction starting at a full threshold is refused |
+| `store` | `MORAINE_STORE_MEMORY_BYTES` | 1 GiB | SlateDB's unflushed-bytes threshold per writer. A write at a full threshold waits for a flush, for up to five minutes |
 | `summary` | `MORAINE_SUMMARY_MEMORY_BYTES` | 256 MiB, at least 64 | per summary build, admitting `bytes / 64` physical rows |
 | `host` | `MORAINE_HOST_MEMORY_BYTES` | unset | enables the pre-attach host check |
 | `host_headroom` | `MORAINE_HOST_HEADROOM_BYTES` | one quarter of the host value | native headroom in that check |
