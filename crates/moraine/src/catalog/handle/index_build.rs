@@ -555,11 +555,11 @@ impl Catalog {
             ));
         }
 
-        let this = self.applied();
-        let index = this
+        let applied = self.applied();
+        let index = applied
             .begin_staged_index(table, def, orders, maintenance, data_store.is_some())
             .await?;
-        let outcome = this
+        let outcome = applied
             .drive_staged_build(table, def, index, data_store, data_prefix, step)
             .await;
 
@@ -567,7 +567,7 @@ impl Catalog {
         // A cleanup that itself fails is logged, never substituted for the
         // failure that caused it.
         if outcome.is_err()
-            && let Err(cleanup) = this
+            && let Err(cleanup) = applied
                 .commit_table(table, TableRead::Definition, |tx| tx.drop_index(index))
                 .await
         {
@@ -580,7 +580,7 @@ impl Catalog {
         outcome?;
         // Another session may have finished the build in a commit that is
         // not durable yet.
-        this.settle_reads().await?;
+        applied.settle_reads().await?;
         Ok(index)
     }
 
@@ -601,7 +601,7 @@ impl Catalog {
         data_prefix: &str,
         step: Option<BuildStep>,
     ) -> Result<u64> {
-        let this = self.applied();
+        let applied = self.applied();
         let step = step.unwrap_or_default();
         if step.entries == 0 || step.bytes == 0 {
             return Err(Error::Constraint(
@@ -609,7 +609,7 @@ impl Catalog {
             ));
         }
 
-        let snapshot = reporting_phase("repair-snapshot", this.index_head()).await?;
+        let snapshot = reporting_phase("repair-snapshot", applied.index_head()).await?;
         let pending: Vec<_> = snapshot
             .indexes
             .values()
@@ -639,7 +639,7 @@ impl Catalog {
             };
             reporting_phase(
                 "index-repair",
-                this.drive_staged_build(
+                applied.drive_staged_build(
                     index.table_id,
                     &def,
                     index.id,
@@ -651,7 +651,7 @@ impl Catalog {
             .await?;
             repaired = repaired.saturating_add(1);
         }
-        this.settle_reads().await?;
+        applied.settle_reads().await?;
         Ok(repaired)
     }
 

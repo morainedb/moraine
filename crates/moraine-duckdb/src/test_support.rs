@@ -123,7 +123,6 @@ pub(crate) fn attach_with_storage_timeout(
             ptr::null(),
             0,
             milliseconds,
-            false,
             None,
             ptr::null_mut(),
             &raw mut handle,

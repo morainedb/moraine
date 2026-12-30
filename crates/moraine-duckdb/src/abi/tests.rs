@@ -3141,7 +3141,6 @@ fn an_attach_against_storage_that_answers_nothing_fails_within_its_timeout() {
             ptr::null(),
             0,
             300,
-            false,
             None,
             ptr::null_mut(),
             &raw mut handle,

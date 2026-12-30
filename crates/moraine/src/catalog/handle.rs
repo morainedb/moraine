@@ -43,7 +43,7 @@ use object_store::ObjectStore;
 pub use row_location::{
     ExcludedPositions, LocatedDeletion, LocatedRowScan, RowSummaryProgress, RowSummaryPublish,
 };
-use slatedb::{CloseReason, Db, DbReader, DbStatus, DbTransaction, IsolationLevel};
+use slatedb::{CloseReason, Db, DbReader, DbStatus, IsolationLevel};
 use tokio::sync::watch;
 use tracing::{info, warn};
 
@@ -309,13 +309,6 @@ pub struct CatalogOptions {
     /// sees a later commit, however long the catalog stays open. Refused by
     /// [`Catalog::open`], which is a writer.
     pub checkpoint: Option<String>,
-    /// Whether reads on the writer's handle observe only durable commits,
-    /// which includes every acknowledged one. By default a read observes a
-    /// commit as soon as it is applied in memory, and what it read is gone
-    /// if the writer dies before the commit lands. A read waits only when no
-    /// snapshot of the durable state is held, as right after an open.
-    /// Defaults to `false`.
-    pub durable_reads: bool,
 }
 
 impl Default for CatalogOptions {
@@ -338,7 +331,6 @@ impl Default for CatalogOptions {
             data_path: None,
             reader_poll_interval: Duration::from_secs(10),
             checkpoint: None,
-            durable_reads: false,
         }
     }
 }
@@ -788,9 +780,9 @@ pub struct ReadOnlyCatalog {
     commits: Arc<commit::Coalescer>,
     // `None` on a read-only handle.
     writer_status: Option<watch::Receiver<DbStatus>>,
-    /// Reads observe every applied commit whatever
-    /// [`CatalogOptions::durable_reads`] says. Set on the view a mutator
-    /// works through, see [`Catalog::applied`].
+    /// Reads observe every applied commit rather than only the durable
+    /// ones. Set on the view a mutator works through, see
+    /// [`Catalog::applied`].
     applied_reads: bool,
 }
 
@@ -1255,7 +1247,7 @@ impl ReadOnlyCatalog {
             return Ok(ReadSession::Pinned(handle));
         }
         let session = match self.store.as_ref() {
-            Store::Writer { pacer, .. } if !self.applied_reads && pacer.durable_reads() => {
+            Store::Writer { pacer, .. } if !self.applied_reads => {
                 self.reads.note_read_transaction();
                 ReadSession::Pinned(crate::store::handle::OwnedReadHandle::Snapshot(
                     pacer.read_snapshot().await.map_err(Error::from)?,
@@ -1526,7 +1518,6 @@ impl Catalog {
         // The open already validated the stamp; commits below this floor
         // owe no format read.
         crate::catalog::folded_head::raise_format_floor(&folded_head, format);
-        pacer.set_durable_reads(options.durable_reads);
         let durability = commit::CommitDurability::Paced(Arc::clone(&pacer));
         Ok(Self {
             inner: ReadOnlyCatalog {
@@ -1678,9 +1669,9 @@ impl Catalog {
         committed
     }
 
-    /// Waits until everything applied so far is durable, unless reads
-    /// observe applied commits anyway: a mutator that commits without
-    /// waiting calls it last, so the caller's next read observes its work.
+    /// Waits until everything applied so far is durable: a mutator that
+    /// commits without waiting calls it last, so the caller's next read
+    /// observes its work.
     pub(crate) async fn settle_reads(&self) -> Result<()> {
         match self.store.as_ref() {
             Store::Writer { pacer, .. } => pacer.settle_reads().await.map_err(Error::from),
@@ -2158,7 +2149,10 @@ impl Catalog {
         Arc::clone(&self.store)
     }
 
-    pub(crate) fn begin_write_tx(&self) -> Result<DbTransaction> {
+    /// A raw store transaction on the writer, bypassing the commit pipeline;
+    /// every library write goes through the pipeline.
+    #[cfg(test)]
+    pub(crate) fn begin_write_tx(&self) -> Result<slatedb::DbTransaction> {
         self.writer()?
             .begin(IsolationLevel::Snapshot)
             .map_err(Error::from)
@@ -2181,7 +2175,7 @@ impl Catalog {
     /// for tests that stage bytes the verbs do not; the writer runs no
     /// flush timer, so a bare durability wait would never resolve.
     #[cfg(test)]
-    pub(crate) async fn commit_write_tx(&self, tx: DbTransaction) -> Result<()> {
+    pub(crate) async fn commit_write_tx(&self, tx: slatedb::DbTransaction) -> Result<()> {
         commit::commit_durable(
             tx,
             "test",

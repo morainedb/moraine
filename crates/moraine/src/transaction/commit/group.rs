@@ -727,6 +727,9 @@ impl Coalescer {
         ))
         .catch_unwind()
         .await;
+        if let Ok(submission) = &submission {
+            super::hold_landed(submission, &self.durability);
+        }
         // Visible and folded, or decided: the store admits the next batch
         // while this one awaits its flush, so the two may share it.
         drop(flight);

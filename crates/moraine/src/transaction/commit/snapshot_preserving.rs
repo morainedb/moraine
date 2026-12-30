@@ -251,6 +251,7 @@ async fn land_off_task(
         };
         let submission =
             submit_batch(session, heads, &writes, staged_bytes, landing.borrow()).await;
+        super::hold_landed(&submission, &durability);
         // Visible and folded, or decided: writers resume while this one
         // awaits its flush, so the two may share it.
         drop(hold);

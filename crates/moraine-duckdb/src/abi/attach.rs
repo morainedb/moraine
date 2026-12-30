@@ -741,9 +741,6 @@ fn flush_interval_option(flush_interval_ms: u64) -> Option<std::time::Duration> 
 /// and `u64::MAX` waits without bound. It covers the catalog, log, and
 /// data stores alike.
 ///
-/// `durable_reads` serves reads the newest state that is in object storage,
-/// rather than one that a crash can still take back.
-///
 /// Cancellable via `probe`/`probe_ctx`, exactly as the read entry points
 /// are. A cancelled attach returns [`codes::INTERRUPTED`], writes no
 /// handle, and leaves nothing attached; it may still have fenced a writer
@@ -763,7 +760,7 @@ fn flush_interval_option(flush_interval_ms: u64) -> Option<std::time::Duration> 
 /// valid [`MoraineS3Config`].
 /// `cache_size_bytes`, `cache_memory_bytes`, `cache_puts`,
 /// `cache_compaction_puts`, `flush_on_commit`, `reader_poll_interval_ms`,
-/// `host_threads`, `storage_timeout_ms`, and `durable_reads` are unconstrained.
+/// `host_threads`, and `storage_timeout_ms` are unconstrained.
 /// `probe`, if non-null, must be safe to call with `probe_ctx` from any thread.
 /// `out` must be a valid, writable `*mut *mut MoraineCatalogHandle`. `err`, if
 /// non-null, must be a valid, writable [`MoraineError`]. All for the duration
@@ -789,7 +786,6 @@ pub unsafe extern "C" fn moraine_attach_with_options(
     checkpoint: *const c_char,
     host_threads: u64,
     storage_timeout_ms: u64,
-    durable_reads: bool,
     probe: MoraineInterruptProbe,
     probe_ctx: *mut c_void,
     out: *mut *mut MoraineCatalogHandle,
@@ -852,7 +848,6 @@ pub unsafe extern "C" fn moraine_attach_with_options(
         options.flush_interval =
             flush_interval_option(flush_interval_ms).unwrap_or(options.flush_interval);
         options.flush_on_commit = flush_on_commit;
-        options.durable_reads = durable_reads;
         if reader_poll_interval_ms > 0 {
             options.reader_poll_interval =
                 std::time::Duration::from_millis(reader_poll_interval_ms);
@@ -974,7 +969,6 @@ pub unsafe extern "C" fn moraine_attach_with_wal_store(
             checkpoint,
             host_threads,
             0,
-            false,
             probe,
             probe_ctx,
             out,

@@ -106,12 +106,9 @@ async fn empty_durable_commit_completes_without_flush() {
 
 /// Opens a catalog whose second commit stays applied but not durable for
 /// two seconds, and returns it with that commit still in the air.
-async fn catalog_with_pending_commit(
-    durable_reads: bool,
-) -> (crate::Catalog, tokio::task::JoinHandle<()>) {
+async fn catalog_with_pending_commit() -> (crate::Catalog, tokio::task::JoinHandle<()>) {
     let options = crate::CatalogOptions {
         flush_interval: Duration::from_secs(20),
-        durable_reads,
         ..crate::CatalogOptions::default()
     };
     let catalog = crate::Catalog::open(Arc::new(InMemory::new()), options)
@@ -137,18 +134,11 @@ async fn sees(catalog: &crate::Catalog, name: &str) -> bool {
     scope.schema_by_name(name).await.unwrap().is_some()
 }
 
-/// The default: a read observes a commit before it is durable.
+/// A read is served the newest durable state at once, without the commit
+/// still in the air.
 #[tokio::test]
-async fn applied_reads_observe_a_pending_commit() {
-    let (catalog, pending) = catalog_with_pending_commit(false).await;
-    assert!(sees(&catalog, "pending").await);
-    pending.abort();
-}
-
-/// Durable reads are served the newest durable state at once.
-#[tokio::test]
-async fn durable_reads_skip_a_pending_commit_without_waiting() {
-    let (catalog, pending) = catalog_with_pending_commit(true).await;
+async fn a_read_skips_a_pending_commit_without_waiting() {
+    let (catalog, pending) = catalog_with_pending_commit().await;
     let started = std::time::Instant::now();
     assert!(!sees(&catalog, "pending").await);
     assert!(
@@ -166,7 +156,6 @@ async fn durable_reads_skip_a_pending_commit_without_waiting() {
 async fn a_refusal_waits_for_the_commit_that_caused_it() {
     let options = crate::CatalogOptions {
         flush_interval: Duration::from_secs(5),
-        durable_reads: true,
         ..crate::CatalogOptions::default()
     };
     let catalog = crate::Catalog::open(Arc::new(InMemory::new()), options)
@@ -213,7 +202,6 @@ async fn a_refusal_waits_for_the_commit_that_caused_it() {
 async fn a_waiting_read_flushes_what_a_cancelled_commit_left() {
     let db = manual_flush_store(Arc::new(InMemory::new())).await;
     let pacer = FlushPacer::new(db.clone(), Duration::from_millis(10));
-    pacer.set_durable_reads(true);
     let tx = db.begin(IsolationLevel::Snapshot).unwrap();
     tx.put(b"key", b"value").unwrap();
     drop(tx.commit().await.unwrap());

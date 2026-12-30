@@ -1523,9 +1523,6 @@ void moraine_error_free(char *message);
 // and `u64::MAX` waits without bound. It covers the catalog, log, and
 // data stores alike.
 //
-// `durable_reads` serves reads the newest state that is in object storage,
-// rather than one that a crash can still take back.
-//
 // Cancellable via `probe`/`probe_ctx`, exactly as the read entry points
 // are. A cancelled attach returns [`codes::INTERRUPTED`], writes no
 // handle, and leaves nothing attached; it may still have fenced a writer
@@ -1545,7 +1542,7 @@ void moraine_error_free(char *message);
 // valid [`MoraineS3Config`].
 // `cache_size_bytes`, `cache_memory_bytes`, `cache_puts`,
 // `cache_compaction_puts`, `flush_on_commit`, `reader_poll_interval_ms`,
-// `host_threads`, `storage_timeout_ms`, and `durable_reads` are unconstrained.
+// `host_threads`, and `storage_timeout_ms` are unconstrained.
 // `probe`, if non-null, must be safe to call with `probe_ctx` from any thread.
 // `out` must be a valid, writable `*mut *mut MoraineCatalogHandle`. `err`, if
 // non-null, must be a valid, writable [`MoraineError`]. All for the duration
@@ -1568,7 +1565,6 @@ int32_t moraine_attach_with_options(const char *path,
                                     const char *checkpoint,
                                     uint64_t host_threads,
                                     uint64_t storage_timeout_ms,
-                                    bool durable_reads,
                                     MoraineInterruptProbe probe,
                                     void *probe_ctx,
                                     struct MoraineCatalogHandle **out,

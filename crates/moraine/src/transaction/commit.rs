@@ -155,8 +155,26 @@ pub(crate) async fn commit_durable(
     durability: &CommitDurability,
 ) -> std::result::Result<Option<slatedb::WriteHandle>, slatedb::Error> {
     let handle = reporting_stalls(operation, staged, tx.commit()).await?;
+    if let (Some(_), CommitDurability::Paced(pacer)) = (&handle, durability) {
+        pacer.hold_landed();
+    }
     await_durable(handle.clone(), operation, staged, durability, 1).await?;
     Ok(handle)
+}
+
+/// Holds a snapshot of the batch `submission` landed, for a read to be
+/// served once it is durable. Called before the flight slot is released,
+/// so the snapshot is exactly this batch's.
+pub(crate) fn hold_landed(submission: &Result<Submission>, durability: &CommitDurability) {
+    if let (
+        Ok(Submission::Submitted(Submitted {
+            handle: Some(_), ..
+        })),
+        CommitDurability::Paced(pacer),
+    ) = (submission, durability)
+    {
+        pacer.hold_landed();
+    }
 }
 
 /// Waits for `handle`'s already-visible batch to reach object storage by
