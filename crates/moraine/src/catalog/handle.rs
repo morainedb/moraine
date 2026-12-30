@@ -107,7 +107,6 @@ pub(crate) enum Store {
     Writer {
         db: Db,
         pacer: Arc<commit::FlushPacer>,
-        counters: Arc<crate::cache::CacheCounters>,
     },
     /// A read-only reader following the manifest, shared into read sessions.
     Reader(Arc<DbReader>),
@@ -154,15 +153,12 @@ impl Store {
     /// transaction cannot begin.
     pub(crate) async fn begin_commit_session(&self) -> Result<CommitSession> {
         match self {
-            Self::Writer { db, counters, .. } => {
-                if counters.slatedb_unflushed_bytes() >= crate::memory::store_memory_budget()? {
-                    return Err(Error::Constraint("storage memory admission full; wait for the store to flush before retrying".into()));
-                }
-
-                Ok(CommitSession::direct(
-                    db.begin(IsolationLevel::Snapshot).map_err(Error::from)?,
-                ))
-            }
+            // A full store is not refused here: SlateDB holds the write until
+            // its memory is flushed. The gauge it reports moves only when it
+            // is written to, so refusing on it would outlast the flush.
+            Self::Writer { db, .. } => Ok(CommitSession::direct(
+                db.begin(IsolationLevel::Snapshot).map_err(Error::from)?,
+            )),
             Self::Committer { scopes, .. } => {
                 Ok(CommitSession::committer(Box::pin(scopes.acquire()).await?))
             }
@@ -1509,11 +1505,7 @@ impl Catalog {
                 pinned: None,
                 reader_scopes: None,
                 writer_status: Some(db.subscribe()),
-                store: Arc::new(Store::Writer {
-                    db,
-                    pacer,
-                    counters: Arc::clone(&cache),
-                }),
+                store: Arc::new(Store::Writer { db, pacer }),
                 location: Arc::new(StoreLocation {
                     path: options.path,
                     object_store: located,
