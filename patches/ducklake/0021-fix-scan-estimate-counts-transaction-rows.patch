@@ -1,0 +1,107 @@
+diff --git a/src/include/common/ducklake_data_file.hpp b/src/include/common/ducklake_data_file.hpp
+index 6ba536321..919ee6672 100644
+--- a/src/include/common/ducklake_data_file.hpp
++++ b/src/include/common/ducklake_data_file.hpp
+@@ -82,6 +82,11 @@ struct DuckLakeDataFile {
+ 	bool embedded_row_ids = false;
+ 	//! If the file was created by ducklake
+ 	bool created_by_ducklake = true;
++
++	//! The rows the file adds to its table, none for a flushed file, whose rows were inlined before
++	idx_t AddedRowCount() const {
++		return max_partial_file_snapshot.IsValid() ? 0 : row_count;
++	}
+ };
+ 
+ } // namespace duckdb
+diff --git a/src/include/storage/ducklake_table_entry.hpp b/src/include/storage/ducklake_table_entry.hpp
+index 7e01edb30..1e72bb3f2 100644
+--- a/src/include/storage/ducklake_table_entry.hpp
++++ b/src/include/storage/ducklake_table_entry.hpp
+@@ -141,6 +141,8 @@ public:
+ 	shared_ptr<DuckLakeTableStats> GetTableStats(DuckLakeTransaction &transaction);
+ 	idx_t GetNetDataFileRowCount(DuckLakeTransaction &transaction);
+ 	idx_t GetNetInlinedRowCount(DuckLakeTransaction &transaction, DuckLakeSnapshot snapshot);
++	//! The committed rows of the table at the snapshot of the transaction, invalid when not known
++	optional_idx GetRecordCount(DuckLakeTransaction &transaction);
+ 
+ 	//! Gets the top-level not-null fields
+ 	identifier_set_t GetNotNullFields() const;
+diff --git a/src/storage/ducklake_multi_file_list.cpp b/src/storage/ducklake_multi_file_list.cpp
+index 8f7dac620..259460e9a 100644
+--- a/src/storage/ducklake_multi_file_list.cpp
++++ b/src/storage/ducklake_multi_file_list.cpp
+@@ -449,11 +449,26 @@ idx_t DuckLakeMultiFileList::GetTotalFileCount() const {
+ }
+ 
+ unique_ptr<NodeStatistics> DuckLakeMultiFileList::GetCardinality(ClientContext &context) const {
+-	auto stats = read_info.table.GetTableStats(context);
+-	if (!stats || stats->record_count_unknown) {
++	if (!read_info.CanUseGlobalStats()) {
++		auto stats = read_info.table.GetTableStats(context);
++		if (!stats || stats->record_count_unknown) {
++			return nullptr;
++		}
++		return make_uniq<NodeStatistics>(stats->record_count);
++	}
++	auto &transaction = DuckLakeTransaction::Get(context, read_info.table.ParentCatalog());
++	auto record_count = read_info.table.GetRecordCount(transaction);
++	if (!record_count.IsValid()) {
+ 		return nullptr;
+ 	}
+-	return make_uniq<NodeStatistics>(stats->record_count);
++	idx_t cardinality = record_count.GetIndex();
++	for (auto &file : transaction_local_files) {
++		cardinality += file.AddedRowCount();
++	}
++	if (transaction_local_data) {
++		cardinality += transaction_local_data->Count();
++	}
++	return make_uniq<NodeStatistics>(cardinality);
+ }
+ 
+ DuckLakeTableEntry &DuckLakeMultiFileList::GetTable() {
+diff --git a/src/storage/ducklake_stats.cpp b/src/storage/ducklake_stats.cpp
+index a8c5259e8..d6e300a8e 100644
+--- a/src/storage/ducklake_stats.cpp
++++ b/src/storage/ducklake_stats.cpp
+@@ -375,10 +375,8 @@ void DuckLakeTableStats::MergeStats(FieldIndex col_id, const DuckLakeColumnStats
+ 
+ void DuckLakeTableStats::MergeFileStats(const DuckLakeDataFile &file,
+                                         const map<FieldIndex, DuckLakeColumnStats> &column_stats) {
+-	if (!file.max_partial_file_snapshot.IsValid()) {
+-		record_count += file.row_count;
+-		next_row_id += file.row_count;
+-	}
++	record_count += file.AddedRowCount();
++	next_row_id += file.AddedRowCount();
+ 	table_size_bytes += file.file_size_bytes;
+ 	for (auto &entry : column_stats) {
+ 		MergeStats(entry.first, entry.second);
+diff --git a/src/storage/ducklake_table_entry.cpp b/src/storage/ducklake_table_entry.cpp
+index db3e34e99..a5f8b0648 100644
+--- a/src/storage/ducklake_table_entry.cpp
++++ b/src/storage/ducklake_table_entry.cpp
+@@ -511,6 +511,22 @@ shared_ptr<DuckLakeTableStats> DuckLakeTableEntry::GetTableStats(DuckLakeTransac
+ 	return dl_catalog.GetTableStats(transaction, GetTableId());
+ }
+ 
++optional_idx DuckLakeTableEntry::GetRecordCount(DuckLakeTransaction &transaction) {
++	if (DuckLakeTransaction::IsTransactionLocal(GetTableId().index)) {
++		return 0;
++	}
++	// uncommitted rows and changes of the table entry invalidate the bounds of the stats, not the record count
++	auto stats = catalog.Cast<DuckLakeCatalog>().GetTableStats(transaction, GetTableId());
++	if (!stats) {
++		// a table without data has no stats
++		return 0;
++	}
++	if (stats->record_count_unknown) {
++		return optional_idx();
++	}
++	return stats->record_count;
++}
++
+ idx_t DuckLakeTableEntry::GetNetDataFileRowCount(DuckLakeTransaction &transaction) {
+ 	auto &metadata_manager = transaction.GetMetadataManager();
+ 	return metadata_manager.GetNetDataFileRowCount(GetTableId(), transaction.GetSnapshot());

@@ -90,6 +90,15 @@ revision. The build and wire-contract tests validate the resulting pair.
    the HTTP library in DuckDB 2.0.1 has no parking yet. Drop the patch with a
    DuckLake pin that has #2111.
 
+10. `0021-fix-scan-estimate-counts-transaction-rows.patch` estimates a scan
+    of a table its transaction has written to as the committed rows plus the
+    rows the transaction added, in files or inlined. Before it such a scan
+    reported no estimate, DuckDB planned it as a few rows, and a join against
+    the table built its hash table on the large side, which ran a join that
+    takes milliseconds on a clean snapshot out of memory. Upstream: DuckLake
+    commit 55fef2838 of December 9, 2026. Drop the patch with a DuckLake pin
+    that has it.
+
 The series is applied in one `git apply` invocation rather than one per file.
 
 The series is pinned to the explicit DuckLake revision paired with each

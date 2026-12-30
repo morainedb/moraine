@@ -41,6 +41,7 @@ else()
             ${CMAKE_CURRENT_LIST_DIR}/0018-fix-read-a-table-at-an-unchanged-schema-version.patch
             ${CMAKE_CURRENT_LIST_DIR}/0019-fix-merge-cap-counts-rewriting-groups.patch
             ${CMAKE_CURRENT_LIST_DIR}/0020-fix-idle-rest-connections-hold-all-threads.patch
+            ${CMAKE_CURRENT_LIST_DIR}/0021-fix-scan-estimate-counts-transaction-rows.patch
     )
     FetchContent_GetProperties(moraine_patched_ducklake)
     if(NOT moraine_patched_ducklake_POPULATED)
