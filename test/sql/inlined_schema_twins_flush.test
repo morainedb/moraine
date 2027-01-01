@@ -1,0 +1,81 @@
+# name: test/sql/inlined_schema_twins_flush.test
+# group: [moraine]
+#
+# Flushing several inlined versions whose columns are identical leaves the
+# table readable, in the same attach and after reattaching.
+#
+# Each add-and-drop of a column mints a schema version with the same columns
+# as the one before it, so the flush deregisters twin versions in one commit.
+#
+# Needs the built extension, which `cargo xtask e2e` supplies.
+
+require-env MORAINE_DUCKDB_EXT
+
+require-env MORAINE_EXTENSION_DIR
+
+statement ok
+SET extension_directory='{MORAINE_EXTENSION_DIR}';
+
+statement ok
+LOAD parquet;
+
+statement ok
+LOAD '{MORAINE_DUCKDB_EXT}';
+
+statement ok
+ATTACH 'ducklake:moraine:{TEST_DIR}/twins-cat' AS lake (DATA_PATH '{TEST_DIR}/twins-data/');
+
+statement ok
+CREATE TABLE lake.t(i BIGINT);
+
+statement ok
+INSERT INTO lake.t VALUES (1);
+
+statement ok
+ALTER TABLE lake.t ADD COLUMN c BIGINT;
+
+statement ok
+ALTER TABLE lake.t DROP COLUMN c;
+
+statement ok
+INSERT INTO lake.t VALUES (2);
+
+statement ok
+ALTER TABLE lake.t ADD COLUMN c BIGINT;
+
+statement ok
+ALTER TABLE lake.t DROP COLUMN c;
+
+statement ok
+INSERT INTO lake.t VALUES (3);
+
+statement ok
+CALL ducklake_flush_inlined_data('lake');
+
+query I
+SELECT i FROM lake.t ORDER BY i;
+----
+1
+2
+3
+
+statement ok
+DETACH lake;
+
+statement ok
+ATTACH 'ducklake:moraine:{TEST_DIR}/twins-cat' AS lake (DATA_PATH '{TEST_DIR}/twins-data/');
+
+query I
+SELECT i FROM lake.t ORDER BY i;
+----
+1
+2
+3
+
+statement ok
+INSERT INTO lake.t VALUES (4);
+
+query I
+SELECT count(*) FROM lake.t;
+----
+4

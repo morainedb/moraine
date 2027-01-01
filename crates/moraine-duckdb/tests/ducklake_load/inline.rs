@@ -1332,6 +1332,45 @@ fn writing_under_a_deregistered_inlined_table_registers_it_again() {
 
 /// A version deregistered while its rows were still live is re-registered
 /// by the next read-write attach, so the next flush drains what was
+/// An attach repairs inlined schema references that resolve to no schema,
+/// as a flush of twin versions once left them, says so, and the table
+/// reads again.
+#[test]
+#[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
+fn attaching_repairs_inlined_schema_references_that_resolve_to_nothing() {
+    let dir = TempDir::new("inline-cycle");
+    let data_dir = TempDir::new("inline-cycle-data");
+    let store = dir.path();
+    let data_path = data_dir.path();
+
+    // Two versions with identical columns, both flushed and deregistered.
+    run_ducklake_sql(
+        store,
+        data_path,
+        "CREATE TABLE lake.main.t (i BIGINT);\nINSERT INTO lake.main.t VALUES (1);\n\
+         ALTER TABLE lake.main.t ADD COLUMN c BIGINT;\nALTER TABLE lake.main.t DROP COLUMN c;\n\
+         INSERT INTO lake.main.t VALUES (2);\nCALL ducklake_flush_inlined_data('lake');",
+    );
+    cross_reference_inline_schema_versions(store, 1, 1, 3);
+
+    let repair_log = csv_rows(&run_standalone_sql(
+        store,
+        "SELECT count(*) FROM duckdb_logs WHERE type = 'moraine' \
+         AND message LIKE '%repaired 2 inlined schema reference(s)%';",
+    ));
+    assert_eq!(
+        repair_log,
+        vec![vec!["1"]],
+        "the read-write attach reports what it repaired"
+    );
+    let rows = csv_rows(&run_ducklake_sql(
+        store,
+        data_path,
+        "SELECT i FROM lake.main.t ORDER BY i;",
+    ));
+    assert_eq!(rows, vec![vec!["1".to_string()], vec!["2".to_string()]]);
+}
+
 /// stranded under it. A read-only attach repairs nothing.
 #[test]
 #[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]

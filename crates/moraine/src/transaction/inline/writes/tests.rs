@@ -142,10 +142,11 @@ async fn re_registering_an_inline_table_at_a_dropped_version_clears_its_marker()
 }
 
 /// The collapse decision, over the record shapes a table can hold. A
-/// duplicate collapses; unique bytes, a record that is already a
-/// reference, and a record another reference resolves through do not.
+/// duplicate collapses onto the lowest version with its bytes; that
+/// version, unique bytes, a record that is already a reference, and a
+/// record another reference resolves through do not.
 #[test]
-fn a_schema_version_collapses_only_onto_an_unreferenced_twin() {
+fn a_schema_version_collapses_only_onto_its_lowest_unreferenced_twin() {
     fn bytes(arrow_schema: &[u8]) -> proto::InlineSchemaValue {
         proto::InlineSchemaValue {
             arrow_schema: arrow_schema.to_vec().into(),
@@ -159,8 +160,16 @@ fn a_schema_version_collapses_only_onto_an_unreferenced_twin() {
         }
     }
 
-    let twins = [(0, bytes(b"same")), (1, bytes(b"same"))];
-    assert_eq!(inline_schema_collapse_target(&twins, 0), Some(1));
+    let twins = [
+        (0, bytes(b"same")),
+        (1, bytes(b"same")),
+        (2, bytes(b"same")),
+    ];
+    assert_eq!(inline_schema_collapse_target(&twins, 1), Some(0));
+    assert_eq!(inline_schema_collapse_target(&twins, 2), Some(0));
+    // The lowest twin is what the others collapse onto, so it stays whole
+    // even when it is dropped against the same state as they are.
+    assert_eq!(inline_schema_collapse_target(&twins, 0), None);
 
     let distinct = [(0, bytes(b"first")), (1, bytes(b"second"))];
     assert_eq!(inline_schema_collapse_target(&distinct, 0), None);
@@ -173,6 +182,7 @@ fn a_schema_version_collapses_only_onto_an_unreferenced_twin() {
     // even though version 2 carries the same ones.
     let referenced = [(0, reference(1)), (1, bytes(b"same")), (2, bytes(b"same"))];
     assert_eq!(inline_schema_collapse_target(&referenced, 1), None);
+    assert_eq!(inline_schema_collapse_target(&referenced, 2), Some(1));
 
     assert_eq!(inline_schema_collapse_target(&twins, 9), None);
 }
@@ -190,7 +200,7 @@ async fn a_collapsing_deregistration_preserves_the_format_floor() {
             register_inline_schema(&catalog, table, schema_version, arrow_schema).await;
         }
 
-        drop_inline_schema(&catalog, table, 0).await;
+        drop_inline_schema(&catalog, table, 1).await;
 
         let tx = catalog.begin_write_tx().unwrap();
         let schemas = store_inline::scan_inline_schemas(ReadHandle::Tx(&tx), table.get())
@@ -202,7 +212,7 @@ async fn a_collapsing_deregistration_preserves_the_format_floor() {
             .map_or(commit::FORMAT_VERSION, |stamp| stamp.format_version);
         tx.rollback();
 
-        assert_eq!(schemas[0].1.same_as_version.is_some(), collapses);
+        assert_eq!(schemas[1].1.same_as_version.is_some(), collapses);
         assert_eq!(
             format,
             commit::MAX_FORMAT_VERSION,
@@ -221,7 +231,7 @@ async fn a_collapsed_version_still_resolves_to_its_bytes() {
         register_inline_schema(&catalog, table, schema_version, b"same").await;
     }
 
-    drop_inline_schema(&catalog, table, 0).await;
+    drop_inline_schema(&catalog, table, 1).await;
 
     let tx = catalog.begin_write_tx().unwrap();
     let schemas = store_inline::scan_inline_schemas(ReadHandle::Tx(&tx), table.get())
@@ -232,14 +242,197 @@ async fn a_collapsed_version_still_resolves_to_its_bytes() {
         .unwrap();
     tx.rollback();
 
-    assert_eq!(schemas[0].1.same_as_version, Some(1));
-    assert!(schemas[0].1.arrow_schema.is_empty());
+    assert_eq!(schemas[1].1.same_as_version, Some(0));
+    assert!(schemas[1].1.arrow_schema.is_empty());
     assert_eq!(
         resolved,
         vec![
             (0, bytes::Bytes::from_static(b"same")),
             (1, bytes::Bytes::from_static(b"same"))
         ]
+    );
+}
+
+/// Twin versions deregistered in one commit, each planned against the
+/// state before it as a flush plans them, all still resolve: the lowest
+/// keeps its bytes and the others reference it.
+#[tokio::test]
+async fn twin_versions_dropped_in_one_commit_all_resolve() {
+    let catalog = open().await;
+    let table = seed_bigint_table(&catalog).await;
+    // Each version holds a row, so registering the next leaves it listed
+    // and the drops below are the first.
+    for schema_version in [1, 3, 5, 7] {
+        catalog
+            .commit(async |tx| {
+                tx.register_inline_table(table, schema_version, b"same")
+                    .await?;
+                tx.inline_insert(
+                    table,
+                    &InlineChunk {
+                        schema_version,
+                        arrow_schema: b"same".to_vec(),
+                        arrow_body: b"chunk".to_vec(),
+                        row_count: 1,
+                    },
+                )
+                .await
+                .map(|_| ())
+            })
+            .await
+            .unwrap();
+    }
+
+    commit_writes(&catalog, async |attempt| {
+        let mut writes = Vec::new();
+        for schema_version in [1, 3, 5, 7] {
+            let mut own = Vec::new();
+            translate_inline_schema_drop(attempt.session, table.get(), schema_version, &mut own)
+                .await?;
+            writes.extend(own);
+        }
+        Ok(writes)
+    })
+    .await
+    .unwrap();
+
+    let tx = catalog.begin_write_tx().unwrap();
+    let schemas = store_inline::scan_inline_schemas(ReadHandle::Tx(&tx), table.get())
+        .await
+        .unwrap();
+    let resolved = store_inline::scan_inline_schemas_resolved(ReadHandle::Tx(&tx), table.get())
+        .await
+        .unwrap();
+    tx.rollback();
+
+    let references: Vec<_> = schemas
+        .iter()
+        .map(|(version, value)| (*version, value.same_as_version))
+        .collect();
+    assert_eq!(
+        references,
+        vec![(1, None), (3, Some(1)), (5, Some(1)), (7, Some(1))]
+    );
+    assert!(
+        resolved.iter().all(|(_, bytes)| bytes.as_ref() == b"same"),
+        "{resolved:?}"
+    );
+}
+
+/// References that resolve to no bytes are repaired: one reaching bytes
+/// through another reference is pointed at them, and a cycle among
+/// versions without rows is removed, so the table reads again.
+#[tokio::test]
+async fn the_repair_makes_every_schema_reference_resolve_in_one_hop() {
+    let catalog = open().await;
+    let table = seed_bigint_table(&catalog).await;
+    for schema_version in [1, 3, 5, 7, 9] {
+        register_inline_schema(&catalog, table, schema_version, b"same").await;
+    }
+    // As a flush once left them: 1 and 3 chose each other, 5 and 7 chose
+    // 1, and 9 stayed whole.
+    commit_writes(&catalog, async |_| {
+        let mut writes = Vec::new();
+        for (schema_version, target) in [(1, 3), (3, 1), (5, 1), (7, 1)] {
+            writes.push(inline_schema_drop_write(table.get(), schema_version));
+            writes.push(inline_schema_reference_write(
+                table.get(),
+                schema_version,
+                target,
+            ));
+        }
+        Ok(writes)
+    })
+    .await
+    .unwrap();
+    let tx = catalog.begin_write_tx().unwrap();
+    let broken = store_inline::scan_inline_schemas_resolved(ReadHandle::Tx(&tx), table.get()).await;
+    tx.rollback();
+    assert!(matches!(broken, Err(Error::Corruption(_))), "{broken:?}");
+
+    let repaired = catalog.repair_inline_schema_references().await.unwrap();
+
+    assert_eq!(
+        repaired,
+        vec![
+            (table.get(), 1),
+            (table.get(), 3),
+            (table.get(), 5),
+            (table.get(), 7)
+        ]
+    );
+    let tx = catalog.begin_write_tx().unwrap();
+    let resolved = store_inline::scan_inline_schemas_resolved(ReadHandle::Tx(&tx), table.get())
+        .await
+        .unwrap();
+    tx.rollback();
+    assert_eq!(resolved, vec![(9, bytes::Bytes::from_static(b"same"))]);
+    assert!(
+        catalog
+            .repair_inline_schema_references()
+            .await
+            .unwrap()
+            .is_empty(),
+        "a second pass finds nothing"
+    );
+}
+
+/// A reference that reaches bytes through another reference is rewritten
+/// to name those bytes directly, and a version that still holds rows under
+/// an unresolvable reference is left for the log rather than deleted.
+#[tokio::test]
+async fn the_repair_rewrites_a_chained_reference_and_keeps_a_version_with_rows() {
+    let catalog = open().await;
+    let table = seed_bigint_table(&catalog).await;
+    for schema_version in [1, 3, 5, 7] {
+        register_inline_schema(&catalog, table, schema_version, b"same").await;
+    }
+    catalog
+        .commit(async |tx| {
+            tx.inline_insert(
+                table,
+                &InlineChunk {
+                    schema_version: 7,
+                    arrow_schema: b"same".to_vec(),
+                    arrow_body: b"chunk".to_vec(),
+                    row_count: 1,
+                },
+            )
+            .await
+            .map(|_| ())
+        })
+        .await
+        .unwrap();
+    commit_writes(&catalog, async |_| {
+        Ok(vec![
+            // 3 reaches 1's bytes through 5, itself a reference.
+            inline_schema_drop_write(table.get(), 3),
+            inline_schema_reference_write(table.get(), 3, 5),
+            inline_schema_drop_write(table.get(), 5),
+            inline_schema_reference_write(table.get(), 5, 1),
+            // 7 names a version that was never registered, and holds rows.
+            inline_schema_drop_write(table.get(), 7),
+            inline_schema_reference_write(table.get(), 7, 11),
+        ])
+    })
+    .await
+    .unwrap();
+
+    let repaired = catalog.repair_inline_schema_references().await.unwrap();
+
+    assert_eq!(repaired, vec![(table.get(), 3)]);
+    let tx = catalog.begin_write_tx().unwrap();
+    let schemas = store_inline::scan_inline_schemas(ReadHandle::Tx(&tx), table.get())
+        .await
+        .unwrap();
+    tx.rollback();
+    let references: Vec<_> = schemas
+        .iter()
+        .map(|(version, value)| (*version, value.same_as_version))
+        .collect();
+    assert_eq!(
+        references,
+        vec![(1, None), (3, Some(1)), (5, Some(1)), (7, Some(11))]
     );
 }
 

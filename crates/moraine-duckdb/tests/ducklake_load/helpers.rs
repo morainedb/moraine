@@ -105,6 +105,18 @@ pub fn deregister_inline_table(dir: &Path, table_id: u64, schema_version: u64) {
     });
 }
 
+/// Points two deregistered versions' schema records at each other, as a
+/// flush of twin versions once left them.
+pub fn cross_reference_inline_schema_versions(dir: &Path, table_id: u64, first: u64, second: u64) {
+    with_catalog(dir, async |catalog| {
+        moraine::ffi_support::cross_reference_inline_schema_versions(
+            catalog, table_id, first, second,
+        )
+        .await
+        .expect("test setup: cross-reference the versions");
+    });
+}
+
 pub fn seed(dir: &Path, file_size_bytes: u64, footer_size: u64) {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()

@@ -716,6 +716,31 @@ void ReregisterStrandedInlinedTables(MoraineCatalogHandle *handle, duckdb::Attac
 	}
 }
 
+// Repairs inlined schema references that resolve to no schema, as a flush
+// of twin versions once left them; a table carrying one cannot be read.
+void RepairInlinedSchemaReferences(MoraineCatalogHandle *handle, duckdb::AttachedDatabase &db) noexcept {
+	uint64_t repaired = 0;
+	MoraineError err {};
+	// No interrupt probe: this runs on the attaching thread, before there
+	// is a query to interrupt it from.
+	auto code = moraine_inline_repair_schema_references(handle, &repaired, nullptr, nullptr, &err);
+	if (code != MORAINE_OK) {
+		// Reported, not thrown, as the re-registration above is.
+		std::string message = err.message != nullptr ? std::string(err.message) : "unknown error";
+		if (err.message != nullptr) {
+			moraine_error_free(err.message);
+		}
+		WriteMoraineLog(db.GetDatabase(), duckdb::LogLevel::LOG_WARNING,
+		                "could not repair inlined schema references: " + message);
+		return;
+	}
+	if (repaired > 0) {
+		WriteMoraineLog(db.GetDatabase(), duckdb::LogLevel::LOG_WARNING,
+		                "repaired " + std::to_string(repaired) +
+		                    " inlined schema reference(s) that resolved to no schema");
+	}
+}
+
 } // namespace
 
 MoraineCatalog::MoraineCatalog(duckdb::AttachedDatabase &db, duckdb::ClientContext &context,
@@ -742,6 +767,7 @@ MoraineCatalog::MoraineCatalog(duckdb::AttachedDatabase &db, duckdb::ClientConte
 		// database, not this one.
 		moraine_register_log_sink(handle_, WriteMoraineLogRecordToDatabase, &db.GetDatabase());
 		if (!db.IsReadOnly()) {
+			RepairInlinedSchemaReferences(handle_, db);
 			ReregisterStrandedInlinedTables(handle_, db);
 		}
 	} catch (...) {
