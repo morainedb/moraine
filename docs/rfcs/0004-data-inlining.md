@@ -220,12 +220,17 @@ listed and marked. The drop cascade removes the markers.
 Deregistered `schema` records live as long as their table. DuckLake mints a
 fresh inlined table whenever its cached list is empty, with columns
 unchanged, so the bytes repeat. A deregistration collapses its record to a
-`same_as_version` reference when another version of the same table carries
-identical bytes (`inline_schema_collapse_target`). Resolution is one hop
+`same_as_version` reference onto the lowest version of the same table that
+carries identical bytes (`inline_schema_collapse_target`); that version is
+left whole, so versions deregistered in one commit, each planned against
+the state before it, cannot reference each other. Resolution is one hop
 onto a version carrying bytes. A version that is already a reference, and a
 version another reference resolves through, are left whole. A reference
-naming a version with no bytes is corruption. The registration read walks
-keys only and decodes no schema.
+naming a version with no bytes is corruption on read; the attach-time
+repair (`repair_inline_schema_references`) points a reference that reaches
+bytes through other references at them, and removes one that reaches none
+when its version holds no row. The registration read walks keys only and
+decodes no schema.
 
 The `file_delete_table` marker answers the same caching for the delete
 table, which a flush empties without dropping.
@@ -291,6 +296,8 @@ raising the limit work: `ATTACH ... (DATA_INLINING_ROW_LIMIT n)`,
   tombstones as a chunk walk, and heals an incomplete directory.
 - A flushed inlined table deregisters but still binds, and a duplicate schema
   collapses to a reference.
+- Twin versions deregistered in one commit all resolve, and a store whose
+  references already cycle reads again after the repair.
 - Hard-deleting a data file drops the inlined deletions against it, and ending
   one keeps them.
 - The inlined deletion table exists from its first deletion until the drop.

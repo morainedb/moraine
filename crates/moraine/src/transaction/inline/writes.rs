@@ -464,7 +464,7 @@ pub(crate) fn inline_inline_delete_write(
 /// pre-flush registry keeps naming a version this drop removed; retaining
 /// the schema turns that from a failed bind into an empty scan, and the
 /// rows it wanted are in the file the flush wrote.
-pub(super) fn inline_schema_drop_write(table_id: u64, schema_version: u64) -> commit::StagedWrite {
+pub(crate) fn inline_schema_drop_write(table_id: u64, schema_version: u64) -> commit::StagedWrite {
     (
         Key::Inline(InlineKey::SchemaDropped {
             table_id,
@@ -477,7 +477,7 @@ pub(super) fn inline_schema_drop_write(table_id: u64, schema_version: u64) -> co
 
 /// Points one version's schema record at another version of the same
 /// table, whose bytes are identical.
-fn inline_schema_reference_write(
+pub(crate) fn inline_schema_reference_write(
     table_id: u64,
     schema_version: u64,
     same_as_version: u64,
@@ -496,9 +496,11 @@ fn inline_schema_reference_write(
 }
 
 /// The version whose bytes `schema_version`'s record can be replaced by a
-/// reference to, if any. Resolution is one hop onto a version carrying
-/// bytes, so a version that is already a reference and a version some
-/// other reference resolves through are both left whole.
+/// reference to, if any: the lowest version carrying the same bytes, so
+/// that two versions dropped against one state cannot choose each other.
+/// Resolution is one hop onto a version carrying bytes, so a version that
+/// is already a reference and a version some other reference resolves
+/// through are both left whole.
 pub(super) fn inline_schema_collapse_target(
     schemas: &[(u64, proto::InlineSchemaValue)],
     schema_version: u64,
@@ -516,12 +518,11 @@ pub(super) fn inline_schema_collapse_target(
 
     schemas
         .iter()
-        .find(|(version, value)| {
-            *version != schema_version
-                && value.same_as_version.is_none()
-                && value.arrow_schema == dropped.arrow_schema
+        .find(|(_, value)| {
+            value.same_as_version.is_none() && value.arrow_schema == dropped.arrow_schema
         })
         .map(|(version, _)| *version)
+        .filter(|version| *version != schema_version)
 }
 
 /// Deregisters `schema_version` and, when its columns duplicate another
@@ -546,6 +547,22 @@ pub(crate) async fn translate_inline_schema_drop(
         ));
     }
     Ok(())
+}
+
+/// Removes a version's schema record outright. Only for a reference that
+/// resolves to nothing: its bytes are gone, and the version holds no row.
+pub(crate) fn inline_schema_delete_write(
+    table_id: u64,
+    schema_version: u64,
+) -> commit::StagedWrite {
+    (
+        Key::Inline(InlineKey::Schema {
+            table_id,
+            schema_version,
+        })
+        .encode(),
+        None,
+    )
 }
 
 /// Clears a version's drop marker, so registering it again cannot leave

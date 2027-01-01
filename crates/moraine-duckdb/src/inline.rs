@@ -643,6 +643,53 @@ pub unsafe extern "C" fn moraine_inline_reregister_stranded(
     }
 }
 
+/// Repairs every inlined schema reference that resolves to no bytes,
+/// writing how many versions were rewritten or removed to `*out_repaired`.
+/// A reference that reaches bytes through another reference is pointed at
+/// them; one that reaches none is removed when its version holds no row.
+///
+/// # Safety
+///
+/// Same pointer contract as [`moraine_inline_scan_open`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn moraine_inline_repair_schema_references(
+    handle: *mut MoraineCatalogHandle,
+    out_repaired: *mut u64,
+    probe: MoraineInterruptProbe,
+    probe_ctx: *mut c_void,
+    err: *mut MoraineError,
+) -> i32 {
+    let attempt = || -> Result<u64, AbiError> {
+        // SAFETY: caller contract for `handle`.
+        let handle_ref = unsafe { borrow(handle, "handle") }?;
+        // SAFETY: `probe`/`probe_ctx` validity is this function's own
+        // safety contract.
+        let repaired = unsafe {
+            handle_ref.block_on_commit(
+                probe,
+                probe_ctx,
+                handle_ref
+                    .catalog
+                    .writer()?
+                    .repair_inline_schema_references(),
+            )
+        }?;
+        Ok(repaired.len() as u64)
+    };
+
+    // SAFETY: `err` validity is this function's own safety contract.
+    match unsafe { guard(err, attempt) } {
+        Ok(repaired) => {
+            if !out_repaired.is_null() {
+                // SAFETY: caller contract — non-null means writable.
+                unsafe { *out_repaired = repaired };
+            }
+            codes::OK
+        }
+        Err(code) => code,
+    }
+}
+
 /// One `(table_id, schema_version)` pair, as returned by
 /// [`moraine_inline_registered_tables`].
 #[repr(C)]

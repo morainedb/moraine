@@ -1,7 +1,7 @@
 //! Store census, maintenance status, reclamation, and compaction.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt,
     str::FromStr,
     sync::Arc,
@@ -10,7 +10,7 @@ use std::{
 
 use futures::{StreamExt, TryStreamExt, stream};
 use object_store::ObjectStore;
-use tracing::info;
+use tracing::{info, warn};
 
 use super::{Catalog, ReadOnlyCatalog};
 use crate::{
@@ -33,7 +33,13 @@ use crate::{
         read as store_read,
     },
     telemetry::milliseconds,
-    transaction::{commit, inline::writes::inline_schema_undrop_write, maintenance_status},
+    transaction::{
+        commit,
+        inline::writes::{
+            inline_schema_delete_write, inline_schema_reference_write, inline_schema_undrop_write,
+        },
+        maintenance_status,
+    },
 };
 
 /// Batches between two progress records of one dead-range sweep.
@@ -434,6 +440,82 @@ async fn stranded_inline_schemas(
     }
 
     Ok((stranded, scan))
+}
+
+/// The writes that make every inline schema reference resolve in one hop,
+/// with the versions they touch. A reference that reaches bytes through
+/// other references is pointed at them; one that reaches none is removed
+/// when its version holds no row, and logged when it does.
+async fn plan_inline_schema_reference_repairs(
+    handle: ReadHandle<'_>,
+) -> Result<(Vec<(u64, u64)>, Vec<commit::StagedWrite>)> {
+    let tables: BTreeSet<u64> = store_inline::scan_all_inline_schema_keys(handle)
+        .await?
+        .into_iter()
+        .map(|(table_id, _)| table_id)
+        .collect();
+
+    let mut repaired = Vec::new();
+    let mut writes = Vec::new();
+    for table_id in tables {
+        let schemas = store_inline::scan_inline_schemas(handle, table_id).await?;
+        let targets: HashMap<u64, Option<u64>> = schemas
+            .iter()
+            .map(|(version, value)| (*version, value.same_as_version))
+            .collect();
+        let mut live = None;
+
+        for (version, value) in &schemas {
+            let Some(target) = value.same_as_version else {
+                continue;
+            };
+            match resolve_inline_schema_reference(&targets, target) {
+                Some(canonical) if canonical == target => {}
+                Some(canonical) => {
+                    writes.push(inline_schema_reference_write(table_id, *version, canonical));
+                    repaired.push((table_id, *version));
+                }
+                None => {
+                    let live = match &live {
+                        Some(live) => live,
+                        None => live.insert(
+                            store_inline::scan_inline_live_schema_versions(handle, table_id)
+                                .await?,
+                        ),
+                    };
+                    if live.contains(version) {
+                        warn!(
+                            table_id,
+                            schema_version = version,
+                            "an inline schema version holds rows but its bytes are lost;                              its reference resolves to no schema"
+                        );
+                        continue;
+                    }
+                    writes.push(inline_schema_delete_write(table_id, *version));
+                    repaired.push((table_id, *version));
+                }
+            }
+        }
+    }
+
+    Ok((repaired, writes))
+}
+
+/// The version carrying bytes that `version` reaches by following
+/// references, or `None` for a cycle or a reference to a missing record.
+fn resolve_inline_schema_reference(
+    targets: &HashMap<u64, Option<u64>>,
+    version: u64,
+) -> Option<u64> {
+    let mut seen = HashSet::new();
+    let mut current = version;
+    while seen.insert(current) {
+        match targets.get(&current)? {
+            None => return Some(current),
+            Some(next) => current = *next,
+        }
+    }
+    None
 }
 
 impl ReadOnlyCatalog {
@@ -872,6 +954,50 @@ impl Catalog {
             "re-registered inlined schema versions that still held rows: {stranded:?}"
         );
         Ok(stranded)
+    }
+
+    /// Repairs inline schema references that resolve to no bytes: one that
+    /// reaches bytes through another reference is pointed at them directly,
+    /// and one that reaches none is removed when its version holds no row.
+    /// Returns the `(table_id, schema_version)` pairs rewritten or removed.
+    /// A version that holds rows under an unresolvable reference is left
+    /// in place and reported in the log, since its bytes are not recoverable.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Constraint`] if the catalog was opened read-only,
+    /// or a store error.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use moraine::{Catalog, CatalogOptions};
+    /// # use object_store::memory::InMemory;
+    /// # tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+    /// let catalog = Catalog::open(Arc::new(InMemory::new()), CatalogOptions::default()).await?;
+    /// assert!(catalog.repair_inline_schema_references().await?.is_empty());
+    /// # Ok::<(), moraine::Error>(()) }).unwrap();
+    /// ```
+    pub async fn repair_inline_schema_references(&self) -> Result<Vec<(u64, u64)>> {
+        self.writer()?;
+
+        let session = self.begin_read().await?;
+        let planned = plan_inline_schema_reference_repairs(session.handle()).await;
+        session.finish();
+        let (repaired, writes) = planned?;
+        if writes.is_empty() {
+            return Ok(repaired);
+        }
+
+        // Non-durable: the repair is idempotent, so a commit lost to a
+        // crash leaves records the next pass finds again.
+        self.commit_own_rows(writes).await?;
+        info!(
+            versions = repaired.len(),
+            "repaired inline schema references that resolved to no bytes: {repaired:?}"
+        );
+        Ok(repaired)
     }
 
     /// Merges each targeted subspace's sorted runs into one, reclaiming the

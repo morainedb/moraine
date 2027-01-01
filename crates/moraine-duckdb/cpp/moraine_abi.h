@@ -3410,6 +3410,20 @@ int32_t moraine_inline_reregister_stranded(struct MoraineCatalogHandle *handle,
                                            void *probe_ctx,
                                            struct MoraineError *err);
 
+// Repairs every inlined schema reference that resolves to no bytes,
+// writing how many versions were rewritten or removed to `*out_repaired`.
+// A reference that reaches bytes through another reference is pointed at
+// them; one that reaches none is removed when its version holds no row.
+//
+// # Safety
+//
+// Same pointer contract as [`moraine_inline_scan_open`].
+int32_t moraine_inline_repair_schema_references(struct MoraineCatalogHandle *handle,
+                                                uint64_t *out_repaired,
+                                                MoraineInterruptProbe probe,
+                                                void *probe_ctx,
+                                                struct MoraineError *err);
+
 // Dumps every `(table_id, schema_version)` with a recorded inline
 // schema, across every table: the `ducklake_inlined_data_tables`
 // projection.

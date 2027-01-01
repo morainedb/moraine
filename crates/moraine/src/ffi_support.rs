@@ -98,6 +98,41 @@ pub async fn deregister_inline_table_version(
     .await
 }
 
+/// Deregisters two versions and points their schema records at each
+/// other, as a flush of twin versions once left them. A test seam.
+///
+/// # Errors
+///
+/// Returns an error if the commit fails.
+#[doc(hidden)]
+pub async fn cross_reference_inline_schema_versions(
+    catalog: &crate::Catalog,
+    table_id: u64,
+    first: u64,
+    second: u64,
+) -> Result<()> {
+    use crate::transaction::{
+        commit,
+        inline::writes::{inline_schema_drop_write, inline_schema_reference_write},
+    };
+
+    commit::commit_snapshot_preserving(
+        &catalog.store(),
+        catalog.folded_head(),
+        &catalog.cache_counters(),
+        catalog.commits(),
+        async |_| {
+            Ok(vec![
+                inline_schema_drop_write(table_id, first),
+                inline_schema_reference_write(table_id, first, second),
+                inline_schema_drop_write(table_id, second),
+                inline_schema_reference_write(table_id, second, first),
+            ])
+        },
+    )
+    .await
+}
+
 // Re-exported so the ABI crate can name the record types its dumps convert
 // from.
 #[doc(hidden)]
