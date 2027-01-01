@@ -398,8 +398,20 @@ state and return once what they read and wrote is durable. A request refused
 over a commit not yet durable is answered once it is, so the retry's read
 observes that commit rather than losing to it again.
 
-Appends and reads keep their throughput; sessions updating the same table
-give up some, since each retry waits for the commit it lost to. SlateDB's
+A transaction that begins with an `INSERT`, `UPDATE`, `DELETE` or `MERGE`
+returning no rows also reads applied state. Planned against durable state it
+would lose to every commit in flight, and a session writing a table in a loop
+would lock the others out of it. Its own commit is acknowledged once durable,
+and everything it read precedes that commit. Until then what it read stays in
+the session: a statement that returns rows or writes elsewhere first waits for
+the transaction's snapshot to be durable, and so does a transaction that ends
+without a commit of its own. Its refusal is answered at once: the retry reads
+the commit it lost to, and a wait would start it level with that commit's
+author again. Two things an explicit transaction reports may still rest on a
+commit in flight: the row count of a write, and the error of one that failed.
+A transaction that begins with a read observes durable state throughout.
+
+Appends and reads keep their throughput. SlateDB's
 `Remote` read filter is evaluated per operation, so a session's view would
 move between its reads ([slatedb#2097]); the held snapshot is a fixed view.
 

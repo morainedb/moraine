@@ -104,6 +104,7 @@ set(EXTENSION_SOURCES
     ${CPP_DIR}/s3_secret.cpp
     ${CPP_DIR}/scan.cpp
     ${CPP_DIR}/transaction_manager.cpp
+    ${CPP_DIR}/applied_reads.cpp
 )
 
 build_static_extension(${TARGET_NAME} ${EXTENSION_SOURCES})

@@ -1032,6 +1032,30 @@ impl ReadOnlyCatalog {
         self.pinned.as_ref().map(|pinned| pinned.revision)
     }
 
+    /// Whether a commit is applied and not yet durable.
+    pub(crate) fn commit_pending(&self) -> Result<bool> {
+        match self.store.as_ref() {
+            Store::Writer { pacer, .. } => Ok(pacer.commit_pending()?),
+            Store::Reader(_) | Store::Committer { .. } => Ok(false),
+        }
+    }
+
+    /// Waits until the revision this pinned scope reads is durable, for a
+    /// bounded time if the caller is `refused` whatever comes of it.
+    pub(crate) async fn settle_scope(&self, refused: bool) -> Result<()> {
+        let (Store::Writer { pacer, .. }, Some(revision)) =
+            (self.store.as_ref(), self.pinned_revision())
+        else {
+            return Ok(());
+        };
+        if refused {
+            let wait = pacer.wait_durable(revision);
+            let _ = tokio::time::timeout(pacer.refusal_limit(), wait).await;
+            return Ok(());
+        }
+        Ok(pacer.wait_durable(revision).await?)
+    }
+
     /// The held view and a transaction-free read over the writer, on a
     /// warm read-write handle; `None` on a read-only handle or a cold
     /// writer. The view stands at head: this handle is the store's only
@@ -1654,15 +1678,19 @@ impl Catalog {
 
     /// Holds a refusal back until the commit that caused it is durable. The
     /// caller retries from a new read, and a read served durable state would
-    /// not observe that commit yet and lose to it again.
+    /// not observe that commit yet and lose to it again. A caller reading
+    /// applied state observes it already, and waiting would only hand the
+    /// next commit to the writer it lost to.
     async fn settle_refusal<T>(&self, committed: Result<T>) -> Result<T> {
-        if matches!(
-            committed,
-            Err(Error::CommitConflict(_)
-                | Error::AlreadyExists(_)
-                | Error::NotFound(_)
-                | Error::Constraint(_))
-        ) && let Store::Writer { pacer, .. } = self.store.as_ref()
+        if !self.applied_reads
+            && matches!(
+                committed,
+                Err(Error::CommitConflict(_)
+                    | Error::AlreadyExists(_)
+                    | Error::NotFound(_)
+                    | Error::Constraint(_))
+            )
+            && let Store::Writer { pacer, .. } = self.store.as_ref()
         {
             pacer.settle_refusal().await;
         }

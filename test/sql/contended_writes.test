@@ -1,0 +1,161 @@
+# name: test/sql/contended_writes.test
+# group: [moraine]
+#
+# Sessions writing one table in a loop, each losing commits to the others.
+#
+# A read is served only durable state. Were a writer planned against it too,
+# it would be one commit behind for as long as the other session's last
+# commit is on its way to storage, which for a session in a loop is always:
+# its commits would all be refused. So a transaction that begins with a write
+# reads applied state, and this file fails if a session is locked out.
+#
+# It also runs each way such a transaction may report what it read, which has
+# to wait for it to be durable: a wrong wait hangs or errors here.
+#
+# Skipped unless the packaged Moraine extension is named in the
+# environment; `cargo xtask e2e` supplies it.
+
+require-env MORAINE_DUCKDB_EXT
+
+require-env MORAINE_EXTENSION_DIR
+
+statement ok
+SET threads=1;
+
+statement ok
+SET extension_directory='{MORAINE_EXTENSION_DIR}';
+
+statement ok
+LOAD parquet;
+
+statement ok
+LOAD '{MORAINE_DUCKDB_EXT}';
+
+statement ok
+ATTACH 'ducklake:moraine:{TEST_DIR}/contended-store' AS lake (DATA_PATH '{TEST_DIR}/contended-data/');
+
+statement ok
+CREATE TABLE lake.main.t AS SELECT i::INTEGER AS id, 0::BIGINT AS n FROM range(100) r(i);
+
+statement ok
+CREATE TABLE seen(id INTEGER);
+
+# An update conflicts with an insert into its table, and is the slower of the
+# two: planned against durable state it lands about once in 400 attempts.
+concurrentloop session 0 2
+
+loop attempt 0 100
+
+onlyif session=0
+statement maybe
+INSERT INTO lake.main.t VALUES (1000, 0);
+----
+conflict
+
+onlyif session=1
+statement maybe
+UPDATE lake.main.t SET n = n + 1 WHERE id = 3;
+----
+conflict
+
+endloop
+
+endloop
+
+query I
+SELECT n >= 10 FROM lake.main.t WHERE id = 3;
+----
+true
+
+query I
+SELECT count(*) >= 50 FROM lake.main.t WHERE id = 1000;
+----
+true
+
+# The same with a prepared statement, which is bound under its EXECUTE.
+concurrentloop session 0 2
+
+onlyif session=1
+statement ok
+PREPARE bump AS UPDATE lake.main.t SET n = n + 1 WHERE id = $1;
+
+loop attempt 0 100
+
+onlyif session=0
+statement maybe
+INSERT INTO lake.main.t VALUES (1000, 0);
+----
+conflict
+
+onlyif session=1
+statement maybe
+EXECUTE bump(5);
+----
+conflict
+
+endloop
+
+endloop
+
+query I
+SELECT n >= 10 FROM lake.main.t WHERE id = 5;
+----
+true
+
+# While one session commits in a loop, the other reports what it read in
+# every other way: no row touched, a query after a write, a query prepared
+# before, a write to another database, a rollback.
+concurrentloop session 0 2
+
+loop attempt 0 30
+
+onlyif session=0
+statement maybe
+INSERT INTO lake.main.t VALUES (2000, 0);
+----
+conflict
+
+onlyif session=1
+statement ok
+UPDATE lake.main.t SET n = 0 WHERE id = -1;
+
+onlyif session=1
+statement ok
+INSERT INTO seen SELECT id FROM lake.main.t WHERE id = 3;
+
+onlyif session=1
+statement ok
+PREPARE q AS SELECT count(*) FROM lake.main.t WHERE id = 3;
+
+onlyif session=1
+statement ok
+BEGIN;
+
+onlyif session=1
+statement ok
+UPDATE lake.main.t SET n = -1 WHERE id = 4;
+
+onlyif session=1
+query I
+SELECT n FROM lake.main.t WHERE id = 4;
+----
+-1
+
+onlyif session=1
+query I
+EXECUTE q;
+----
+1
+
+onlyif session=1
+statement ok
+ROLLBACK;
+
+endloop
+
+endloop
+
+query II
+SELECT count(*), (SELECT n FROM lake.main.t WHERE id = 4) FROM seen;
+----
+30	0

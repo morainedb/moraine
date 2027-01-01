@@ -1715,8 +1715,13 @@ void MoraineMetadataManager::FlushChangesTyped(duckdb::DuckLakeTransaction &flus
 	}
 	MoraineCommitReceipt receipt {};
 	MoraineError error {};
+	auto &catalog_transaction = catalog.GetCatalogTransaction(context).transaction->Cast<MoraineTransaction>();
+	if (catalog_transaction.BeganWriting()) {
+		moraine_commit_request_read_applied(request.request);
+	}
 	auto code = moraine_commit_request_submit(catalog.Handle(), request.request, transaction_snapshot.snapshot_id,
 	                                          &receipt, moraine_shim_is_interrupted, &context, &error);
+	catalog_transaction.Answered(code != MORAINE_OK || receipt.has_snapshot);
 	if (code == MORAINE_COMMIT_OUTCOME_UNKNOWN) {
 		// The write may have landed: the files it names must survive rollback.
 		flush_transaction.SetFilesOwnedByClient();

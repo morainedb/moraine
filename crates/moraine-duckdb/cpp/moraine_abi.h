@@ -2495,6 +2495,38 @@ int32_t moraine_snapshot_scoped(struct MoraineCatalogHandle *handle,
                                 void *probe_ctx,
                                 struct MoraineError *err);
 
+// As [`moraine_snapshot_scoped`], reading commits that are not durable yet.
+// Serves a transaction that writes: its own commit is acknowledged only
+// once durable, and everything it read is durable then too. Whatever else
+// it reports waits for [`moraine_snapshot_settle`].
+//
+// # Safety
+// As [`moraine_snapshot_scoped`].
+int32_t moraine_snapshot_scoped_applied(struct MoraineCatalogHandle *handle,
+                                        struct MoraineSnapshotHandle **out,
+                                        MoraineInterruptProbe probe,
+                                        void *probe_ctx,
+                                        struct MoraineError *err);
+
+// Whether a commit is applied and not yet durable. False on a failure,
+// which the read that follows reports.
+//
+// # Safety
+// `handle` must be attached.
+bool moraine_commit_pending(struct MoraineCatalogHandle *handle);
+
+// Waits until the state `snapshot` reads is durable. `refused` bounds the
+// wait, for a caller that reports a failure either way.
+//
+// # Safety
+// `snapshot` must be live. `probe`, `probe_ctx` and `err` are as in
+// [`moraine_snapshot_scoped`].
+int32_t moraine_snapshot_settle(struct MoraineSnapshotHandle *snapshot,
+                                bool refused,
+                                MoraineInterruptProbe probe,
+                                void *probe_ctx,
+                                struct MoraineError *err);
+
 // Borrows the snapshot's pinned read surface, or returns null when
 // unavailable. Never detach the returned alias; freeing the snapshot releases
 // it.
@@ -2988,6 +3020,16 @@ int32_t moraine_commit_request_inline_table(struct MoraineCommitRequestHandle *r
                                             const uint8_t *arrow_schema,
                                             size_t arrow_schema_len,
                                             struct MoraineError *err);
+
+// Marks the request as coming from a transaction that read through
+// [`moraine_snapshot_scoped_applied`](crate::abi::moraine_snapshot_scoped_applied):
+// a refusal is then answered at once, since a retry reads the commit it
+// lost to.
+//
+// # Safety
+//
+// `request` must be a live request handle.
+void moraine_commit_request_read_applied(struct MoraineCommitRequestHandle *request);
 
 // Commits the request against `baseline`, the snapshot the client
 // validated its changes against, and writes the outcome to `*out`. The

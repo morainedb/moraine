@@ -8,7 +8,10 @@
 use std::{
     ffi::{c_char, c_void},
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use moraine::{
@@ -45,6 +48,9 @@ pub struct MoraineCell {
 /// A request under construction; opaque to C.
 pub struct MoraineCommitRequestHandle {
     operations: Mutex<Vec<RequestOperation>>,
+    /// The transaction behind the request read applied state, see
+    /// [`moraine_commit_request_read_applied`].
+    read_applied: AtomicBool,
 }
 
 impl MoraineCommitRequestHandle {
@@ -163,6 +169,7 @@ pub unsafe extern "C" fn moraine_commit_request_new(
         }
         Ok(Box::new(MoraineCommitRequestHandle {
             operations: Mutex::new(Vec::new()),
+            read_applied: AtomicBool::new(false),
         }))
     };
     // SAFETY: `err` validity is this function's own safety contract.
@@ -371,6 +378,24 @@ unsafe fn copy_bytes(bytes: *const u8, len: usize, name: &str) -> Result<Vec<u8>
     Ok(unsafe { std::slice::from_raw_parts(bytes, len) }.to_vec())
 }
 
+/// Marks the request as coming from a transaction that read through
+/// [`moraine_snapshot_scoped_applied`](crate::abi::moraine_snapshot_scoped_applied):
+/// a refusal is then answered at once, since a retry reads the commit it
+/// lost to.
+///
+/// # Safety
+///
+/// `request` must be a live request handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn moraine_commit_request_read_applied(
+    request: *mut MoraineCommitRequestHandle,
+) {
+    // SAFETY: caller contract above.
+    if let Ok(request) = unsafe { borrow(request, "request") } {
+        request.read_applied.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Commits the request against `baseline`, the snapshot the client
 /// validated its changes against, and writes the outcome to `*out`. The
 /// request stays intact, so a caller re-validating at a newer snapshot can
@@ -415,7 +440,9 @@ pub unsafe extern "C" fn moraine_commit_request_submit(
         // SAFETY: caller contract for `handle`.
         let handle_ref = unsafe { borrow(handle, "handle") }?;
         // SAFETY: caller contract for `request`.
-        let operations = unsafe { borrow(request, "request") }?.operations()?.clone();
+        let request = unsafe { borrow(request, "request") }?;
+        let read_applied = request.read_applied.load(Ordering::Relaxed);
+        let operations = request.operations()?.clone();
         let request = CommitRequest {
             baseline: SnapshotId::new(baseline),
             operations,
@@ -427,7 +454,12 @@ pub unsafe extern "C" fn moraine_commit_request_submit(
         // safety contract.
         let receipt = unsafe {
             handle_ref.block_on_commit(probe, probe_ctx, async {
-                let writer = handle_ref.catalog.writer()?;
+                let mut writer = handle_ref.catalog.writer()?;
+                let applied;
+                if read_applied {
+                    applied = moraine::ffi_support::applied(writer);
+                    writer = &applied;
+                }
                 match files.store {
                     Some(store) => {
                         writer

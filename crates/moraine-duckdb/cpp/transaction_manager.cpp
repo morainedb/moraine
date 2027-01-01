@@ -2,6 +2,7 @@
 
 #include "duckdb/common/allocator.hpp"
 
+#include "applied_reads.hpp"
 #include "catalog.hpp"
 #include "fault.hpp"
 #include "metadata_manager.hpp"
@@ -36,10 +37,7 @@ bool MoraineTransaction::SnapshotStamp(uint64_t &snapshot_id, uint64_t &batch_se
 
 MoraineTransaction::~MoraineTransaction() {
 	// Release resources if normal transaction teardown did not.
-	if (snapshot_ != nullptr) {
-		moraine_snapshot_free(snapshot_);
-		snapshot_ = nullptr;
-	}
+	ReleaseSnapshot();
 	if (maintenance_.request != nullptr) {
 		moraine_commit_request_free(maintenance_.request);
 		maintenance_.request = nullptr;
@@ -87,7 +85,42 @@ void MoraineTransaction::ForEachSchema(const std::function<void(duckdb::SchemaCa
 	}
 }
 
+void MoraineTransaction::DrivenBy(duckdb::shared_ptr<AppliedReads> session, bool applied, bool writing) {
+	applied_ = applied;
+	began_writing_ = writing;
+	session->Add(*this);
+	session_ = std::move(session);
+}
+
+void MoraineTransaction::SettleCommit(duckdb::ClientContext &context) {
+	// A statement only prepared reports no data.
+	if (executed_) {
+		Settle(context);
+	}
+}
+
+void MoraineTransaction::Settle(duckdb::ClientContext &context) {
+	if (!Unsettled() || snapshot_ == nullptr) {
+		return;
+	}
+	MoraineError err {};
+	if (moraine_snapshot_settle(snapshot_, false, moraine_shim_is_interrupted, &context, &err) != MORAINE_OK) {
+		ThrowMoraineError(err);
+	}
+	applied_ = false;
+}
+
+void MoraineTransaction::SettleRollback() {
+	if (Unsettled() && snapshot_ != nullptr) {
+		moraine_snapshot_settle(snapshot_, true, nullptr, nullptr, nullptr);
+	}
+}
+
 void MoraineTransaction::ReleaseSnapshot() {
+	if (session_) {
+		session_->Remove(*this);
+		session_ = nullptr;
+	}
 	if (snapshot_ != nullptr) {
 		moraine_snapshot_free(snapshot_);
 		snapshot_ = nullptr;
@@ -107,7 +140,11 @@ MoraineTransactionManager::Create(duckdb::optional_ptr<duckdb::StorageExtensionI
 duckdb::Transaction &MoraineTransactionManager::StartTransaction(duckdb::ClientContext &context) {
 	MoraineSnapshotHandle *snapshot = nullptr;
 	MoraineError err {};
-	auto code = moraine_snapshot_scoped(catalog_.Handle(), &snapshot, moraine_shim_is_interrupted, &context, &err);
+	auto parent_state = context.registered_state->Get<ParentContextState>(ParentContextState::KEY);
+	auto parent = parent_state ? parent_state->parent.lock() : nullptr;
+	bool applied = parent && moraine_commit_pending(catalog_.Handle()) && AppliedReads::Allowed(*parent);
+	auto open = applied ? moraine_snapshot_scoped_applied : moraine_snapshot_scoped;
+	auto code = open(catalog_.Handle(), &snapshot, moraine_shim_is_interrupted, &context, &err);
 	// Drain diagnostics for read-only workloads too.
 	DrainMoraineLogs(context);
 	if (code != MORAINE_OK) {
@@ -116,6 +153,10 @@ duckdb::Transaction &MoraineTransactionManager::StartTransaction(duckdb::ClientC
 
 	auto transaction = duckdb::make_uniq<MoraineTransaction>(*this, context, snapshot, catalog_.Handle());
 	auto &transaction_ref = *transaction;
+	if (parent) {
+		transaction->DrivenBy(parent->registered_state->GetOrCreate<AppliedReads>(AppliedReads::KEY), applied,
+		                      AppliedReads::BeginsWriting(*parent));
+	}
 	std::lock_guard<std::mutex> guard(lock_);
 	active_transactions_.push_back(std::move(transaction));
 	return transaction_ref;
@@ -127,6 +168,12 @@ duckdb::ErrorData MoraineTransactionManager::CommitTransaction(duckdb::ClientCon
 	auto drain = [&context]() noexcept {
 		DrainMoraineLogs(context);
 	};
+	try {
+		transaction.Cast<MoraineTransaction>().SettleCommit(context);
+	} catch (std::exception &ex) {
+		RollbackTransaction(transaction);
+		return duckdb::ErrorData(ex);
+	}
 	// Release the catalog lock before blocking on commit I/O.
 	MoraineTransaction::PendingMaintenance maintenance;
 	uint64_t baseline = 0;
@@ -195,6 +242,7 @@ duckdb::ErrorData MoraineTransactionManager::CommitTransaction(duckdb::ClientCon
 }
 
 void MoraineTransactionManager::RollbackTransaction(duckdb::Transaction &transaction) {
+	transaction.Cast<MoraineTransaction>().SettleRollback();
 	MoraineTransaction::PendingMaintenance maintenance;
 	{
 		std::lock_guard<std::mutex> guard(lock_);
