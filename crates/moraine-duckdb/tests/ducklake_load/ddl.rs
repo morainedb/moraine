@@ -539,6 +539,62 @@ fn nested_columns_match_stock_ducklake(
     );
 }
 
+/// A transaction that drops a column and writes the same table commits, in
+/// either order, for rows in files and inlined rows alike.
+#[test]
+#[ignore = "needs the built DuckDB CLI and packaged Moraine extension"]
+fn a_dropped_column_commits_with_writes_to_its_table() {
+    for inlining in ["0", "1000"] {
+        let dir = TempDir::new("drop-and-write-store");
+        let data_dir = TempDir::new("drop-and-write-data");
+        let store = dir.path();
+        let data_path = data_dir.path();
+
+        run_ducklake_sql(
+            store,
+            data_path,
+            &format!(
+                "CALL lake.set_option('data_inlining_row_limit', {inlining});
+                 CREATE TABLE lake.main.t (a BIGINT, b BIGINT, c BIGINT);
+                 INSERT INTO lake.main.t VALUES (1, 10, 100), (2, 20, 200);
+                 BEGIN;
+                 ALTER TABLE lake.main.t DROP COLUMN b;
+                 INSERT INTO lake.main.t VALUES (3, 300);
+                 COMMIT;
+                 BEGIN;
+                 INSERT INTO lake.main.t VALUES (4, 400);
+                 ALTER TABLE lake.main.t ADD COLUMN d BIGINT;
+                 ALTER TABLE lake.main.t DROP COLUMN c;
+                 UPDATE lake.main.t SET d = 7 WHERE a = 1;
+                 COMMIT;"
+            ),
+        );
+        assert_eq!(
+            csv_rows(&run_ducklake_sql(
+                store,
+                data_path,
+                "SELECT a, coalesce(d, -1) AS d FROM lake.main.t ORDER BY a;",
+            )),
+            vec![
+                vec!["1", "7"],
+                vec!["2", "-1"],
+                vec!["3", "-1"],
+                vec!["4", "-1"],
+            ],
+            "with an inlining limit of {inlining}"
+        );
+        assert_eq!(
+            csv_rows(&run_ducklake_sql(
+                store,
+                data_path,
+                "SELECT count(*) FROM lake.main.t WHERE a >= 4;",
+            )),
+            vec![vec!["1"]],
+            "the kept column's bounds cover the rows written with the drop"
+        );
+    }
+}
+
 /// Column-level schema evolution through DuckLake's own `ALTER TABLE`:
 /// ADD / RENAME / DROP COLUMN. DuckLake expresses each as
 /// `ducklake_column` version transitions over the staged-write path,

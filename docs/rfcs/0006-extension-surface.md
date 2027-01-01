@@ -298,19 +298,21 @@ conflict check. DuckLake computes the statistics: the shim starts from
 computed, as
 [the commit protocol](0003-commit-protocol.md#typed-adapter-publication)
 requires, with DuckLake's own conventions: a string bound holding a NUL is
-unknown, a column the table has no statistics row for gains none, a column
-added to a table with rows carries its default's statistics, and a table a
-delete dropped files from sends no column bounds, which the core dropped with
-the file. A created or reshaped table that inlines rows registers its
-inlined-data table in the same commit, and the core deregisters the empty
-versions it supersedes, as DuckLake does; a commit that creates an inline
-table without another schema change advances the schema version, which keys
-DuckLake's catalog cache. Data files take their ids before delete files, then
-compaction outputs, in DuckLake's order. A conflict rethrows and rollback
-removes the files; an unknown outcome marks the files client-owned so
-rollback keeps them, reported in DuckLake's words; success records the
-committed snapshot id and applies the server-side commit to DuckLake's local
-state.
+unknown, a column the table has no statistics row for gains none, a column added
+to a table with rows carries its default's statistics, and a table a delete
+dropped files from sends no column bounds, which the core dropped with the file.
+Rows written before a column drop in the same transaction still carry that
+column's statistics, so the core leaves out the statistics of columns the
+request itself dropped; those of any other missing column are refused. A created
+or reshaped table that inlines rows registers its inlined-data table in the same
+commit, and the core deregisters the empty versions it supersedes, as DuckLake
+does; a commit that creates an inline table without another schema change
+advances the schema version, which keys DuckLake's catalog cache. Data files
+take their ids before delete files, then compaction outputs, in DuckLake's
+order. A conflict rethrows and rollback removes the files; an unknown outcome
+marks the files client-owned so rollback keeps them, reported in DuckLake's
+words; success records the committed snapshot id and applies the server-side
+commit to DuckLake's local state.
 
 ## Typed metadata adapter
 

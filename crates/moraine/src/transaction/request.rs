@@ -3,7 +3,7 @@
 //! and refused when a commit after the caller's baseline conflicts with it.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
 };
 
@@ -148,6 +148,8 @@ pub enum RequestOperation {
         column: ColumnRef,
         alteration: ColumnAlteration,
     },
+    /// Later operations may still carry statistics of the dropped column and
+    /// the fields beneath it; they are left out.
     DropColumn {
         table: ObjectRef<TableId>,
         column: ColumnRef,
@@ -503,6 +505,9 @@ struct Resolved {
     created: Vec<(Placeholder, CreatedId)>,
     by_placeholder: HashMap<Placeholder, usize>,
     registered_files: Vec<(TableId, DataFileId)>,
+    /// Columns the request dropped. Clients still send statistics for them,
+    /// since rows written before the drop carry their values.
+    dropped_columns: HashSet<(TableId, ColumnId)>,
 }
 
 impl Resolved {
@@ -813,8 +818,24 @@ async fn replay_table_shape(
             .await?;
         }
         Op::DropColumn { table, column } => {
-            tx.drop_column(resolved.table(*table)?, resolved.column(*column)?)
-                .await?;
+            let table = resolved.table(*table)?;
+            let column = resolved.column(*column)?;
+            let before = tx.columns_of(table).await?;
+            tx.drop_column(table, column).await?;
+
+            // A drop takes the fields beneath the column with it.
+            let live: HashSet<ColumnId> = tx
+                .columns_of(table)
+                .await?
+                .into_iter()
+                .map(|info| info.id)
+                .collect();
+            resolved.dropped_columns.extend(
+                before
+                    .into_iter()
+                    .filter(|info| !live.contains(&info.id))
+                    .map(|info| (table, info.id)),
+            );
         }
         Op::SetPartitioning { table, columns } => {
             let columns = columns
@@ -965,6 +986,8 @@ async fn replay_data(
                 None => None,
             };
             let table = resolved.table(*table)?;
+            file.column_stats
+                .retain(|stats| !resolved.dropped_columns.contains(&(table, stats.column_id)));
             let id = tx.register_data_file_mapped(table, file, mapping).await?;
             resolved.record(*placeholder, CreatedId::DataFile(id))?;
             resolved.registered_files.push((table, id));
@@ -1008,6 +1031,9 @@ async fn replay_data(
         } => {
             let table = resolved.table(*table)?;
             let column = resolved.column(*column)?;
+            if resolved.dropped_columns.contains(&(table, column)) {
+                return Ok(());
+            }
             let stats = rebased_column_stats(tx, table, column, stats, baseline.as_ref()).await?;
             tx.update_column_stats(table, column, stats).await?;
         }

@@ -2415,3 +2415,122 @@ async fn a_request_on_an_unmoved_schema_keeps_its_inline_versions() {
     assert_eq!(sealed, client_version);
     assert_eq!(schemas, vec![client_version]);
 }
+
+/// A request that drops a column and writes rows commits without the
+/// statistics it still carries for the column and the fields beneath it.
+#[tokio::test]
+async fn statistics_of_columns_the_request_drops_are_left_out() {
+    let catalog = open().await;
+    let (table, _) = seed_table(&catalog, "orders").await;
+    let found = std::sync::Mutex::new(None);
+    let baseline = catalog
+        .commit(async |tx| {
+            let parent = tx
+                .add_column(
+                    table,
+                    &ColumnDef {
+                        name: "s".into(),
+                        column_type: "struct".into(),
+                        nulls_allowed: true,
+                        children: vec![column("x")],
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            *found.lock().unwrap() = Some((parent, tx.columns_of(table).await?));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (parent, columns) = found.into_inner().unwrap().unwrap();
+    let kept = columns.iter().find(|info| info.name == "a").unwrap().id;
+    let field = columns.iter().find(|info| info.name == "x").unwrap().id;
+
+    let mut file = parquet("orders-1.parquet");
+    file.column_stats = [kept, field]
+        .map(|column_id| crate::catalog::FileColumnStats {
+            column_id,
+            column_size_bytes: 10,
+            value_count: Some(10),
+            null_count: Some(0),
+            min_value: Some("1".to_string()),
+            max_value: Some("9".to_string()),
+            contains_nan: None,
+            extra_stats: None,
+            min_is_exact: None,
+            max_is_exact: None,
+            variant_stats: Vec::new(),
+        })
+        .to_vec();
+    let update = |column| RequestOperation::UpdateColumnStats {
+        table: ObjectRef::Existing(table),
+        column: ColumnRef::Existing(column),
+        stats: ColumnStats {
+            min_value: Some("1".into()),
+            max_value: Some("9".into()),
+            ..ColumnStats::default()
+        },
+        baseline: None,
+    };
+    catalog
+        .commit_request(&CommitRequest {
+            baseline,
+            operations: vec![
+                RequestOperation::DropColumn {
+                    table: ObjectRef::Existing(table),
+                    column: ColumnRef::Existing(parent),
+                },
+                RequestOperation::RegisterDataFile {
+                    placeholder: Placeholder::new(1),
+                    table: ObjectRef::Existing(table),
+                    file,
+                    mapping: None,
+                    column_refs: Vec::new(),
+                },
+                update(kept),
+                update(field),
+            ],
+        })
+        .await
+        .unwrap();
+
+    let mut stats = crate::ffi_support::metadata_cursor::MetadataCursor::open(
+        &catalog,
+        crate::ffi_support::TableKind::FileColumnStats,
+        Some(table.get()),
+        None,
+    )
+    .await
+    .unwrap();
+    let records = stats.file_column_stats().await.unwrap().records;
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].column_id, kept.get());
+    catalog
+        .commit(async |tx| {
+            assert!(tx.column_stats(table, kept).await?.is_some());
+            assert!(tx.column_stats(table, field).await?.is_none());
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+/// Statistics of a column that neither exists nor was dropped by the
+/// request are still refused.
+#[tokio::test]
+async fn statistics_of_an_unknown_column_are_refused() {
+    let catalog = open().await;
+    let (table, baseline) = seed_table(&catalog, "orders").await;
+    let refused = catalog
+        .commit_request(&CommitRequest {
+            baseline,
+            operations: vec![RequestOperation::UpdateColumnStats {
+                table: ObjectRef::Existing(table),
+                column: ColumnRef::Existing(ColumnId::new(99)),
+                stats: ColumnStats::default(),
+                baseline: None,
+            }],
+        })
+        .await;
+    assert!(matches!(refused, Err(Error::NotFound(_))), "{refused:?}");
+}
