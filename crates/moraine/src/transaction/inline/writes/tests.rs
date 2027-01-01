@@ -436,6 +436,50 @@ async fn the_repair_rewrites_a_chained_reference_and_keeps_a_version_with_rows()
     );
 }
 
+/// A commit whose schema writes would leave a reference naming a version
+/// without bytes is refused before it lands, over the records the store
+/// already holds.
+#[tokio::test]
+async fn a_commit_leaving_an_unresolvable_schema_reference_is_refused() {
+    let catalog = open().await;
+    let table = seed_bigint_table(&catalog).await;
+    for schema_version in [1, 3] {
+        register_inline_schema(&catalog, table, schema_version, b"same").await;
+    }
+    let cycle = vec![
+        inline_schema_reference_write(table.get(), 1, 3),
+        inline_schema_reference_write(table.get(), 3, 1),
+    ];
+    let chained = vec![inline_schema_reference_write(table.get(), 5, 3)];
+    let sound = vec![
+        inline_schema_drop_write(table.get(), 3),
+        inline_schema_reference_write(table.get(), 3, 1),
+    ];
+
+    let tx = catalog.begin_write_tx().unwrap();
+    let session = CommitSession::direct(tx);
+    let refused = refuse_unresolvable_schema_references(&session, &cycle).await;
+    assert!(matches!(refused, Err(Error::Constraint(_))), "{refused:?}");
+    // Version 3 is whole in the store, so a new reference to it is sound,
+    // but not once this commit also collapses it.
+    refuse_unresolvable_schema_references(&session, &chained)
+        .await
+        .unwrap();
+    let both: Vec<_> = chained.iter().chain(&sound).cloned().collect();
+    assert!(
+        refuse_unresolvable_schema_references(&session, &both)
+            .await
+            .is_err()
+    );
+    refuse_unresolvable_schema_references(&session, &sound)
+        .await
+        .unwrap();
+    refuse_unresolvable_schema_references(&session, &[])
+        .await
+        .unwrap();
+    session.rollback();
+}
+
 /// Dropping `ducklake_inlined_delete_<t>` takes its records and the
 /// existence marker, so the name stops resolving; a flush empties a table
 /// that still exists.

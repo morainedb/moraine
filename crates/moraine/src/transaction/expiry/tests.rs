@@ -292,6 +292,69 @@ async fn maintenance_sweeps_inlined_records_of_a_table_the_catalog_forgot() {
     catalog.close().await.unwrap();
 }
 
+/// Expiring a dead table deregisters every version it had in one commit;
+/// twin versions among them all still resolve, so the sweep that follows
+/// and any attach between read the table's records without error.
+#[tokio::test]
+async fn expiring_a_dead_table_with_twin_versions_leaves_its_schemas_resolvable() {
+    let catalog = open().await;
+    let table = seed_bigint_table(&catalog).await;
+    let created = catalog.materialized().await.unwrap().current_snapshot().id;
+    let mut inserted = Vec::new();
+    for schema_version in [1, 3, 5] {
+        inserted.push(
+            catalog
+                .commit(async |tx| {
+                    tx.register_inline_table(table, schema_version, b"same")
+                        .await?;
+                    tx.inline_insert(
+                        table,
+                        &crate::catalog::InlineChunk {
+                            schema_version,
+                            arrow_schema: b"same".to_vec(),
+                            arrow_body: b"chunk".to_vec(),
+                            row_count: 1,
+                        },
+                    )
+                    .await
+                    .map(|_| ())
+                })
+                .await
+                .unwrap(),
+        );
+    }
+    catalog
+        .commit(async |tx| tx.drop_table(table).await)
+        .await
+        .unwrap();
+
+    let mut expired = vec![created];
+    expired.extend(inserted);
+    expire(&catalog, &expired).await.unwrap();
+
+    let tx = catalog.begin_write_tx().unwrap();
+    let schemas = store_inline::scan_inline_schemas(ReadHandle::Tx(&tx), table.get())
+        .await
+        .unwrap();
+    let resolved =
+        store_inline::scan_inline_schemas_resolved(ReadHandle::Tx(&tx), table.get()).await;
+    tx.rollback();
+    let references: Vec<_> = schemas
+        .iter()
+        .map(|(version, value)| (*version, value.same_as_version))
+        .collect();
+    assert_eq!(references, vec![(1, None), (3, Some(1)), (5, Some(1))]);
+    assert!(resolved.is_ok(), "{resolved:?}");
+    assert!(
+        catalog
+            .repair_inline_schema_references()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    catalog.close().await.unwrap();
+}
+
 /// A table ended but still recorded is reachable by a read below the drop,
 /// so its inlined rows stay until expiry takes the history.
 #[tokio::test]
