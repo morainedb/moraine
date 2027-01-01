@@ -1,6 +1,10 @@
 //! Pinned read surfaces owned by transaction snapshots.
 
-use std::{ffi::c_void, ptr};
+use std::{
+    ffi::c_void,
+    panic::{AssertUnwindSafe, catch_unwind},
+    ptr,
+};
 
 use super::guard;
 use crate::{
@@ -24,6 +28,82 @@ pub unsafe extern "C" fn moraine_snapshot_scoped(
     probe_ctx: *mut c_void,
     err: *mut MoraineError,
 ) -> i32 {
+    // SAFETY: this function's own contract.
+    unsafe { open_scoped(handle, out, false, probe, probe_ctx, err) }
+}
+
+/// As [`moraine_snapshot_scoped`], reading commits that are not durable yet.
+/// Serves a transaction that writes: its own commit is acknowledged only
+/// once durable, and everything it read is durable then too. Whatever else
+/// it reports waits for [`moraine_snapshot_settle`].
+///
+/// # Safety
+/// As [`moraine_snapshot_scoped`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn moraine_snapshot_scoped_applied(
+    handle: *mut MoraineCatalogHandle,
+    out: *mut *mut MoraineSnapshotHandle,
+    probe: MoraineInterruptProbe,
+    probe_ctx: *mut c_void,
+    err: *mut MoraineError,
+) -> i32 {
+    // SAFETY: this function's own contract.
+    unsafe { open_scoped(handle, out, true, probe, probe_ctx, err) }
+}
+
+/// Whether a commit is applied and not yet durable. False on a failure,
+/// which the read that follows reports.
+///
+/// # Safety
+/// `handle` must be attached.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn moraine_commit_pending(handle: *mut MoraineCatalogHandle) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: caller guarantees a live catalog handle.
+        let handle = unsafe { borrow(handle, "handle") }.ok()?;
+        moraine::ffi_support::commit_pending(handle.catalog.reads()).ok()
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or(false)
+}
+
+/// Waits until the state `snapshot` reads is durable. `refused` bounds the
+/// wait, for a caller that reports a failure either way.
+///
+/// # Safety
+/// `snapshot` must be live. `probe`, `probe_ctx` and `err` are as in
+/// [`moraine_snapshot_scoped`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn moraine_snapshot_settle(
+    snapshot: *mut MoraineSnapshotHandle,
+    refused: bool,
+    probe: MoraineInterruptProbe,
+    probe_ctx: *mut c_void,
+    err: *mut MoraineError,
+) -> i32 {
+    let attempt = || {
+        // SAFETY: caller guarantees a live snapshot.
+        let alias = &unsafe { borrow(snapshot, "snapshot") }?.read_alias;
+        let settle = moraine::ffi_support::settle_scope(alias.catalog.reads(), refused);
+        // SAFETY: caller supplies the cancellation callback's lifetime and thread
+        // safety.
+        unsafe { alias.block_on_cancellable(probe, probe_ctx, settle) }
+    };
+    // SAFETY: caller supplies writable error storage when non-null.
+    unsafe { guard(err, attempt) }.map_or_else(|code| code, |()| codes::OK)
+}
+
+/// # Safety
+/// As [`moraine_snapshot_scoped`].
+unsafe fn open_scoped(
+    handle: *mut MoraineCatalogHandle,
+    out: *mut *mut MoraineSnapshotHandle,
+    applied: bool,
+    probe: MoraineInterruptProbe,
+    probe_ctx: *mut c_void,
+    err: *mut MoraineError,
+) -> i32 {
     let attempt = || {
         if handle.is_null() || out.is_null() {
             return Err(AbiError::invalid_argument("null read scope argument"));
@@ -31,7 +111,12 @@ pub unsafe extern "C" fn moraine_snapshot_scoped(
         // SAFETY: caller guarantees a live catalog handle.
         let handle = unsafe { borrow(handle, "handle") }?;
         let open = async {
-            let scope = handle.catalog.reads().index_read_scope().await?;
+            let scope = if applied {
+                let writer = moraine::ffi_support::applied(handle.catalog.writer()?);
+                writer.index_read_scope().await?
+            } else {
+                handle.catalog.reads().index_read_scope().await?
+            };
             let snapshot = {
                 let head = moraine::ffi_support::head_stamp(scope.reads())
                     .await?

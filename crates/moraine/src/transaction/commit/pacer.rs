@@ -193,6 +193,11 @@ impl FlushPacer {
         Ok(current)
     }
 
+    /// Whether a commit is applied and not yet durable.
+    pub(crate) fn commit_pending(&self) -> Result<bool, slatedb::Error> {
+        Ok(self.db.snapshot()?.seq() > self.durable_seq())
+    }
+
     /// Waits until everything applied so far is durable.
     pub(crate) async fn settle_reads(&self) -> Result<(), slatedb::Error> {
         self.wait_durable(self.db.snapshot()?.seq()).await
@@ -202,8 +207,12 @@ impl FlushPacer {
     /// silent about a failure, since with storage stalled the refusal is
     /// still the answer.
     pub(crate) async fn settle_refusal(&self) {
-        let limit = Duration::from_secs(2) + self.spacing * 2;
-        let _ = tokio::time::timeout(limit, self.settle_reads()).await;
+        let _ = tokio::time::timeout(self.refusal_limit(), self.settle_reads()).await;
+    }
+
+    /// The longest an answer that is a failure already is held back.
+    pub(crate) fn refusal_limit(&self) -> Duration {
+        Duration::from_secs(2) + self.spacing * 2
     }
 
     /// The snapshot at exactly the durable sequence. An older one would
@@ -229,7 +238,7 @@ impl FlushPacer {
     /// Waits until every write up to `seq` is durable. The commits that
     /// wrote them flush; a read flushes only when none did for a while,
     /// since a cancelled commit leaves nobody to.
-    async fn wait_durable(&self, seq: u64) -> Result<(), slatedb::Error> {
+    pub(crate) async fn wait_durable(&self, seq: u64) -> Result<(), slatedb::Error> {
         let mut status = self.status.clone();
         let patience = (self.spacing * 2).max(Duration::from_millis(200));
         loop {

@@ -20,6 +20,7 @@
 
 namespace moraine_duckdb {
 
+class AppliedReads;
 class MoraineCatalog;
 
 // Schema catalog entries must outlive every reference returned within the transaction.
@@ -51,6 +52,44 @@ public:
 	// Releases the snapshot once, including during destructor cleanup.
 	void ReleaseSnapshot();
 
+	// Registers the transaction with the session driving it. `applied` says
+	// the snapshot reads commits that may not be durable yet, `writing` that
+	// the transaction began with a write.
+	void DrivenBy(duckdb::shared_ptr<AppliedReads> session, bool applied, bool writing);
+
+	// Waits, before a commit that submits nothing for it, until what the
+	// transaction reported is durable.
+	void SettleCommit(duckdb::ClientContext &context);
+
+	// A statement that may have read from the snapshot is about to run.
+	void Executes() {
+		executed_ = true;
+	}
+
+	// Whether the transaction began with a write, so that a retry of it reads
+	// applied state.
+	bool BeganWriting() const {
+		return began_writing_;
+	}
+
+	// Records the answer to a submitted commit: a refusal, or one that minted
+	// a snapshot, which is durable and with it everything the transaction
+	// read.
+	void Answered(bool vouched) {
+		vouched_ = vouched;
+	}
+
+	bool Unsettled() const {
+		return applied_ && !vouched_;
+	}
+
+	// Waits until what the snapshot read is durable. Throws if interrupted.
+	void Settle(duckdb::ClientContext &context);
+
+	// As `Settle`, for a rollback: it reports a failure anyway, has no
+	// context to be interrupted through, and waits only briefly.
+	void SettleRollback();
+
 	// Resolves the pinned store stamp once; false if absent or released.
 	bool SnapshotStamp(uint64_t &snapshot_id, uint64_t &batch_seq);
 
@@ -73,6 +112,11 @@ public:
 private:
 	MoraineSnapshotHandle *snapshot_;
 	MoraineCatalogHandle *catalog_handle_;
+	duckdb::shared_ptr<AppliedReads> session_;
+	bool applied_ = false;
+	bool executed_ = false;
+	bool began_writing_ = false;
+	bool vouched_ = false;
 	bool schemas_loaded_ = false;
 	bool stamp_resolved_ = false;
 	bool stamp_present_ = false;

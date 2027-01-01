@@ -124,6 +124,31 @@ pub async fn head_stamp(catalog: &ReadOnlyCatalog) -> Result<Option<HeadValue>> 
     head
 }
 
+/// This catalog with reads that observe commits still on their way to
+/// object storage, for a transaction that writes. Its own commit is
+/// acknowledged only once durable, and everything it read is durable then
+/// too; whatever it reports before that, it reports after
+/// [`settle_scope`].
+#[doc(hidden)]
+#[must_use]
+pub fn applied(catalog: &crate::Catalog) -> crate::Catalog {
+    catalog.applied()
+}
+
+/// Whether a commit is applied and not yet durable, so that an
+/// [`applied`] read would differ from an ordinary one.
+#[doc(hidden)]
+pub fn commit_pending(catalog: &ReadOnlyCatalog) -> Result<bool> {
+    catalog.commit_pending()
+}
+
+/// Waits until the state `scope` reads is durable. `refused` bounds the
+/// wait, for a caller that reports a failure either way.
+#[doc(hidden)]
+pub async fn settle_scope(scope: &ReadOnlyCatalog, refused: bool) -> Result<()> {
+    scope.settle_scope(refused).await
+}
+
 /// The store state `view` stands at, as [`head_stamp`] reports it: the
 /// stamp a transaction holding `view` compares held rows against without
 /// asking the store again.

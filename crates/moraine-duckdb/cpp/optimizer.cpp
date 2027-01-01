@@ -24,6 +24,7 @@
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 
+#include "applied_reads.hpp"
 #include "catalog.hpp"
 #include "delete_positions.hpp"
 #include "index_cache.hpp"
@@ -959,6 +960,7 @@ public:
 	}
 
 	static void PreOptimize(duckdb::OptimizerExtensionInput &input, duckdb::unique_ptr<duckdb::LogicalOperator> &plan) {
+		AppliedReads::BeforeExecution(input.context, *plan);
 		ReplaceEmptyIndexReads(input.context, plan);
 		ExposeTuplePredicates(input.context, *plan);
 	}

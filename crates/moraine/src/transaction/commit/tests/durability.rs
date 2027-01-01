@@ -212,3 +212,57 @@ async fn a_waiting_read_flushes_what_a_cancelled_commit_left() {
     assert!(db.status().durable_seq >= snapshot.seq());
     db.close().await.unwrap();
 }
+
+/// A writer that reads applied state observes the pending commit, and
+/// settling its scope waits for exactly that commit.
+#[tokio::test]
+async fn an_applied_scope_settles_once_what_it_read_is_durable() {
+    let (catalog, pending) = catalog_with_pending_commit().await;
+    assert!(crate::ffi_support::commit_pending(&catalog).unwrap());
+    let durable = catalog.index_read_scope().await.unwrap();
+    let applied = crate::ffi_support::applied(&catalog)
+        .index_read_scope()
+        .await
+        .unwrap();
+    let view = applied.reads().read_scope().await.unwrap();
+    assert!(view.schema_by_name("pending").await.unwrap().is_some());
+
+    let started = std::time::Instant::now();
+    crate::ffi_support::settle_scope(durable.reads(), false)
+        .await
+        .unwrap();
+    assert!(started.elapsed() < Duration::from_millis(100));
+    assert!(!sees(&catalog, "pending").await, "still in the air");
+
+    crate::ffi_support::settle_scope(applied.reads(), false)
+        .await
+        .unwrap();
+    assert!(sees(&catalog, "pending").await, "settled, so durable");
+    pending.await.unwrap();
+}
+
+/// A request from a transaction that reads applied state is refused at once:
+/// its retry observes the commit it lost to, durable or not.
+#[tokio::test]
+async fn a_refusal_over_applied_state_does_not_wait() {
+    let (catalog, pending) = catalog_with_pending_commit().await;
+    let baseline = catalog.read_scope().await.unwrap().current_snapshot().id;
+    let request = crate::CommitRequest {
+        baseline,
+        operations: vec![crate::RequestOperation::CreateSchema {
+            placeholder: crate::Placeholder::new(0),
+            name: "pending".into(),
+            identity: None,
+            parent: None,
+        }],
+    };
+    let writer = crate::ffi_support::applied(&catalog);
+    let refused = writer.commit_request(&request).await;
+    assert!(refused.is_err(), "{refused:?}");
+    assert!(
+        !sees(&catalog, "pending").await,
+        "answered before the commit it lost to is durable"
+    );
+    assert!(sees(&writer, "pending").await, "a retry observes it");
+    pending.await.unwrap();
+}
