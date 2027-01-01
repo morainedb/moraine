@@ -3,7 +3,7 @@
 
 pub(crate) mod pruning;
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt, stream};
@@ -563,6 +563,64 @@ pub(crate) fn inline_schema_delete_write(
         .encode(),
         None,
     )
+}
+
+/// Refuses `writes` if, applied over the store's schema records, any
+/// `same_as_version` reference would name a version carrying no bytes.
+/// Only tables whose schema records `writes` touch are read.
+pub(crate) async fn refuse_unresolvable_schema_references(
+    db_tx: &CommitSession,
+    writes: &[commit::StagedWrite],
+) -> Result<()> {
+    let mut staged: BTreeMap<u64, BTreeMap<u64, Option<proto::InlineSchemaValue>>> =
+        BTreeMap::new();
+    for (key, value) in writes {
+        if let Key::Inline(InlineKey::Schema {
+            table_id,
+            schema_version,
+        }) = Key::decode(key)?
+        {
+            let value = value
+                .as_ref()
+                .map(|bytes| value::decode_owned(Bytes::copy_from_slice(bytes)))
+                .transpose()?;
+            staged
+                .entry(table_id)
+                .or_default()
+                .insert(schema_version, value);
+        }
+    }
+
+    for (table_id, staged) in staged {
+        let mut records: BTreeMap<u64, proto::InlineSchemaValue> =
+            store_inline::scan_inline_schemas(db_tx.handle(), table_id)
+                .await?
+                .into_iter()
+                .collect();
+        for (schema_version, value) in staged {
+            match value {
+                Some(value) => records.insert(schema_version, value),
+                None => records.remove(&schema_version),
+            };
+        }
+
+        for (schema_version, value) in &records {
+            let Some(target) = value.same_as_version else {
+                continue;
+            };
+            if records
+                .get(&target)
+                .is_none_or(|value| value.same_as_version.is_some())
+            {
+                return Err(Error::Constraint(format!(
+                    "refusing a commit that would leave inline schema {table_id}/{schema_version} \
+                     referencing version {target}, which would carry no schema of its own"
+                )));
+            }
+        }
+    }
+
+    Ok(())
 }
 
 /// Clears a version's drop marker, so registering it again cannot leave

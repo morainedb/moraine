@@ -127,6 +127,8 @@ pub(crate) async fn plan_expiry(
     expiry.expire_inline_rows(&dead_tables, &survivors).await?;
     expiry.prune_inlined_deletions().await?;
 
+    writes::refuse_unresolvable_schema_references(attempt.session, &expiry.writes).await?;
+
     Ok((expiry.writes, expiry.report))
 }
 
