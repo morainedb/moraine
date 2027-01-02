@@ -226,7 +226,9 @@ left whole, so versions deregistered in one commit, each planned against
 the state before it, cannot reference each other. Resolution is one hop
 onto a version carrying bytes. A version that is already a reference, and a
 version another reference resolves through, are left whole. A reference
-naming a version with no bytes is corruption on read; the attach-time
+naming a version with no bytes is corruption on read, and a commit whose
+schema writes would leave one is refused
+(`refuse_unresolvable_schema_references`); the attach-time
 repair (`repair_inline_schema_references`) points a reference that reaches
 bytes through other references at them, and removes one that reaches none
 when its version holds no row. The registration read walks keys only and

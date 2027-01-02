@@ -445,6 +445,7 @@ pub(crate) async fn stage_inline_writes(
             InlineStage::FileDeleteRemoval { .. } => {}
         }
     }
+    writes::refuse_unresolvable_schema_references(db_tx, &writes).await?;
 
     Ok(writes)
 }
